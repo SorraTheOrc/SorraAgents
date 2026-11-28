@@ -18165,19 +18165,82 @@ def _format_model_resolution_refusal(
     return "".join(parts)
 
 
+def _provider_model_argv(model: str | None) -> list[str]:
+    """The explicit ``--provider``/``--model`` argv fragment for a child.
+
+    The single shared authority for both drive transports: the headless
+    ``pi -p`` spawner and the Herdr pane spawner extend their child argv with
+    exactly this fragment, so the two transports cannot diverge in what they
+    pass to the child (pane/headless parity).
+
+    *model* is the resolved single ``"provider/model"`` string produced by
+    :func:`_resolve_drive_model` (or an operator's explicit pair). The split
+    happens at the **first** ``/`` so a model id that itself contains a slash
+    (``MunitoAI/deepseek-ai/deepseek-v4-flash``) keeps its full model half;
+    only the provider/model boundary splits. The provider may contain spaces
+    (``Local Proxy``) because the split never tokenises on whitespace.
+
+    ``None`` means "no resolved pair supplied" — the direct/manual caller
+    shape. The fragment is then empty, so the child argv stays byte-for-byte
+    what it was before the pair existed.
+
+    Args:
+        model: The resolved ``provider/model`` pair, or ``None`` when the
+            caller supplied no pair.
+
+    Returns:
+        ``["--provider", <provider>, "--model", <model id>]``, or ``[]`` for
+        ``None``.
+
+    Raises:
+        ValueError: *model* is not a concrete ``provider/model`` pair — it has
+            no separator, an empty half, or carries a glob. A resolved pair is
+            always concrete, so forwarding a wildcard would make the child
+            re-run the very resolution drive exists to bypass; the spawners
+            refuse rather than spawning without the flags (fail-safe).
+    """
+    if model is None:
+        return []
+    pattern = str(model).strip()
+    provider, separator, model_id = pattern.partition("/")
+    provider, model_id = provider.strip(), model_id.strip()
+    if not separator or not provider or not model_id:
+        raise ValueError(
+            f"{pattern!r} is not a concrete provider/model pair"
+        )
+    if "*" in pattern or "?" in pattern:
+        raise ValueError(
+            f"{pattern!r} is not concrete (a glob reached the spawner); "
+            "resolve it to one catalogue entry first"
+        )
+    return ["--provider", provider, "--model", model_id]
+
+
 def _default_session_spawner(
     child_id: str,
     worktree_path: str,
     timeout: int,
     env: dict[str, str],
     verbose: bool = False,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Spawn a fresh Pi session to implement *child_id*.
 
-    Runs ``pi -p "/skill:implement <child_id>" --approve --no-extensions`` as
-    a separate process with a clean context window, waits for it to exit, and
-    reports success. The child session runs the standard implement skill; its
-    ``start`` phase is idempotent so the pre-created worktree is resumed.
+    Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
+    <model>] --approve --no-extensions`` as a separate process with a clean
+    context window, waits for it to exit, and reports success. The child
+    session runs the standard implement skill; its ``start`` phase is
+    idempotent so the pre-created worktree is resumed.
+
+    *model* is the resolved ``provider/model`` pair drive pre-validated against
+    the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
+    appended to the child argv as ``--provider <provider> --model <model id>``
+    (via :func:`_provider_model_argv`) **before** ``--approve`` so the child
+    names the model explicitly instead of re-resolving an ambient default that
+    may be unresolvable. The pair rides in argv only — the child environment is
+    unchanged. Omitting it (or passing ``None``) keeps the command exactly as
+    it was for direct/manual callers; passing a non-concrete value (no
+    ``provider/model`` boundary, or a glob) is refused before the spawn.
 
     ``--no-extensions`` disables extension discovery in the child so a
     globally installed ``turn_end`` handler cannot trip Pi core's boundary
@@ -18198,6 +18261,8 @@ def _default_session_spawner(
         env: Environment for the child process (already marked with the
             recursion guard — see :func:`_child_session_env`).
         verbose: Pass ``--verbose`` to the child Pi invocation.
+        model: The resolved ``provider/model`` pair to pin the child to, or
+            ``None`` for a direct/manual caller (argv unchanged).
 
     Returns:
         ``{"success": bool, "returncode": int | None, "reason": str}``.
@@ -18236,10 +18301,24 @@ def _default_session_spawner(
     # same reason (SA-0MUEIOGT2005IR7F) — this mirrors that precedent
     # (SA-0MUY9PYBD009Y7J5). ``--no-extensions`` does not affect skills, which
     # load via ``--no-skills``, so ``/skill:implement`` still expands.
+    try:
+        model_args = _provider_model_argv(model)
+    except ValueError as exc:
+        # Fail-safe: never spawn a child without the resolved flags on a value
+        # drive could not resolve to one concrete model. F3's pre-flight makes
+        # this unreachable in a production drive; it guards a direct caller.
+        result["reason"] = (
+            f"Refusing to spawn child session for {child_id} on an unresolved "
+            f"model: {exc}. Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to "
+            "a concrete provider/model pair (or fix the Pi settings "
+            "defaultProvider/defaultModel)."
+        )
+        return result
     cmd = [
         pi_bin,
         "-p",
         f"/skill:implement {child_id}",
+        *model_args,
         "--approve",
         "--no-extensions",
     ]
@@ -18346,6 +18425,7 @@ def _select_session_spawner(
     env: Mapping | None = None,
     default: Callable[..., dict[str, Any]] | None = None,
     client: Any | None = None,
+    model: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Choose the child-session transport for this ``drive`` invocation.
 
@@ -18364,22 +18444,32 @@ def _select_session_spawner(
         default: The headless spawner to fall back to (tests may inject one).
         client: Injectable herdr session client bound into the pane spawner
             (tests); ignored by the headless path.
+        model: The resolved ``provider/model`` pair drive pre-validated. When
+            given it is bound into the returned spawner for **both**
+            transports, so the child argv carries the pair identically however
+            the session is started (SA-0MWOVCDJ50076081). ``None`` leaves the
+            spawner's ``model=None`` default in place, keeping the argv of a
+            direct/manual caller unchanged.
 
     Returns:
         A spawner callable with the ``_default_session_spawner`` signature.
     """
     base = default or _default_session_spawner
+    # Both the no-opt-in path and the Herdr-unavailable fail-open land on the
+    # same headless spawner, so the resolved pair must be bound once here: a
+    # fallback that dropped it would silently re-resolve an ambient default.
+    headless = base if model is None else functools.partial(base, model=model)
     if not _pane_sessions_opted_in(pane_sessions, env):
-        return base
+        return headless
     if not _herdr_available(env):
         LOG.info(
             "Pane-driven sessions requested but Herdr is not available "
             "(HERDR_ENV=1 and a resolvable herdr binary are required); "
             "falling back to the headless `pi -p` spawner."
         )
-        return base
+        return headless
     return functools.partial(
-        _pane_session_spawner, focus=bool(focus), client=client,
+        _pane_session_spawner, focus=bool(focus), client=client, model=model,
     )
 
 
@@ -18417,6 +18507,7 @@ def _pane_session_spawner(
     *,
     focus: bool = DEFAULT_PANE_FOCUS,
     client: Any | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Drive *child_id* as an interactive Pi TUI agent in a sibling pane.
 
@@ -18425,11 +18516,23 @@ def _pane_session_spawner(
 
     1. ``pane split --current --cwd <worktree> --env K=V… [--focus|--no-focus]``
        — a sibling pane in the caller's tab, never a new tab/workspace.
-    2. ``agent start drive-<child> --kind pi --pane <id> -- --approve
-       --no-extensions`` — the same extensions-disabled child session shape
-       as the headless path.
+    2. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
+       <provider> --model <model>] --approve --no-extensions`` — the same
+       extensions-disabled child session shape as the headless path, naming
+       the same resolved model in the same argv position.
     3. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
+
+    *model* is the resolved ``provider/model`` pair drive pre-validated against
+    the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
+    forwarded through :func:`_provider_model_argv`, so a model id containing a
+    slash survives intact and the two transports stay behaviourally identical
+    apart from transport. The pair is authority in **argv only**: it never
+    rides through ``pane split --env``, whose allow-list
+    (:data:`PANE_CHILD_ENV_KEYS`) is unchanged and carries no model or
+    credential material. Omitting it (or passing ``None``) keeps the child
+    argv exactly as it was for direct/manual callers; a non-concrete value is
+    refused before any pane is split.
 
     The child environment is the one built by :func:`_child_session_env`: the
     pane receives the recursion guard, the worktree marker and the lock token,
@@ -18459,6 +18562,8 @@ def _pane_session_spawner(
             (budget + :data:`PANE_CLIENT_TIMEOUT_SLACK`), so a multi-minute
             turn is stopped by the herdr CLI's own ``--timeout`` verdict,
             never killed by the client's 60 s default (SA-0MW7PAKSF008H8OH).
+        model: The resolved ``provider/model`` pair to pin the child to, or
+            ``None`` for a direct/manual caller (child argv unchanged).
 
     Returns:
         ``{"success", "returncode", "reason", "pane_id", "transport"}`` —
@@ -18480,6 +18585,19 @@ def _pane_session_spawner(
         env=env,
         timeout=max(int(timeout), 1) + PANE_CLIENT_TIMEOUT_SLACK,
     )
+
+    try:
+        model_args = _provider_model_argv(model)
+    except ValueError as exc:
+        # Fail-safe: refuse before splitting a pane rather than starting an
+        # agent that would silently re-resolve an unresolvable model.
+        result["reason"] = (
+            f"Refusing to spawn child session for {child_id} on an unresolved "
+            f"model: {exc}. Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to "
+            "a concrete provider/model pair (or fix the Pi settings "
+            "defaultProvider/defaultModel)."
+        )
+        return result
 
     split = herdr.split_pane(worktree_path, env=_pane_child_env(env), focus=focus)
     if not split.get("success"):
@@ -18505,7 +18623,7 @@ def _pane_session_spawner(
     start = herdr.start_agent(
         agent_name,
         pane_id,
-        args=["--approve", "--no-extensions"],
+        args=[*model_args, "--approve", "--no-extensions"],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),
     )
@@ -20881,7 +20999,11 @@ def phase_drive(
         spawn_session: Injectable spawner (tests); defaults to the transport
             chosen by :func:`_select_session_spawner`
             (:func:`_pane_session_spawner` when Herdr is detected and the
-            operator opted in, else :func:`_default_session_spawner`).
+            operator opted in, else :func:`_default_session_spawner`). The
+            production transport is built with the resolved model bound in, so
+            both spawners pin the child to the same concrete
+            ``provider/model`` pair in argv (SA-0MWOVCDJ50076081); an injected
+            spawner owns its own model.
         pane_client: Injectable ``HerdrSessionClient`` for the pane transport
             (tests); forwarded to :func:`_pane_session_spawner`.
         parent_runner: Injectable ``parent`` runner (tests); defaults to
@@ -21088,6 +21210,11 @@ def phase_drive(
         focus=focus,
         env=os.environ,
         client=pane_client,
+        # The single resolved pair is bound into whichever transport the
+        # selector returns, so both spawners pin the child to the same model
+        # (SA-0MWOVCDJ50076081). ``None`` for an injected transport, which
+        # owns its own model.
+        model=resolved_model,
     )
     timeout = child_timeout or _resolve_child_session_timeout()
     max_child_sessions = max(1, int(max_child_sessions))

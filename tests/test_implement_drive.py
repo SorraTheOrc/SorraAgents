@@ -2687,3 +2687,47 @@ class TestDriveModelResolutionWiring:
         assert resolver.call_count == 0
         assert report["model_resolution"] is None
         assert report["children_driven"][0]["resolved_model"] is None
+
+    def test_production_headless_spawner_names_the_resolved_pair(
+        self, implement_mod,
+    ):
+        """F4 AC2/AC6: the selected headless spawner pins the resolved model.
+
+        The resolver is injected (hermetic), but the spawner is the production
+        one chosen by ``_select_session_spawner`` — so this asserts the wiring
+        end to end: the resolved pair is handed to the spawner and reaches the
+        child argv as ``--provider``/``--model``.
+        """
+        m = implement_mod
+        runner = ScriptedParent([
+            _child_report("SA-C1"),
+            {"success": True, "parent_advanced": True},
+        ])
+        captured: dict = {}
+
+        def _fake_run(cmd, **_kwargs):
+            captured["cmd"] = list(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(
+                m, "_resolve_pi_bin", return_value="/usr/local/bin/pi",
+            ),
+            mock.patch.object(m.subprocess, "run", side_effect=_fake_run),
+        ):
+            report = _run(
+                m, runner, None, [{"id": "SA-C1"}],
+                resolve_drive_model=mock.Mock(
+                    return_value=dict(_RESOLVED_MODEL),
+                ),
+            )
+
+        assert report["success"] is True
+        cmd = captured["cmd"]
+        assert cmd[3:7] == [
+            "--provider", "Local Proxy", "--model", "code",
+        ]
+        assert cmd[-2:] == ["--approve", "--no-extensions"]
+        assert report["children_driven"][0]["resolved_model"] == (
+            "Local Proxy/code"
+        )
