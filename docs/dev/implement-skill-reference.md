@@ -244,6 +244,84 @@ The harness is deterministic: an injected spawner fails ``k`` times with
 genuine defect in the same harness costs exactly one spawn and never touches
 the infra budget.
 
+## Drive model resolution and fast fail (SA-0MWOVCA0Z006RPIP)
+
+A driven child used to resolve its own model from the ambient Pi
+configuration. When that configuration offers no servable model — the
+recorded case is the ``MunitoAI/*`` glob in ``enabledModels`` while
+``MUNITOAI_API_KEY`` is absent — Pi warns ``No models match pattern
+"MunitoAI/*"``, selects the literal model ``*`` and exits ``1`` with a
+``404 model_not_found``. ``classify_spawn_failure`` correctly labels that
+``infrastructure``, so ``phase_drive`` retried it on the infra budget: five
+identical spawns and minutes of wall clock for a pattern that can never
+resolve.
+
+Since this change ``phase_drive`` resolves the child-session model **once,
+before the child loop** (before any lock or spawn work), validates it against
+the available-model catalogue and refuses to spawn when it cannot resolve it.
+The refusal is immediate: no session is spawned, ``infra_retries`` stays
+empty and ``sessions_spawned`` is ``0``.
+
+### Resolution precedence
+
+The first resolvable candidate wins (``_drive_model_candidates``):
+
+1. ``IMPLEMENT_DRIVE_PROVIDER`` + ``IMPLEMENT_DRIVE_MODEL`` — both must be
+   supplied **together**. A half-set pair is an actionable error (naming the
+   unset variable) and never falls through to a lower source.
+2. The driver's own ``PI_PROVIDER``/``PI_MODEL``. An ambient half-set pair is
+   skipped (it is inherited context, not a deliberate override).
+3. Pi settings ``defaultProvider``/``defaultModel`` — the project
+   ``.pi/settings.json`` in the directory ``drive`` runs in, else the global Pi
+   config (``PI_CODING_AGENT_DIR`` when set, else ``~/.pi/agent``).
+4. Fail closed. There is no fallback to "whatever Pi picks".
+
+### The exactly-one-concrete-match rule
+
+The catalogue is the single ``pi --list-models`` call per invocation
+(``_resolve_drive_model``), parsed by the pure
+``_parse_model_catalogue`` (stdout only: the ``No models match pattern``
+warning goes to stderr and is never a catalogue row; the header, blank lines
+and malformed rows are dropped; a provider whose display name contains a
+space, ``Local Proxy``, survives whole).
+
+A candidate resolves only when it maps to **exactly one** concrete catalogue
+entry (``fnmatch``, ``_resolve_child_session_model``). A glob such as
+``MunitoAI/*`` that matches two models, or a pattern that matches none, is
+unresolvable — a literal wildcard is never forwarded to ``pi``. The resolved
+value is always the concrete ``provider/model`` pair.
+
+A catalogue that cannot be fetched or parsed (non-zero exit, the
+``MODEL_CATALOGUE_TIMEOUT`` bound, missing executable) fails closed rather
+than spawning on an unvalidated model. A **missing** Pi executable is the one
+exception: pre-validation is skipped and the spawner keeps its pre-existing
+manual-instruction failure, so the operator sees the ``No Pi executable``
+remedy they already know.
+
+### The refusal
+
+``report["message"]`` names the unresolvable pattern, the precedence source it
+came from and every available provider, plus the remedy (set
+``IMPLEMENT_DRIVE_PROVIDER``/``IMPLEMENT_DRIVE_MODEL`` to a concrete pair, or
+fix the Pi settings default). ``--json`` carries the whole attempt under
+``model_resolution`` (``resolved``, ``source``, ``pattern``, ``error``,
+``available_providers``, and ``skipped`` when pre-validation deferred to the
+spawner), and ``children_driven`` stays empty — no child is recorded as
+spawned.
+
+### Scope boundaries
+
+- ``classify_spawn_failure``, ``SPAWN_INFRA_REASONS`` and the infra-retry
+  budget keep their current semantics: the fail-fast path stops the chain
+  *before* the retry loop is ever entered, so a spawn that fails for an
+  unrelated reason still follows today's classification and retry rules.
+- The resolved pair is authority in **argv only** when a spawner consumes it;
+  it never travels through the child environment, so ``PANE_CHILD_ENV_KEYS``
+is unchanged (no credential or model material in a pane's ``--env``).
+- A run whose transport is injected (``spawn_session``/``pane_client``) owns
+  its own model and is not pre-validated; that seam exists so the drive test
+  harnesses never shell out to ``pi`` or read the host's Pi configuration.
+
 ## Why drive reconciles terminal children after a session timeout (SA-0MVHXWLPG007OQVN)
 
 A driven child session is bounded by `--child-timeout` (default 3600 s). That
@@ -1052,7 +1130,10 @@ Once a `finishing_failed` parent report is seen, `phase_drive` **first
 classifies** the failure with `classify_finish_failure` (see the
 classification vocabulary below) before any retry accounting, then applies
 the following tiers in order. Every tier is bounded and records its outcome
-in `children_driven`:
+in `children_driven`. (Before the child loop — and therefore before any tier
+runs — `phase_drive` also resolves and pre-validates the child-session model;
+an unresolvable model stops the chain up front: see *Drive model resolution
+and fast fail*.)
 
 1. **Infrastructure retries — `--infra-retry-limit N`** (default `5`). A
    failure classified `infrastructure` — a transient refusal that
@@ -1201,6 +1282,12 @@ values):
 
 Additional report fields:
 
+- `model_resolution` — the drive's single pre-spawn model-resolution verdict
+  (`{resolved, source, pattern, error, available_providers}`), recorded before
+  the child loop; `resolved: null` with an `error` is the fast-fail refusal and
+  `skipped` marks a deferral to the spawner (no Pi executable). Each
+  `children_driven` entry also carries the invocation's `resolved_model`
+  (SA-0MWOVCA0Z006RPIP);
 - `finish_failure` — the classified failing-`finish` payload
   (`{kind, step, reason, message, steps}`) carried on the **failing parent
   report** (`finishing_failed`); drive reads it from there and never parses

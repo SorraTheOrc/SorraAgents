@@ -322,6 +322,20 @@ import time
 time.sleep(120)
 '''
 
+#: Stubbed drive model resolution: the fake ``pi`` below is a sleeper, so the
+#: production resolver's single ``pi --list-models`` call would time out and
+#: (correctly) refuse the drive before any session is spawned, masking the
+#: timeout-kill path this test exercises. Injecting a resolved pair keeps the
+#: test focused on the claim release. The default is only consulted for a run
+#: that owns its transport, so the injection mirrors production here.
+_RESOLVED_DRIVE_MODEL = {
+    "resolved": "Local Proxy/code",
+    "source": "env:PI",
+    "pattern": "Local Proxy/code",
+    "error": "",
+    "available_providers": ("Local Proxy",),
+}
+
 
 @requires_tooling
 def test_timeout_killed_child_releases_the_assignee(
@@ -381,6 +395,7 @@ def test_timeout_killed_child_releases_the_assignee(
         parent_runner=parent_runner,
         child_timeout=1,
         commit_evidence=lambda _cid: None,
+        resolve_drive_model=lambda *_a, **_k: dict(_RESOLVED_DRIVE_MODEL),
     )
 
     # The failure itself is never masked: the chain still stops.

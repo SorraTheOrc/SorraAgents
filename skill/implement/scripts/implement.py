@@ -66,6 +66,13 @@ Environment:
                             The wait reports the holder and proceeds as soon as
                             the holder releases.
   IMPLEMENT_DRIVE_PI_BIN    Pi executable used to spawn child sessions (default: pi)
+  IMPLEMENT_DRIVE_PROVIDER  Explicit child-session provider for `drive`; must be
+                            set together with IMPLEMENT_DRIVE_MODEL. Resolved
+                            once per run, validated against `pi --list-models`
+                            and used instead of the ambient Pi configuration
+  IMPLEMENT_DRIVE_MODEL     Explicit child-session model for IMPLEMENT_DRIVE_PROVIDER
+  PI_CODING_AGENT_DIR       Pi config directory (default ~/.pi/agent); the
+                            global settings source for model resolution
   IMPLEMENT_DRIVE_CHILD_TIMEOUT  Per-child session timeout in seconds
   IMPLEMENT_DRIVE_PANE_SESSIONS  Opt in to the pane-driven transport (same as
                             --pane-sessions); needs HERDR_ENV=1 + herdr binary
@@ -82,6 +89,7 @@ import argparse
 import configparser
 import contextlib
 import errno
+import fnmatch
 import functools
 import json
 import logging
@@ -424,6 +432,15 @@ DEFAULT_MAX_CHILD_SESSIONS = 1
 #: the finish-attempt bound (``--finish-attempt-limit``) and never spawns a
 #: session (LP-0MVWEP292000ODBS).
 DEFAULT_INFRA_RETRY_LIMIT = 5
+#: Explicit child-session model override for ``drive``. Both variables must be
+#: supplied **together** — a half-set pair is an actionable error, never a
+#: silent fall-through to the ambient configuration (SA-0MWOVCA0Z006RPIP).
+DRIVE_PROVIDER_ENV = "IMPLEMENT_DRIVE_PROVIDER"
+DRIVE_MODEL_ENV = "IMPLEMENT_DRIVE_MODEL"
+#: Upper bound (seconds) on the single ``pi --list-models`` catalogue fetch
+#: ``drive`` performs per invocation. A catalogue that cannot be fetched inside
+#: this bound fails closed: no child session is spawned on an unvalidated model.
+MODEL_CATALOGUE_TIMEOUT = 30
 #: Default per-child session timeout (seconds) used by ``phase_drive``.
 #: A child runs the whole implement workflow (changed-scope tests, full-suite
 #: gate, and the pre-push hook) so this is much larger than the per-command
@@ -17715,6 +17732,439 @@ def _tail_lines(text: str, count: int) -> str:
     return " | ".join(lines[-count:]) if lines else ""
 
 
+# ---------------------------------------------------------------------------
+# Drive child-session model resolution (SA-0MWOVCA0Z006RPIP)
+# ---------------------------------------------------------------------------
+#
+# ``drive`` no longer lets each spawned child resolve its own model from the
+# ambient Pi configuration. An unresolvable model (the unservable
+# ``MunitoAI/*`` glob on the affected machine) used to surface only *inside*
+# the spawned child: ``classify_spawn_failure`` classified the resulting
+# ``No models match pattern`` refusal ``infrastructure`` and the driver burned
+# its whole retry budget on a pattern that can never resolve. Instead the
+# driver resolves one concrete ``provider/model`` pair **before** spawning,
+# validates it against the available-model catalogue (``pi --list-models``),
+# and refuses to spawn when it cannot — in seconds, naming the pattern and the
+# providers that do work.
+#
+# The helpers below are deliberately small and pure where possible so the
+# parsing, the exactly-one-match rule and the precedence can be unit-tested
+# without a subprocess or the host's Pi configuration
+# (tests/test_implement_drive.py, ``TestParseModelCatalogue`` /
+# ``TestResolveChildSessionModel``).
+
+#: The fixed-width numeric tail every ``pi --list-models`` data row carries
+#: (``context``, ``max-out``, ``thinking``, ``images``). Stripping it leaves
+#: ``<provider>  <model>`` for the pair split; the header row never matches.
+_CATALOGUE_COLUMNS_RE = re.compile(
+    r"\s+\d+(?:\.\d+)?[KMG]?\s+\d+(?:\.\d+)?[KMG]?"
+    r"\s+(?:yes|no)\s+(?:yes|no)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_model_catalogue(text: str) -> tuple[tuple[str, str], ...]:
+    """Parse ``pi --list-models`` stdout into ordered ``(provider, model)`` pairs.
+
+    The catalogue is the human table ``provider  model  context  max-out
+    thinking  images``. Only the stdout table is parsed: the
+    ``Warning: No models match pattern …`` line Pi writes to **stderr** (and
+    that a caller may have merged in) is skipped, as are the header, blank
+    lines and malformed rows (a row without the fixed numeric/boolean column
+    tail is not catalogue data). A provider whose display name contains a
+    space (``Local Proxy``) is preserved whole because the provider/model
+    boundary is the column gap, not the first space.
+
+    Pure: no subprocess, no filesystem, no host configuration.
+
+    Args:
+        text: The captured ``pi --list-models`` stdout.
+
+    Returns:
+        Catalogue rows in first-appearance order; an empty tuple when nothing
+        parseable is found (the caller fails closed).
+    """
+    pairs: list[tuple[str, str]] = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if lowered.startswith("warning:") or lowered.startswith("error:"):
+            continue
+        columns = _CATALOGUE_COLUMNS_RE.search(line)
+        if columns is None:
+            # Header, prose, or any other line that is not a data row.
+            continue
+        row = line[: columns.start()].strip()
+        if not row:
+            continue
+        fields = [field for field in re.split(r"\s{2,}", row) if field]
+        if len(fields) >= 2:
+            provider, model = fields[0], " ".join(fields[1:])
+        else:
+            parts = row.split(None, 1)
+            if len(parts) != 2:
+                continue
+            provider, model = parts
+        provider, model = provider.strip(), model.strip()
+        if not provider or not model or provider.lower() == "provider":
+            continue
+        pairs.append((provider, model))
+    return tuple(pairs)
+
+
+def _available_providers(
+    catalogue: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    """Return the catalogue's unique providers in first-appearance order."""
+    providers: list[str] = []
+    for provider, _model in catalogue:
+        if provider not in providers:
+            providers.append(provider)
+    return tuple(providers)
+
+
+def _resolve_child_session_model(
+    candidates: list[dict[str, Any]],
+    catalogue: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    """Resolve the first candidate that maps to exactly one concrete entry.
+
+    *candidates* is ordered by precedence; each item is
+    ``{"source", "provider", "model"}`` where ``model`` may be a glob
+    (``co*``, ``deepseek*``). A candidate resolves only when it matches
+    **exactly one** concrete catalogue model: zero matches (the pattern serves
+    nothing) and multiple matches (the pattern is ambiguous — the historical
+    ``MunitoAI/*``) are both unresolvable. A literal wildcard is never
+    forwarded to ``pi``; the winning verdict is always the concrete catalogue
+    pair.
+
+    Args:
+        candidates: Ordered resolution candidates (highest precedence first).
+        catalogue: ``(provider, model)`` pairs from :func:`_parse_model_catalogue`.
+
+    Returns:
+        ``{"resolved": "provider/model" | None, "source", "pattern",
+        "error"}`` — ``pattern`` is the first attempted pattern and ``error``
+        is empty on success.
+    """
+    catalogue = tuple(catalogue)
+    attempted: list[str] = []
+    first_pattern = ""
+    for candidate in candidates:
+        provider = str(candidate.get("provider") or "").strip()
+        model = str(candidate.get("model") or "").strip()
+        if not provider or not model:
+            continue
+        pattern = f"{provider}/{model}"
+        if not first_pattern:
+            first_pattern = pattern
+        attempted.append(pattern)
+        matches = [
+            entry
+            for entry in catalogue
+            if entry[0] == provider and fnmatch.fnmatchcase(entry[1], model)
+        ]
+        if len(matches) != 1:
+            continue
+        matched_provider, matched_model = matches[0]
+        resolved = f"{matched_provider}/{matched_model}"
+        if any(char in resolved for char in "*?["):
+            # Defensive: a catalogue entry that itself contains a glob is not
+            # a concrete model and must never reach a child's argv.
+            continue
+        return {
+            "resolved": resolved,
+            "source": candidate.get("source"),
+            "pattern": pattern,
+            "error": "",
+        }
+
+    if not attempted:
+        detail = (
+            "no model candidate could be derived from the driver's "
+            f"environment or Pi settings ({DRIVE_PROVIDER_ENV}/"
+            f"{DRIVE_MODEL_ENV}, PI_PROVIDER/PI_MODEL, or the Pi settings "
+            "defaultProvider/defaultModel)"
+        )
+    else:
+        listed = ", ".join(f'"{pattern}"' for pattern in attempted)
+        detail = (
+            f"pattern(s) {listed} did not match exactly one concrete model "
+            "in the available catalogue"
+        )
+    return {
+        "resolved": None,
+        "source": None,
+        "pattern": first_pattern,
+        "error": f"Cannot resolve a child-session model: {detail}.",
+    }
+
+
+def _pi_settings_paths(
+    env: Mapping,
+    worktree_path: str | None,
+) -> list[Path]:
+    """Pi settings files to consult, in precedence order.
+
+    The project settings file inside *worktree_path* wins over the global Pi
+    config (``PI_CODING_AGENT_DIR`` when set, else ``~/.pi/agent``).
+    """
+    paths: list[Path] = []
+    if worktree_path:
+        paths.append(Path(worktree_path) / ".pi" / "settings.json")
+    agent_dir = str(env.get("PI_CODING_AGENT_DIR") or "").strip()
+    if agent_dir:
+        paths.append(Path(agent_dir) / "settings.json")
+    else:
+        paths.append(Path.home() / ".pi" / "agent" / "settings.json")
+    return paths
+
+
+def _settings_default_model(
+    env: Mapping,
+    worktree_path: str | None,
+) -> dict[str, str] | None:
+    """Return the first usable ``defaultProvider``/``defaultModel`` from settings.
+
+    A settings file that is missing, unreadable, not JSON or carries only half
+    of the pair is skipped so the next location is consulted; an unreadable
+    file never raises (the caller fails closed with an actionable message when
+    nothing resolves at all).
+    """
+    for path in _pi_settings_paths(env, worktree_path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        provider = str(data.get("defaultProvider") or "").strip()
+        model = str(data.get("defaultModel") or "").strip()
+        if provider and model:
+            return {"provider": provider, "model": model}
+    return None
+
+
+def _drive_model_candidates(
+    env: Mapping,
+    worktree_path: str | None,
+) -> tuple[list[dict[str, str]], str]:
+    """Build the ordered drive model candidates (resolution precedence).
+
+    Precedence: ``IMPLEMENT_DRIVE_PROVIDER`` + ``IMPLEMENT_DRIVE_MODEL`` (must
+    be supplied together) → the driver's own ``PI_PROVIDER``/``PI_MODEL`` →
+    Pi settings ``defaultProvider``/``defaultModel``. The settings location is
+    the project ``.pi/settings.json`` in *worktree_path* when present, else
+    the global Pi config. Nothing else is consulted: an ambient half-set
+    ``PI_PROVIDER``/``PI_MODEL`` pair is skipped rather than fatal, because it
+    is inherited context rather than a deliberate override.
+
+    Args:
+        env: Environment mapping (the driver's environment).
+        worktree_path: Directory whose project settings take precedence.
+
+    Returns:
+        ``(candidates, error)``. ``error`` is non-empty only for a half-set
+        ``IMPLEMENT_DRIVE_*`` pair — a deliberate misconfiguration that must
+        fail closed instead of falling through to a lower precedence source.
+    """
+    candidates: list[dict[str, str]] = []
+    override_provider = str(env.get(DRIVE_PROVIDER_ENV) or "").strip()
+    override_model = str(env.get(DRIVE_MODEL_ENV) or "").strip()
+    if override_provider or override_model:
+        if not (override_provider and override_model):
+            missing = (
+                DRIVE_MODEL_ENV if override_provider else DRIVE_PROVIDER_ENV
+            )
+            return [], (
+                f"{DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} must be supplied "
+                f"together; {missing} is unset (a half-set pair cannot be "
+                "resolved)."
+            )
+        candidates.append({
+            "source": "env:IMPLEMENT_DRIVE",
+            "provider": override_provider,
+            "model": override_model,
+        })
+    driver_provider = str(env.get("PI_PROVIDER") or "").strip()
+    driver_model = str(env.get("PI_MODEL") or "").strip()
+    if driver_provider and driver_model:
+        candidates.append({
+            "source": "env:PI",
+            "provider": driver_provider,
+            "model": driver_model,
+        })
+    settings = _settings_default_model(env, worktree_path)
+    if settings:
+        candidates.append({"source": "settings", **settings})
+    return candidates, ""
+
+
+def _fetch_model_catalogue(
+    pi_bin: str,
+    env: Mapping,
+) -> tuple[str, str]:
+    """Fetch the available-model catalogue with one ``pi --list-models`` call.
+
+    Stdout only: Pi writes the ``No models match pattern`` warning to stderr
+    and a merged stream must never become a catalogue row.
+
+    Returns:
+        ``(stdout, error)``. ``error`` is non-empty when the catalogue could
+        not be fetched (non-zero exit, timeout, missing executable) — the
+        caller fails closed rather than spawning on an unvalidated model.
+    """
+    try:
+        proc = subprocess.run(
+            [pi_bin, "--list-models"],
+            capture_output=True,
+            text=True,
+            timeout=MODEL_CATALOGUE_TIMEOUT,
+            check=False,
+            env=dict(env),
+        )
+    except _SUBPROCESS_TIMEOUT_EXPIRED:
+        return "", (
+            f"`pi --list-models` timed out after {MODEL_CATALOGUE_TIMEOUT}s"
+        )
+    except OSError as exc:
+        return "", f"`pi --list-models` could not be executed: {exc}"
+    if proc.returncode != 0:
+        tail = _tail_lines(proc.stderr or proc.stdout or "", 3)
+        return "", (
+            f"`pi --list-models` exited with code {proc.returncode}"
+            + (f": {tail}" if tail else "")
+        )
+    return proc.stdout or "", ""
+
+
+def _resolve_drive_model(
+    env: Mapping | None = None,
+    worktree_path: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and pre-validate the model every driven child session uses.
+
+    Called **once** per ``drive`` invocation, before the child loop and before
+    any lock or spawn work. Precedence and the exactly-one-concrete-match rule
+    live in :func:`_drive_model_candidates` and
+    :func:`_resolve_child_session_model`; this function adds the single
+    catalogue fetch and the provider list an operator needs in the refusal.
+
+    A missing Pi executable is reported with ``skipped: "no-pi-executable"``
+    rather than as a resolution failure: the spawner already owns that failure
+    with its manual-instruction message, and the drive keeps the pre-existing
+    behaviour instead of pre-empting it with a model message.
+
+    Args:
+        env: Environment mapping (defaults to ``os.environ``).
+        worktree_path: Directory whose project Pi settings take precedence
+            (the directory ``drive`` runs in).
+
+    Returns:
+        ``{"resolved", "source", "pattern", "error",
+        "available_providers"}`` — plus ``skipped`` when pre-validation was
+        deferred to the spawner (no Pi executable).
+    """
+    env_map = dict(env if env is not None else os.environ)
+    candidates, candidate_error = _drive_model_candidates(env_map, worktree_path)
+    pattern_hint = (
+        f"{candidates[0]['provider']}/{candidates[0]['model']}"
+        if candidates
+        else ""
+    )
+    if candidate_error:
+        return {
+            "resolved": None,
+            "source": "env:IMPLEMENT_DRIVE",
+            "pattern": pattern_hint,
+            "error": candidate_error,
+            "available_providers": (),
+        }
+
+    pi_bin = _resolve_pi_bin(env_map)
+    if not pi_bin:
+        return {
+            "resolved": None,
+            "source": None,
+            "pattern": pattern_hint,
+            "error": "",
+            "available_providers": (),
+            "skipped": "no-pi-executable",
+        }
+
+    catalogue_text, fetch_error = _fetch_model_catalogue(pi_bin, env_map)
+    if fetch_error:
+        return {
+            "resolved": None,
+            "source": candidates[0]["source"] if candidates else None,
+            "pattern": pattern_hint,
+            "error": (
+                f"{fetch_error}. Refusing to spawn a child session on an "
+                "unvalidated model."
+            ),
+            "available_providers": (),
+        }
+
+    catalogue = _parse_model_catalogue(catalogue_text)
+    if not catalogue:
+        return {
+            "resolved": None,
+            "source": candidates[0]["source"] if candidates else None,
+            "pattern": pattern_hint,
+            "error": (
+                "`pi --list-models` produced no parsable catalogue rows. "
+                "Refusing to spawn a child session on an unvalidated model."
+            ),
+            "available_providers": (),
+        }
+
+    resolution = _resolve_child_session_model(candidates, catalogue)
+    resolution["available_providers"] = _available_providers(catalogue)
+    return resolution
+
+
+def _format_model_resolution_refusal(
+    work_item_id: str,
+    resolution: Mapping | None,
+) -> str:
+    """Build the actionable fast-fail message for an unresolvable model.
+
+    Names the unresolvable pattern, the precedence source it came from and
+    every provider the catalogue offers, so an operator can fix the
+    configuration without a second run (SA-0MWOVCA0Z006RPIP AC2).
+    """
+    data = resolution if isinstance(resolution, Mapping) else {}
+    pattern = str(data.get("pattern") or "").strip()
+    source = str(data.get("source") or "unknown").strip()
+    error = str(data.get("error") or "").strip()
+    providers = tuple(data.get("available_providers") or ())
+    parts = [
+        f"Refusing to drive {work_item_id}: the child-session model cannot "
+        "be resolved to one concrete available model"
+    ]
+    if pattern:
+        parts.append(f' (pattern "{pattern}", source {source})')
+    parts.append(".")
+    if error:
+        parts.append(f" {error}")
+    if providers:
+        parts.append(f" Available providers: {', '.join(providers)}.")
+    else:
+        parts.append(
+            " No model catalogue was available to validate the pattern "
+            "against."
+        )
+    parts.append(
+        f" Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to a concrete "
+        "provider/model pair from that list (or fix the Pi settings "
+        "defaultProvider/defaultModel) and re-run. No child session was "
+        "spawned and no infrastructure retry was consumed."
+    )
+    return "".join(parts)
+
+
 def _default_session_spawner(
     child_id: str,
     worktree_path: str,
@@ -20316,6 +20766,7 @@ def phase_drive(
     commit_evidence: Callable[[str], str | None] | None = None,
     finalise_stranded: bool = False,
     finalise_child: Callable[..., dict[str, Any]] | None = None,
+    resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Phase: drive every child of a parent to a terminal state in one call.
 
@@ -20445,6 +20896,15 @@ def phase_drive(
             False — detection is read-only (SA-0MVLJWTGP005XJPP).
         finalise_child: Injectable finalisation path (tests); defaults to
             :func:`_finalise_stranded_child`.
+        resolve_drive_model: Injectable child-session model resolver (tests);
+            called once as ``resolve_drive_model(env, worktree_path)`` before
+            the child loop and must return the verdict shape produced by
+            :func:`_resolve_drive_model` (``resolved``/``source``/
+            ``pattern``/``error``/``available_providers``). When omitted the
+            production resolver runs (:func:`_resolve_drive_model`) for a run
+            that owns its transport; a run whose transport is injected
+            (``spawn_session``/``pane_client``) owns its own model and is not
+            pre-validated (SA-0MWOVCA0Z006RPIP).
 
     Returns:
         Report dict with per-child results, sessions spawned, whether the
@@ -20467,7 +20927,11 @@ def phase_drive(
         **shared**: a spawn-time provider/model-resolution failure consumes
         the same per-child budget, recording ``step: "spawn"`` plus the
         extracted ``provider`` and a ``message`` naming provider and model
-        (SA-0MWLDZBTF004LJFP).
+        (SA-0MWLDZBTF004LJFP). ``model_resolution`` carries the single
+        pre-spawn resolution verdict (``resolved``, ``source``, ``pattern``,
+        ``error``, ``available_providers``) and is the durable evidence of a
+        fast-fail refusal; each ``children_driven`` entry also records the
+        invocation's ``resolved_model`` (SA-0MWOVCA0Z006RPIP).
         ``terminal_reconciled`` counts
         children recorded as done after their finish failed
         (SA-0MVLJXTYY005XQDV); ``reset_for_retry`` counts non-terminal
@@ -20519,6 +20983,7 @@ def phase_drive(
         "finish_attempt_limit": None,
         "infra_retries": {},
         "infra_retry_limit": None,
+        "model_resolution": None,
         "message": "",
     }
 
@@ -20561,6 +21026,51 @@ def phase_drive(
         )
         _emit_phase_report(report, json_output)
         return report
+
+    # ── Resolve + pre-validate the child-session model ──────────────
+    # One resolution per invocation, before the child loop and before any
+    # lock/spawn work (SA-0MWOVCA0Z006RPIP). A model that cannot be resolved
+    # to one concrete available model is a permanent misconfiguration: refuse
+    # here, in seconds, instead of spawning a child whose own model selection
+    # fails and then burning the infrastructure-retry budget on it. A run
+    # whose transport is injected (``spawn_session``/``pane_client``) owns its
+    # own model, so the production resolver is not consulted for it — that
+    # keeps the test harnesses hermetic and is only ever a test seam.
+    resolver: Callable[..., dict[str, Any]] | None = resolve_drive_model
+    if resolver is None and spawn_session is None and pane_client is None:
+        resolver = _resolve_drive_model
+    resolved_model: str | None = None
+    if resolver is not None:
+        model_resolution = resolver(os.environ, str(Path.cwd()))
+        report["model_resolution"] = model_resolution
+        verdict = (
+            model_resolution
+            if isinstance(model_resolution, Mapping)
+            else {}
+        )
+        if verdict.get("resolved"):
+            resolved_model = str(verdict["resolved"])
+            LOG.info(
+                "Drive resolved child-session model %s (source %s).",
+                resolved_model,
+                verdict.get("source") or "unknown",
+            )
+        elif verdict.get("skipped"):
+            # No Pi executable: keep the spawner's existing manual-instruction
+            # failure rather than pre-empting it with a model message.
+            LOG.warning(
+                "Skipping drive model pre-validation (%s); the spawner owns "
+                "the failure.",
+                verdict.get("skipped"),
+            )
+        else:
+            refusal = _format_model_resolution_refusal(work_item_id, verdict)
+            report["success"] = False
+            report["sessions_spawned"] = 0
+            report["message"] = refusal
+            LOG.error(refusal)
+            _emit_phase_report(report, json_output)
+            return report
 
     if parent_runner is None:
         def runner(action, wid, no_refactor=False, verbose=False):
@@ -20607,6 +21117,17 @@ def phase_drive(
     # The report's own list, so entries recorded mid-loop (worktree cleanup
     # outcomes) are visible to the resolvers and to the final report.
     driven: list[dict[str, Any]] = report["children_driven"]
+
+    def record_entry(entry: dict[str, Any]) -> None:
+        """Append a per-child entry, pinning this run's resolved model.
+
+        ``resolved_model`` is the concrete ``provider/model`` pair the single
+        pre-spawn resolution produced (``None`` when the caller injected its
+        own transport), so every verdict records the model the child was
+        driven on (SA-0MWOVCA0Z006RPIP).
+        """
+        entry["resolved_model"] = resolved_model
+        driven.append(entry)
     #: Child worktrees awaiting a terminal verdict from the next
     #: ``phase_parent`` report (the success path performs no extra store
     #: fetch — SA-0MVHXWLPG007OQVN risk R1).
@@ -20727,7 +21248,7 @@ def phase_drive(
                         infra_retries.get(failed_cid, 0) + 1
                     )
                     attempt = infra_retries[failed_cid]
-                    driven.append({
+                    record_entry({
                         "id": failed_cid,
                         "result": "infra-retry",
                         "step": finish_failure.get("step"),
@@ -20820,7 +21341,7 @@ def phase_drive(
                     finish_attempts[failed_cid],
                 )
                 if reconciliation["terminal"]:
-                    driven.append({
+                    record_entry({
                         "id": failed_cid,
                         "result": "terminal-reconciled",
                         "reconciled": True,
@@ -21001,7 +21522,7 @@ def phase_drive(
                     )
                     report["failed_child"] = failed_cid
                     break
-                driven.append({
+                record_entry({
                     "id": failed_cid,
                     "result": "reset-for-retry",
                     "reset": True,
@@ -21318,7 +21839,7 @@ def phase_drive(
             # the pane it ran in (``None`` for the headless transport).
             **_driven_pane_fields(spawn_result),
         }
-        driven.append(entry)
+        record_entry(entry)
         pane_id = entry.get("pane_id")
 
         if (
@@ -21447,7 +21968,7 @@ def phase_drive(
                 # the same worktree, so the failed attempt must not consume a
                 # ``--max-child-sessions`` slot (AC1).
                 attempts[child_id] = max(0, attempts.get(child_id, 1) - 1)
-                driven.append({
+                record_entry({
                     "id": child_id,
                     "result": "infra-retry",
                     "step": "spawn",

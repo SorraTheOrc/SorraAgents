@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -2112,10 +2113,12 @@ class TestSpawnInfraRetryOrdering:
 #       pre-flight refusal (before the child loop, no lock/spawn/retry);
 #   F4 (SA-0MWOVCDJ50076081) — wire the resolved pair into both spawners.
 #
-# Until those land every case is a **strict xfail tracer bullet**: it fails
-# against the current code, the failure is the recorded red observation, and
-# F3/F4 remove the markers once the helpers exist (a strict marker turns an
-# unexpected pass into an XPASS failure, so the handoff cannot be forgotten).
+# F1 landed these cases as **strict xfail tracer bullets** (red against the
+# pre-fix code). F3 has landed ``_parse_model_catalogue``,
+# ``_available_providers``, ``_resolve_child_session_model``,
+# ``_resolve_drive_model`` and the ``phase_drive`` pre-flight refusal, so the
+# strict markers are removed here and the cases are live regression tests. F4
+# still owns threading the resolved pair into the spawner argv.
 #
 # Contract pinned here (single source of truth for F3/F4):
 #
@@ -2153,12 +2156,6 @@ class TestSpawnInfraRetryOrdering:
 # resolver is injected — nothing shells out to ``pi`` or reads the host's
 # ``~/.pi/agent/models.json``.
 
-_RED_FIRST_REASON = (
-    "F1 red-first tracer bullet (SA-0MWOVAOMY008DESN): drive model "
-    "resolution/pre-flight is implemented by F3 (SA-0MWOVCA0Z006RPIP) and "
-    "F4 (SA-0MWOVCDJ50076081); F3/F4 remove this strict marker when it lands."
-)
-
 #: Captured ``pi --list-models`` stdout (columns: provider, model, context,
 #: max-out, thinking, images). The two ``MunitoAI`` rows make the historical
 #: ``MunitoAI/*`` glob ambiguous (the exactly-one rule then reports it
@@ -2188,9 +2185,8 @@ _CAPTURED_LIST_MODELS_WITH_WARNING = (
 def _require_helper(mod, name: str):
     """Return ``mod.<name>`` or fail with an F3-attributed message.
 
-    A missing helper is the red observation this slice records; raising a
-    plain ``pytest.fail`` keeps the strict-``xfail`` marker meaningful and the
-    reason legible instead of an opaque ``AttributeError``.
+    Raising a plain ``pytest.fail`` keeps a missing helper legible instead of
+    an opaque ``AttributeError``.
     """
     helper = getattr(mod, name, None)
     if helper is None:
@@ -2212,7 +2208,6 @@ def _candidates(*triples: tuple[str, str, str]) -> list[dict]:
 class TestParseModelCatalogue:
     """``pi --list-models`` → ``(provider, model)`` pairs (F1 AC4)."""
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_parses_provider_model_pairs_from_captured_catalogue(
         self, implement_mod,
     ):
@@ -2227,7 +2222,6 @@ class TestParseModelCatalogue:
         assert all(len(pair) == 2 for pair in catalogue)
         assert catalogue[0] == ("deepseek", "deepseek-flash")
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_ignores_header_warning_and_blank_lines(self, implement_mod):
         parse = _require_helper(implement_mod, "_parse_model_catalogue")
         catalogue = parse(_CAPTURED_LIST_MODELS_WITH_WARNING)
@@ -2241,7 +2235,6 @@ class TestParseModelCatalogue:
         assert len(catalogue) == 8
         assert ("opencode", "beam-free") in catalogue
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_available_providers_are_unique_in_catalogue_order(
         self, implement_mod,
     ):
@@ -2264,7 +2257,6 @@ class TestResolveChildSessionModel:
         resolve = _require_helper(mod, "_resolve_child_session_model")
         return resolve(candidates, parse(_CAPTURED_LIST_MODELS))
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_resolves_an_exact_concrete_pair(self, implement_mod):
         result = self._resolve(
             implement_mod,
@@ -2276,7 +2268,6 @@ class TestResolveChildSessionModel:
         assert result["pattern"] == "Local Proxy/code"
         assert not result["error"]
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_resolves_a_glob_that_matches_exactly_one(self, implement_mod):
         result = self._resolve(
             implement_mod,
@@ -2288,7 +2279,6 @@ class TestResolveChildSessionModel:
         assert "*" not in result["resolved"]
         assert "?" not in result["resolved"]
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_glob_matching_multiple_is_unresolvable(self, implement_mod):
         # The historical `MunitoAI/*` matches two concrete models.
         result = self._resolve(
@@ -2300,7 +2290,6 @@ class TestResolveChildSessionModel:
         assert result["pattern"] == "MunitoAI/*"
         assert result["error"]
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_glob_matching_nothing_is_unresolvable(self, implement_mod):
         result = self._resolve(
             implement_mod,
@@ -2311,7 +2300,6 @@ class TestResolveChildSessionModel:
         assert result["pattern"] == "DoesNotExist/*"
         assert result["error"]
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_precedence_first_resolvable_candidate_wins(self, implement_mod):
         result = self._resolve(
             implement_mod,
@@ -2359,7 +2347,6 @@ class TestDriveModelFastFail:
     providers; no session is spawned and no infrastructure retry is consumed.
     """
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_unresolvable_model_fails_fast_without_spawning(
         self, implement_mod,
     ):
@@ -2388,7 +2375,6 @@ class TestDriveModelFastFail:
         for provider in _UNRESOLVED_MODEL["available_providers"]:
             assert provider in message
 
-    @pytest.mark.xfail(strict=True, reason=_RED_FIRST_REASON)
     def test_drive_resolves_the_model_once_before_spawning(
         self, implement_mod,
     ):
@@ -2412,3 +2398,292 @@ class TestDriveModelFastFail:
         assert report["success"] is True
         assert report["sessions_spawned"] == 1
         assert [call["id"] for call in spawner.calls] == ["SA-C1"]
+
+
+# ---------------------------------------------------------------------------
+# F3: resolution precedence, the single catalogue fetch and fail-closed paths
+# (SA-0MWOVCA0Z006RPIP — the implementation slice of the F1 contract above)
+# ---------------------------------------------------------------------------
+
+
+def _write_settings(path: Path, provider: str, model: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"defaultProvider": provider, "defaultModel": model}),
+        encoding="utf-8",
+    )
+
+
+class TestResolveDriveModelPrecedence:
+    """``_resolve_drive_model`` precedence, single fetch and fail-closed rules.
+
+    ``_resolve_pi_bin`` / ``_fetch_model_catalogue`` are patched so no
+    subprocess runs and the host's Pi configuration is never read.
+    """
+
+    @staticmethod
+    def _resolve(m, env, worktree, catalogue=_CAPTURED_LIST_MODELS):
+        # Hermetic: an absent ``PI_CODING_AGENT_DIR`` would fall back to the
+        # host's real ``~/.pi/agent/settings.json`` and resolve this machine's
+        # default model. Point it at a guaranteed-empty directory; the cases
+        # that exercise the global settings source override it explicitly.
+        env_map = {
+            "PI_CODING_AGENT_DIR": str(Path(worktree) / "agent-config"),
+            **env,
+        }
+        with (
+            mock.patch.object(m, "_resolve_pi_bin", return_value="/usr/bin/pi"),
+            mock.patch.object(
+                m, "_fetch_model_catalogue", return_value=(catalogue, ""),
+            ) as fetch,
+        ):
+            resolution = m._resolve_drive_model(env_map, str(worktree))
+        return resolution, fetch
+
+    def test_explicit_env_pair_wins_and_fetches_the_catalogue_once(
+        self, implement_mod, tmp_path,
+    ):
+        resolution, fetch = self._resolve(
+            implement_mod,
+            {
+                "IMPLEMENT_DRIVE_PROVIDER": "deepseek",
+                "IMPLEMENT_DRIVE_MODEL": "deepseek-flash",
+                "PI_PROVIDER": "Local Proxy",
+                "PI_MODEL": "code",
+            },
+            tmp_path,
+        )
+
+        assert resolution["resolved"] == "deepseek/deepseek-flash"
+        assert resolution["source"] == "env:IMPLEMENT_DRIVE"
+        assert resolution["pattern"] == "deepseek/deepseek-flash"
+        assert not resolution["error"]
+        assert resolution["available_providers"] == (
+            "deepseek", "Local Proxy", "MunitoAI", "opencode",
+        )
+        assert fetch.call_count == 1
+
+    def test_half_set_override_is_an_actionable_error_not_a_fallthrough(
+        self, implement_mod, tmp_path,
+    ):
+        resolution, fetch = self._resolve(
+            implement_mod,
+            {
+                "IMPLEMENT_DRIVE_PROVIDER": "Local Proxy",
+                "PI_PROVIDER": "Local Proxy",
+                "PI_MODEL": "code",
+            },
+            tmp_path,
+        )
+
+        # The deliberately half-set pair fails closed: it never silently
+        # falls through to the resolvable PI_PROVIDER/PI_MODEL candidate.
+        assert resolution["resolved"] is None
+        assert resolution["source"] == "env:IMPLEMENT_DRIVE"
+        assert "IMPLEMENT_DRIVE_MODEL" in resolution["error"]
+        assert fetch.call_count == 0
+
+    def test_driver_pi_pair_is_the_second_precedence_source(
+        self, implement_mod, tmp_path,
+    ):
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {"PI_PROVIDER": "Local Proxy", "PI_MODEL": "code"},
+            tmp_path,
+        )
+
+        assert resolution["resolved"] == "Local Proxy/code"
+        assert resolution["source"] == "env:PI"
+
+    def test_project_settings_beat_the_global_pi_config(
+        self, implement_mod, tmp_path,
+    ):
+        _write_settings(
+            tmp_path / "worktree" / ".pi" / "settings.json",
+            "opencode", "beam-free",
+        )
+        _write_settings(
+            tmp_path / "agent" / "settings.json", "deepseek", "deepseek-flash",
+        )
+
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {"PI_CODING_AGENT_DIR": str(tmp_path / "agent")},
+            tmp_path / "worktree",
+        )
+
+        assert resolution["resolved"] == "opencode/beam-free"
+        assert resolution["source"] == "settings"
+
+    def test_global_pi_config_is_the_last_settings_source(
+        self, implement_mod, tmp_path,
+    ):
+        _write_settings(
+            tmp_path / "agent" / "settings.json", "deepseek", "deepseek-flash",
+        )
+
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {"PI_CODING_AGENT_DIR": str(tmp_path / "agent")},
+            tmp_path / "no-project-settings",
+        )
+
+        assert resolution["resolved"] == "deepseek/deepseek-flash"
+        assert resolution["source"] == "settings"
+
+    def test_no_candidate_at_all_fails_closed_with_an_actionable_error(
+        self, implement_mod, tmp_path,
+    ):
+        resolution, fetch = self._resolve(implement_mod, {}, tmp_path)
+
+        assert resolution["resolved"] is None
+        assert not resolution["pattern"]
+        assert "no model candidate" in resolution["error"]
+        assert "IMPLEMENT_DRIVE_PROVIDER" in resolution["error"]
+        # The catalogue is still fetched (once) so the refusal can name the
+        # providers that are available even though no candidate was derived.
+        assert fetch.call_count == 1
+        assert resolution["available_providers"] == (
+            "deepseek", "Local Proxy", "MunitoAI", "opencode",
+        )
+
+    def test_ambiguous_glob_is_unresolvable_and_names_the_providers(
+        self, implement_mod, tmp_path,
+    ):
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {"PI_PROVIDER": "MunitoAI", "PI_MODEL": "*"},
+            tmp_path,
+        )
+
+        assert resolution["resolved"] is None
+        assert resolution["pattern"] == "MunitoAI/*"
+        assert "MunitoAI/*" in resolution["error"]
+        assert resolution["available_providers"] == (
+            "deepseek", "Local Proxy", "MunitoAI", "opencode",
+        )
+
+    def test_unfetchable_catalogue_fails_closed(
+        self, implement_mod, tmp_path,
+    ):
+        with (
+            mock.patch.object(
+                implement_mod, "_resolve_pi_bin", return_value="/usr/bin/pi",
+            ),
+            mock.patch.object(
+                implement_mod, "_fetch_model_catalogue",
+                return_value=("", "`pi --list-models` exited with code 1"),
+            ),
+        ):
+            resolution = implement_mod._resolve_drive_model(
+                {"PI_PROVIDER": "Local Proxy", "PI_MODEL": "code"},
+                str(tmp_path),
+            )
+
+        assert resolution["resolved"] is None
+        assert "pi --list-models" in resolution["error"]
+        assert "unvalidated model" in resolution["error"]
+        assert resolution["available_providers"] == ()
+
+    def test_unparsable_catalogue_fails_closed(self, implement_mod, tmp_path):
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {"PI_PROVIDER": "Local Proxy", "PI_MODEL": "code"},
+            tmp_path,
+            catalogue="not a catalogue\n",
+        )
+
+        assert resolution["resolved"] is None
+        assert "no parsable catalogue rows" in resolution["error"]
+
+    def test_missing_pi_keeps_the_spawner_failure_instead_of_refusing(
+        self, implement_mod, tmp_path,
+    ):
+        with (
+            mock.patch.object(implement_mod, "_resolve_pi_bin", return_value=None),
+            mock.patch.object(implement_mod, "_fetch_model_catalogue") as fetch,
+        ):
+            resolution = implement_mod._resolve_drive_model(
+                {"PI_PROVIDER": "Local Proxy", "PI_MODEL": "code"},
+                str(tmp_path),
+            )
+
+        # AC: a missing Pi executable keeps the existing manual-instruction
+        # failure (owned by the spawner), so pre-validation defers to it.
+        assert resolution["resolved"] is None
+        assert resolution["skipped"] == "no-pi-executable"
+        assert not resolution["error"]
+        assert fetch.call_count == 0
+
+    def test_catalogue_fetch_uses_stdout_only_and_one_call(
+        self, implement_mod,
+    ):
+        proc = subprocess.CompletedProcess(
+            args=["pi", "--list-models"],
+            returncode=0,
+            stdout=_CAPTURED_LIST_MODELS,
+            stderr='Warning: No models match pattern "MunitoAI/*"\n',
+        )
+        with mock.patch.object(
+            implement_mod.subprocess, "run", return_value=proc,
+        ) as run:
+            text, error = implement_mod._fetch_model_catalogue(
+                "/usr/bin/pi", {"PATH": "/usr/bin"},
+            )
+
+        assert error == ""
+        assert text == _CAPTURED_LIST_MODELS
+        assert run.call_count == 1
+        assert run.call_args.args[0] == ["/usr/bin/pi", "--list-models"]
+        assert run.call_args.kwargs["timeout"] == (
+            implement_mod.MODEL_CATALOGUE_TIMEOUT
+        )
+
+    def test_catalogue_never_carries_the_stderr_warning(
+        self, implement_mod,
+    ):
+        catalogue = implement_mod._parse_model_catalogue(
+            _CAPTURED_LIST_MODELS_WITH_WARNING
+        )
+
+        assert all("Warning" not in provider for provider, _ in catalogue)
+
+
+class TestDriveModelResolutionWiring:
+    """``phase_drive`` records the resolved pair and skips an injected transport."""
+
+    def test_resolved_model_is_recorded_on_every_driven_child(
+        self, implement_mod,
+    ):
+        m = implement_mod
+        runner = ScriptedParent([
+            _child_report("SA-C1"),
+            {"success": True, "parent_advanced": True},
+        ])
+        spawner = RecordingSpawner()
+
+        report = _run(
+            m, runner, spawner, [{"id": "SA-C1"}],
+            resolve_drive_model=mock.Mock(return_value=dict(_RESOLVED_MODEL)),
+        )
+
+        assert report["children_driven"][0]["resolved_model"] == (
+            "Local Proxy/code"
+        )
+
+    def test_injected_transport_is_not_pre_validated(self, implement_mod):
+        m = implement_mod
+        runner = ScriptedParent([
+            _child_report("SA-C1"),
+            {"success": True, "parent_advanced": True},
+        ])
+        spawner = RecordingSpawner()
+
+        with mock.patch.object(m, "_resolve_drive_model") as resolver:
+            report = _run(m, runner, spawner, [{"id": "SA-C1"}])
+
+        # The harness owns its spawner (and therefore its model); drive never
+        # shells out to `pi` for it.
+        assert resolver.call_count == 0
+        assert report["model_resolution"] is None
+        assert report["children_driven"][0]["resolved_model"] is None

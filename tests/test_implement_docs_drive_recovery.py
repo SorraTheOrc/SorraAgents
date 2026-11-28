@@ -52,6 +52,7 @@ _REFERENCE_MD = _REPO_ROOT / "docs" / "dev" / "implement-skill-reference.md"
 #: consumes (documented with its ``{kind, step, reason, message, steps}``
 #: payload shape); the rest are top-level keys of the produced drive report.
 DRIVE_REPORT_KEYS: tuple[str, ...] = (
+    "model_resolution",
     "finish_failure",
     "infra_retries",
     "infra_retry_limit",
@@ -300,6 +301,10 @@ class TestReportSurfaceMatchesProducedReport:
         assert isinstance(report["infra_retries"], dict)
         assert report["infra_retry_limit"] == 3
         assert isinstance(report["preserved_refs"], list)
+        # The pre-spawn model resolution verdict (SA-0MWOVCA0Z006RPIP) is a
+        # top-level key of every produced drive report — `None` here because
+        # the harness injects its own transport.
+        assert "model_resolution" in report
         # The infra-retry result is emitted for the infra-refusing child.
         assert any(
             entry.get("result") == "infra-retry"
