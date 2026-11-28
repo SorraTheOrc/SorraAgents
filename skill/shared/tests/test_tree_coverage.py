@@ -23,6 +23,11 @@ if str(_SKILLS_ROOT_FOR_TESTS) not in sys.path:
     sys.path.append(str(_SKILLS_ROOT_FOR_TESTS))
 import json
 
+import pytest
+from shared.tests.ac_table_fixtures import (
+    PRE_MIGRATION_MODES,
+    make_pre_migration_runner,
+)
 from shared.tree_coverage import (
     apply_coverage_review,
     compute_coverage,
@@ -1658,6 +1663,32 @@ class TestExtractAcsFromItem:
         """A failed fetch returns an empty list."""
         acs = extract_acs_from_item("SA-01", runner=_FakeWlRunner())
         assert acs == []
+
+
+class TestPreMigrationStoreFallback:
+    """Reuse the shared AC-table fixtures (SA-0MWY74267003UVSD).
+
+    A store that has not run ``wl doctor upgrade`` has no AC rows and an
+    installed ``wl`` that does not understand ``ac``. The shared reader must
+    keep working through the description prose, and the fake runner means no
+    test spawns the real CLI.
+    """
+
+    @pytest.mark.parametrize("mode", PRE_MIGRATION_MODES)
+    def test_prose_fallback_survives_every_pre_migration_mode(self, mode):
+        runner = make_pre_migration_runner(
+            mode,
+            "SA-01",
+            "## Acceptance Criteria\n- First AC\n- Second AC\n",
+        )
+
+        assert extract_acs_from_item("SA-01", runner=runner) == [
+            "First AC",
+            "Second AC",
+        ]
+        # Every read went through the fixture runner, never a real subprocess.
+        assert runner.calls
+        assert all(call[:2] == ["wl", "show"] for call in runner.calls)
 
 
 # =========================================================================
