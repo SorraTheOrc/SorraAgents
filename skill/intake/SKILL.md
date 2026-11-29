@@ -200,10 +200,22 @@ user/stakeholder, the problem being solved, and the measurable outcome.
 ### 5. Draft intake brief (agent responsibility)
 
 - Write a brief to `.worklog/tmp/intake-draft-<title>-<work-item-id>.md` with: **Problem statement** (1–2 sentences), **Users** (with example user stories), **Acceptance Criteria** (3–5 measurable bullets), **Impact** (published as a `## Impact` section: one sentence describing the user-experience impact — optional but recommended at intake, required when the item is completed), **Constraints**, **Existing state**, **Desired change**, **Key Files (predicted)** (published as a `**Key Files:**` section; e.g. ``- `path/to/file.py` — Needs new function for X feature``), **Related work**.
-- **AC list format:** the AC coverage review recognises the following list markers inside an
-  `## Acceptance Criteria` section — `- ` (dash bullet), `+ ` (plus bullet), `1. `
-  (period-numbered) and `1) ` (paren-numbered); `*` star bullets are **not** recognised.
-  Bullets and numbers may interleave and are collected in document order (see
+- **Acceptance criteria source:** read criteria from the worklog `acceptance_criteria` table
+  with `wl ac show <work-item-id> --json`. Each criterion is an addressable row (`id`,
+  `text`, `position`, `status`, plus `original_text`/`justification` for a `modified` row) —
+  cite criteria by their stable `id` and per-criterion status, not as a prose checklist.
+  **Fallback:** a store that has not run `wl doctor upgrade` has no `wl ac`; when the command
+  fails or returns no rows, the shared reader
+  `../shared/tree_coverage.py::fetch_acceptance_criteria` reads the `## Acceptance Criteria`
+  prose instead, marking fallback rows `source="prose"` rather than `source="table"`.
+  **AC status is advisory** (ContextHub decision Q3; the table is delivered by
+  `WL-0MWXBHODR002ZLJG`): no skill gates closure on AC status yet — back-filled `unmet` rows
+  are a progress hint, not the completion test.
+- **AC list format** (prose fallback): when criteria come from prose, the AC coverage review
+  recognises the following list markers inside an `## Acceptance Criteria` section — `- `
+  (dash bullet), `+ ` (plus bullet), `1. ` (period-numbered) and `1) ` (paren-numbered);
+  `*` star bullets are **not** recognised. Bullets and numbers may interleave and are collected
+  in document order (see
   `../shared/tree_coverage.py::extract_acceptance_criteria` and
   `../shared/tests/test_tree_coverage.py`). A marker indented deeper than the first AC
   marker is nested detail rather than an AC. An `## Acceptance Criteria` section that parses to
@@ -238,7 +250,11 @@ Write the final draft to the work item description:
 python3 $(skill_path intake)/scripts/intake.py finish <work-item-id> --description-file .worklog/tmp/intake-draft-<title>-<work-item-id>.md
 ```
 
-**AC coverage verification:** After updating the description, run and apply the AC coverage review:
+**AC coverage verification:** After updating the description, run and apply the AC coverage
+review. Both sides are read through `fetch_acceptance_criteria` (table first, prose
+fallback): table-backed criteria are matched by row identity rather than fuzzy similarity, and
+a parent row whose status is `met` is never reported as an uncovered gap (status is
+advisory — it can only remove a gap, never gate closure):
 
 ```python
 from skill.shared.tree_coverage import apply_coverage_review

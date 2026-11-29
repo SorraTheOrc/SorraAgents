@@ -14,6 +14,8 @@ including humans — but they are optimised for ContextHub.
 
 "Acceptance Criteria" is the canonical term for work-item requirements. "Success Criteria" is an accepted synonym and may be used interchangeably. When defining work items, prefer the heading **Acceptance Criteria** (synonym: Success Criteria) for consistency.
 
+Criteria are read **table-first** from the worklog `acceptance_criteria` table (`wl ac show <id> --json`); a store that has not run `wl doctor upgrade` keeps working through the documented prose fallback, reading the `## Acceptance Criteria` section via the shared reader `skill/shared/tree_coverage.py::fetch_acceptance_criteria` (`source="table"` vs `source="prose"`). Per-criterion **status is advisory** (no skill gates closure on AC status), and the table is delivered by the ContextHub dependency `WL-0MWXBHODR002ZLJG`. See [docs/dev/plan-skill-reference.md](docs/dev/plan-skill-reference.md#acceptance-criteria-source-the-ac-table) and [docs/dev/audit-skill-reference.md](docs/dev/audit-skill-reference.md#acceptance-criteria-source-the-ac-table-sa-0mwy747sx001ybr6).
+
 ## Repository structure
 
 - agent/: workflow and agent-focused reference guides (e.g., [agent/forge.md](agent/forge.md), [agent/ship.md](agent/ship.md)).

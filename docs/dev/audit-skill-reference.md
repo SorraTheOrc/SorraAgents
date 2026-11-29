@@ -375,12 +375,14 @@ only `unmet`/`partial` table statuses are advisory gaps
 (`_advisory_gap_criteria`, mirrored in the `--json` payload as
 `ac_table_reconciliation`).
 
-**Status is advisory (ContextHub decision Q3).** No verdict is changed and no
-closure decision is made from the AC-table status: `ready_to_close` continues to
-be computed from the audit verdicts and code-quality findings, and a `met`
-table status never overrides a failing verdict. A prose (un-migrated) report
-keeps its historical layout byte-for-byte — the table-status column and the
-modified-criteria section appear only when table statuses exist.
+**Status is advisory (ContextHub decision Q3; the table is delivered by
+`WL-0MWXBHODR002ZLJG`).** No skill gates closure on AC status: no verdict is
+changed and no closure decision is made from the AC-table status.
+`ready_to_close` continues to be computed from the audit verdicts and
+code-quality findings, and a `met` table status never overrides a failing
+verdict. A prose (un-migrated) report keeps its historical layout byte-for-byte
+— the table-status column and the modified-criteria section appear only when
+table statuses exist.
 
 ## Freshness Gate
 
