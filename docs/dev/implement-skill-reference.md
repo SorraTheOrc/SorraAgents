@@ -4749,6 +4749,12 @@ instead of being treated as startable or honoured forever.
   is never parsed. Malformed or empty input yields "no blocker", never an
   exception: the verdict then stays fail-closed
   (`unvalidated`).
+- **Parent-id exclusion.** When a `blocked` child's prose ``Blocked by`` line
+  names the work item driving the parent (``parent_id``) or the child's own
+  recorded ``parentId``, that id is **not** treated as a blocker — the child
+  is startable once all *other* real blockers are terminal. The excluded id
+  never reaches ``blocking_ids``, ``blocker_details``, ``external_blockers``,
+  ``unresolved_blockers`` or ``stale_block_ids`` (SA-0MX0S170T00012IY).
 - **Per-child fields** (`report["children"]` and the `children_processed`
   verdicts): `action: "skip-blocked"`, `blocking_ids` (the ids that hold it),
   `stale_block_ids`, `unvalidated`, `blocker_details`
