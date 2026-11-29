@@ -1668,6 +1668,37 @@ describe('checkAuditReadyToClose - content-fingerprint fast path', () => {
     assert.equal(report.hasBlockingItems, false);
   });
 
+  test('treats a stale-passing v3 fingerprint audit as fresh (no re-audit)', async () => {
+    // Regression guard for SA-0MX1UR0BG002SI37: before the reader accepted
+    // both marker schemas, a stored (v3) report was invisible and the gate
+    // silently fell back to the local time gate (the v2-only precedent
+    // SA-0MVIDICGZ0030DXC).
+    const mod = await import(MODULE_PATH);
+    const FP_V3_LINE = 'Audit content fingerprint (v3): deadbeef';
+    const v3Audit = JSON.stringify({
+      audit: {
+        readyToClose: true,
+        auditedAt: '2026-09-04T08:00:00Z',
+        rawOutput: `Ready to close: Yes\n${FP_V3_LINE}`,
+      },
+    });
+    let remediationCalls = 0;
+    let freshnessCalls = 0;
+    const report = await mod.checkAuditReadyToClose({
+      getCandidateItemsFn: () => [ITEM],
+      runAuditShow: () => v3Audit,
+      runAuditCommand: () => { remediationCalls += 1; return 'ok'; },
+      resolveAuditRunnerFn: () => '/tmp/fake.py',
+      queryContentFreshnessFn: () => {
+        freshnessCalls += 1;
+        return { fresh: true, reason: 'content fingerprint unchanged', hasFingerprint: true, auditedAt: null };
+      },
+    });
+    assert.equal(freshnessCalls, 1, 'the fingerprint probe must run once for a v3 report');
+    assert.equal(remediationCalls, 0, 'content-fresh v3 audit must not be re-audited');
+    assert.equal(report.hasBlockingItems, false);
+  });
+
   test('a content-fresh failing verdict blocks without a re-audit', async () => {
     const mod = await import(MODULE_PATH);
     let remediationCalls = 0;
@@ -1711,6 +1742,13 @@ describe('checkAuditReadyToClose - content-fingerprint fast path', () => {
     assert.equal(mod.hasContentFingerprint({ audit: { summary: `x\n${FP_LINE}` } }), true);
   });
 
+  test('hasContentFingerprint detects v3 in rawOutput and summary', async () => {
+    const mod = await import(MODULE_PATH);
+    const FP_V3_LINE = 'Audit content fingerprint (v3): deadbeef';
+    assert.equal(mod.hasContentFingerprint({ audit: { rawOutput: `x\n${FP_V3_LINE}` } }), true);
+    assert.equal(mod.hasContentFingerprint({ audit: { summary: `x\n${FP_V3_LINE}` } }), true);
+  });
+
   test('hasContentFingerprint ignores legacy unversioned and absent fingerprints', async () => {
     const mod = await import(MODULE_PATH);
     const LEGACY_LINE = 'Audit content fingerprint: deadbeef';
@@ -1719,6 +1757,13 @@ describe('checkAuditReadyToClose - content-fingerprint fast path', () => {
     assert.equal(mod.hasContentFingerprint({ audit: { rawOutput: 'no fp', summary: 'no fp' } }), false);
     assert.equal(mod.hasContentFingerprint({ audit: null }), false);
     assert.equal(mod.hasContentFingerprint(null), false);
+  });
+
+  test('hasContentFingerprint rejects an out-of-set schema declaration', async () => {
+    const mod = await import(MODULE_PATH);
+    const FP_V4_LINE = 'Audit content fingerprint (v4): deadbeef';
+    assert.equal(mod.hasContentFingerprint({ audit: { rawOutput: `x\n${FP_V4_LINE}` } }), false);
+    assert.equal(mod.hasContentFingerprint({ audit: { summary: `x\n${FP_V4_LINE}` } }), false);
   });
 
   test('queryContentFreshness parses the runner JSON and fails open on error', async () => {
