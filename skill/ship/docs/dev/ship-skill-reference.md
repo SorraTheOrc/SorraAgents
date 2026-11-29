@@ -197,7 +197,7 @@ infrastructure failure is distinguishable from a work verdict (surfaced as the
 in-gate remediation re-audit includes `--ship-triggered`, so a release-gate
 verification re-audit — unlike an operator-invoked run — leaves
 `needsProducerReview` untouched **only for a passing verdict on unchanged
-work** (a prior passing audit with the same v2 content fingerprint, or
+work** (a prior passing audit with the same content fingerprint, or
 never-reviewed work with no review baseline), so the release never re-arms the
 producer queue for work it is itself gated on. The marker never swallows a
 failure or change signal: a ship-triggered `No` verdict, or a ship-triggered
@@ -242,17 +242,22 @@ audit whose content is unchanged is treated as trustworthy (no re-audit): a
 passing verdict is fresh; a failing verdict is a current genuine failure and
 blocks immediately. Legacy (fingerprint-less) audits, content changes, and
 probe errors fall back to the time gate / re-audit path. The probe is only
-attempted when the stored report actually carries the **versioned**
-`Audit content fingerprint (v2):` line — mirroring the runner's
-`AUDIT_CONTENT_FINGERPRINT_PREFIX` constant — (`hasContentFingerprint()`), so
-fingerprint-less items never spawn the runner. Legacy unversioned reports
+attempted when the stored report actually carries a **versioned** marker
+line — either `Audit content fingerprint (v2):` or
+`Audit content fingerprint (v3):`, mirroring the runner's
+`AUDIT_CONTENT_FINGERPRINT_PREFIXES` dict (schema 2 retained through the
+lockstep transition, SA-0MX1TWA02003XA6F) — (`hasContentFingerprint()`), so
+fingerprint-less items never spawn the runner. The gate reader accepts **both**
+accepted marker versions; the reader's version-to-prefix map lives in
+`check-audit-gate.js` and must stay in sync with the runner's set `{2, 3}`.
+Legacy unversioned reports
 (`Audit content fingerprint: <hex>`) are deliberately **not** matched: their
 fingerprints were computed with superseded formulas and cannot be recomputed,
 so they fall back to the time gate exactly like fingerprint-less audits.
 
 **Content-freshness contract (SA-0MVTU2643004QTQN):** content-fresh audits are
-trusted regardless of `updatedAt` — when the stored v2 content fingerprint
-still matches the work item, the time gate never overrides that verdict, so a
+trusted regardless of `updatedAt` — when the stored content fingerprint
+(either accepted schema) still matches the work item, the time gate never overrides that verdict, so a
 `wl sync`-moved `updatedAt` can never force a re-audit of unchanged content.
 The probe invocation is `audit_runner.py check-freshness <id> --json`; the
 runner accepts `--json` (its output is already a single JSON object), and the

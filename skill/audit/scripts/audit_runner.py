@@ -9731,10 +9731,12 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     *model_source* is the source of the model (``"local"`` or ``"remote"``).
     *content_fingerprint* is the content fingerprint (a sha256 over the child's
       own title + description payload, zero git calls, see
-      ``_compute_content_fingerprint``) captured at audit time. When provided,
-      a versioned ``Audit content fingerprint (v2): <hex>`` line is emitted
-      near the header so the persisted child report stays content-gate-able on
-      future parent runs (LP-0MSQ32MF200675AR, SA-0MVIDI8E00063OOP).
+      ``_compute_content_fingerprint`` — schema 3 also covers the ordered AC
+      rows) captured at audit time. When provided, a versioned
+      ``Audit content fingerprint (v<schema>): <hex>`` line is emitted near
+      the header using the newest accepted prefix (currently ``(v3)``), so the
+      persisted child report stays content-gate-able on future parent runs
+      (LP-0MSQ32MF200675AR, SA-0MVIDI8E00063OOP, SA-0MX1TWA02003XA6F).
 
     Ready-to-close logic:
       - All acceptance criteria must be ``met`` or ``adjusted``.
@@ -17558,8 +17560,8 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
                     # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching v2 fingerprint) and carries
-                    # real, non-pending verdicts. This is the loop-breaking
+                    # content-fresh (matching content fingerprint, either
+                    # accepted schema) and carries real, non-pending verdicts. This is the loop-breaking
                     # guard: a serviced child's authoritative audit must
                     # survive a parent re-run that merely re-emitted its
                     # screens. A genuine (non-pending) re-audit result still

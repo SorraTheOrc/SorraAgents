@@ -390,8 +390,13 @@ Short-circuits item-level audits when a recent, valid audit exists to avoid unne
 
 ### Behaviour
 
-1. **Content-based gate (primary, SA-0MSKB6US1009CNHT):** each audit captures a content fingerprint from the **work item's own data only** — a sha256 over the canonical ``{"schema": 2, "title_hash": <sha256(title)>, "description_hash": <sha256(description)>}`` payload (``sort_keys=True``, then sha256 hex of the serialised payload) — and embeds it in the persisted report as a **versioned** metadata line: ``Audit content fingerprint (v2): <sha256hex>`` (SA-0MVIDI8E00063OOP, superseding the per-touched-path formula of SA-0MSPZDALB000S18P). The description already contains the acceptance criteria and the Key Files section, so both are covered by ``description_hash``. The computation performs **zero git invocations** — it never calls the touched-file resolvers or any ``git`` subprocess — and no comment-derived input and no repository state are hashed. Re-auditing an item whose title and description are unchanged returns the existing report in seconds instead of re-running the pipeline. **Only a change to this item's own data invalidates freshness:** unrelated commits, working-tree churn, changes to files the item touched, comments (``wl comment add`` bumps ``updatedAt`` but not the fingerprint) and lifecycle-field changes never do.
-2. **Time gate (floor — legacy fallback):** audits persisted **without** a v2 fingerprint — legacy reports carrying the unversioned ``Audit content fingerprint: <hex>`` line (deliberately ignored: their fingerprints were computed with superseded formulas and cannot be recomputed) or no fingerprint line at all — fall back to the 60s timestamp gate: compare ``auditedAt`` against ``updatedAt + 60s`` (plus the 30 s persistence-write tolerance, SA-0MTHC710X003ORZM). The fallback is deliberate fail-open: legacy reports are never turned into a silent mass re-audit wave by the version change itself.
+1. **Content-based gate (primary, SA-0MSKB6US1009CNHT):** each audit captures a content fingerprint from the **work item's own data only** — a sha256 over a canonical JSON payload (``sort_keys=True``, then sha256 hex of the serialised payload) — and embeds it in the persisted report as a **versioned** metadata line: ``Audit content fingerprint (v<schema>): <sha256hex>`` (SA-0MVIDI8E00063OOP, superseding the per-touched-path formula of SA-0MSPZDALB000S18P). Two payload schemas are accepted during the lockstep transition (SA-0MX1TWA02003XA6F), spelled as the **accepted-schema set** ``{2, 3}`` (``_AUDIT_CONTENT_FINGERPRINT_SCHEMAS``):
+
+   - **schema 2** (retained; no longer emitted by a fresh audit): ``{"schema": 2, "title_hash": <sha256(title)>, "description_hash": <sha256(description)>}``.
+   - **schema 3** (newest; the default a fresh audit declares, ``_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``): the schema-2 payload plus ``"acceptance_criteria"`` — the item's acceptance-criteria rows in ``position`` order, each hashed as exactly ``{id, position, text, status}`` (``original_text``/``justification`` on a ``modified`` row are metadata and are NOT hashed).
+
+   The accepted set is a **set, not a single value**, because it lets the two repositories ship the schema-2 → schema-3 transition in either order: a stored audit declaring either schema is validated with **that** schema's formula (never a mismatched comparison), and ContextHub's ``python3 -c`` probe consumes the JSON-serialisable forms (``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` → ``[2, 3]`` and the ``AUDIT_CONTENT_FINGERPRINT_PREFIXES`` dict), so neither repository's release order can wedge the other's gates. A declaration outside the set is rejected (fail-stale). **Schema 2 is retained only until ContextHub ships its schema-3 reader and is dropped by a later work item** — do not remove it from the set ahead of that. Both marker versions are accepted on read: ``Audit content fingerprint (v2): <hex>`` and ``Audit content fingerprint (v3): <hex>`` (``AUDIT_CONTENT_FINGERPRINT_PREFIXES``), while ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` tracks the newest accepted schema for freshly emitted lines. When ContextHub's schema-3 landing differs, follow the reconcile procedure in [Cross-repo byte parity](#cross-repo-byte-parity-sa-0mx1ur45p0052nan). The description already contains the acceptance criteria and the Key Files section, so both are covered by ``description_hash``; schema 3 additionally pins the AC rows and their statuses. The computation performs **zero git invocations** — it never calls the touched-file resolvers or any ``git`` subprocess — and no comment-derived input and no repository state are hashed. Re-auditing an item whose title and description are unchanged returns the existing report in seconds instead of re-running the pipeline. **Only a change to this item's own data invalidates freshness:** unrelated commits, working-tree churn, changes to files the item touched, comments (``wl comment add`` bumps ``updatedAt`` but not the fingerprint) and lifecycle-field changes never do.
+2. **Time gate (floor — legacy fallback):** audits persisted **without** a versioned (``v2``/``v3``) fingerprint — legacy reports carrying the unversioned ``Audit content fingerprint: <hex>`` line (deliberately ignored: their fingerprints were computed with superseded formulas and cannot be recomputed) or no fingerprint line at all — fall back to the 60s timestamp gate: compare ``auditedAt`` against ``updatedAt + 60s`` (plus the 30 s persistence-write tolerance, SA-0MTHC710X003ORZM). The fallback is deliberate fail-open: legacy reports are never turned into a silent mass re-audit wave by the version change itself.
 3. If fresh: prints ``Skipping: audit still fresh`` + existing report, exits code 0 **without** status lifecycle.
 4. If stale or error: falls through to normal full audit.
 5. ``--force`` bypasses the gate — both for the item being audited and, on a parent run, for child verdict reuse (LP-0MSQ32MF200675AR): ``--force`` re-audits every child instead of reusing stored verdicts.
@@ -403,6 +408,8 @@ Short-circuits item-level audits when a recent, valid audit exists to avoid unne
 - **One row read per audit (prefetch):** `_phase_fetch_and_cq` prefetches the raw AC rows once (`_prefetch_ac_rows`) and threads them via the `acceptance_criteria=` parameter into every schema-3 fingerprint computation (Phase 1 capture, the remediation loop's re-hash, the persist-time recompute's siblings) and into the advisory/verdict normalisation (`_read_acs_rows` `raw_rows=`), so the ~10 fingerprint call sites spawn zero extra `wl ac show` subprocesses.
 - **Persist-time recompute:** `_phase_report` recomputes the fingerprint from a FRESH row read immediately before the report is persisted — after any AC-status reconciliation writes — so the stored digest matches the table the freshness gate re-reads. The same fresh value is used for the producer-review metadata and the dry-run freshness refresh (`audit-set --fingerprint`).
 - **Fail open:** an unreadable row set yields ``None`` (no fingerprint line is stored; the content gate stays silent and the pipeline re-runs) — never a digest over a partial row set that could falsely read fresh.
+
+**AC status is hashed but stays advisory.** Schema 3 pins each acceptance-criterion's ``status``, so a status write invalidates freshness. That is a freshness signal only: the AC ``status`` column remains **advisory** and **never gates closure** — closure is decided by the audit verdict, not by per-criterion status.
 
 ### Pending-screens exception — the gate never marks outstanding child screens fresh (SA-0MVSTZ71J001P67S D1)
 
@@ -422,11 +429,11 @@ to stderr and falls through to the pipeline so the checkpoint resume / Phase 1 c
 - A `--do-not-persist` run cannot re-publish "fresh" for such an item: the short-circuit that would print/persist that verdict is never taken while the signal exists.
 - Once every serviced child is collected the pending list empties and `_write_pending_screens_signal([])` deletes the file, so the next run is gated on content again.
 
-**Migration note — one-time re-audit of legacy in-review items.** A legacy (fingerprint-less) audit whose work item's ``updatedAt`` moved after the audit (e.g. a comment was added, or the status was advanced to ``in_review``) fails the time gate once and gets a full re-audit. That re-audit persists a **v2** fingerprint, so the item is thereafter gated on item data only and never re-audits for timestamp churn again. The consequence to expect: **a legacy re-audit can block on the pre-flight full-suite cache gate** — exactly the failure seen on SA-0MSN04X2S006ONH0, where a verified item stuck in review was re-audited and blocked because no green full-suite run existed at HEAD. Remediation is unchanged: run the full suite once at the audited commit (``/skill:test`` or ``run_tests.py --force``) to populate the cache, or attest with ``--green-run HEAD``; a cache miss auto-executes the suite (F3) rather than hard-blocking.
+**Migration note — one-time re-audit of legacy in-review items.** A legacy (fingerprint-less) audit whose work item's ``updatedAt`` moved after the audit (e.g. a comment was added, or the status was advanced to ``in_review``) fails the time gate once and gets a full re-audit. That re-audit persists a **schema-3** fingerprint (``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``, the newest accepted schema), so the item is thereafter gated on item data only and never re-audits for timestamp churn again. **Only one re-audit per legacy item is expected at migration** — the wave is bounded by the content-scoped fingerprint: once re-persisted the item never re-audits for a timestamp alone. The consequence to expect: **a legacy re-audit can block on the pre-flight full-suite cache gate** — exactly the failure seen on SA-0MSN04X2S006ONH0, where a verified item stuck in review was re-audited and blocked because no green full-suite run existed at HEAD. Remediation is unchanged: run the full suite once at the audited commit (``/skill:test`` or ``run_tests.py --force``) to populate the cache, or attest with ``--green-run HEAD``; a cache miss auto-executes the suite (F3) rather than hard-blocking.
 
 **Trade-off (producer decision SA-C0MVIAGIQU003WW4P):** dropping the per-path components (committed blob hashes and working-tree state) means a stored audit **may reference code that changed under it** — the protection deliberately added by SA-0MSL1YXG7004F2BZ and SA-0MSPZDALB000S18P is removed by producer decision. That is the accepted price of never re-auditing an item whose own data is unchanged: re-audit remains available explicitly via ``--force`` (or by editing the item's description/ACs), and the item-data-only rule is the strict interpretation of "an audit is invalidated only by a change to this work item's data after the audit was created". The gate is correspondingly cheap: one ``wl show`` and no repository probing, so its cost no longer scales with the number of touched paths.
 
-Configuration: ``AUDIT_FRESHNESS_BUFFER_SECONDS = 60`` (the legacy time-gate floor) and ``AUDIT_CONTENT_FINGERPRINT_PREFIX = "Audit content fingerprint (v2): "`` (in ``./scripts/audit_runner.py``).
+Configuration (in ``./scripts/audit_runner.py``): ``AUDIT_FRESHNESS_BUFFER_SECONDS = 60`` (the legacy time-gate floor); the accepted-schema set ``AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})``; the newest schema ``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``; and both marker prefixes ``AUDIT_CONTENT_FINGERPRINT_PREFIXES = {2: "Audit content fingerprint (v2): ", 3: "Audit content fingerprint (v3): "}``, with ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` resolving to the newest (``(v3)``) for freshly emitted lines.
 
 ```
 Skipping: audit still fresh
@@ -453,10 +460,15 @@ It prints one JSON object and always exits 0:
 ``fresh`` is the same verdict :func:`_check_audit_freshness` computes (content
 fingerprint first, then the legacy time gate). It performs no status lifecycle
 transition, persists nothing, launches no ``pi`` call, and does not acquire the
-host audit slot. A lookup failure is reported as ``fresh: false`` with a
-``freshness check failed: ...`` reason so callers fail open to the conservative
-time gate. This lets the ship gates treat a time-stale but content-unchanged
-audit as fresh instead of spending the release window re-auditing it.
+host audit slot. The shape is fixed at ``{workItemId, fresh, hasFingerprint,
+auditedAt, reason}``: ``hasFingerprint`` is true for a stored report carrying
+either accepted marker version (``(v2)`` or ``(v3)``); a declaration outside
+the accepted-schema set ``{2, 3}`` leaves it false and reports the reason
+``declared fingerprint schema unsupported`` (fail-stale). A lookup failure is
+reported as ``fresh: false`` with a ``freshness check failed: ...`` reason so
+callers fail open to the conservative time gate. This lets the ship gates
+treat a time-stale but content-unchanged audit as fresh instead of spending
+the release window re-auditing it.
 
 The ``--json`` flag is **accepted for compatibility** (SA-0MVTU2268007BBYO):
 the probe always prints a single JSON object, so the flag is parsed but has no
@@ -465,7 +477,7 @@ effect on the output. It exists because the ship gates
 ``check-freshness <id> --json`` — accepting it keeps the CLI in sync with its
 callers instead of failing with ``unrecognised arguments: --json``.
 
-**Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged v2 fingerprint AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. The time gate remains the legacy floor for fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
+**Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged content fingerprint (either accepted schema) AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. The time gate remains the legacy floor for fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
 
 ### Cross-repo byte parity (SA-0MX1UR45P0052NAN)
 
@@ -662,14 +674,14 @@ during a release — never sets it.
 
 | Verdict | Item | Review signal | `needsProducerReview` after the run |
 |---|---|---|---|
-| `Yes` | top-level | prior passing audit whose v2 fingerprint == current, flag `false` | **preserved** (writes no flag) |
+| `Yes` | top-level | prior passing audit whose content fingerprint == current, flag `false` | **preserved** (writes no flag) |
 | `Yes` | top-level | only medium/low candidate false positives already tracked by a live chore or accepted by a waiver, and this run created no new chore | **untouched** (SA-0MVZNECSD005XB42 AC2) |
 | `Yes` | top-level | the item is itself an audit-generated candidate-false-positive tracker chore | **untouched** (SA-0MVZNECSD005XB42 AC4) |
 | `Yes` | top-level | never reviewed / prior audit not passing / content changed / signal unavailable / new tracking chore created this run / `uncertain` finding present | **`yes`** |
 | `No` | top-level, independent | either | **`yes`** |
 | `No` | top-level, cascade-demotion-suppressed | either | **untouched** (producer decision Q2) |
 | `No` | child (has a parent) | either | **untouched** (SA-0MSSVKYEW008PJ9H) |
-| `Yes` | top-level, ship-triggered (`--ship-triggered`) | unchanged work: prior passing audit with the same v2 fingerprint, **or** never reviewed (no review baseline) | **untouched** — reason "ship-triggered audit - flag untouched" (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1 AC1) |
+| `Yes` | top-level, ship-triggered (`--ship-triggered`) | unchanged work: prior passing audit with the same content fingerprint, **or** never reviewed (no review baseline) | **untouched** — reason "ship-triggered audit - flag untouched" (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1 AC1) |
 | `Yes` | top-level, ship-triggered | content changed since the last review (stored fingerprint differs) | **`yes`** — the marker never swallows the change signal (SA-0MWJ8WGQD0073MG1 AC3) |
 | `No` | top-level, ship-triggered | either (unless cascade-demotion-suppressed) | **`yes`** — the marker never swallows the failure signal (SA-0MWJ8WGQD0073MG1 AC2) |
 | any | any | infrastructure failure / unparseable verdict / tainted `No` | **untouched** (producer decision Q3) |
@@ -710,11 +722,11 @@ already-fetched work item.
 
 The pure predicate `_producer_review_preserved(wi, prior_audit)` returns `True`
 only when **all** of the following hold: the item is top-level, its
-`needsProducerReview` is falsy, the stored audit passed, and its v2 content
+`needsProducerReview` is falsy, the stored audit passed, and its content
 fingerprint equals the current one. That combination can only mean a producer
 cleared the flag after a passing audit of identical content.
 
-Because the v2 fingerprint hashes only the item's own `title` + `description`
+Because the content fingerprint hashes only the item's own `title` + `description`
 (SA-0MVIDI8E00063OOP), the signal is **content-scoped**: comments, lifecycle
 flips and unrelated commits never invalidate a review; a material content
 change does (a fresh review is then required).
@@ -734,7 +746,7 @@ final-validation sweep, and pre-flight `--refresh-audits`, all of which invoke
 **verification re-audit**, not an independent review. Its carve-out is scoped to
 the **unchanged pass** (SA-0MWJ8WGQD0073MG1 AC1/AC3):
 
-- a top-level `Yes` of unchanged work — a prior passing audit with the same v2
+- a top-level `Yes` of unchanged work — a prior passing audit with the same
   content fingerprint, or never-reviewed work with no review baseline —
   resolves `PRODUCER_REVIEW_UNTOUCHED` with the reason
   `"ship-triggered audit - flag untouched"`;
@@ -818,7 +830,7 @@ wl comment list <id> --json # recent session activity on this item
 Decision rules:
 
 - **Do NOT re-audit** an item that is `completed`/`in_review` **with a fresh
-  audit** (v2 content fingerprint unchanged) **unless the work actually
+  audit** (content fingerprint unchanged) **unless the work actually
   changed** — an edited title or description (which contains the ACs and Key
   Files) invalidates the fingerprint and makes the stored audit stale.
   Unrelated repo commits, working-tree changes, edits to files the item
@@ -1439,7 +1451,7 @@ Invalid values (0, negative, non-int) fail closed to the default with a warning 
 - **Fail-closed:** missing/empty/unknown `effort` or `risk` ⇒ Phase 2 runs as usual — the skip never applies on absent data.
 - **Unconditional:** no override flag or env var forces deep analysis for a qualifying node (AC 4); the narrow exception is the *only* case where a passed Phase 1 gate does not proceed to Phase 2.
 
-**Child verdict reuse (Phase 2):** When a child's own fresh audit already produced a ready verdict (`child_audit_ready=True`), the parent Phase 2 **skips** the duplicated child deep-analysis call (`phase2_child:<i>`) and reuses the child's existing `ac_results`. The same skip applies to children whose own fresh audit returned an explicit **'not ready to close'** verdict (`child_audit_not_ready=True`, P12): their own pipeline already ran deep analysis on the same ACs, so the parent Phase 2 reuses the child's own persisted audit findings (parsed from the child's audit report AC table, falling back to the Phase 1 screening results when the table cannot be parsed). Children with no fresh audit verdict (stale / no audit) still get parent deep analysis. Freshness is decided by `_get_child_audit_verdict`: the content-fingerprint gate is the PRIMARY test (stored v2 fingerprint vs the child's current item data — unchanged + verdict present = fresh), with the legacy time gate as the floor for fingerprint-less reports (LP-0MSQ32MF200675AR); `--force` bypasses both. Because the reuse decision is made in the Phase 1 pre-pass (see below), a reused child costs ZERO pi calls across the whole run — no Phase 1 screening and no Phase 2 deep/batch entry — while a 'not ready' child still blocks the parent's Ready-to-close evaluation.
+**Child verdict reuse (Phase 2):** When a child's own fresh audit already produced a ready verdict (`child_audit_ready=True`), the parent Phase 2 **skips** the duplicated child deep-analysis call (`phase2_child:<i>`) and reuses the child's existing `ac_results`. The same skip applies to children whose own fresh audit returned an explicit **'not ready to close'** verdict (`child_audit_not_ready=True`, P12): their own pipeline already ran deep analysis on the same ACs, so the parent Phase 2 reuses the child's own persisted audit findings (parsed from the child's audit report AC table, falling back to the Phase 1 screening results when the table cannot be parsed). Children with no fresh audit verdict (stale / no audit) still get parent deep analysis. Freshness is decided by `_get_child_audit_verdict`: the content-fingerprint gate is the PRIMARY test (stored content fingerprint vs the child's current item data — unchanged + verdict present = fresh), with the legacy time gate as the floor for fingerprint-less reports (LP-0MSQ32MF200675AR); `--force` bypasses both. Because the reuse decision is made in the Phase 1 pre-pass (see below), a reused child costs ZERO pi calls across the whole run — no Phase 1 screening and no Phase 2 deep/batch entry — while a 'not ready' child still blocks the parent's Ready-to-close evaluation.
 
 **Phase 1 batch screening and model routing (SA-0MVI6VRJT005M650):** Phase 1 is the dominant measured cost centre (44 % of call time on the committed baseline, 62 % on the epic brief's accounting), and it runs as one parent screen plus N child screens — the N of the N+1 structure. Two opt-in levers reduce it without touching verdict semantics:
 
@@ -1577,7 +1589,7 @@ wall-clock cost (unbounded repository exploration during AC screening):
   `scan.py` helpers instead of unbounded `find`/`grep -r`/`ls -R` exploration.
   Phase 1 prompts keep the same verdict guidance (met/unmet/partial/adjusted
   with the same normalisation) — only the reading strategy changed.
-- **Child verdict reuse (Phase 1, LP-0MSQ32MF200675AR):** The child persisted-audit verdict is computed **before** the Phase 1 child AC review loop, using the same item-data-only content-fingerprint freshness gate as the item-level gate (stored v2 fingerprint unchanged + verdict present = fresh; legacy time gate only for fingerprint-less reports). A child with a fresh valid audit — ready OR explicit not-ready verdict — **skips the Phase 1 child AC screening call entirely** (zero pi calls) and reuses the AC verdicts persisted in its own audit report (parsed from the report's AC table; if the table cannot be parsed, each extracted AC falls back to `met` with a reuse note, since a fresh ready audit deems all ACs acceptable). The child result records `reused_from=<auditedAt>` and the parent report marks it (`Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`). `--force` bypasses reuse (all children re-audited); reused children are NOT re-persisted by the parent (their own audit is authoritative) and child reports the parent does persist embed the content fingerprint. Completed/done children remain exempt (AC5). The auto-trigger loop reuses these pre-computed verdicts instead of re-querying `wl audit-show` per child.
+- **Child verdict reuse (Phase 1, LP-0MSQ32MF200675AR):** The child persisted-audit verdict is computed **before** the Phase 1 child AC review loop, using the same item-data-only content-fingerprint freshness gate as the item-level gate (stored content fingerprint unchanged + verdict present = fresh; legacy time gate only for fingerprint-less reports). A child with a fresh valid audit — ready OR explicit not-ready verdict — **skips the Phase 1 child AC screening call entirely** (zero pi calls) and reuses the AC verdicts persisted in its own audit report (parsed from the report's AC table; if the table cannot be parsed, each extracted AC falls back to `met` with a reuse note, since a fresh ready audit deems all ACs acceptable). The child result records `reused_from=<auditedAt>` and the parent report marks it (`Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`). `--force` bypasses reuse (all children re-audited); reused children are NOT re-persisted by the parent (their own audit is authoritative) and child reports the parent does persist embed the content fingerprint. Completed/done children remain exempt (AC5). The auto-trigger loop reuses these pre-computed verdicts instead of re-querying `wl audit-show` per child.
 - **Parallel Phase 1 child screening:** Pending (no-audit / not-ready)
   children are reviewed concurrently with the same slot-aware dynamic
   ceiling used by Phase 2 (`_resolve_child_concurrency()` — see
