@@ -85,6 +85,16 @@ except ImportError:
         return {"released": False, "reason": "unavailable"}
 
 try:
+    # Table-first AC reader with the documented prose fallback
+    # (SA-0MWY743AP002657H). Used by the advisory work-item AC section.
+    from shared.tree_coverage import (
+        fetch_acceptance_criteria,  # type: ignore[import-not-found]
+    )
+except ImportError:
+    def fetch_acceptance_criteria(*_a, **_kw):  # type: ignore[no-redef]
+        return []
+
+try:
     from shared.herdr_pane import (
         derive_status,  # type: ignore[import-not-found]
         icons_enabled,  # type: ignore[import-not-found]
@@ -478,6 +488,144 @@ def _effective_status(skill_name, acceptance_criteria, audit_verdict=None):
 NONE_NEEDED = "None needed"
 
 
+#: Placeholder rendered for a criterion row that carries no status — e.g. a
+#: prose-fallback row from an un-migrated store. The renderer never infers a
+#: status from the criterion text.
+UNKNOWN_AC_STATUS = "\u2014"
+
+
+def _ac_cell(value) -> str:
+    """Render one AC-table cell: collapse whitespace and escape pipes."""
+    text = " ".join(str("" if value is None else value).split())
+    return text.replace("|", "\\|")
+
+
+def _normalise_work_item_ac_row(row, index: int) -> dict | None:
+    """Coerce one work-item AC row into the renderer's advisory row shape.
+
+    Accepts the reader row shape from
+    :func:`shared.tree_coverage.fetch_acceptance_criteria` (``text``,
+    ``position``, ``status``, ``original_text``, ``justification``), the raw
+    ``wl ac show`` CLI row shape (camelCase ``originalText`` /
+    ``modificationJustification``), a prose-fallback round-trip of either, or a
+    legacy ``(ac#, description, metric, verdict)`` tuple. Rows with no usable
+    text are dropped.
+
+    The supplied ``status`` is carried verbatim (only trimmed and
+    lower-cased); it is **never** recomputed from the criterion text, so a
+    ``met`` row stays ``met`` and a prose row (no status) renders
+    :data:`UNKNOWN_AC_STATUS`.
+    """
+    text = original_text = justification = status = position = None
+    if isinstance(row, (list, tuple)):
+        if len(row) < 4:
+            return None
+        text, status = row[1], row[3]
+    elif isinstance(row, Mapping):
+        text = row.get("text")
+        status = row.get("status")
+        position = row.get("position")
+        original_text = row.get("original_text", row.get("originalText"))
+        justification = row.get(
+            "justification", row.get("modificationJustification")
+        )
+    else:
+        return None
+
+    text = "" if text is None else str(text).strip()
+    if not text:
+        return None
+
+    if isinstance(position, int) and position >= 0:
+        ac_number = str(position + 1)
+    else:
+        ac_number = str(index + 1)
+
+    status_text = "" if status is None else str(status).strip().lower()
+    return {
+        "ac": ac_number,
+        "text": text,
+        "status": status_text or UNKNOWN_AC_STATUS,
+        "original_text": None if original_text is None else str(original_text),
+        "justification": None if justification is None else str(justification),
+    }
+
+
+def normalise_work_item_acceptance_criteria(rows) -> list[dict]:
+    """Normalise work-item AC table rows for the advisory report section.
+
+    Returns one dict per usable row (``ac``, ``text``, ``status``,
+    ``original_text``, ``justification``) in the order supplied; ``[]`` when
+    no rows were supplied, so an un-migrated caller's report is byte-identical
+    to the historical output (SA-0MWY748UW002KTPK).
+    """
+    return [
+        normalised
+        for normalised in (
+            _normalise_work_item_ac_row(row, index)
+            for index, row in enumerate(rows or [])
+        )
+        if normalised is not None
+    ]
+
+
+def render_work_item_acceptance_criteria(rows) -> list[str]:
+    """Render the advisory work-item AC section (``[]`` when no rows).
+
+    The table carries the worklog ``acceptance_criteria`` table's per-criterion
+    ``status`` verbatim (``met``/``unmet``/``partial``/``modified``). Status is
+    **advisory** (ContextHub decision Q3): the section never feeds the session
+    AC table, the pane status or the Conclusion, so it cannot gate closure.
+    ``modified`` rows additionally list the preserved original wording and the
+    justification, mirroring the audit report's advisory presentation
+    (SA-0MWY747SX001YBR6).
+    """
+    normalised = normalise_work_item_acceptance_criteria(rows)
+    if not normalised:
+        return []
+
+    lines = [
+        "## Work-Item Acceptance Criteria",
+        "",
+        (
+            "Per-criterion status from the worklog acceptance-criteria "
+            "table. Status is advisory in this phase (ContextHub decision "
+            "Q3): it never gates closure, and a `met` row is reported "
+            "verbatim rather than inferred from the criterion text."
+        ),
+        "",
+        "| AC# | Description | Status |",
+        "|-----|-------------|--------|",
+    ]
+    for row in normalised:
+        lines.append(
+            f"|{row['ac']}|{_ac_cell(row['text'])}|"
+            f"{_ac_cell(row['status'])}|"
+        )
+    lines.append("")
+
+    modified = [row for row in normalised if row["status"] == "modified"]
+    if modified:
+        lines.extend([
+            "### Modified criteria (advisory)",
+            "",
+            (
+                "These criteria were re-worded from their original form. "
+                "The original wording and the reason are shown verbatim; "
+                "the advisory status never gates closure."
+            ),
+            "",
+        ])
+        for row in modified:
+            lines.append(f"- **{row['text']}**")
+            if row["original_text"]:
+                lines.append(f"  - Original: {row['original_text']}")
+            if row["justification"]:
+                lines.append(f"  - Justification: {row['justification']}")
+        lines.append("")
+    return lines
+
+
 def normalise_producer_actions(producer_actions):
     """Collapse routine workflow progression to ``None needed``.
 
@@ -522,6 +670,7 @@ def render_report(
     use_cases=None,
     colour: bool | None = None,
     audit_verdict: str | None = None,
+    work_item_acceptance_criteria=None,
 ) -> str:
     """Render the full canonical end-of-session report.
 
@@ -569,6 +718,13 @@ def render_report(
         ``render_report_from_workitem`` resolves it from the work item's
         ``auditResult``/``audit`` fields; direct callers of ``render_report``
         for an audit session must supply it.
+    work_item_acceptance_criteria : list or None
+        Optional worklog acceptance-criteria **table rows** (``id``, ``text``,
+        ``status``, ``original_text``, ``justification``) for the advisory
+        ``## Work-Item Acceptance Criteria`` section
+        (SA-0MWY748UW002KTPK). Status is rendered verbatim and is advisory:
+        it never affects the session AC table, the pane status or the
+        Conclusion. ``None``/empty omits the section entirely.
 
     Returns
     -------
@@ -618,6 +774,11 @@ def render_report(
         for ac_num, desc, metric, verdict in acceptance_criteria:
             lines.append(f"|{ac_num}|{desc}|{metric}|{verdict}|")
     lines.append("")
+
+    # Work-Item Acceptance Criteria (optional — advisory table rows)
+    lines.extend(
+        render_work_item_acceptance_criteria(work_item_acceptance_criteria)
+    )
 
     # Meta-Data
     lines.append("## Meta-Data")
@@ -691,6 +852,7 @@ def render_report_from_workitem(
     audit_result: Mapping | None = None,
     use_cases=None,
     colour: bool | None = None,
+    work_item_acceptance_criteria=None,
 ) -> str:
     """Convenience wrapper: read metadata from a work-item dict and render.
 
@@ -699,6 +861,9 @@ def render_report_from_workitem(
     audit verdict is resolved here (from data already fetched) and forwarded to
     :func:`render_report` so an audit report's Conclusion agrees with its
     Meta-Data ``Audit:`` line (SA-0MWIIOMY10054VJI).
+
+    ``work_item_acceptance_criteria`` is forwarded to :func:`render_report`
+    for the advisory work-item AC section (SA-0MWY748UW002KTPK).
     """
     metadata = render_metadata(
         work_item, children=children, audit_result=audit_result,
@@ -720,6 +885,7 @@ def render_report_from_workitem(
         use_cases=use_cases,
         colour=colour,
         audit_verdict=audit_verdict,
+        work_item_acceptance_criteria=work_item_acceptance_criteria,
     )
 
 
@@ -759,8 +925,18 @@ def render_from_wl(
     next_action: str = "review",
     use_cases=None,
     colour: bool | None = None,
+    include_ac_table: bool = False,
 ) -> str:
-    """Fetch work-item data via ``wl show`` and render a report."""
+    """Fetch work-item data via ``wl show`` and render a report.
+
+    ``include_ac_table`` also reads the work item's acceptance-criteria table
+    rows through the shared reader
+    (:func:`shared.tree_coverage.fetch_acceptance_criteria`, which falls back
+    to the description prose for an un-migrated store) and renders them in
+    the advisory ``## Work-Item Acceptance Criteria`` section
+    (SA-0MWY748UW002KTPK). The read is fail-open: a reader failure renders no
+    section (with a stderr diagnostic) and never breaks the report.
+    """
     cmd = ["wl", "show", work_item_id, "--json", "--children"]
     try:
         wl_flags = worklog_dir_flag()
@@ -778,6 +954,10 @@ def render_from_wl(
     data = json.loads(result.stdout)
     work_item = data.get("workItem", {})
     children = data.get("children", [])
+    work_item_acs = (
+        _read_work_item_acceptance_criteria(work_item_id)
+        if include_ac_table else None
+    )
     return render_report_from_workitem(
         work_item=work_item,
         skill_name=skill_name,
@@ -790,7 +970,30 @@ def render_from_wl(
         audit_result=data.get("auditResult"),
         use_cases=use_cases,
         colour=colour,
+        work_item_acceptance_criteria=work_item_acs,
     )
+
+
+def _read_work_item_acceptance_criteria(work_item_id) -> list:
+    """Best-effort advisory AC-table read; never breaks a report.
+
+    Delegates to the shared table-first reader so the prose fallback for an
+    un-migrated store is the reader's, not this renderer's. Returns ``[]`` on
+    any failure (with one stderr diagnostic), which omits the advisory section
+    and keeps the historical output intact.
+    """
+    if not work_item_id:
+        return []
+    try:
+        return list(fetch_acceptance_criteria(str(work_item_id)) or [])
+    except Exception as exc:  # noqa: BLE001 - the report must always render
+        print(
+            "render_report: could not read the acceptance-criteria table for "
+            f"{work_item_id} ({exc}); the advisory work-item AC section is "
+            "omitted.",
+            file=sys.stderr,
+        )
+        return []
 
 
 # ─── CLI entry-point ───────────────────────────────────────────────────
@@ -909,6 +1112,19 @@ def main():
         help="Use-case string (repeatable). Rendered as a bulleted list under ## Use Cases.",
     )
     parser.add_argument(
+        "--ac-table",
+        action="store_true",
+        dest="ac_table",
+        help=(
+            "Also render the work item's acceptance-criteria TABLE rows "
+            "(id, text, status, original_text, justification) as the "
+            "advisory '## Work-Item Acceptance Criteria' section. Status is "
+            "rendered verbatim and never gates the Conclusion; an "
+            "un-migrated store renders the description-prose rows with no "
+            "status."
+        ),
+    )
+    parser.add_argument(
         "--no-release-claim",
         action="store_true",
         help=(
@@ -934,6 +1150,12 @@ def main():
             work_item = {}
             audit_result = None
         ac_rows = _parse_ac_args(args.ac)
+        work_item_acs = (
+            _read_work_item_acceptance_criteria(
+                work_item.get("id") if isinstance(work_item, dict) else None
+            )
+            if args.ac_table else None
+        )
         report = render_report_from_workitem(
             work_item=work_item if isinstance(work_item, dict) else {},
             skill_name=args.skill_name,
@@ -944,6 +1166,7 @@ def main():
             next_action=args.next_action,
             audit_result=audit_result,
             colour=args.colour,
+            work_item_acceptance_criteria=work_item_acs,
         )
         apply_pane_status(
             ac_rows, args.producer_actions, args.notes, no_icons=args.no_icons,
@@ -965,6 +1188,7 @@ def main():
         next_action=args.next_action,
         use_cases=args.use_cases,
         colour=args.colour,
+        include_ac_table=args.ac_table,
     )
     apply_pane_status(
         ac_rows, args.producer_actions, args.notes, no_icons=args.no_icons,
