@@ -38,6 +38,24 @@ auto-closed; below that the review stops. Because the comparison uses whole
 criteria, a child that restates the complete parent criterion (wrapping is
 irrelevant) covers it.
 
+Table-backed identity semantics
+--------------------------------
+When the worklog ``acceptance_criteria`` table is available, criteria arrive as
+rows from :func:`fetch_acceptance_criteria` (``id``, ``text``, ``status``,
+``original_text``, ``justification``). While **both** sides of a comparison are
+table-backed, ``compute_coverage`` and ``resolve_coverage_gaps`` compare rows by
+identity (the stable ``id``, plus verbatim wording carried between items),
+**not** by fuzzy similarity: a child row with the parent row's id covers it
+regardless of wording, and a merely-similar re-wording is surfaced for review
+instead of being silently auto-closed. Jaccard similarity is used only when
+either side is prose (``source="prose"``), which includes the pre-migration
+fallback and children created from a description (they have no rows yet), so
+un-migrated behaviour is unchanged.
+
+Per-criterion status is advisory but informative: a ``met`` parent criterion is
+never reported as an uncovered gap, and a ``modified`` criterion is surfaced in
+the review result with its ``original_text`` and ``justification``.
+
 Related work item: SA-0MSLRVQIF0040GAM
 """
 
@@ -657,8 +675,9 @@ def extract_acs_from_item(
     Delegates to :func:`fetch_acceptance_criteria`, so a migrated store is read
     from the ``acceptance_criteria`` table (``wl ac show <id> --json``) and a
     pre-migration store falls back to the description prose. Only the criterion
-    text is returned because the coverage comparison compares strings; callers
-    that need row identity or status use :func:`fetch_acceptance_criteria`.
+    text is returned because some callers compare strings; callers that need
+    row identity or status use :func:`fetch_acceptance_criteria`, which the
+    coverage review does so it can match criteria by id and honour status.
     """
     return [
         row["text"]
@@ -800,65 +819,193 @@ def fetch_acceptance_criteria(
 # ---------------------------------------------------------------------------
 
 
+def _normalise_criterion(entry: Any) -> dict[str, Any] | None:
+    """Coerce one coverage input entry into a criterion row.
+
+    The coverage helpers accept either the legacy plain-string criterion or a
+    structured row from :func:`fetch_acceptance_criteria`. A string becomes a
+    prose row (``id``/``status`` ``None``); a dict is returned in the reader
+    shape so identity and status survive. Any other type is dropped.
+    """
+    if isinstance(entry, str):
+        return {
+            "id": None,
+            "text": entry,
+            "status": None,
+            "original_text": None,
+            "justification": None,
+            "work_item_id": None,
+            "source": AC_SOURCE_PROSE,
+        }
+    if not isinstance(entry, dict):
+        return None
+    text = entry.get("text")
+    row_id = entry.get("id")
+    source = entry.get("source")
+    if not source:
+        source = AC_SOURCE_TABLE if row_id else AC_SOURCE_PROSE
+    return {
+        "id": row_id,
+        "text": text if isinstance(text, str) else "",
+        "status": entry.get("status"),
+        "original_text": entry.get("original_text"),
+        "justification": entry.get("justification"),
+        "work_item_id": entry.get("work_item_id"),
+        "source": source,
+    }
+
+
+def _normalise_criteria(entries: Any) -> list[dict[str, Any]]:
+    """Normalise a criterion list (strings and/or rows) into rows."""
+    if not entries:
+        return []
+    return [
+        row
+        for row in (_normalise_criterion(entry) for entry in entries)
+        if row is not None
+    ]
+
+
+def _side_is_table_backed(rows: list[dict[str, Any]]) -> bool:
+    """True when every criterion on a side is a table row with an id.
+
+    An empty side is **not** table-backed: there is nothing to identify and the
+    similarity path is a harmless no-op. A prose row has ``id=None``, so a
+    mixed or prose side always takes the similarity path.
+    """
+    return bool(rows) and all(row.get("id") is not None for row in rows)
+
+
+def _identity_text(text: str) -> str:
+    """Normalise wording for verbatim identity (not fuzzy) comparison."""
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _criterion_identity_keys(row: dict[str, Any]) -> set[tuple[str, str]]:
+    """Identity keys for a criterion row.
+
+    A table row is identified by its stable ``id``. Its current wording — and,
+    for a ``modified`` row, the preserved original wording — are also identity
+    keys, so a criterion carried verbatim into a child still matches its parent
+    without falling back to fuzzy similarity.
+    """
+    keys: set[tuple[str, str]] = set()
+    row_id = row.get("id")
+    if row_id:
+        keys.add(("id", str(row_id)))
+    for value in (row.get("text"), row.get("original_text")):
+        if isinstance(value, str) and value.strip():
+            keys.add(("text", _identity_text(value)))
+    return keys
+
+
+def _rows_share_identity(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two table rows identify the same criterion."""
+    return bool(_criterion_identity_keys(a) & _criterion_identity_keys(b))
+
+
 def compute_coverage(
-    parent_acs: list[str],
-    child_acs_list: list[list[str]],
+    parent_acs: Any,
+    child_acs_list: Any,
     similarity_threshold: float = 0.4,
 ) -> dict[str, Any]:
     """Compute whether child ACs collectively cover parent ACs.
 
-    For each parent AC, checks if any child AC covers it using keyword-based
-    similarity. An AC is considered "covered" if the highest similarity score
-    exceeds ``similarity_threshold``.
+    Accepts either the legacy plain-string criteria or the structured rows
+    returned by :func:`fetch_acceptance_criteria` for either side.
+
+    - **Both sides table-backed** — parent and child criteria are compared by
+      row identity (stable ``id``, plus verbatim wording), never by fuzzy
+      similarity. A child row carrying the parent row's id covers it regardless
+      of wording.
+    - **Either side prose** — the historical Jaccard comparison over criterion
+      text is used unchanged (``similarity_threshold``).
+
+    A parent criterion whose table ``status`` is ``met`` is never reported as an
+    uncovered gap: status is advisory, so it can only remove a gap.
 
     Arguments:
-        parent_acs: List of parent acceptance criterion strings.
-        child_acs_list: List of child AC lists (one per child).
-        similarity_threshold: Minimum Jaccard similarity to consider an AC
+        parent_acs: Parent criteria — strings or table rows.
+        child_acs_list: One list of criteria (strings or rows) per child.
+        similarity_threshold: Minimum Jaccard similarity to consider a prose AC
             covered (0.0–1.0). Defaults to 0.4.
 
     Returns:
         A dict with:
           - ``coverage_map``: dict mapping each parent AC index to the
             list of child AC indices that cover it (may be empty).
-          - ``uncovered``: list of parent AC strings that have no covering
-            child AC.
+          - ``uncovered``: list of parent AC texts with no covering child AC.
           - ``fully_covered``: bool — True if every parent AC is covered.
           - ``coverage_pct``: float — percentage of parent ACs covered.
+          - ``met_criteria``: parent rows already ``met`` (never gaps).
+          - ``uncovered_indices``: parent indices without a covering child.
     """
-    if not parent_acs:
+    parent_rows = _normalise_criteria(parent_acs)
+    if not parent_rows:
         return {
             "coverage_map": {},
             "uncovered": [],
             "fully_covered": True,
             "coverage_pct": 100.0,
+            "met_criteria": [],
+            "uncovered_indices": [],
         }
 
+    parent_table = _side_is_table_backed(parent_rows)
     coverage_map: dict[int, list[int]] = {}
     uncovered: list[str] = []
+    met_criteria: list[dict[str, Any]] = []
 
-    for p_idx, parent_ac in enumerate(parent_acs):
+    for p_idx, parent_row in enumerate(parent_rows):
         covered_by: list[int] = []
-        best_score = 0.0
 
-        for c_idx, child_ac in enumerate(child_acs_list):
-            for c_ac in child_ac:
-                score = jaccard_similarity(parent_ac, c_ac)
-                best_score = max(best_score, score)
-                if score >= similarity_threshold:
-                    covered_by.append(c_idx)
+        if parent_table and parent_row.get("status") == "met":
+            met_criteria.append(
+                {
+                    "id": parent_row.get("id"),
+                    "text": parent_row["text"],
+                    "status": "met",
+                    "work_item_id": parent_row.get("work_item_id"),
+                }
+            )
+            coverage_map[p_idx] = covered_by
+            continue
+
+        for c_idx, child_acs in enumerate(child_acs_list):
+            child_rows = _normalise_criteria(child_acs)
+            child_table = _side_is_table_backed(child_rows)
+            for child_row in child_rows:
+                if parent_table and child_table:
+                    if _rows_share_identity(parent_row, child_row):
+                        covered_by.append(c_idx)
+                        break
+                else:
+                    score = jaccard_similarity(
+                        parent_row["text"], child_row["text"]
+                    )
+                    if score >= similarity_threshold:
+                        covered_by.append(c_idx)
+                        break
 
         coverage_map[p_idx] = covered_by
         if not covered_by:
-            uncovered.append(parent_ac)
+            uncovered.append(parent_row["text"])
 
-    coverage_pct = ((len(parent_acs) - len(uncovered)) / len(parent_acs)) * 100
+    coverage_pct = (
+        (len(parent_rows) - len(uncovered)) / len(parent_rows)
+    ) * 100
 
     return {
         "coverage_map": coverage_map,
         "uncovered": uncovered,
         "fully_covered": len(uncovered) == 0,
         "coverage_pct": coverage_pct,
+        "met_criteria": met_criteria,
+        "uncovered_indices": [
+            index
+            for index in range(len(parent_rows))
+            if not coverage_map.get(index)
+        ],
     }
 
 
@@ -898,49 +1045,101 @@ def jaccard_similarity(a: str, b: str) -> float:
 
 
 def resolve_coverage_gaps(
-    parent_ac: str,
-    child_acs: list[str],
+    parent_ac: Any,
+    child_acs: Any,
     similarity_threshold: float = 0.85,
 ) -> dict[str, Any]:
     """Check whether a single parent AC can be auto-closed via a child AC.
 
-    An unambiguous gap is one where a child AC is a very close match
-    (above ``similarity_threshold``) to the uncovered parent AC.
+    When **both** the parent criterion and every child criterion are table rows
+    (``id`` present), the gap is resolved only by row identity (stable ``id``,
+    plus verbatim wording). Fuzzy similarity is not consulted, so a re-worded
+    criterion is surfaced for a human instead of being silently auto-closed.
+
+    When either side is prose (a plain string, or a row with no ``id``), the
+    historical similarity rule applies unchanged: an unambiguous gap is one
+    where a child AC is a very close match (at or above ``similarity_threshold``)
+    to the uncovered parent AC.
 
     Arguments:
-        parent_ac: The uncovered parent AC string.
-        child_acs: All child AC strings (flat list).
-        similarity_threshold: Threshold for "unambiguous" match (higher than
-            the general coverage threshold). Defaults to 0.85.
+        parent_ac: The uncovered parent criterion — a string or a table row.
+        child_acs: All child criteria (flat list of strings or table rows).
+        similarity_threshold: Threshold for the prose "unambiguous" match
+            (higher than the general coverage threshold). Defaults to 0.85.
 
     Returns:
         A dict with:
           - ``resolved``: bool — True if an unambiguous match was found.
-          - ``matched_child_ac``: str or None — the matching child AC.
-          - ``match_score``: float — similarity score (0.0–1.0).
+          - ``matched_child_ac``: str or None — the matching child criterion.
+          - ``matched_child_id``: str or None — the child row id, if any.
+          - ``match_score``: float — similarity score (0.0–1.0); ``1.0`` for an
+            identity match.
+          - ``match_kind``: ``"identity"`` or ``"similarity"``.
           - ``conflict``: bool — True if the gap cannot be resolved.
     """
+    parent_row = _normalise_criterion(parent_ac)
+    child_rows = _normalise_criteria(child_acs)
+    parent_text = parent_row["text"] if parent_row else ""
+
+    if (
+        parent_row is not None
+        and _side_is_table_backed([parent_row])
+        and _side_is_table_backed(child_rows)
+    ):
+        for child_row in child_rows:
+            if _rows_share_identity(parent_row, child_row):
+                return {
+                    "resolved": True,
+                    "matched_child_ac": child_row["text"],
+                    "matched_child_id": child_row.get("id"),
+                    "match_score": 1.0,
+                    "match_kind": "identity",
+                    "conflict": False,
+                }
+
+        best_score = max(
+            (
+                jaccard_similarity(parent_text, child_row["text"])
+                for child_row in child_rows
+            ),
+            default=0.0,
+        )
+        return {
+            "resolved": False,
+            "matched_child_ac": None,
+            "matched_child_id": None,
+            "match_score": best_score,
+            "match_kind": "identity",
+            # Any wording overlap is a conflict worth surfacing, even though it
+            # cannot auto-close a table-backed gap.
+            "conflict": best_score > 0.0,
+        }
+
     best_score = 0.0
     best_match: str | None = None
 
-    for c_ac in child_acs:
-        score = jaccard_similarity(parent_ac, c_ac)
+    for child_row in child_rows:
+        score = jaccard_similarity(parent_text, child_row["text"])
         if score > best_score:
             best_score = score
-            best_match = c_ac
+            best_match = child_row["text"]
 
     if best_score >= similarity_threshold:
         return {
             "resolved": True,
             "matched_child_ac": best_match,
+            "matched_child_id": None,
             "match_score": best_score,
+            "match_kind": "similarity",
             "conflict": False,
         }
 
     return {
         "resolved": False,
         "matched_child_ac": None,
+        "matched_child_id": None,
         "match_score": best_score,
+        "match_kind": "similarity",
         "conflict": best_score > 0.0,  # partial match = potential conflict
     }
 
@@ -948,6 +1147,34 @@ def resolve_coverage_gaps(
 # ---------------------------------------------------------------------------
 # Full coverage review (orchestrator)
 # ---------------------------------------------------------------------------
+
+
+def _modified_criteria_entries(
+    groups: list[tuple[str, str, list[dict[str, Any]]]],
+) -> list[dict[str, Any]]:
+    """Collect ``modified`` rows for the review result.
+
+    *groups* is ``(role, work_item_id, rows)``; each ``modified`` row is
+    surfaced with its preserved ``original_text`` and the ``justification`` so
+    the deviation is visible to the reviewer (per-criterion status is advisory
+    and never gates the review).
+    """
+    entries: list[dict[str, Any]] = []
+    for role, work_item_id, rows in groups:
+        for row in rows:
+            if row.get("status") != "modified":
+                continue
+            entries.append(
+                {
+                    "role": role,
+                    "work_item_id": work_item_id,
+                    "id": row.get("id"),
+                    "text": row.get("text"),
+                    "original_text": row.get("original_text"),
+                    "justification": row.get("justification"),
+                }
+            )
+    return entries
 
 
 def run_coverage_review(
@@ -967,7 +1194,7 @@ def run_coverage_review(
     Returns:
         A dict with:
           - ``work_item_id``: the reviewed work item
-          - ``parent_acs``: extracted parent ACs
+          - ``parent_acs``: parent criterion texts, in reviewed order
           - ``child_summary``: list of dicts with child ID, title, AC count
             and an ``excluded`` flag (triage-generated children are listed
             but not compared)
@@ -977,28 +1204,44 @@ def run_coverage_review(
           - ``coverage``: result from ``compute_coverage``
           - ``resolved_gaps``: list of gap resolutions (from ``resolve_coverage_gaps``)
           - ``unresolvable_conflicts``: list of conflict descriptions
+          - ``modified_criteria``: every ``modified`` parent/child criterion
+            with its ``original_text`` and ``justification``
           - ``warnings``: non-fatal diagnostics (e.g. an unparseable AC section)
           - ``recommendation``: one of ``"proceed"``, ``"auto_close"``, or ``"stop"``
+
+    Criteria are read through :func:`fetch_acceptance_criteria`, so a migrated
+    store is compared by row identity and an un-migrated one keeps the prose
+    similarity behaviour (see :func:`compute_coverage`).
 
     Fails closed: when the parent has an ``## Acceptance Criteria`` section but
     no AC entries could be parsed, the recommendation is ``"stop"`` (with a
     warning) instead of a vacuous ``fully_covered: true``. An absent or empty
     AC section is not a failure and keeps the historical behaviour.
     """
-    # Fetch the parent description once so AC extraction and the AC-section
-    # presence check share a single ``wl show`` call.
-    parent_description = _fetch_item_description(work_item_id, runner=runner)
-    if parent_description is None:
-        parent_acs: list[str] = []
-        ac_section_present = False
-    else:
-        parent_acs = extract_acceptance_criteria(parent_description)
-        ac_section_present = has_acceptance_criteria_section(parent_description)
+    # Read the parent criteria through the shared reader: table rows when the
+    # store is migrated, prose fallback otherwise. The description is only
+    # fetched for the fail-closed AC-section check when the criteria came from
+    # prose (or none were found), so a migrated store costs one query.
+    parent_rows = fetch_acceptance_criteria(work_item_id, runner=runner)
+    parent_acs = [row["text"] for row in parent_rows]
+    parent_description: str | None = None
+    if not parent_rows or any(
+        row.get("source") == AC_SOURCE_PROSE for row in parent_rows
+    ):
+        parent_description = _fetch_item_description(work_item_id, runner=runner)
+    ac_section_present = bool(
+        parent_description
+        and has_acceptance_criteria_section(parent_description)
+    )
 
     # Fail closed: an AC section that exists but yields nothing parseable is
     # an extraction failure, not proof of coverage.
     warnings: list[str] = []
     ac_section_unparseable = ac_section_present and not parent_acs
+
+    modified_criteria = _modified_criteria_entries(
+        [("parent", work_item_id, parent_rows)]
+    )
 
     # Fetch children
     children_data = _wl_show_children(work_item_id, runner=runner)
@@ -1009,6 +1252,7 @@ def run_coverage_review(
                 [],
                 warnings,
                 AC_SECTION_UNPARSEABLE_MESSAGE,
+                modified_criteria=modified_criteria,
             )
         return {
             "work_item_id": work_item_id,
@@ -1023,6 +1267,7 @@ def run_coverage_review(
             },
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
+            "modified_criteria": modified_criteria,
             "warnings": warnings,
             "recommendation": "proceed",
         }
@@ -1046,17 +1291,20 @@ def run_coverage_review(
 
     # Extract child ACs (evaluated children only) and build the summary for
     # every direct child, so exempt children stay visible in the audit trail.
-    child_acs_flat: list[str] = []
-    child_acs_list: list[list[str]] = []
+    child_acs_flat: list[dict[str, Any]] = []
+    child_acs_list: list[list[dict[str, Any]]] = []
     child_summary: list[dict] = []
 
     evaluated_ids = {c["id"] for c in evaluated_children}
     for child in ordered_children:
         cid = child["id"]
         if cid in evaluated_ids:
-            c_acs = extract_acs_from_item(cid, runner=runner)
+            c_acs = fetch_acceptance_criteria(cid, runner=runner)
             child_acs_list.append(c_acs)
             child_acs_flat.extend(c_acs)
+            modified_criteria.extend(
+                _modified_criteria_entries([("child", cid, c_acs)])
+            )
             child_summary.append({
                 "id": cid,
                 "title": child.get("title", ""),
@@ -1088,6 +1336,7 @@ def run_coverage_review(
             warnings,
             AC_SECTION_UNPARSEABLE_MESSAGE,
             excluded_children=excluded_summary,
+            modified_criteria=modified_criteria,
         )
         return result
 
@@ -1109,39 +1358,49 @@ def run_coverage_review(
             },
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
+            "modified_criteria": modified_criteria,
             "warnings": warnings,
             "recommendation": "proceed",
         }
 
     # Compute coverage
-    coverage = compute_coverage(parent_acs, child_acs_list)
+    coverage = compute_coverage(parent_rows, child_acs_list)
 
-    # Resolve gaps
+    # Resolve gaps. ``compute_coverage`` already treats ``met`` parent criteria
+    # as satisfied and id-matched table rows as covered; only the remaining
+    # indices need gap resolution.
     resolved_gaps: list[dict] = []
     unresolvable_conflicts: list[str] = []
 
-    for p_idx, parent_ac in enumerate(parent_acs):
-        if parent_ac in coverage["uncovered"]:
-            gap_result = resolve_coverage_gaps(
-                parent_ac,
-                child_acs_flat,
-                similarity_threshold=AUTO_CLOSE_SIMILARITY_THRESHOLD,
+    for p_idx, parent_row in enumerate(parent_rows):
+        if coverage["coverage_map"].get(p_idx):
+            continue
+        if parent_row.get("status") == "met":
+            continue
+        parent_ac = parent_row["text"]
+        gap_result = resolve_coverage_gaps(
+            parent_row,
+            child_acs_flat,
+            similarity_threshold=AUTO_CLOSE_SIMILARITY_THRESHOLD,
+        )
+        if gap_result["resolved"]:
+            resolved_gaps.append({
+                "parent_ac": parent_ac,
+                "parent_criterion_id": parent_row.get("id"),
+                "matched_child_ac": gap_result["matched_child_ac"],
+                "matched_child_id": gap_result.get("matched_child_id"),
+                "match_score": gap_result["match_score"],
+                "match_kind": gap_result.get("match_kind"),
+            })
+        elif gap_result["conflict"]:
+            unresolvable_conflicts.append(
+                f"Partial match (score={gap_result['match_score']:.2f}) but "
+                f"not close enough to auto-close: '{parent_ac}'"
             )
-            if gap_result["resolved"]:
-                resolved_gaps.append({
-                    "parent_ac": parent_ac,
-                    "matched_child_ac": gap_result["matched_child_ac"],
-                    "match_score": gap_result["match_score"],
-                })
-            elif gap_result["conflict"]:
-                unresolvable_conflicts.append(
-                    f"Partial match (score={gap_result['match_score']:.2f}) but "
-                    f"not close enough to auto-close: '{parent_ac}'"
-                )
-            else:
-                unresolvable_conflicts.append(
-                    f"No match found for parent AC: '{parent_ac}'"
-                )
+        else:
+            unresolvable_conflicts.append(
+                f"No match found for parent AC: '{parent_ac}'"
+            )
 
     # Determine recommendation
     if coverage["fully_covered"]:
@@ -1159,6 +1418,7 @@ def run_coverage_review(
         "coverage": coverage,
         "resolved_gaps": resolved_gaps,
         "unresolvable_conflicts": unresolvable_conflicts,
+        "modified_criteria": modified_criteria,
         "warnings": warnings,
         "recommendation": recommendation,
     }
@@ -1170,6 +1430,7 @@ def _fail_closed_review(
     warnings: list[str],
     message: str,
     excluded_children: list[dict] | None = None,
+    modified_criteria: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a fail-closed coverage-review result.
 
@@ -1191,6 +1452,7 @@ def _fail_closed_review(
         },
         "resolved_gaps": [],
         "unresolvable_conflicts": [message],
+        "modified_criteria": modified_criteria or [],
         "warnings": warnings,
         "recommendation": "stop",
     }
@@ -1331,6 +1593,28 @@ def _advance_stage(
     return True
 
 
+def _modified_criteria_note(review: dict[str, Any]) -> str:
+    """Render ``modified`` criteria for the review comment.
+
+    Returns an empty string when there are none, so the comment body for an
+    all-prose (un-migrated) review is byte-identical to before.
+    """
+    entries = review.get("modified_criteria") or []
+    if not entries:
+        return ""
+    rendered: list[str] = []
+    for entry in entries:
+        label = entry.get("work_item_id") or ""
+        if entry.get("id"):
+            label = f"{label} {entry['id']}".strip()
+        rendered.append(
+            f"\n- {label}: '{entry.get('text')}' "
+            f"(original: '{entry.get('original_text')}'; "
+            f"justification: {entry.get('justification')})"
+        )
+    return "\nModified criteria:" + "".join(rendered)
+
+
 def apply_coverage_review(
     work_item_id: str,
     target_stage: str | None = None,
@@ -1350,7 +1634,9 @@ def apply_coverage_review(
         the item is **not** advanced (left ``open``).
 
     Idempotent: re-running does not create duplicate children or comments, and
-    a fully covered tree reports ``proceed``.
+    a fully covered tree reports ``proceed``. ``modified`` criteria found in the
+    review are appended to the coverage comment (original text and
+    justification), so a re-worded criterion is visible alongside the outcome.
 
     Arguments:
         work_item_id: The reviewed work item (parent node).
@@ -1390,6 +1676,7 @@ def apply_coverage_review(
             f"{COVERAGE_COMMENT_MARKER} AC coverage review auto-closed "
             f"{len(created_children)} gap(s): {gaps}"
         )
+        body += _modified_criteria_note(review)
         _add_comment_if_absent(work_item_id, body, runner=runner)
         advanced = _advance_stage(work_item_id, target_stage, runner=runner)
         return {
@@ -1406,6 +1693,7 @@ def apply_coverage_review(
         f"{COVERAGE_COMMENT_MARKER} AC coverage review stopped: "
         f"{len(conflicts)} unresolved conflict(s): " + "; ".join(conflicts)
     )
+    body += _modified_criteria_note(review)
     _add_comment_if_absent(work_item_id, body, runner=runner)
     return {
         "work_item_id": work_item_id,

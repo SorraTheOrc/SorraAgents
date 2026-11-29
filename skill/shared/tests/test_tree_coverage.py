@@ -27,6 +27,7 @@ import pytest
 from shared.tests.ac_table_fixtures import (
     AC_STATUSES,
     PRE_MIGRATION_MODES,
+    ac_row,
     default_criteria,
     make_migrated_runner,
     make_pre_migration_runner,
@@ -1859,3 +1860,309 @@ class TestCoverageMapStructure:
         result = compute_coverage(parent_acs, child_acs_list, similarity_threshold=0.0)
         for child_idx in result["coverage_map"].get(0, []):
             assert isinstance(child_idx, int)
+
+
+# =========================================================================
+# 8. Table-aware coverage comparison (SA-0MWY744IX003ZU2L)
+# =========================================================================
+
+PARENT_ID = "SA-01"
+CHILD_ID = "SA-02"
+
+
+class _TableReviewRunner:
+    """Serve a migrated parent/child pair to the coverage review.
+
+    ``wl ac show`` answers from the registered rows, ``wl list --parent`` from
+    the registered children and ``wl dep list`` with no edges. This is the
+    minimal surface ``run_coverage_review`` touches, so the test exercises the
+    production reader/review path without a real store.
+    """
+
+    def __init__(
+        self,
+        parent_rows: list[dict],
+        child_rows: list[dict],
+        *,
+        children: list[dict] | None = None,
+    ):
+        self._criteria = {PARENT_ID: parent_rows, CHILD_ID: child_rows}
+        self._children = (
+            children
+            if children is not None
+            else [{"id": CHILD_ID, "title": "Child"}]
+        )
+
+    def __call__(self, cmd):
+        tokens = [str(token) for token in cmd]
+        if "ac" in tokens:
+            target = next((t for t in tokens if t.startswith("SA-")), None)
+            return _FakeResult(
+                json.dumps(
+                    {"success": True, "criteria": self._criteria.get(target, [])}
+                )
+            )
+        if "list" in tokens and "--parent" in tokens:
+            return _FakeResult(
+                json.dumps({"success": True, "workItems": self._children})
+            )
+        if "dep" in tokens and "list" in tokens:
+            return _FakeResult(
+                json.dumps({"success": True, "dependencies": []})
+            )
+        return _FakeResult("{}", returncode=1)
+
+
+def _parent_row(text, position, *, row_id, status="unmet", **kwargs):
+    return ac_row(
+        text,
+        position,
+        status=status,
+        work_item_id=PARENT_ID,
+        row_id=row_id,
+        **kwargs,
+    )
+
+
+def _child_row(text, position, *, row_id, status="unmet", **kwargs):
+    return ac_row(
+        text,
+        position,
+        status=status,
+        work_item_id=CHILD_ID,
+        row_id=row_id,
+        **kwargs,
+    )
+
+
+class TestTableAwareCoverageComparison:
+    """Table rows compare by identity; prose keeps similarity (AC1-AC4)."""
+
+    def test_id_match_covers_regardless_of_text_similarity(self):
+        """A child row with the parent row's id covers it, whatever it says."""
+        parent = [_parent_row("Encrypt data at rest in the vault", 0, row_id="SA-A0001")]
+        child = [[_child_row("Completely unrelated wording", 0, row_id="SA-A0001")]]
+
+        result = compute_coverage(parent, child)
+
+        assert result["fully_covered"] is True
+        assert result["uncovered"] == []
+        assert result["coverage_map"] == {0: [0]}
+
+    def test_table_rows_without_a_shared_id_do_not_use_similarity(self):
+        """Both sides migrated and ids differ: a near-identical wording is a
+        gap, not a silent similarity match."""
+        parent = [
+            _parent_row("System must encrypt all data at rest", 0, row_id="SA-A0001")
+        ]
+        child = [
+            [
+                _child_row(
+                    "System must encrypt all data at rest in storage",
+                    0,
+                    row_id="SA-A0009",
+                )
+            ]
+        ]
+
+        result = compute_coverage(parent, child)
+
+        assert result["fully_covered"] is False
+        assert result["uncovered"] == ["System must encrypt all data at rest"]
+
+    def test_prose_parent_uses_similarity_unchanged(self):
+        """A prose parent side keeps the historical Jaccard comparison."""
+        child = [
+            [
+                _child_row(
+                    "System must encrypt all data at rest in storage",
+                    0,
+                    row_id="SA-A0009",
+                )
+            ]
+        ]
+
+        result = compute_coverage(
+            ["System must encrypt all data at rest"],
+            child,
+            similarity_threshold=0.4,
+        )
+
+        assert result["fully_covered"] is True
+        assert result["coverage_map"] == {0: [0]}
+
+    def test_prose_child_uses_similarity_unchanged(self):
+        """A prose child side keeps the historical Jaccard comparison."""
+        parent = [
+            _parent_row("System must encrypt all data at rest", 0, row_id="SA-A0001")
+        ]
+
+        result = compute_coverage(
+            parent,
+            [["System must encrypt all data at rest in storage"]],
+            similarity_threshold=0.4,
+        )
+
+        assert result["fully_covered"] is True
+
+    def test_met_criterion_is_never_an_uncovered_gap(self):
+        """A ``met`` parent criterion is satisfied without a child match."""
+        parent = [
+            _parent_row("The build is green", 0, row_id="SA-A0001", status="met"),
+        ]
+
+        result = compute_coverage(parent, [["Nothing related at all"]])
+
+        assert result["fully_covered"] is True
+        assert result["uncovered"] == []
+        assert result["met_criteria"][0]["id"] == "SA-A0001"
+
+    def test_review_matches_table_rows_by_id(self):
+        """The orchestrator reads row ids and reaches ``proceed``."""
+        parent_rows = [
+            _parent_row("Parent criterion alpha", 0, row_id="SA-A0001"),
+            _parent_row("Parent criterion beta", 1, row_id="SA-A0002"),
+        ]
+        child_rows = [
+            _child_row("Alpha delivered by the child", 0, row_id="SA-A0001"),
+            _child_row("Beta delivered by the child", 1, row_id="SA-A0002"),
+        ]
+
+        result = run_coverage_review(
+            PARENT_ID, runner=_TableReviewRunner(parent_rows, child_rows)
+        )
+
+        assert result["recommendation"] == "proceed"
+        assert result["coverage"]["fully_covered"] is True
+        assert result["parent_acs"] == [
+            "Parent criterion alpha",
+            "Parent criterion beta",
+        ]
+        assert result["child_summary"][0]["ac_count"] == 2
+
+    def test_review_met_only_parent_proceeds_with_no_child_match(self):
+        """A ``met`` criterion is not even resolved as a gap in the review."""
+        parent_rows = [
+            _parent_row("Parent criterion alpha", 0, row_id="SA-A0001", status="met")
+        ]
+        child_rows = [_child_row("Unrelated child work", 0, row_id="SA-A0009")]
+
+        result = run_coverage_review(
+            PARENT_ID, runner=_TableReviewRunner(parent_rows, child_rows)
+        )
+
+        assert result["recommendation"] == "proceed"
+        assert result["resolved_gaps"] == []
+        assert result["unresolvable_conflicts"] == []
+
+    def test_review_surfaces_modified_criteria_with_original_and_justification(self):
+        """A ``modified`` criterion is reported with its preserved metadata."""
+        original = "The documentation is updated"
+        justification = "The migration notes section is now required"
+        parent_rows = [
+            _parent_row("Parent criterion alpha", 0, row_id="SA-A0001"),
+            _parent_row(
+                "The documentation is updated with migration notes",
+                1,
+                row_id="SA-A0002",
+                status="modified",
+                original_text=original,
+                justification=justification,
+            ),
+        ]
+        child_rows = [
+            _child_row("Alpha delivered", 0, row_id="SA-A0001"),
+            _child_row("Docs delivered", 1, row_id="SA-A0002"),
+        ]
+
+        result = run_coverage_review(
+            PARENT_ID, runner=_TableReviewRunner(parent_rows, child_rows)
+        )
+
+        assert result["recommendation"] == "proceed"
+        modified = result["modified_criteria"]
+        assert len(modified) == 1
+        assert modified[0]["id"] == "SA-A0002"
+        assert modified[0]["original_text"] == original
+        assert modified[0]["justification"] == justification
+        assert modified[0]["role"] == "parent"
+
+    def test_review_falls_back_to_similarity_for_prose_child(self):
+        """A child with no AC rows is prose (auto-created coverage child)."""
+        parent_rows = [
+            _parent_row(
+                "Feature A login implemented", 0, row_id="SA-A0001"
+            )
+        ]
+
+        class _ProseChildRunner(_TableReviewRunner):
+            def __call__(self, cmd):
+                tokens = [str(token) for token in cmd]
+                if "ac" in tokens and CHILD_ID in tokens:
+                    return _FakeResult(
+                        json.dumps({"success": True, "criteria": []})
+                    )
+                if "show" in tokens and CHILD_ID in tokens:
+                    return _FakeResult(
+                        json.dumps(
+                            {
+                                "success": True,
+                                "workItem": {
+                                    "description": (
+                                        "## Acceptance Criteria\n"
+                                        "- Feature A login implemented\n"
+                                    )
+                                },
+                            }
+                        )
+                    )
+                return super().__call__(cmd)
+
+        result = run_coverage_review(
+            PARENT_ID, runner=_ProseChildRunner(parent_rows, [])
+        )
+
+        assert result["recommendation"] == "proceed"
+        assert result["coverage"]["fully_covered"] is True
+
+
+class TestTableAwareGapResolution:
+    """``resolve_coverage_gaps`` matches by identity for table rows (AC1-2)."""
+
+    def test_identity_match_resolves_a_table_gap(self):
+        parent = _parent_row("Parent criterion alpha", 0, row_id="SA-A0001")
+        children = [_child_row("Reworded but the same row", 0, row_id="SA-A0001")]
+
+        result = resolve_coverage_gaps(parent, children)
+
+        assert result["resolved"] is True
+        assert result["match_kind"] == "identity"
+        assert result["matched_child_id"] == "SA-A0001"
+        assert result["conflict"] is False
+
+    def test_similar_table_rows_do_not_auto_close_without_identity(self):
+        parent = _parent_row("System must encrypt all data at rest", 0, row_id="SA-A0001")
+        children = [
+            _child_row(
+                "System must encrypt all data at rest in storage",
+                0,
+                row_id="SA-A0009",
+            )
+        ]
+
+        result = resolve_coverage_gaps(parent, children)
+
+        assert result["resolved"] is False
+        assert result["match_kind"] == "identity"
+        # Similar wording is a conflict to review, not a silent auto-close.
+        assert result["conflict"] is True
+
+    def test_prose_similarity_still_resolves(self):
+        result = resolve_coverage_gaps(
+            "System handles OAuth authentication",
+            ["System handles OAuth authentication flow"],
+            similarity_threshold=0.75,
+        )
+
+        assert result["resolved"] is True
+        assert result["match_kind"] == "similarity"
