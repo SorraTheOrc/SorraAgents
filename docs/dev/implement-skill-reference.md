@@ -281,16 +281,24 @@ empty and `sessions_spawned` is `0`.
 
 ### Resolution precedence
 
-The first resolvable candidate wins (`_drive_model_candidates`):
+The resolution order is (`_drive_model_candidates`):
 
-1. `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` — both must be
-   supplied **together**. A half-set pair is an actionable error (naming the
-   unset variable) and never falls through to a lower source.
-2. The driver's own `PI_PROVIDER`/`PI_MODEL`. An ambient half-set pair is
-   skipped (it is inherited context, not a deliberate override).
-3. Pi settings `defaultProvider`/`defaultModel` — the project
-   `.pi/settings.json` in the directory `drive` runs in, else the global Pi
-   config (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`).
+1. `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` — an **explicit
+   pin**. Both must be supplied **together** (a half-set pair is an
+   actionable error naming the unset variable) and, when fully set, the pin
+   is **terminal**: it is the only candidate attempted. It is either honoured
+   (matches exactly one concrete catalogue model) or refused; it never falls
+   through to `PI_PROVIDER`/`PI_MODEL` or the settings default. A typo or an
+   unservable pattern therefore surfaces immediately instead of silently
+   running the children on a different model.
+2. Only when no explicit pin is set: the driver's own
+   `PI_PROVIDER`/`PI_MODEL` — a **fallback source**, not a pin. An ambient
+   half-set pair is skipped (it is inherited context, not a deliberate
+   override) and an unresolvable ambient pattern still falls through.
+3. Only when no explicit pin is set: Pi settings
+   `defaultProvider`/`defaultModel` — also a fallback source. The project
+   `.pi/settings.json` in the directory `drive` runs in wins over the global
+   Pi config (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`).
 4. Fail closed. There is no fallback to "whatever Pi picks".
 
 ### The exactly-one-concrete-match rule
@@ -4477,9 +4485,11 @@ default for every caller that does not opt in):
 | `--focus` / `--no-focus` | Whether each new child pane takes focus (**default `--no-focus`**: driving an epic never moves the operator's focus). |
 | `IMPLEMENT_DRIVE_ACTIVE=1` | Set by the driver on the child session (recursion guard; it also defers that child's worktree removal to the driver). |
 | `IMPLEMENT_WORKTREE_PATH` | Set on the child session to its own worktree root, so the child can verify where it writes. |
-| `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` | Pin the child-session model to a concrete, available `provider/model` pair. Both variables must be set **together**: a half-set pair is a hard error naming the unset variable, never a fall-through to a lower source. The pair is validated against `pi --list-models` once per run, before the first spawn; an unresolvable value refuses the chain without consuming the infra-retry budget. |
+| `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` | Pin the child-session model to a concrete, available `provider/model` pair. Both variables must be set **together**: a half-set pair is a hard error naming the unset variable, never a fall-through to a lower source. A fully-set pair is **terminal** — honoured or refused, never silently swapped for an ambient/settings model. The pair is validated against `pi --list-models` once per run, before the first spawn; an unresolvable value refuses the chain (naming the pattern and the available providers) without consuming the infra-retry budget. |
 
-Model-resolution precedence (first resolvable candidate wins):
+Model-resolution precedence (the explicit `IMPLEMENT_DRIVE_*` pin is
+terminal — honoured or refused, never silently swapped; the remaining
+sources are fallbacks used only when no pin is set):
 `IMPLEMENT_DRIVE_PROVIDER`/`IMPLEMENT_DRIVE_MODEL` → the driver's own
 `PI_PROVIDER`/`PI_MODEL` (an ambient half-set pair is skipped) → Pi settings
 `defaultProvider`/`defaultModel` (the project `.pi/settings.json`, else the

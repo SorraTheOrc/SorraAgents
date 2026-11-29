@@ -2304,15 +2304,49 @@ class TestResolveChildSessionModel:
         result = self._resolve(
             implement_mod,
             _candidates(
-                # Highest precedence candidate is ambiguous → skipped.
-                ("env:IMPLEMENT_DRIVE", "MunitoAI", "*"),
+                # An ambient candidate is a *fallback*, not a pin: ambiguous →
+                # skipped.
+                ("env:PI", "MunitoAI", "*"),
                 # Lower precedence candidate resolves concretely → wins.
-                ("env:PI", "Local Proxy", "code"),
+                ("settings", "Local Proxy", "code"),
             ),
         )
 
         assert result["resolved"] == "Local Proxy/code"
-        assert result["source"] == "env:PI"
+        assert result["source"] == "settings"
+
+    def test_terminal_explicit_candidate_never_falls_through(
+        self, implement_mod,
+    ):
+        # SA-0MX1CAR4Z004A349: an explicit IMPLEMENT_DRIVE_* pin is terminal —
+        # an unresolvable pin must refuse instead of letting a lower-precedence
+        # candidate win.
+        parse = _require_helper(implement_mod, "_parse_model_catalogue")
+        resolve = _require_helper(implement_mod, "_resolve_child_session_model")
+
+        result = resolve(
+            [
+                {
+                    "source": "env:IMPLEMENT_DRIVE",
+                    "provider": "MunitoAI",
+                    "model": "*",
+                    "terminal": True,
+                },
+                {
+                    "source": "env:PI",
+                    "provider": "Local Proxy",
+                    "model": "code",
+                },
+            ],
+            parse(_CAPTURED_LIST_MODELS),
+        )
+
+        assert result["resolved"] is None
+        assert result["source"] == "env:IMPLEMENT_DRIVE"
+        assert result["pattern"] == "MunitoAI/*"
+        assert "MunitoAI/*" in result["error"]
+        for provider in ("deepseek", "Local Proxy", "MunitoAI", "opencode"):
+            assert provider in result["error"]
 
 
 #: Resolution verdicts injected through the ``resolve_drive_model`` seam.
@@ -2373,6 +2407,49 @@ class TestDriveModelFastFail:
         message = report["message"]
         assert "MunitoAI/*" in message
         for provider in _UNRESOLVED_MODEL["available_providers"]:
+            assert provider in message
+
+    def test_production_resolution_of_an_explicit_pin_refuses_up_front(
+        self, implement_mod, tmp_path,
+    ):
+        # SA-0MX1CAR4Z004A349 AC2: the real resolver (not an injected verdict)
+        # refuses a fully-set but unresolvable IMPLEMENT_DRIVE_* pin before any
+        # lock/spawn/retry work, naming the pattern and the providers.
+        m = implement_mod
+        _require_helper(m, "_resolve_drive_model")
+        runner = ScriptedParent([])
+        spawner = RecordingSpawner()
+        env = {
+            "IMPLEMENT_DRIVE_PROVIDER": "MunitoAI",
+            "IMPLEMENT_DRIVE_MODEL": "*",
+            "PI_PROVIDER": "Local Proxy",
+            "PI_MODEL": "code",
+            "PI_CODING_AGENT_DIR": str(tmp_path / "agent-config"),
+        }
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(m, "_resolve_pi_bin", return_value="/usr/bin/pi"),
+            mock.patch.object(
+                m, "_fetch_model_catalogue",
+                return_value=(_CAPTURED_LIST_MODELS, ""),
+            ),
+        ):
+            report = _run(
+                m, runner, spawner, [{"id": "SA-C1"}],
+                resolve_drive_model=m._resolve_drive_model,
+            )
+
+        assert report["success"] is False
+        assert report["sessions_spawned"] == 0
+        assert report["infra_retries"] == {}
+        assert spawner.calls == []
+        assert runner.calls == []
+        assert report["model_resolution"]["source"] == "env:IMPLEMENT_DRIVE"
+        assert report["model_resolution"]["pattern"] == "MunitoAI/*"
+        message = report["message"]
+        assert "MunitoAI/*" in message
+        for provider in ("deepseek", "Local Proxy", "MunitoAI", "opencode"):
             assert provider in message
 
     def test_drive_resolves_the_model_once_before_spawning(
@@ -2462,6 +2539,84 @@ class TestResolveDriveModelPrecedence:
             "deepseek", "Local Proxy", "MunitoAI", "opencode",
         )
         assert fetch.call_count == 1
+
+    def test_unresolvable_explicit_pin_is_terminal_and_names_providers(
+        self, implement_mod, tmp_path,
+    ):
+        # SA-0MX1CAR4Z004A349 AC1: the fully-set but unresolvable explicit pin
+        # refuses; it never falls through to the resolvable ambient pair or the
+        # resolvable settings default.
+        _write_settings(
+            tmp_path / "worktree" / ".pi" / "settings.json",
+            "opencode", "beam-free",
+        )
+
+        resolution, fetch = self._resolve(
+            implement_mod,
+            {
+                "IMPLEMENT_DRIVE_PROVIDER": "MunitoAI",
+                "IMPLEMENT_DRIVE_MODEL": "*",
+                "PI_PROVIDER": "Local Proxy",
+                "PI_MODEL": "code",
+            },
+            tmp_path / "worktree",
+        )
+
+        assert resolution["resolved"] is None
+        assert resolution["source"] == "env:IMPLEMENT_DRIVE"
+        assert resolution["pattern"] == "MunitoAI/*"
+        assert "MunitoAI/*" in resolution["error"]
+        for provider in ("deepseek", "Local Proxy", "MunitoAI", "opencode"):
+            assert provider in resolution["error"]
+        assert resolution["available_providers"] == (
+            "deepseek", "Local Proxy", "MunitoAI", "opencode",
+        )
+        assert fetch.call_count == 1
+
+    def test_explicit_pin_matching_nothing_is_also_terminal(
+        self, implement_mod, tmp_path,
+    ):
+        # The recorded F6 evidence shape: IMPLEMENT_DRIVE_MODEL itself carries
+        # the `MunitoAI/*` glob, so the composed pattern matches zero models.
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {
+                "IMPLEMENT_DRIVE_PROVIDER": "MunitoAI",
+                "IMPLEMENT_DRIVE_MODEL": "MunitoAI/*",
+                "PI_PROVIDER": "Local Proxy",
+                "PI_MODEL": "code",
+            },
+            tmp_path,
+        )
+
+        assert resolution["resolved"] is None
+        assert resolution["source"] == "env:IMPLEMENT_DRIVE"
+        assert resolution["pattern"] == "MunitoAI/MunitoAI/*"
+        assert "MunitoAI/MunitoAI/*" in resolution["error"]
+
+    def test_unresolvable_ambient_pair_still_falls_through_to_settings(
+        self, implement_mod, tmp_path,
+    ):
+        # SA-0MX1CAR4Z004A349 AC3: only the explicit pin is terminal. An
+        # ambient pair is a fallback source, so an unresolvable one still
+        # falls through to the settings default (unchanged behaviour).
+        _write_settings(
+            tmp_path / "agent" / "settings.json",
+            "deepseek", "deepseek-flash",
+        )
+
+        resolution, _fetch = self._resolve(
+            implement_mod,
+            {
+                "PI_CODING_AGENT_DIR": str(tmp_path / "agent"),
+                "PI_PROVIDER": "MunitoAI",
+                "PI_MODEL": "*",
+            },
+            tmp_path / "no-project-settings",
+        )
+
+        assert resolution["resolved"] == "deepseek/deepseek-flash"
+        assert resolution["source"] == "settings"
 
     def test_half_set_override_is_an_actionable_error_not_a_fallthrough(
         self, implement_mod, tmp_path,

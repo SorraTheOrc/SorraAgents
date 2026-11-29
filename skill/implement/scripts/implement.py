@@ -17842,6 +17842,43 @@ def _available_providers(
     return tuple(providers)
 
 
+def _terminal_pin_refusal(
+    pattern: str,
+    source: object,
+    catalogue: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    """Build the terminal refusal verdict for an unresolvable explicit pin.
+
+    An explicit ``IMPLEMENT_DRIVE_PROVIDER``/``IMPLEMENT_DRIVE_MODEL`` pin is
+    terminal: it is either honoured or refused, never silently swapped for a
+    lower-precedence source (SA-0MX1CAR4Z004A349). The error names both the
+    composed pattern and every available provider so an operator can fix it
+    from the refusal alone.
+
+    Args:
+        pattern: The composed ``provider/model`` pattern that did not resolve.
+        source: The candidate's precedence source (``env:IMPLEMENT_DRIVE``).
+        catalogue: The parsed ``(provider, model)`` catalogue.
+
+    Returns:
+        ``{"resolved": None, "source", "pattern", "error"}``.
+    """
+    providers = _available_providers(catalogue)
+    listed = ", ".join(providers) if providers else "(none)"
+    return {
+        "resolved": None,
+        "source": source,
+        "pattern": pattern,
+        "error": (
+            "Cannot resolve a child-session model: the explicit pin "
+            f'"{pattern}" did not match exactly one concrete model in the '
+            f"available catalogue (available providers: {listed}). "
+            "Refusing rather than falling through to a lower-precedence "
+            "source."
+        ),
+    }
+
+
 def _resolve_child_session_model(
     candidates: list[dict[str, Any]],
     catalogue: tuple[tuple[str, str], ...],
@@ -17850,12 +17887,19 @@ def _resolve_child_session_model(
 
     *candidates* is ordered by precedence; each item is
     ``{"source", "provider", "model"}`` where ``model`` may be a glob
-    (``co*``, ``deepseek*``). A candidate resolves only when it matches
-    **exactly one** concrete catalogue model: zero matches (the pattern serves
-    nothing) and multiple matches (the pattern is ambiguous — the historical
-    ``MunitoAI/*``) are both unresolvable. A literal wildcard is never
-    forwarded to ``pi``; the winning verdict is always the concrete catalogue
-    pair.
+    (``co*``, ``deepseek*``) and an optional ``terminal: True`` marks an
+    explicit pin (``IMPLEMENT_DRIVE_*``). A candidate resolves only when it
+    matches **exactly one** concrete catalogue model: zero matches (the
+    pattern serves nothing) and multiple matches (the pattern is ambiguous —
+    the historical ``MunitoAI/*``) are both unresolvable. A literal wildcard
+    is never forwarded to ``pi``; the winning verdict is always the concrete
+    catalogue pair.
+
+    A **terminal** candidate is honoured or refused: when it does not match
+    exactly one model the resolver returns that candidate's ``source`` and an
+    error naming the pattern and the available providers, without attempting
+    any lower-precedence candidate. A non-terminal candidate that does not
+    resolve is skipped, so an ambient/settings fallback can still win.
 
     Args:
         candidates: Ordered resolution candidates (highest precedence first).
@@ -17883,13 +17927,18 @@ def _resolve_child_session_model(
             for entry in catalogue
             if entry[0] == provider and fnmatch.fnmatchcase(entry[1], model)
         ]
-        if len(matches) != 1:
-            continue
-        matched_provider, matched_model = matches[0]
-        resolved = f"{matched_provider}/{matched_model}"
-        if any(char in resolved for char in "*?["):
-            # Defensive: a catalogue entry that itself contains a glob is not
-            # a concrete model and must never reach a child's argv.
+        resolved: str | None = None
+        if len(matches) == 1:
+            resolved = f"{matches[0][0]}/{matches[0][1]}"
+            if any(char in resolved for char in "*?["):
+                # Defensive: a catalogue entry that itself contains a glob is
+                # not a concrete model and must never reach a child's argv.
+                resolved = None
+        if resolved is None:
+            if candidate.get("terminal"):
+                return _terminal_pin_refusal(
+                    pattern, candidate.get("source"), catalogue,
+                )
             continue
         return {
             "resolved": resolved,
@@ -17974,9 +18023,16 @@ def _drive_model_candidates(
     be supplied together) → the driver's own ``PI_PROVIDER``/``PI_MODEL`` →
     Pi settings ``defaultProvider``/``defaultModel``. The settings location is
     the project ``.pi/settings.json`` in *worktree_path* when present, else
-    the global Pi config. Nothing else is consulted: an ambient half-set
-    ``PI_PROVIDER``/``PI_MODEL`` pair is skipped rather than fatal, because it
-    is inherited context rather than a deliberate override.
+    the global Pi config.
+
+    The explicit ``IMPLEMENT_DRIVE_*`` pair is a **terminal pin**: when fully
+    set it is the only candidate returned (marked ``terminal``), so an
+    unresolvable pin can never be silently swapped for the ambient pair or
+    the settings default. The ambient ``PI_PROVIDER``/``PI_MODEL`` pair and
+    the settings default are *fallback sources*, not pins — they are
+    considered only when no explicit pin is set, and an ambient half-set or
+    unresolvable pair may still fall through to the next source because it is
+    inherited context rather than a deliberate override.
 
     Args:
         env: Environment mapping (the driver's environment).
@@ -18000,22 +18056,27 @@ def _drive_model_candidates(
                 f"together; {missing} is unset (a half-set pair cannot be "
                 "resolved)."
             )
+        # A fully-set explicit pin is terminal: it is the sole candidate, so
+        # an unresolvable pattern refuses instead of falling through to a
+        # lower-precedence source.
         candidates.append({
             "source": "env:IMPLEMENT_DRIVE",
             "provider": override_provider,
             "model": override_model,
+            "terminal": True,
         })
-    driver_provider = str(env.get("PI_PROVIDER") or "").strip()
-    driver_model = str(env.get("PI_MODEL") or "").strip()
-    if driver_provider and driver_model:
-        candidates.append({
-            "source": "env:PI",
-            "provider": driver_provider,
-            "model": driver_model,
-        })
-    settings = _settings_default_model(env, worktree_path)
-    if settings:
-        candidates.append({"source": "settings", **settings})
+    else:
+        driver_provider = str(env.get("PI_PROVIDER") or "").strip()
+        driver_model = str(env.get("PI_MODEL") or "").strip()
+        if driver_provider and driver_model:
+            candidates.append({
+                "source": "env:PI",
+                "provider": driver_provider,
+                "model": driver_model,
+            })
+        settings = _settings_default_model(env, worktree_path)
+        if settings:
+            candidates.append({"source": "settings", **settings})
     return candidates, ""
 
 
