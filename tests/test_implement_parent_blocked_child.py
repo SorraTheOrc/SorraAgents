@@ -11,10 +11,10 @@ re-validation), C3 (prose / cross-project blockers) and C4 (``drive``
 propagation) landed.
 
 **SA-0MX0S170T00012IY red-first matrix.** The multi-line prose ``Blocked by``
-parser tests and the parent-id exclusion flow tests currently carry
-``xfail(strict=True)`` — they reproduce the two prose-blocker defects red.
-Each implementation slice (multi-line parser, then parent-id exclusion)
-removes its own markers as its fix lands.
+parser tests and the parent-id exclusion flow tests were added as
+``xfail(strict=True)`` tracer bullets reproducing the two prose-blocker
+defects red; both implementation slices have landed, so every marker is
+removed and the whole file is green.
 
 Every test drives the production ``phase_parent`` / ``phase_drive`` through the
 shared harnesses (``tests.test_implement_parent_safety.ParentHarness`` and
