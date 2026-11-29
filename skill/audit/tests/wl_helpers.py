@@ -135,8 +135,8 @@ def make_stateful_runner(runner):
 #: ``Audit content fingerprint (v<schema>): <sha256-hex>``. Schema 2 is the
 #: legacy item-data-only payload; schema 3 adds the ordered acceptance-criteria
 #: rows (SA-0MX1TWA02003XA6F). The markers are kept in sync with
-#: ``audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIXES`` once the schema-aware
-#: digest lands (child SA-0MX1UQPBY003Z35M).
+#: ``audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIXES`` (landed with the
+#: schema-aware digest, SA-0MX1UQPBY003Z35M).
 AUDIT_CONTENT_FINGERPRINT_PREFIXES = {
     2: "Audit content fingerprint (v2): ",
     3: "Audit content fingerprint (v3): ",

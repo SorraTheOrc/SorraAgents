@@ -70,12 +70,19 @@ def _free_audit_slot():
 
 
 def _current_fingerprint(item: dict | None = None) -> str:
-    """The pre-audit content fingerprint for the mocked item."""
+    """The pre-audit content fingerprint for the mocked item.
+
+    Uses ``schema=2`` so the flag-lifecycle tests stay on the legacy
+    item-data-only digest (no AC-table fetch through the ``lambda`` runner);
+    the stored audits declare the same schema via ``audit_show_response``'s
+    default. The schema-3 criterion-aware paths are covered in
+    ``test_audit_runner_fingerprint_schema3.py``.
+    """
     wi = dict(_ITEM)
     if item:
         wi.update(item)
     return audit_runner._compute_content_fingerprint(
-        lambda cmd: None, "TEST-1", work_item=wi,
+        lambda cmd: None, "TEST-1", work_item=wi, schema=2,
     )
 
 

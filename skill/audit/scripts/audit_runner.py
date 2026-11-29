@@ -1547,28 +1547,54 @@ with a fingerprint are gated on content match instead (see
 ``_check_audit_freshness``).
 """
 
-AUDIT_CONTENT_FINGERPRINT_PREFIX = "Audit content fingerprint (v2): "
-"""Prefix of the versioned content-fingerprint metadata line in audit reports.
+AUDIT_CONTENT_FINGERPRINT_PREFIXES = {
+    2: "Audit content fingerprint (v2): ",
+    3: "Audit content fingerprint (v3): ",
+}
+"""Report-marker prefix for each accepted content-fingerprint schema.
 
 The content fingerprint is computed from the work item's OWN data only — a
-sha256 over the canonical ``{"schema": 2, "title_hash", "description_hash"}``
-payload, with **zero git invocations** (SA-0MVIDI8E00063OOP, superseding the
-per-touched-path formula of SA-0MSPZDALB000S18P). The description already
-contains the acceptance criteria and the Key Files section, so those are
-covered by ``description_hash``; comments and repository state never
+sha256 over the canonical payload (schema 2: ``{"schema": 2, "title_hash",
+"description_hash"}``; schema 3 additionally carries the ordered
+``acceptance_criteria`` rows ``{id, position, text, status}``), with **zero
+ git invocations** (SA-0MVIDI8E00063OOP, superseding the per-touched-path
+formula of SA-0MSPZDALB000S18P). The description already contains the
+acceptance criteria and the Key Files section, so those are covered by
+``description_hash`` in both schemas; comments and repository state never
 contribute. The line is embedded in the persisted report so a re-audit of an
 unchanged item can skip the pipeline in seconds instead of re-running it
 (SA-0MSKB6US1009CNHT).
 
-The ``v2`` version marker lets ``_extract_content_fingerprint`` distinguish
-this formula from the unversioned legacy lines written by earlier formulas,
-whose fingerprints cannot be recomputed. Legacy lines are ignored (→ ``None``)
-so those reports fall through to the existing time-gate floor instead of
-triggering a silent mass re-audit wave.
+The ``(v<schema>)`` version marker lets ``_extract_content_fingerprint``
+distinguish the declared formula from the unversioned legacy lines written by
+earlier formulas, whose fingerprints cannot be recomputed. Legacy lines are
+ignored (→ ``None``) so those reports fall through to the existing time-gate
+floor instead of triggering a silent mass re-audit wave.
+
+During the schema-2 → schema-3 transition (SA-0MX1TWA02003XA6F) both
+schemas are accepted: a stored audit declaring either is validated with that
+schema's formula, and ContextHub's ``python3 -c`` probe consumes the
+JSON-serialisable forms (``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` and
+this dict) so neither repository's release order can wedge the other's gates.
 """
 
-_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 2
-"""Schema version embedded in the fingerprint payload (item-data-only)."""
+#: Accepted content-fingerprint schemas (SA-0MX1TWA02003XA6F): a stored
+#: audit declaring either schema is validated with that schema's formula; any
+#: other declaration is rejected. ``sorted(...)`` is the JSON-serialisable
+#: form the ``python3 -c`` probe prints.
+_AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})
+
+#: Newest accepted schema — the default a fresh audit declares (kept as a
+#: single resolvable attribute so ContextHub's ``python3 -c`` probe keeps
+#: resolving it unchanged).
+_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3
+
+#: Prefix of the marker a fresh audit report declares today. Tracks the
+#: newest accepted schema so the emitted ``(v<schema>)`` line always matches
+#: the digest formula the runner computed at persist time.
+AUDIT_CONTENT_FINGERPRINT_PREFIX = AUDIT_CONTENT_FINGERPRINT_PREFIXES[
+    _AUDIT_CONTENT_FINGERPRINT_SCHEMA
+]
 
 #: Marker prefix used to separate commit headers from file names in
 #: ``git log --name-only`` output (SA-0MSPZDALB000S18P).
@@ -2625,17 +2651,24 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     Two-stage freshness gate:
 
     1. **Content-based gate (primary, SA-0MSKB6US1009CNHT):** when the
-       stored audit report carries a **v2** content fingerprint (a sha256
-       over the item's own ``{schema: 2, title_hash, description_hash}``
-       payload, computed with zero git calls, SA-0MVIDI8E00063OOP), the
-       audit is fresh iff the fingerprint is unchanged. This makes re-audits
-       of unchanged items return the existing report in seconds instead of
+       stored audit report carries a **versioned content fingerprint** — a
+       sha256 over the item's own payload, schema 2 ``{schema: 2,
+       title_hash, description_hash}`` or schema 3 ``{schema: 3,
+       title_hash, description_hash, acceptance_criteria}``, computed with
+       zero git calls (SA-0MVIDI8E00063OOP) — the audit is fresh iff the
+       fingerprint is unchanged. The gate re-derives the fingerprint with
+       the STORED audit's declared schema, so a ``(v2)`` report is
+       validated with the schema-2 formula and a ``(v3)`` report with the
+       schema-3 formula (never a mismatched comparison); a declaration
+       outside the accepted set is rejected. This makes re-audits of
+       unchanged items return the existing report in seconds instead of
        re-running the pipeline, even when ``updatedAt`` moved for
        non-content reasons (e.g. a comment was added). Only a change to this
-       item's own title or description (which contains the ACs and Key Files)
+       item's own title, description (which contains the ACs and Key Files)
+       or — under schema 3 — its ordered acceptance-criteria rows
        invalidates freshness; repository state, touched-file edits, comments
-       and lifecycle fields never do.
-    2. **Time gate (floor):** when the stored report carries no v2
+       and lifecycle fields never do (SA-0MX1TWA02003XA6F).
+    2. **Time gate (floor):** when the stored report carries no versioned
        fingerprint (legacy audits persisted by earlier formulas, whose
        unversioned ``Audit content fingerprint:`` line is deliberately
        ignored, or manual reports), the 60s time gate is retained as the
@@ -2685,15 +2718,24 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
         return None
 
     # ── Content-based freshness gate (SA-0MSKB6US1009CNHT) ─────────────
-    # When the stored audit carries a v2 content fingerprint, freshness is
-    # decided by item-data match: re-auditing an item whose title and
-    # description are unchanged returns the existing report in seconds
+    # When the stored audit carries a versioned content fingerprint (v2 or
+    # v3), freshness is decided by item-data match: re-auditing an item
+    # whose own data is unchanged returns the existing report in seconds
     # instead of re-running the pipeline (SA-0MVIDI8E00063OOP: only the
-    # item's own data participates — no git calls, no comments).
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is not None:
+    # item's own data participates — no git calls, no comments). The digest
+    # is re-derived with the stored audit's DECLARED schema so the formula
+    # always matches the one that produced the stored value
+    # (SA-0MX1TWA02003XA6F); an out-of-set declaration is never accepted.
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        stored_schema, stored_fingerprint = declared
+        if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+            # Out-of-set declaration (e.g. v1/v4): rejected — stale so the
+            # pipeline re-runs rather than trusting an unknown formula.
+            return None
         current_fingerprint = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            schema=stored_schema,
         )
         if current_fingerprint is None:
             # Fingerprint cannot be computed now (e.g. wl show failed) —
@@ -2757,7 +2799,7 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
 # ---------------------------------------------------------------------------
 # ``needsProducerReview`` is a bare boolean, so it cannot answer "was this
 # reviewed?". Option B+ infers the answer from existing, content-scoped
-# state: a *passing* stored audit whose v2 content fingerprint equals the
+# state: a *passing* stored audit whose versioned content fingerprint equals the
 # item's current fingerprint, combined with a currently-cleared flag, can
 # only mean a producer cleared the review after that audit of identical
 # content. The runner then PRESERVES the flag (writes nothing) instead of
@@ -2797,18 +2839,23 @@ def _summarise_prior_audit(audit: object) -> dict | None:
     """Normalise a ``wl audit-show`` audit object for the review predicate.
 
     Returns ``{"readyToClose": bool, "fingerprint": str | None,
-    "auditedAt": str | None}`` (no ``currentFingerprint`` yet — the caller
-    attaches it once the pre-audit work item is known), or ``None`` when no
-    audit record exists. The fingerprint is the stored report's v2 content
-    fingerprint; a legacy/manual fingerprint-less report yields ``None`` so
-    the predicate fails safe and flags (Constraint: fail-safe direction).
+    "fingerprint_schema": int | None, "auditedAt": str | None}`` (no
+    ``currentFingerprint`` yet — the caller attaches it once the pre-audit
+    work item is known), or ``None`` when no audit record exists. The
+    fingerprint is the stored report's declared versioned content
+    fingerprint with its schema, so the caller can re-derive the CURRENT
+    digest with the same formula (SA-0MX1TWA02003XA6F); a
+    legacy/manual fingerprint-less report yields ``None`` so the predicate
+    fails safe and flags (Constraint: fail-safe direction).
     """
     if not isinstance(audit, dict):
         return None
     raw_output = audit.get("rawOutput") or audit.get("summary") or ""
+    declared = _extract_content_fingerprint(raw_output)
     return {
         "readyToClose": _audit_record_passed(audit.get("readyToClose")),
-        "fingerprint": _extract_content_fingerprint(raw_output),
+        "fingerprint": declared[1] if declared is not None else None,
+        "fingerprint_schema": declared[0] if declared is not None else None,
         "auditedAt": audit.get("auditedAt"),
     }
 
@@ -2856,9 +2903,10 @@ def _producer_review_preserved(wi: dict | None,
                                     review required (AC4)
     ==============================  ===================================
 
-    ``prior_audit`` carries the stored ``fingerprint`` and the
-    pre-audit ``currentFingerprint`` (both v2, item-data-only sha256 over
-    title + description), so the decision is content-scoped: a comment, a
+    ``prior_audit`` carries the stored ``fingerprint`` and its declared
+    schema plus the pre-audit ``currentFingerprint`` (both re-derived under
+    the stored schema, item-data-only sha256 over title + description +
+    schema-3 AC rows), so the decision is content-scoped: a comment, a
     lifecycle flip or an unrelated commit never invalidates a review.
     """
     if not isinstance(wi, dict) or not isinstance(prior_audit, dict):
@@ -3031,7 +3079,7 @@ def _resolve_producer_review_decision(ctx: _AuditContext,
     top_level = not wi or not wi.get("parentId")
     # Code/content-change signal, computed ONCE before the ship-triggered
     # marker boundary is consulted: a prior review is stale unless a passing
-    # prior audit saw the same v2 content fingerprint with the flag already
+    # prior audit saw the same versioned content fingerprint with the flag already
     # cleared (the existing preserved-review predicate, no new fingerprint
     # logic). No prior audit → not stale: there is no review baseline to
     # invalidate (SA-0MWJ8WGQD0073MG1 AC3).
@@ -3174,23 +3222,52 @@ def _append_producer_review_metadata(report: str,
     return report.rstrip("\n") + "\n\n" + line + "\n"
 
 
-def _extract_content_fingerprint(report_text: str) -> str | None:
-    """Extract the v2 content fingerprint from a persisted audit report.
+#: Regex matching a versioned content-fingerprint metadata line
+#: (``Audit content fingerprint (v<schema>): <sha256-hex>``). Unversioned
+#: legacy lines (``Audit content fingerprint: <hex>``) do not match and are
+#: deliberately ignored — their fingerprints cannot be recomputed.
+_FINGERPRINT_LINE_RE = re.compile(
+    r"^Audit content fingerprint \(v(\d+)\): (\S+)\s*$"
+)
+
+
+def _content_fingerprint_prefix(schema: int) -> str:
+    """Report-marker prefix for a declared fingerprint *schema*.
+
+    Returns the ``Audit content fingerprint (v<schema>): `` line prefix for a
+    schema in the accepted set; a value outside the set raises ``ValueError``
+    rather than silently matching the wrong formula (SA-0MX1TWA02003XA6F).
+    """
+    try:
+        return AUDIT_CONTENT_FINGERPRINT_PREFIXES[int(schema)]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            f"unsupported fingerprint schema {schema!r}; expected one of "
+            f"{sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)}"
+        ) from None
+
+
+def _extract_content_fingerprint(report_text: str) -> tuple[int, str] | None:
+    """Extract a declared content fingerprint from a persisted audit report.
 
     The fingerprint is stored as a versioned metadata line in the report:
-    ``Audit content fingerprint (v2): <sha256-hex>`` (the item-data-only
-    formula, SA-0MVIDI8E00063OOP). Returns the fingerprint value only for
-    ``v2`` lines. Unversioned legacy lines (``Audit content fingerprint:
-    <hex>``) written by earlier formulas are **not** returned: their
-    fingerprints cannot be recomputed, so ``None`` lets the caller fall
-    through to the time-gate floor instead of triggering a mass re-audit.
+    ``Audit content fingerprint (v<schema>): <sha256-hex>`` for each accepted
+    schema (2 = item-data-only formula, 3 = criterion-aware,
+    SA-0MX1TWA02003XA6F). Returns ``(declared_schema, digest)`` for ANY
+    versioned line found — including a declaration outside the accepted set,
+    which the caller rejects rather than trusting — and ``None`` when the
+    report carries no versioned line. Unversioned legacy lines
+    (``Audit content fingerprint: <hex>``) written by earlier formulas are
+    **not** returned: their fingerprints cannot be recomputed, so ``None``
+    lets the caller fall through to the time-gate floor instead of triggering
+    a mass re-audit.
     """
     if not report_text:
         return None
     for line in report_text.splitlines():
-        if line.startswith(AUDIT_CONTENT_FINGERPRINT_PREFIX):
-            value = line[len(AUDIT_CONTENT_FINGERPRINT_PREFIX):].strip()
-            return value or None
+        match = _FINGERPRINT_LINE_RE.match(line.strip())
+        if match:
+            return int(match.group(1)), match.group(2)
     return None
 
 
@@ -3219,11 +3296,19 @@ def cmd_check_freshness(issue_id: str,
         data = _run_wl(runner, ["wl", "audit-show", issue_id, "--json"],
                        worklog_dir=worklog_dir)
         audit = data.get("audit") if isinstance(data, dict) else None
+        declared = None
         if isinstance(audit, dict):
             audited_at = audit.get("auditedAt")
-            has_fingerprint = _extract_content_fingerprint(
+            declared = _extract_content_fingerprint(
                 audit.get("rawOutput") or ""
-            ) is not None
+            )
+        # An out-of-set declaration is not a fingerprint the probe can trust
+        # (it cannot be recomputed with a known formula): ``hasFingerprint``
+        # stays False and the reason names the rejection.
+        has_fingerprint = (
+            declared is not None
+            and declared[0] in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS
+        )
         fresh_report = _check_audit_freshness(runner, issue_id,
                                               worklog_dir=worklog_dir)
         fresh = fresh_report is not None
@@ -3234,6 +3319,8 @@ def cmd_check_freshness(issue_id: str,
             reason = "no stored audit"
         elif has_fingerprint:
             reason = "content changed"
+        elif declared is not None:
+            reason = "declared fingerprint schema unsupported"
         else:
             reason = "stale (legacy audit, time gate)"
     except RuntimeError as exc:
@@ -3392,34 +3479,58 @@ def _resolve_touched_files(runner: Runner, issue_id: str,
 def _compute_content_fingerprint(runner: Runner, issue_id: str,
                                  worklog_dir: str | None = None,
                                  work_item: dict | None = None,
+                                 schema: int | None = None,
+                                 acceptance_criteria: list[dict] | None = None,
                                  ) -> str | None:
     """Compute the content fingerprint from the work item's OWN data only.
 
-    The fingerprint is a sha256 hex digest of the canonical JSON payload::
+    The fingerprint is a sha256 hex digest of the canonical JSON payload,
+    serialised with ``sort_keys=True`` (exactly the keys below):
 
-        {"schema": 2, "title_hash": <sha256(title)>,
-         "description_hash": <sha256(description)>}
+    * schema 2: ``{"schema": 2, "title_hash": <sha256(title)>,
+      "description_hash": <sha256(description)>}`` — the legacy
+      item-data-only payload, reproduced byte for byte for stored ``(v2)``
+      audits.
+    * schema 3 (default): the schema-2 payload plus the ordered
+      ``acceptance_criteria`` rows ``{"id", "position", "text", "status"}``
+      (SA-0MX1TWA02003XA6F), so a re-worded, re-ordered or re-statused
+      criterion invalidates a stored audit exactly as a description edit
+      does.
 
-    serialised with ``sort_keys=True`` (**exactly** these three keys). The
-    description contains the acceptance criteria AND the Key Files section, so
-    both are already covered by ``description_hash``; no comment-derived
-    input and no repository state are hashed. The computation performs
-    **zero git invocations** — it never calls the touched-file resolvers or
-    any ``git`` subprocess — so only a change to this work item's own
-    title/description invalidates a stored
-    audit (SA-0MVIDI8E00063OOP). Unrelated commits, working-tree changes,
+    The description contains the Key Files section, so it is covered by
+    ``description_hash`` in both schemas; no comment-derived input and no
+    repository state are hashed. The computation performs **zero git
+    invocations** — it never calls the touched-file resolvers or any ``git``
+    subprocess — so only a change to this work item's own title/description
+    (and, under schema 3, AC rows) invalidates a stored audit
+    (SA-0MVIDI8E00063OOP). Unrelated commits, working-tree changes,
     touched-file edits, comments and lifecycle-field changes never do.
+
+    *schema* selects the formula; ``None`` (the default) uses the newest
+    accepted schema. A value outside the accepted set returns ``None`` (fail
+    open) — the caller must never accept an unknown formula.
 
     *work_item* may be passed in to avoid a redundant ``wl show`` when the
     caller already fetched the item (SA-0MSL1Z7E9005TLBA); when omitted it is
-    fetched via ``wl show <id> --json``. A missing/garbage title or
+    fetched via ``wl show <id> --json``. *acceptance_criteria* mirrors it for
+    the schema-3 rows: a caller that already read the AC table passes the
+    rows to avoid a second subprocess; when omitted, the rows are read
+    read-only through ``shared.tree_coverage.fetch_acceptance_criteria``
+    (table first, prose fallback — prose rows hash with ``id``/``status``
+    ``None``; no rows hash as the empty list; either is deterministic). Any
+    AC-read failure fails open to ``None``. A missing/garbage title or
     description still yields a deterministic hash (empty string for missing,
     canonical JSON for non-string values).
 
     Returns the sha256 hex digest, or ``None`` (fail open → the caller re-runs
     the full audit pipeline) ONLY when the work item cannot be fetched
-    (``wl show`` failure) or the payload cannot be built.
+    (``wl show`` failure), the AC rows cannot be read, the schema is
+    out-of-set, or the payload cannot be built.
     """
+    if schema is None:
+        schema = _AUDIT_CONTENT_FINGERPRINT_SCHEMA
+    if schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+        return None
     if work_item is None:
         if not issue_id:
             return None
@@ -3436,15 +3547,50 @@ def _compute_content_fingerprint(runner: Runner, issue_id: str,
     try:
         title = _fingerprint_text(work_item.get("title"))
         description = _fingerprint_text(work_item.get("description"))
-        payload = json.dumps({
-            "schema": _AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+        payload = {
+            "schema": schema,
             "title_hash": hashlib.sha256(title.encode("utf-8")).hexdigest(),
             "description_hash": hashlib.sha256(
                 description.encode("utf-8")).hexdigest(),
-        }, sort_keys=True)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        }
+        if schema == 3:
+            payload["acceptance_criteria"] = _fingerprint_ac_rows(
+                runner, issue_id, worklog_dir=worklog_dir,
+                acceptance_criteria=acceptance_criteria,
+            )
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
     except Exception:  # noqa: BLE001 -- payload build failure → fail open
         return None
+
+
+def _fingerprint_ac_rows(runner: Runner, issue_id: str, *,
+                         worklog_dir: str | None = None,
+                         acceptance_criteria: list[dict] | None = None
+                         ) -> list[dict]:
+    """Ordered ``{id, position, text, status}`` rows for the schema-3 payload.
+
+    Uses the caller's prefetched rows when given (mirroring ``work_item=``,
+    SA-0MX1TWA02003XA6F); otherwise reads them read-only through
+    ``shared.tree_coverage.fetch_acceptance_criteria`` (table first, prose
+    fallback — never a write command). Any read failure raises; the caller
+    catches it and fails open to ``None`` so a criterion-blind digest is
+    never produced.
+    """
+    if acceptance_criteria is None:
+        acceptance_criteria = fetch_acceptance_criteria(
+            issue_id, runner=runner, worklog_dir=worklog_dir,
+        )
+    return [
+        {
+            "id": row.get("id"),
+            "position": row.get("position"),
+            "text": _fingerprint_text(row.get("text")),
+            "status": row.get("status"),
+        }
+        for row in acceptance_criteria
+    ]
 
 
 def _fingerprint_text(value: object) -> str:
@@ -8840,9 +8986,11 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
       evidence because a herdr entry never satisfies a full-suite AC (AC2).
 
     *content_fingerprint* is the content fingerprint (a sha256 over the work
-      item's own title + description payload, zero git calls, see
+      item's own title + description + — for the current schema — its ordered
+      AC rows, zero git calls, see
       ``_compute_content_fingerprint``) captured at audit time. When provided,
-      a versioned ``Audit content fingerprint (v2): <hex>`` line is emitted
+      a versioned ``Audit content fingerprint (v<schema>): <hex>`` line is
+      emitted (the marker tracks the newest accepted schema)
       near the header so the persisted report carries the freshness gate data
       (SA-0MSKB6US1009CNHT, SA-0MVIDI8E00063OOP). The line is parsed back by
       ``_extract_content_fingerprint``.
@@ -10079,9 +10227,10 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
 
     Freshness (LP-0MSQ32MF200675AR) uses the CONTENT-fingerprint gate
     FIRST — same logic as the item-level gate (_check_audit_freshness,
-    SA-0MSKB6US1009CNHT): when the stored report carries a **v2** content
-    fingerprint (a sha256 over the child's own title + description payload,
-    zero git calls — SA-0MVIDI8E00063OOP), the audit is fresh iff the
+    SA-0MSKB6US1009CNHT): when the stored report carries a **versioned**
+    content fingerprint (a sha256 over the child's own title + description
+    payload, schema 2, or + its ordered AC rows, schema 3, zero git calls —
+    SA-0MVIDI8E00063OOP / SA-0MX1TWA02003XA6F), the audit is fresh iff the
     fingerprint is unchanged, so a child whose updatedAt moved for
     non-content reasons (comments, status bumps), or whose repo files
     changed, is reused instead of re-audited. The legacy TIME gate
@@ -10128,14 +10277,22 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
 
     # ── Content-fingerprint gate (primary, LP-0MSQ32MF200675AR) ─────────
     # Same freshness logic as the item-level gate: when the stored report
-    # carries a content fingerprint, freshness is decided by content match
-    # (unchanged = fresh). This is what lets a parent reuse children that
-    # were individually audited (in_review, all ACs acceptable) instead of
-    # re-running Phase 1 + Phase 2 for them — the child-audit cost driver.
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is not None:
+    # carries a versioned content fingerprint (v2 or v3), freshness is
+    # decided by content match (unchanged = fresh). The digest is re-derived
+    # with the stored audit's DECLARED schema (SA-0MX1TWA02003XA6F); an
+    # out-of-set declaration is never accepted. This is what lets a parent
+    # reuse children that were individually audited (in_review, all ACs
+    # acceptable) instead of re-running Phase 1 + Phase 2 for them — the
+    # child-audit cost driver.
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        stored_schema, stored_fingerprint = declared
+        if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+            # Out-of-set declaration → never trusted → re-audit.
+            return None, "stale", audited_at
         current_fingerprint = _compute_content_fingerprint(
             runner, child_id, worklog_dir=worklog_dir, work_item=child,
+            schema=stored_schema,
         )
         if current_fingerprint is None:
             # Fingerprint cannot be computed now (e.g. git unavailable) —
@@ -10205,8 +10362,10 @@ def _get_child_content_fresh_verdict(
     """Return ``(verdict, audited_at)`` for a CONTENT-fresh stored child audit.
 
     Strict content gate (SA-0MVZ3SMK6007431I AC1/AC2): the stored report must
-    carry a **v2 content fingerprint** that matches the child's current
-    content (title + description) AND parse a ``Ready to close:`` verdict.
+    carry a **versioned content fingerprint** (v2 or v3) that matches the
+    child's current content under the STORED schema — title + description +,
+    for schema 3, its ordered AC rows (SA-0MX1TWA02003XA6F) — AND parse a
+    ``Ready to close:`` verdict.
     Unlike :func:`_get_child_audit_verdict` this never trusts a legacy
     fingerprint-less report through the fail-open time-gate floor — such a
     report is not provably content-fresh, so callers fall back to a real
@@ -10232,11 +10391,16 @@ def _get_child_content_fresh_verdict(
     audited_at = audit.get("auditedAt")
     if not raw_output or not audited_at:
         return None, None
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is None:
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is None:
         return None, None  # legacy / unversioned → not provably content-fresh
+    stored_schema, stored_fingerprint = declared
+    if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+        # Out-of-set declaration → never accepted → not content-fresh.
+        return None, None
     current_fingerprint = _compute_content_fingerprint(
         runner, child_id, worklog_dir=worklog_dir, work_item=child,
+        schema=stored_schema,
     )
     if current_fingerprint is None or current_fingerprint != stored_fingerprint:
         return None, None
@@ -12377,7 +12541,8 @@ class _AuditContext:
     (SA-0MVR9B1UH002BUST, Option B+).
 
     Normalised by ``_summarise_prior_audit`` to ``{readyToClose,
-    fingerprint, auditedAt, currentFingerprint}``; ``None`` when there is no
+    fingerprint, fingerprint_schema, auditedAt, currentFingerprint}``;
+    ``None`` when there is no
     prior audit or it could not be read (the review predicate then fails
     safe and flags the item).
     """
@@ -14214,8 +14379,14 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # fetched ``wi`` — zero extra ``wl`` calls.
     if prior_audit is not None:
         prior_audit = dict(prior_audit)
+        # Re-derive with the STORED audit's declared schema so both digests
+        # use the same formula (SA-0MX1TWA02003XA6F): a schema-2 review is
+        # compared against the schema-2 formula and a schema-3 review
+        # against the criterion-aware formula, never across schemas. ``None``
+        # (no stored fingerprint / out-of-set declaration) → default schema.
         prior_audit["currentFingerprint"] = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=wi,
+            schema=prior_audit.get("fingerprint_schema"),
         )
     ctx.prior_audit = prior_audit
     ctx.ac_fallback_used = ac_fallback_used
@@ -15485,11 +15656,12 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
 
     # Capture the content fingerprint at audit time (SA-0MSKB6US1009CNHT,
     # SA-0MVIDI8E00063OOP): a sha256 over the item's own title + description
-    # payload (zero git calls — unrelated commits / working-tree changes /
-    # touched-file edits never invalidate). The fingerprint is embedded in
-    # the persisted report as a versioned ``Audit content fingerprint (v2):``
-    # line so a re-audit of an unchanged item skips the pipeline
-    # (content-based freshness gate).
+    # (+ schema-3 AC rows) payload (zero git calls — unrelated commits /
+    # working-tree changes / touched-file edits never invalidate). The
+    # fingerprint is embedded in the persisted report as a versioned
+    # ``Audit content fingerprint (v<schema>):`` line (marker tracks the
+    # newest accepted schema) so a re-audit of an unchanged item skips the
+    # pipeline (content-based freshness gate).
     # Fail-open: if the fingerprint cannot be computed (wl show failure),
     # the audit proceeds and simply stores no fingerprint.
     content_fingerprint = _compute_content_fingerprint(

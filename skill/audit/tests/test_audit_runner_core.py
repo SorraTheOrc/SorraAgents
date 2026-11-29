@@ -22,6 +22,23 @@ from audit.tests.wl_helpers import stateful_wl_side_effect
 
 
 @pytest.fixture(autouse=True)
+def _no_ac_rows():
+    """Pin the schema-3 AC-row source to the deterministic no-rows digest.
+
+    The stale-fingerprint gate re-derives under the STORED (v3) schema and
+    would otherwise follow the runner's ``wl ac show`` prose fallback with
+    an extra ``wl show``, breaking the show-count pin this module asserts.
+    Pinning the fetch to ``[]`` keeps the digest/no-extra-show semantics;
+    the criterion-aware rows/prose paths are covered in
+    ``test_audit_runner_fingerprint_schema3.py``.
+    """
+    with mock.patch.object(
+        audit_runner, "fetch_acceptance_criteria", return_value=[]
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _free_audit_slot():
     """Neutralize the host-wide audit semaphore for deterministic unit tests.
 

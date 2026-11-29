@@ -325,19 +325,44 @@ class TestContentFreshnessGate:
     _TITLE = "Content freshness gate"
     _DESC = "## Acceptance Criteria\n- AC1: do the thing\n\n## Key Files\n- `src/a.py`"
 
+    @pytest.fixture(autouse=True)
+    def _no_ac_rows(self):
+        """Pin the schema-3 AC-row source to the deterministic no-rows case.
+
+        The gate re-derives a stored fingerprint under the STORED schema; for
+        a schema-3 declaration it reads the item's AC rows through the
+        runner. These freshness tests model the no-rows digest (``_fp``
+        passes ``acceptance_criteria=[]`` explicitly, so no ``wl ac show``
+        reaches the git doubles), so the runner-driven fetch is pinned to
+        ``[]`` here to keep persist-side and re-derive-side in lockstep. The
+        criterion-aware digest paths (rows, prose fallback, sensitivity) are
+        covered in ``test_audit_runner_fingerprint_schema3.py``.
+        """
+        with mock.patch.object(
+            audit_runner, "fetch_acceptance_criteria", return_value=[]
+        ):
+            yield
+
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    def _fp(self, work_item=None, *, title=None, desc=None,
-            fetch_comments=None, repo=None) -> str | None:
+    def _fp(self, work_item=None, *, title=None, desc=None, schema=None,
+            acceptance_criteria=None, fetch_comments=None, repo=None
+            ) -> str | None:
         """Compute the fingerprint for the default item (hermetic).
 
         *work_item* (when supplied) is used verbatim; otherwise a default item
         built from *title*/*desc* is passed. When the caller does not pass a
         ``work_item`` to the production function the mocked ``wl show``
         payload supplies it — *fetch_comments* seeds that payload's comments
-        (proving comments never contribute). *repo* overrides the repository
+        (proving comments never contribute). *schema* selects the digest
+        formula (default: newest). *acceptance_criteria* passes the schema-3
+        AC rows explicitly (default ``[]`` — the "no rows" case) so the fake
+        git repo double is never asked to serve ``wl ac show``; the
+        runner-driven AC fetch is covered in the schema-3 test module.
+        *repo* overrides the repository
         double so a test can model different HEAD/working-tree states and
         prove they do not move the fingerprint.
         """
@@ -357,7 +382,8 @@ class TestContentFreshnessGate:
         with mock.patch.object(audit_runner, "_run_wl", side_effect=_run_wl):
             return audit_runner._compute_content_fingerprint(
                 repo if repo is not None else _FakeGitRepo(), "TEST-1",
-                work_item=item,
+                work_item=item, schema=schema,
+                acceptance_criteria=acceptance_criteria or [],
             )
 
     def _make_run_wl(self, audit_raw=None, audit_audited_at="2026-08-01T00:00:00.000Z",
@@ -435,11 +461,14 @@ class TestContentFreshnessGate:
     # ------------------------------------------------------------------
 
     def test_fingerprint_payload_is_item_data_only(self):
-        """AC1: the payload is exactly {schema: 2, title_hash,
-        description_hash} — no path_states, no key_files, no comment input.
+        """AC1: the default (schema-3) payload is exactly {schema: 3,
+        title_hash, description_hash, acceptance_criteria: []} — no
+        path_states, no key_files, no comment input.
 
         Asserts the serialized payload directly (captured at the final hash),
-        including the canonical schema value and the per-field hashes.
+        including the canonical schema value and the per-field hashes. The
+        no-rows case (``acceptance_criteria: []``) is the deterministic
+        empty-table/missing-store digest.
         """
         captured: list[str] = []
         real_sha256 = audit_runner.hashlib.sha256
@@ -456,8 +485,11 @@ class TestContentFreshnessGate:
         assert fp is not None and len(fp) == 64
         assert captured, "the fingerprint payload must have been serialized"
         payload = json.loads(captured[-1])
-        assert set(payload) == {"schema", "title_hash", "description_hash"}
-        assert payload["schema"] == 2
+        assert set(payload) == {
+            "schema", "title_hash", "description_hash", "acceptance_criteria",
+        }
+        assert payload["schema"] == 3
+        assert payload["acceptance_criteria"] == []
         assert payload["title_hash"] == real_sha256(
             self._TITLE.encode("utf-8")).hexdigest()
         assert payload["description_hash"] == real_sha256(
@@ -471,6 +503,30 @@ class TestContentFreshnessGate:
             )
         assert "path_states" not in captured[-1]
         assert "key_files" not in captured[-1]
+
+    def test_fingerprint_schema2_payload_reproduces_legacy_bytes(self):
+        """AC (legacy reproduction): the schema-2 payload is EXACTLY the
+        old three-key item-data-only payload — {schema: 2, title_hash,
+        description_hash} — so a ``schema=2`` computation reproduces the
+        historic digest byte for byte and a stored ``(v2)`` marker validates.
+        """
+        captured: list[str] = []
+        real_sha256 = audit_runner.hashlib.sha256
+
+        def _capture(data: bytes, *args, **kwargs):
+            captured.append(data.decode("utf-8"))
+            return real_sha256(data, *args, **kwargs)
+
+        with mock.patch.object(
+            audit_runner.hashlib, "sha256", side_effect=_capture
+        ):
+            fp = self._fp(schema=2)
+
+        assert fp is not None and len(fp) == 64
+        payload = json.loads(captured[-1])
+        assert set(payload) == {"schema", "title_hash", "description_hash"}
+        assert payload["schema"] == 2
+        assert "acceptance_criteria" not in payload
 
     def test_fingerprint_is_stable_across_calls(self):
         """AC1: identical item data yields an identical digest (canonical JSON)."""
@@ -733,7 +789,7 @@ class TestContentFreshnessGate:
             },
         ):
             fetched = audit_runner._compute_content_fingerprint(
-                _FakeGitRepo(), "TEST-1",
+                _FakeGitRepo(), "TEST-1", acceptance_criteria=[],
             )
         assert fetched == expected
 
@@ -742,16 +798,22 @@ class TestContentFreshnessGate:
     # ------------------------------------------------------------------
 
     def test_prefix_is_versioned(self):
-        """AC4: the emitted line carries the version marker."""
+        """AC4: the emitted line carries the version marker of the newest
+        accepted schema (3 today)."""
         assert audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX == (
-            "Audit content fingerprint (v2): "
+            "Audit content fingerprint (v3): "
+        )
+        assert audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX == (
+            audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIXES[
+                audit_runner._AUDIT_CONTENT_FINGERPRINT_SCHEMA]
         )
 
     def test_extract_fingerprint_roundtrip(self):
-        """AC4: the versioned fingerprint line is extracted back."""
+        """AC4: the versioned fingerprint line is extracted back with its
+        declared schema."""
         fp = "f" * 64
         report = self._report_with_fingerprint(fp)
-        assert audit_runner._extract_content_fingerprint(report) == fp
+        assert audit_runner._extract_content_fingerprint(report) == (3, fp)
 
     def test_extract_fingerprint_none_for_legacy_report(self):
         """AC4: reports without any fingerprint line yield None."""
@@ -1383,6 +1445,18 @@ class TestPendingScreensFreshnessGate:
     )
     _PENDING_HEADER = "Child screens pending: 1 (main-slot) — CHILD-1"
 
+    @pytest.fixture(autouse=True)
+    def _no_ac_rows(self):
+        """Pin the schema-3 AC-row fetch to the no-rows case so the
+        runner-driven re-derivation matches the persist-side ``[]`` digest
+        (the gate re-derives under the stored schema; this class models the
+        no-rows state). See ``TestContentFreshnessGate._no_ac_rows``.
+        """
+        with mock.patch.object(
+            audit_runner, "fetch_acceptance_criteria", return_value=[]
+        ):
+            yield
+
     def _stored_report(self, fingerprint: str) -> str:
         """The stored parent report: fingerprint-fresh, screens outstanding."""
         return (
@@ -1466,6 +1540,7 @@ class TestPendingScreensFreshnessGate:
         fingerprint = audit_runner._compute_content_fingerprint(
             _FakeGitRepo(), "TEST-1",
             work_item={"title": self._TITLE, "description": self._DESC},
+            acceptance_criteria=[],
         )
         assert fingerprint is not None
         stored_report = self._stored_report(fingerprint)
@@ -1527,6 +1602,7 @@ class TestPendingScreensFreshnessGate:
         fingerprint = audit_runner._compute_content_fingerprint(
             _FakeGitRepo(), "TEST-1",
             work_item={"title": self._TITLE, "description": self._DESC},
+            acceptance_criteria=[],
         )
         assert fingerprint is not None
         stored_report = self._stored_report(fingerprint)
