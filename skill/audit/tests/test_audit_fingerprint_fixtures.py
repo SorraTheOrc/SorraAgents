@@ -445,6 +445,22 @@ class TestContextHubDiscovery:
             assert availability.repo_root.is_dir()
 
 
+class TestSharedConftestFixtures:
+    """The session-scoped fixtures later schema-3 children consume."""
+
+    def test_schema3_fingerprint_fixture_is_the_recorded_payload(
+        self, schema3_fingerprint_fixture
+    ):
+        assert schema3_fingerprint_fixture == FIXTURE
+
+    def test_context_hub_availability_fixture_is_a_structured_result(
+        self, context_hub_availability
+    ):
+        assert context_hub_availability.as_dict() == (
+            discover_context_hub().as_dict()
+        )
+
+
 def test_fixture_path_exists():
     assert SCHEMA3_FIXTURE_PATH == (
         Path(__file__).resolve().parent
