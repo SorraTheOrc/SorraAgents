@@ -73,9 +73,13 @@ verbatim as the leading pitch paragraph of the embed description.
 
 When unset, the pitch is generated from the leading prose of `README.md` (the
 block before the first `##` heading, capped at ~1000 characters) via the shared
-DeepSeek LLM caller (`scripts/llm.js`), summarised into 2–3 sentences. When
-generation is unavailable (no API key, LLM/network error, missing/unreadable
-README) the pitch paragraph is **omitted** and the notification still sends. The
+provider-configurable LLM caller (`scripts/llm.js`), summarised into 2–3
+sentences. The caller defaults to the DeepSeek API (`DEEPSEEK_API_KEY`);
+setting `LLM_BASE_URL=http://localhost:8000/v1 LLM_MODEL=author` retargets it
+at the local proxy's keyless `author` model (see `docs/dev/ship-skill-reference.md`,
+LLM caller configuration). When generation is unavailable (no configured key
+for the default provider, LLM/network error, missing/unreadable README) the
+pitch paragraph is **omitted** and the notification still sends. The
 pitch is never persisted to `config.yaml`.
 
 ### Call-to-action (`cta`, SA-0MUWCIFU2006K39K)

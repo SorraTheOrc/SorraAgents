@@ -400,7 +400,7 @@ cta: "[Play the alpha](https://example.com). Provide feedback in [Discord](https
 ```
 
 - **Precedence (AC2):** per-project `.worklog/config.private.yaml` (gitignored secret) first; then `.worklog/config.yaml` (tracked); then global `~/.pi/agent/config.yaml` fallback. The first file that defines `discord.webhook_url` wins. Neither set → the step is skipped with an info log and the release completes normally (no error). The top-level `projectName`, `projectDescription` and `cta` scalars use the **same private → project → global precedence**.
-- **Project pitch (`projectDescription`):** an optional top-level scalar resolved with the **same private → project → global precedence as `projectName`**. When unset, a 2–3 sentence pitch is generated via the shared DeepSeek LLM caller from the leading `README.md` prose (the block before the first `##` heading, capped at ~1000 characters). When generation is unavailable — no API key, LLM/network error, or missing/unreadable README — the pitch paragraph is omitted and the notification still sends. The pitch is generated on the fly and never written back to `config.yaml`.
+- **Project pitch (`projectDescription`):** an optional top-level scalar resolved with the **same private → project → global precedence as `projectName`**. When unset, a 2–3 sentence pitch is generated via the shared provider-configurable LLM caller (`scripts/llm.js`) from the leading `README.md` prose (the block before the first `##` heading, capped at ~1000 characters). The caller defaults to the DeepSeek API (`DEEPSEEK_API_KEY`); set `LLM_BASE_URL`/`LLM_MODEL` to use the local proxy's `author` model (see [LLM caller configuration](#llm-caller-configuration-sa-0mx10flai002lebe)). When generation is unavailable — no configured key for the default provider, LLM/network error, or missing/unreadable README — the pitch paragraph is omitted and the notification still sends. The pitch is generated on the fly and never written back to `config.yaml`.
 - **Call-to-action (`cta`):** an optional top-level scalar resolved with the **same three-layer precedence as `projectName`/`projectDescription`**. When set, it is emitted as its own embed paragraph, after the intro block (pitch → focus → `**<projectName> v<version>**` line) and immediately before the changelog. Markdown link syntax is preserved verbatim. When unset, empty or malformed/unreadable, the paragraph is simply omitted and the notification still sends — a bad CTA never fails the release.
 - **Gitignored private file:** `.worklog/config.private.yaml` is explicitly gitignored (see `.gitignore`). An example template is provided at `.worklog/config.private.yaml.example` — copy it and fill in your webhook URL.
 - **Non-blocking (AC3):** a failed or slow webhook POST logs a warning and does not change the release exit code; an already-landed release is never failed by a notification failure.
@@ -416,6 +416,18 @@ Close-work-items unit tests must **never mutate the live worklog** (SA-0MSJ2XMQL
 ### Remediation sweep: test-spuriously-closed work items
 
 If the test-isolation bug recurs (items closed "Shipped in v1.0.0"/"v1.2.3" that never shipped), run the idempotent sweep from the main checkout: `node $(skill_path ship)/scripts/remediate-spurious-closes.js` — deletes close comments authored by `worklog` with exactly those reasons and restores each item to `status=completed, stage=in_review`. Legitimate close comments (real versions) are never touched; re-running after success is a no-op. Details: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.md).
+
+### LLM caller configuration (SA-0MX10FLAI002LEBE)
+
+Release-time text generation (Discord project pitch and release focus) uses the shared provider-configurable caller `scripts/llm.js`. Resolution precedence per axis: **explicit opts > environment > DeepSeek default** — `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY_ENV` (key env var name) and `LLM_TIMEOUT_MS` (ms, default 30000). With nothing configured the caller keeps the historical DeepSeek behaviour (`https://api.deepseek.com/chat/completions`, `deepseek-chat`, `DEEPSEEK_API_KEY`).
+
+To use the local proxy's keyless `author` model (no `DEEPSEEK_API_KEY` needed):
+
+```bash
+LLM_BASE_URL=http://localhost:8000/v1 LLM_MODEL=author /skill:ship release
+```
+
+The base URL is normalised so `/v1` joins without duplicating the segment (`http://localhost:8000/v1` → `http://localhost:8000/v1/chat/completions`). A custom endpoint is keyless-capable: `Authorization: Bearer …` is only sent when a key is resolved for the selected provider (set `LLM_API_KEY` to authenticate), so a stale `DEEPSEEK_API_KEY` never reaches the proxy. Any failure still returns `null` and never blocks the release. Full table: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.md).
 
 ## Fallback: Human Release Manager
 

@@ -519,7 +519,7 @@ The first file that defines `discord.webhook_url` wins. Neither set → the step
 
 `projectDescription` is an optional top-level scalar read with the **same three-layer precedence as `projectName`** (project private → project → global). When set it is used verbatim as the leading pitch paragraph of the embed description.
 
-When `projectDescription` is unset the pitch is generated from the leading prose of the project `README.md` (the block before the first `##` heading, capped at ~1000 characters) via the shared DeepSeek LLM caller (`skill/ship/scripts/llm.js`), summarised into 2–3 sentences. When generation is unavailable — no `DEEPSEEK_API_KEY`, LLM/network error, or missing/unreadable README — the pitch paragraph is **omitted** and the notification still sends. The generated pitch is never persisted to `config.yaml` (no tracked-file mutation during a release).
+When `projectDescription` is unset the pitch is generated from the leading prose of the project `README.md` (the block before the first `##` heading, capped at ~1000 characters) via the shared, provider-configurable LLM caller (`skill/ship/scripts/llm.js`), summarised into 2–3 sentences. By default the caller uses the DeepSeek API (`DEEPSEEK_API_KEY`); setting `LLM_BASE_URL`/`LLM_MODEL` retargets it at the local proxy's `author` model (see [LLM caller configuration](#llm-caller-configuration-sa-0mx10flai002lebe)). When generation is unavailable — no configured key for the default DeepSeek provider, LLM/network error, or missing/unreadable README — the pitch paragraph is **omitted** and the notification still sends. The generated pitch is never persisted to `config.yaml` (no tracked-file mutation during a release).
 
 **Call-to-action** (key: `cta`, SA-0MUWCIFU2006K39K):
 
@@ -566,6 +566,57 @@ restores each affected item to `status=completed, stage=in_review` (the valid
 status/stage pair for a release-ready item — the worklog rejects
 `open`/`in_review`). Legitimate close comments (real versions such as v0.1.11)
 are never touched. Re-running after a successful sweep is a no-op.
+
+### LLM caller configuration (SA-0MX10FLAI002LEBE)
+
+Release-time text generation — the Discord **project pitch**
+(`generatePitch()` in `discord-notify.js`) and the **release focus**
+(`generateReleaseFocus()` in `release/generate-changelog.js`) — both call the
+shared, provider-configurable chat-completions client in
+`skill/ship/scripts/llm.js`. The same client also backs the player-friendly
+description and classifier helpers in `generate-changelog.js`.
+
+The provider is resolved on three axes with the precedence **explicit opts >
+environment > DeepSeek default**:
+
+| Axis | Environment variable | Explicit opt | Default |
+|------|----------------------|--------------|---------|
+| Base URL | `LLM_BASE_URL` | `opts.baseUrl` | `https://api.deepseek.com/chat/completions` |
+| Model | `LLM_MODEL` | `opts.model` | `deepseek-chat` |
+| API-key env var name | `LLM_API_KEY_ENV` | `opts.apiKeyEnv` | `DEEPSEEK_API_KEY` (default provider) / `LLM_API_KEY` (custom endpoint) |
+| Request timeout (ms) | `LLM_TIMEOUT_MS` | `opts.timeoutMs` | `30000` |
+
+With nothing configured the caller behaves exactly as before: it uses the
+DeepSeek API and `DEEPSEEK_API_KEY`, and returns `null` (pitch/focus omitted)
+when that key is absent.
+
+**Local proxy (`author` model).** Point the caller at the OpenAI-compatible
+local proxy and select its `author` model; the proxy is keyless, so no API key
+is required:
+
+```bash
+LLM_BASE_URL=http://localhost:8000/v1 LLM_MODEL=author \
+  /skill:ship release
+```
+
+The LAN address used elsewhere in this repo
+(`http://192.168.0.199:8000/v1`) is an equally valid `LLM_BASE_URL`. The base
+URL is normalised so a `/v1` suffix is joined with `/chat/completions` without
+duplicating the segment — `http://localhost:8000/v1` →
+`http://localhost:8000/v1/chat/completions`.
+
+**Key handling.** A custom (proxy) endpoint is treated as keyless-capable: the
+caller only sends `Authorization: Bearer …` when a key is actually resolved for
+the selected provider, so a stale `DEEPSEEK_API_KEY` in the environment is never
+forwarded to the proxy. To authenticate a custom endpoint set `LLM_API_KEY` (or
+name a different key env var with `LLM_API_KEY_ENV`). For the default DeepSeek
+provider the key env var stays `DEEPSEEK_API_KEY` and a missing key still yields
+`null` without a network call.
+
+**Graceful degradation is unchanged.** Any HTTP error, network rejection,
+timeout, or malformed response still returns `null`; the release always
+completes and simply omits the pitch/focus paragraph. No new runtime
+dependencies are introduced (Node.js 18+ built-in `fetch`/`AbortSignal`).
 
 ## Fallback: Human Release Manager
 ### Cached test verification at release time
