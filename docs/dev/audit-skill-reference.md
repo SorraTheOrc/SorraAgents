@@ -398,6 +398,12 @@ Short-circuits item-level audits when a recent, valid audit exists to avoid unne
 
 **Fail-open:** `_compute_content_fingerprint` returns ``None`` — and the pipeline re-runs — only when the work item cannot be fetched (``wl show`` failure) or the payload cannot be built (a garbage title/description still yields a deterministic hash). The gate is deliberately **fail-stale, never fail-fresh**: being stale is only wasteful, while being fresh when the work item's own data changed is a correctness bug.
 
+**Persist-time recomputation + one-row-read prefetch (SA-0MX1UQUII001SXTX).** Schema 3 hashes each acceptance-criterion's ``status``, so a criterion-status write between the Phase 1 fingerprint capture and the persist would leave the freshly persisted digest stale forever — every re-audit would re-read the table, never match, and loop. Two mechanisms keep the persisted value trustworthy:
+
+- **One row read per audit (prefetch):** `_phase_fetch_and_cq` prefetches the raw AC rows once (`_prefetch_ac_rows`) and threads them via the `acceptance_criteria=` parameter into every schema-3 fingerprint computation (Phase 1 capture, the remediation loop's re-hash, the persist-time recompute's siblings) and into the advisory/verdict normalisation (`_read_acs_rows` `raw_rows=`), so the ~10 fingerprint call sites spawn zero extra `wl ac show` subprocesses.
+- **Persist-time recompute:** `_phase_report` recomputes the fingerprint from a FRESH row read immediately before the report is persisted — after any AC-status reconciliation writes — so the stored digest matches the table the freshness gate re-reads. The same fresh value is used for the producer-review metadata and the dry-run freshness refresh (`audit-set --fingerprint`).
+- **Fail open:** an unreadable row set yields ``None`` (no fingerprint line is stored; the content gate stays silent and the pipeline re-runs) — never a digest over a partial row set that could falsely read fresh.
+
 ### Pending-screens exception — the gate never marks outstanding child screens fresh (SA-0MVSTZ71J001P67S D1)
 
 A content-fresh report is **not** automatically a final verdict: a report whose own header says `Child screens pending: N (main-slot)` describes an **incomplete** audit, yet servicing the emitted screens never changes the parent's title/description — so the fingerprint alone would keep such an item clamped forever (production: `LP-0MVLNBCTN0084MT0`, where the documented re-run printed `Skipping: audit still fresh — Ready to close: No`).

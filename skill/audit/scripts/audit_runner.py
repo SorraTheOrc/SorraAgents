@@ -7888,11 +7888,41 @@ def _acs_from_rows(rows: list[dict]) -> list[str]:
     ]
 
 
+def _prefetch_ac_rows(
+    work_item_id: str,
+    runner: Runner | None = None,
+    worklog_dir: str | None = None,
+) -> list[dict] | None:
+    """The audit's ONE raw AC-row read (SA-0MX1UQUII001SXTX AC2).
+
+    Reads the ordered rows exactly the way :func:`_compute_content_fingerprint`
+    re-derives them (``shared.tree_coverage.fetch_acceptance_criteria`` with
+    its default prose fallback), so the hashed payload hashes the same rows a
+    later freshness gate reads byte for byte. The raw rows carry ``id`` and
+    ``position`` (the digest hashes them); the audit's own normalisation
+    (``_read_acs_rows``) consumes the same list without a second fetch.
+
+    Fail-open: an unreadable table raises inside the reader, so this returns
+    ``None`` — the caller must fail open to a ``None`` fingerprint (the
+    pipeline re-runs) rather than hash a partial/unknown row set. A readable
+    empty set returns ``[]``.
+    """
+    if not work_item_id:
+        return None
+    try:
+        return fetch_acceptance_criteria(
+            work_item_id, runner=runner, worklog_dir=worklog_dir,
+        )
+    except Exception:  # noqa: BLE001 -- fail open: never a partial digest
+        return None
+
+
 def _read_acs_rows(
     work_item_id: str,
     description: str,
     runner: Runner | None = None,
     worklog_dir: str | None = None,
+    raw_rows: list[dict] | None = None,
 ) -> list[dict]:
     """Read a work item's acceptance criteria table-first, prose fallback.
 
@@ -7904,6 +7934,12 @@ def _read_acs_rows(
     ``original_text``, ``justification`` and ``source`` (``table`` or
     ``prose``).
 
+    *raw_rows* (SA-0MX1UQUII001SXTX) is the prefetched raw row list from
+    :func:`_prefetch_ac_rows` (id/position-preserving): when given, the
+    normalisation below runs over it instead of issuing a second
+    ``wl ac show``. ``None`` (no prefetch — e.g. the child-verdict call
+    sites) keeps the historical self-fetch.
+
     When the shared reader yields nothing at all, the audit's own description
     parser supplies the historical ``"No acceptance criteria defined."``
     sentinel so the zero-AC warning path is unchanged. Read-only: the table is
@@ -7911,15 +7947,18 @@ def _read_acs_rows(
     """
     rows: list[dict] = []
     if work_item_id:
-        try:
-            rows = fetch_acceptance_criteria(
-                work_item_id,
-                runner=runner,
-                worklog_dir=worklog_dir,
-                prose_fallback=False,
-            )
-        except Exception:  # noqa: BLE001 -- AC reads must never abort the audit
-            rows = []
+        if raw_rows is not None:
+            rows = raw_rows
+        else:
+            try:
+                rows = fetch_acceptance_criteria(
+                    work_item_id,
+                    runner=runner,
+                    worklog_dir=worklog_dir,
+                    prose_fallback=False,
+                )
+            except Exception:  # noqa: BLE001 -- AC reads must never abort the audit
+                rows = []
     normalised: list[dict] = []
     for row in rows or []:
         if not isinstance(row, dict):
@@ -12569,6 +12608,13 @@ class _AuditContext:
     ``_read_acs_rows`` (SA-0MWY747SX001YBR6). ``acs`` stays the ordered list
     of criterion texts used by prompts; ``ac_rows`` supplies the advisory
     per-criterion status that the report reconciles."""
+    raw_ac_rows: list = field(default_factory=list)
+    """The audit's ONE prefetched raw AC-row read (id/position-preserving,
+    exactly what ``shared.tree_coverage.fetch_acceptance_criteria`` returns),
+    threaded via ``acceptance_criteria=`` into every schema-3 fingerprint
+    computation so one audit performs one ``wl ac show`` per row requirement
+    instead of one per fingerprint call site (SA-0MX1UQUII001SXTX). Empty on
+    a prefetch failure — the fingerprint then fails open to ``None``."""
     content_fingerprint: str | None = None
     cq_findings: list = field(default_factory=list)
     cq_fixes_applied: int = 0
@@ -15284,6 +15330,7 @@ def _run_remediation_loop(
     worklog_dir: str | None,
     work_item: dict,
     content_fingerprint: str | None,
+    acceptance_criteria: list[dict] | None = None,
     waivers: Sequence[dict] | None = None,
 ) -> dict:
     """Confident-false-positive config remediation loop (F2 scope).
@@ -15310,6 +15357,13 @@ def _run_remediation_loop(
         "chores_created", "chores_reused": [{"id", "key"}],
         "waived_findings": [{"key", "finding", "justification"}],
         "chore_failures": [{"commit_sha"|"finding", "error"}]}``
+
+    *acceptance_criteria* (SA-0MX1UQUII001SXTX) is the prefetched raw
+    AC-row list shared by every schema-3 fingerprint computation in the
+    audit; the re-hash after each remediation commit reuses it (zero extra
+    ``wl ac show`` reads) unless it was unavailable, in which case the
+    computation's own fetch runs (and fails open to ``None`` exactly like
+    the Phase 1 capture).
 
     *waivers* are producer-accepted false positives; waived findings never
     get a tracking chore and never block (SA-0MVZNECSD005XB42 AC3).
@@ -15403,6 +15457,7 @@ def _run_remediation_loop(
             })
         new_fp = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            acceptance_criteria=acceptance_criteria,
         )
         results["commits"].append({
             "sha": sha,
@@ -15664,9 +15719,25 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     # pipeline (content-based freshness gate).
     # Fail-open: if the fingerprint cannot be computed (wl show failure),
     # the audit proceeds and simply stores no fingerprint.
-    content_fingerprint = _compute_content_fingerprint(
-        runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
-    )
+    # ONE row read per audit (SA-0MX1UQUII001SXTX AC2): prefetch the raw
+    # acceptance-criteria rows ONCE (id/position-preserving) and thread them
+    # through every schema-3 fingerprint computation and the advisory/verdict
+    # normalisation via ``acceptance_criteria=`` / ``raw_rows=`` — never one
+    # ``wl ac show`` spawn per fingerprint call site. The schema-3 digest
+    # hashes each criterion's ``status``, so the row list is later re-read
+    # FRESH at the persist paths (after any AC-status reconciliation writes,
+    # :func:`_phase_report`); this Phase 1 capture is the pre-write value.
+    # Fail-open (AC3): an unreadable row set yields None → the fingerprint is
+    # None (pipeline re-runs) — never a digest over a partial set.
+    raw_ac_rows = _prefetch_ac_rows(issue_id, runner, worklog_dir)
+    ctx.raw_ac_rows = raw_ac_rows or []
+    if raw_ac_rows is None:
+        content_fingerprint = None
+    else:
+        content_fingerprint = _compute_content_fingerprint(
+            runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            acceptance_criteria=raw_ac_rows,
+        )
 
     # ------------------------------------------------------------------
     # Code quality check (before AC verification)
@@ -15711,7 +15782,9 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     except Exception as exc:  # noqa: BLE001 -- code_quality module not available, skip gracefully
         cq_skipped_reason = str(exc)
 
-    ac_rows = _read_acs_rows(issue_id, description, runner, worklog_dir)
+    ac_rows = _read_acs_rows(
+        issue_id, description, runner, worklog_dir, raw_rows=raw_ac_rows,
+    )
     acs = _acs_from_rows(ac_rows)
 
     # ------------------------------------------------------------------
@@ -15787,6 +15860,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
         worklog_dir=worklog_dir,
         work_item=work_item,
         content_fingerprint=content_fingerprint,
+        acceptance_criteria=ctx.raw_ac_rows,
         waivers=ctx.audit_waivers,
     )
     cq_findings = remediation_results.get("cq_findings", cq_findings)
@@ -17681,6 +17755,24 @@ def _phase_report(ctx: _AuditContext) -> int:
                 assembled = notice.wrap(assembled)
             return assembled
 
+        # Recompute the content fingerprint immediately before it is
+        # persisted — AFTER any AC-status reconciliation writes
+        # (SA-0MX1UQUII001SXTX AC1): schema 3 hashes each criterion's
+        # ``status``, so persisting the Phase 1 capture (which predates an
+        # audit's own AC-status writes) would leave the freshly persisted
+        # digest stale forever — every re-audit would re-read the table,
+        # never match, and loop. This fresh read (the audit's ONE persist-
+        # time row read; the run's other fingerprint call sites share the
+        # Phase 1 prefetched rows) serves the report line, the producer-
+        # review metadata and the dry-run freshness refresh. Fail-open: an
+        # unreadable row set yields None → no fingerprint line is stored
+        # (the content gate stays silent; the pipeline re-runs) — never a
+        # mismatched digest.
+        content_fingerprint = _compute_content_fingerprint(
+            runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+        )
+        ctx.content_fingerprint = content_fingerprint
+
         report = _assemble_report()
 
         # Test-failure mode persistence (SA-0MW0JJ36Z000AF57 AC5/AC7): record
@@ -18840,6 +18932,11 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                 file=sys.stderr,
             )
             return 1
+        # The refreshed fingerprint is the persist-time recomputed value
+        # (set by ``_phase_report`` immediately before persistence — after
+        # any AC-status reconciliation writes, SA-0MX1UQUII001SXTX AC1), so
+        # the digest stored by ``wl audit-set`` matches the table a later
+        # freshness check re-reads, never the Phase 1 capture.
         fresh_rc = persist_audit_freshness(
             ctx.issue_id,
             runner=ctx.runner,

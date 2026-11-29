@@ -622,15 +622,24 @@ class TestRemediationLoop:
         def _neutral_loop(**kwargs):
             captured["cq_findings"] = kwargs.get("cq_findings")
             captured["fp_screen_results"] = kwargs.get("fp_screen_results")
-            # Simulate a post-remediation re-hash: the loop's fingerprint
-            # differs from the pre-loop one (F2 AC3 propagation).
+            # Simulate a post-remediation re-hash (F2 AC3 propagation): the
+            # re-hash runs over the audit's shared prefetched rows
+            # (SA-0MX1UQUII001SXTX) and yields the same item-data digest —
+            # config commits never change the hashed payload. The report
+            # must embed the re-hashed value, which the persist-time
+            # recompute reproduces.
+            rehashed = audit_runner._compute_content_fingerprint(
+                None, "TEST-1",
+                work_item=kwargs.get("work_item"),
+                acceptance_criteria=kwargs.get("acceptance_criteria"),
+            )
             return {
                 "iterations": 1,
                 "max_iterations": 3,
                 "exhausted": False,
                 "commits": [],
                 "fingerprint_before": kwargs.get("content_fingerprint"),
-                "fingerprint_after": "fp-post-remediation",
+                "fingerprint_after": rehashed,
                 "cq_findings": kwargs.get("cq_findings"),
                 "fp_screen_results": kwargs.get("fp_screen_results"),
             }
@@ -710,13 +719,25 @@ class TestRemediationLoop:
         assert captured["fp_screen_results"][0]["classification"] == \
             "confident-false-positive"
         assert captured["cq_findings"] == [finding]
-        # The loop's re-hashed fingerprint replaced the pre-loop one and is
-        # what the report embeds (freshness gate stable after remediation).
+        # The re-hashed fingerprint is what the report embeds: the persist-
+        # time recompute (same rows, same item data) reproduces the loop's
+        # re-hash — config commits never change the hashed payload — so the
+        # freshness gate stays stable after remediation. The digests here
+        # are computed from the mocked item (empty-row prose fallback).
         report = capsys.readouterr().out
-        assert "fp-post-remediation" in report
+        expected = audit_runner._compute_content_fingerprint(
+            None, "TEST-1",
+            work_item={
+                "id": "TEST-1",
+                "description": "## Acceptance Criteria\n- AC1: thing",
+                "status": "in_progress",
+            },
+            acceptance_criteria=[],
+        )
+        assert expected is not None
         assert (
-            f"{audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX}"
-            "fp-post-remediation" in report
+            f"{audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX}{expected}"
+            in report
         )
 
 
