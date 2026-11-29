@@ -467,6 +467,73 @@ callers instead of failing with ``unrecognised arguments: --json``.
 
 **Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged v2 fingerprint AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. The time gate remains the legacy floor for fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
 
+### Cross-repo byte parity (SA-0MX1UR45P0052NAN)
+
+ContextHub re-implements this digest in ``src/audit-fingerprint.ts``
+(``computeContentFingerprint`` + ``canonicalJson``), and its own parity test
+fails on schema skew. The SorraAgents counterpart is
+``skill/audit/tests/test_audit_runner_fingerprint_parity.py``, which proves
+executably that the two implementations agree byte for byte for the shared
+non-ASCII fixture ``skill/audit/tests/fixtures/audit-fingerprint-schema3.json``
+(delivered by SA-0MX1UQJQ1007PEST):
+
+- The fixture is hashed by **both** sides for the same payload, and the two
+digests are asserted **equal** — a mismatch is a hard assertion naming both
+digests and the recorded expected bytes, never a skip.
+- A **deliberately perturbed** fixture (a criterion's text gains a character)
+  is asserted to diverge from the recorded bytes on both sides, so the
+  comparison cannot pass vacuously. This half runs in-process over the Python
+  implementation and therefore never skips on a CI image without ContextHub.
+- A **known-answer** case feeds the fixture-exact payload to ContextHub's
+  ``canonicalJson``/``sha256Hex`` and pins the recorded
+  ``expected_canonical_json``/``expected_sha256``, catching JS-side
+  ``ensure_ascii``/separator drift; it also matches ContextHub's shipped
+  schema-2 ``computeContentFingerprint``.
+- The **probe contract** ContextHub consumes is asserted: the accepted schema
+  set ``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` is serialisable from
+  ``python3 -c`` (``[2, 3]``), and ``_compute_content_fingerprint`` still
+  accepts ``work_item=`` plus the new ``acceptance_criteria=``.
+
+**Skip vs fail.** Node 22 cannot ``import`` a ``.ts`` file (``ERR_NO_TYPESCRIPT``),
+so the live comparison needs one of ContextHub's own execution surfaces: the
+compiled ``dist/audit-fingerprint.js`` (run with ``node``) or the TypeScript
+source (run with the repo's ``tsx``); discovery lives in
+``audit.tests.wl_helpers.discover_context_hub`` (``$CONTEXTHUB_DIR`` →
+``~/projects/ContextHub``). The test skips **only** when the repository, a
+compiled build/``tsx``, or ``node`` is genuinely unavailable — and the skip
+reason names the missing surface. Whenever the implementation is reachable it
+is exercised and a mismatch fails loudly. The fixture digest is the durable
+contract until ContextHub ``WL-0MWXJH6GF004A7KF`` lands.
+
+**Reconciling a ContextHub payload change.** When ContextHub's schema-3
+landing arrives with a different key set or key order, or the two repos
+disagree on the digest:
+
+1. **Locate the owning file per side of the contract.** The shared payload
+   *shape* (title, description, ordered ``{id, position, text, status}`` rows)
+   is recorded in ``skill/audit/tests/fixtures/audit-fingerprint-schema3.json``;
+   the Python *bytes* are produced in
+   ``skill/audit/scripts/audit_runner.py::_compute_content_fingerprint``
+   (``json.dumps(payload, sort_keys=True)`` — recursive key sort,
+   ``ensure_ascii=True``, ``, ``/``: `` separators); the TypeScript *bytes* are
+   produced in ContextHub ``src/audit-fingerprint.ts::computeContentFingerprint``
+   (schema) and its ``canonicalJson`` helper (serialisation).
+2. **Reconcile key set and order** on both sides. Under schema 3 the payload
+   is ``{schema, title_hash, description_hash, acceptance_criteria}``; each row
+   hashes exactly ``{id, position, text, status}`` (``original_text`` /
+   ``justification`` on a ``modified`` row are metadata and are NOT hashed).
+   ``sort_keys`` sorts object keys; the ``acceptance_criteria`` array order is
+   the row ``position`` order and is significant.
+3. **Re-record the fixture bytes.** Compute the canonical JSON with
+   ``json.dumps(payload, sort_keys=True)`` and the sha256 of its UTF-8 bytes;
+   write them to ``expected_canonical_json`` and ``expected_sha256`` in
+   ``audit-fingerprint-schema3.json``. Do not hand-edit the escaped bytes —
+   regenerate them so ``ensure_ascii`` escaping stays exact.
+4. **Re-run** ``test_audit_runner_fingerprint_parity.py`` — the parity,
+   perturbed-fixture and known-answer cases must all pass together; a
+   one-sided edit leaves the cross-repo assertion red, which is the signal
+   that only one side moved.
+
 ## Test-failure modes — strict and permissive (SA-0MW0JJ36Z000AF57)
 
 Full contract for the `--strict` / `AUDIT_STRICT` audit mode. Summary in
