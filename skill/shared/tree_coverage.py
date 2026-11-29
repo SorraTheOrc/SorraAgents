@@ -634,14 +634,22 @@ def _strip_ac_list_marker(stripped: str) -> str:
 def _fetch_item_description(
     work_item_id: str,
     runner: Any | None = None,
+    worklog_dir: str | None = None,
 ) -> str | None:
     """Fetch a work item's description via ``wl show``.
+
+    ``worklog_dir`` pins the store explicitly (highest precedence, mirroring
+    ``audit_runner._run_wl``); when omitted the prefix-to-sibling
+    ``resolve_worklog_flags`` scan is used.
 
     Returns the description string, or ``None`` when the fetch fails, the
     payload is not valid JSON, or the item reports an error.
     """
     cmd = ["wl", "show", work_item_id, "--json"]
-    cmd[1:1] = resolve_worklog_flags(cmd)
+    if worklog_dir is not None:
+        cmd[1:1] = ["--worklog-dir", worklog_dir]
+    else:
+        cmd[1:1] = resolve_worklog_flags(cmd)
     proc = _execute_subprocess(cmd, runner=runner)
     if proc.returncode != 0:
         logger.warning(
@@ -746,6 +754,8 @@ def _parse_ac_table_response(proc: Any) -> list[dict[str, Any]] | None:
 def fetch_acceptance_criteria(
     work_item_id: str,
     runner: Any | None = None,
+    worklog_dir: str | None = None,
+    prose_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     """Read a work item's acceptance criteria, table first, prose fallback.
 
@@ -775,13 +785,23 @@ def fetch_acceptance_criteria(
     Arguments:
         work_item_id: The work item whose criteria to read.
         runner: Optional test runner (see ``_execute_subprocess``).
+        worklog_dir: Optional explicit ``--worklog-dir`` target. When omitted
+            the store is resolved from the item id (the shared
+            ``resolve_worklog_flags`` scan).
+        prose_fallback: When ``False`` the description-prose fallback is
+            skipped and an unreadable/empty table yields ``[]`` — a caller
+            that already holds the description (e.g. the audit, which keeps
+            its own prose parser) can avoid a duplicate ``wl show``.
 
     Returns:
         One row per criterion in criterion order, or an empty list when
         neither the table nor the prose section yields criteria.
     """
     cmd = ["wl", "ac", "show", work_item_id, "--json"]
-    cmd[1:1] = resolve_worklog_flags(cmd)
+    if worklog_dir is not None:
+        cmd[1:1] = ["--worklog-dir", worklog_dir]
+    else:
+        cmd[1:1] = resolve_worklog_flags(cmd)
     proc = _execute_subprocess(cmd, runner=runner)
 
     table_rows = _parse_ac_table_response(proc)
@@ -790,11 +810,16 @@ def fetch_acceptance_criteria(
             row["source"] = AC_SOURCE_TABLE
         return table_rows
 
+    if not prose_fallback:
+        return []
+
     logger.debug(
         "acceptance-criteria table unavailable target=%s; using prose fallback",
         work_item_id,
     )
-    description = _fetch_item_description(work_item_id, runner=runner)
+    description = _fetch_item_description(
+        work_item_id, runner=runner, worklog_dir=worklog_dir,
+    )
     if description is None:
         return []
     return [

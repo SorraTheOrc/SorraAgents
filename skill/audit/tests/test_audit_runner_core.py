@@ -2912,6 +2912,9 @@ class TestWlShowDedup:
         parent_shows = [
             c for c in calls if "show" in c and "TEST-1" in c
             and "--children" not in c
+            # ``wl ac show`` is the acceptance-criteria table read, not a
+            # duplicate ``wl show`` (SA-0MWY747SX001YBR6).
+            and "ac" not in c
         ]
         # Exactly one fetch: the pre-audit status capture. The single extra
         # readback is the post-update lifecycle verification
@@ -2934,6 +2937,9 @@ class TestWlShowDedup:
         assert rc == 0
         child_shows = [
             c for c in calls if "show" in c and "CHILD-1" in c
+            # ``wl ac show`` is the acceptance-criteria table read, not a
+            # per-child ``wl show`` (SA-0MWY747SX001YBR6).
+            and "ac" not in c
         ]
         assert child_shows == [], \
             f"unexpected per-child wl show: {child_shows}"

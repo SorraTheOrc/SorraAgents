@@ -155,6 +155,7 @@ try:
         resolve_worklog_flags as shared_resolve_worklog_flags,
     )
     from shared.timing import Timer as SharedTimer
+    from shared.tree_coverage import fetch_acceptance_criteria
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 from test.scripts.run_tests import (
@@ -7679,6 +7680,310 @@ def _extract_acs(description: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Acceptance-criteria table reconciliation (SA-0MWY747SX001YBR6)
+# ---------------------------------------------------------------------------
+#
+# The worklog ``acceptance_criteria`` table uses the status vocabulary
+# ``met``, ``unmet``, ``partial`` or ``modified`` (see
+# ``skill/shared/tree_coverage.py``). The audit's own per-criterion verdict
+# vocabulary is ``met``, ``unmet``, ``partial`` or ``adjusted``. The two line
+# up one-for-one except ``modified`` <-> ``adjusted``: both mean "implemented
+# with acceptable variance from the original wording". A ``modified`` table
+# row is therefore reported under the audit's ``adjusted`` verdict, carrying
+# its preserved original wording (``original_text``) and the reason for the
+# change (``justification``).
+#
+# Per-criterion status is ADVISORY (ContextHub decision Q3): it never changes
+# a criterion's audit verdict and never gates closure. It only informs the
+# report so a ``met`` criterion is visibly not a gap and a ``modified`` one
+# shows what changed and why.
+
+#: Source marker for criteria read from the worklog ``acceptance_criteria``
+#: table, mirrored from ``shared.tree_coverage`` so a report can name the path
+#: that supplied its criteria.
+AC_TABLE_SOURCE = "table"
+
+#: Source marker for criteria parsed from the description's prose section —
+#: the documented fallback for a store that has not run ``wl doctor upgrade``.
+AC_PROSE_SOURCE = "prose"
+
+#: Table AC status -> audit verdict. ``modified`` is the one non-identity
+#: mapping: it becomes ``adjusted`` (acceptable variance). The mapping is
+#: deliberately small so an unknown status can never silently become ``met``.
+AC_STATUS_TO_VERDICT: dict[str, str] = {
+    "met": VERDICT_MET,
+    "unmet": VERDICT_UNMET,
+    "partial": VERDICT_PARTIAL,
+    "modified": VERDICT_ADJUSTED,
+}
+
+
+def _table_status_to_verdict(status: str | None) -> str | None:
+    """Map an AC-table ``status`` onto the audit verdict vocabulary.
+
+    ``modified`` maps to ``adjusted``; every other known status maps to
+    itself. An absent or unknown status returns ``None`` so an un-migrated
+    (prose) criterion stays anonymous rather than being guessed at.
+    """
+    if not isinstance(status, str):
+        return None
+    return AC_STATUS_TO_VERDICT.get(status.strip().lower())
+
+
+def _acs_from_rows(rows: list[dict]) -> list[str]:
+    """Return the criterion texts from structured AC rows, in order."""
+    return [
+        row["text"]
+        for row in rows
+        if isinstance(row.get("text"), str)
+    ]
+
+
+def _read_acs_rows(
+    work_item_id: str,
+    description: str,
+    runner: Runner | None = None,
+    worklog_dir: str | None = None,
+) -> list[dict]:
+    """Read a work item's acceptance criteria table-first, prose fallback.
+
+    Delegates to :func:`shared.tree_coverage.fetch_acceptance_criteria` so a
+    migrated store is read from the ``acceptance_criteria`` table
+    (``wl ac show <id> --json``) and a store that has not run
+    ``wl doctor upgrade`` falls back to the description's ``## Acceptance
+    Criteria`` prose. Every returned row carries ``text``, ``status``,
+    ``original_text``, ``justification`` and ``source`` (``table`` or
+    ``prose``).
+
+    When the shared reader yields nothing at all, the audit's own description
+    parser supplies the historical ``"No acceptance criteria defined."``
+    sentinel so the zero-AC warning path is unchanged. Read-only: the table is
+    never written to.
+    """
+    rows: list[dict] = []
+    if work_item_id:
+        try:
+            rows = fetch_acceptance_criteria(
+                work_item_id,
+                runner=runner,
+                worklog_dir=worklog_dir,
+                prose_fallback=False,
+            )
+        except Exception:  # noqa: BLE001 -- AC reads must never abort the audit
+            rows = []
+    normalised: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        # Only table-backed rows replace the description prose. The shared
+        # reader's own prose fallback is deliberately discarded here so the
+        # audit keeps its historical `_extract_acs` parsing for an un-migrated
+        # store (byte-identical prompts and verdicts) — the reader is the
+        # table path only for the audit (SA-0MWY747SX001YBR6).
+        if row.get("source") != AC_TABLE_SOURCE:
+            continue
+        text = row.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        normalised.append({
+            "text": text,
+            "status": row.get("status"),
+            "original_text": row.get("original_text"),
+            "justification": row.get("justification"),
+            "source": AC_TABLE_SOURCE,
+        })
+    if normalised:
+        return normalised
+    return [
+        {
+            "text": text,
+            "status": None,
+            "original_text": None,
+            "justification": None,
+            "source": AC_PROSE_SOURCE,
+        }
+        for text in _extract_acs(description or "")
+    ]
+
+
+def _ac_table_metadata(row: dict | None) -> dict:
+    """Return the advisory table metadata for one criterion row.
+
+    The metadata is advisory: it is recorded on the AC result for the report
+    and never used to change a verdict or gate closure.
+    """
+    if not isinstance(row, dict):
+        return {}
+    status = row.get("status")
+    if not status:
+        # A prose (or status-less) row carries no advisory table metadata, so
+        # the verdict result keeps its historical shape.
+        return {}
+    return {
+        "table_status": status,
+        "table_verdict": _table_status_to_verdict(status),
+        "original_text": row.get("original_text"),
+        "justification": row.get("justification"),
+        "ac_source": row.get("source"),
+    }
+
+
+def _attach_ac_table_metadata(
+    ac_results: list[dict],
+    ac_rows: list[dict] | None,
+) -> list[dict]:
+    """Attach advisory AC-table metadata to each verdict result.
+
+    Results are matched to rows by criterion text, falling back to position
+    when the wording is unavailable. Existing metadata is preserved
+    (idempotent), so the helper can run both when results are built and again
+    before the report is assembled after a bounded re-ask. A criterion with no
+    table row keeps its historical shape: no advisory keys are added.
+    """
+    if not ac_rows:
+        return ac_results
+    by_text = {
+        row.get("text"): row
+        for row in ac_rows
+        if isinstance(row.get("text"), str)
+    }
+    for index, result in enumerate(ac_results):
+        if not isinstance(result, dict):
+            continue
+        row = by_text.get(result.get("text"))
+        if row is None and index < len(ac_rows):
+            row = ac_rows[index]
+        metadata = _ac_table_metadata(row)
+        for key, value in metadata.items():
+            result.setdefault(key, value)
+    return ac_results
+
+
+def _advisory_gap_criteria(ac_results: list[dict]) -> list[dict]:
+    """Return criteria whose TABLE status is a genuine gap.
+
+    A ``met`` criterion is never a gap, and a ``modified`` criterion is
+    acceptable variance (the audit's ``adjusted`` verdict) — neither is
+    returned. Only ``unmet`` and ``partial`` table statuses are advisory gaps.
+    This classification is informative only: it never gates closure.
+    """
+    gaps: list[dict] = []
+    for result in ac_results:
+        if not isinstance(result, dict):
+            continue
+        if result.get("table_status") in ("unmet", "partial"):
+            gaps.append(result)
+    return gaps
+
+
+def _modified_ac_criteria(ac_results: list[dict]) -> list[dict]:
+    """Collect the criteria whose TABLE status is ``modified``.
+
+    Each entry carries the audit's ``adjusted`` verdict mapping, the current
+    wording, the preserved ``original_text`` and the modification
+    ``justification`` so the deviation is visible in the report. This is the
+    same shape the plan/intake coverage review surfaces, keeping the two
+    skills' reports consistent.
+    """
+    modified: list[dict] = []
+    for result in ac_results:
+        if not isinstance(result, dict):
+            continue
+        if result.get("table_status") != "modified":
+            continue
+        modified.append({
+            "text": result.get("text"),
+            "verdict": result.get("verdict"),
+            "table_verdict": result.get("table_verdict") or VERDICT_ADJUSTED,
+            "original_text": result.get("original_text"),
+            "justification": result.get("justification"),
+        })
+    return modified
+
+
+def _has_table_status(ac_results: list[dict]) -> bool:
+    """Return True when any criterion carries an AC-table status."""
+    return any(
+        isinstance(result, dict) and result.get("table_status")
+        for result in ac_results
+    )
+
+
+def _modified_criteria_note(
+    ac_results: list[dict],
+    heading: str = "### Modified criteria (advisory)",
+) -> list[str]:
+    """Render the advisory ``modified`` criteria section.
+
+    Returns an empty list when no criterion has a ``modified`` table status,
+    so an un-migrated/prose report is byte-identical to the historical one.
+    Each entry names the mapped ``adjusted`` verdict, the current wording, the
+    preserved original wording and the justification.
+    """
+    modified = _modified_ac_criteria(ac_results)
+    if not modified:
+        return []
+    lines = [
+        "",
+        heading,
+        "",
+        "These criteria were re-worded from their original form (table status "
+        "`modified`, reported as the audit's `adjusted` verdict — acceptable "
+        "variance). The original wording and the reason are shown verbatim. "
+        "This is advisory only: AC status never gates closure.",
+        "",
+    ]
+    for entry in modified:
+        lines.append(f"- **{entry.get('text', '')}**")
+        if entry.get("original_text"):
+            lines.append(f"  - Original: {entry['original_text']}")
+        if entry.get("justification"):
+            lines.append(f"  - Justification: {entry['justification']}")
+    return lines
+
+
+def _ac_table_reconciliation_payload(
+    ac_results: list[dict],
+    child_results: list[dict] | None = None,
+) -> dict:
+    """Build the machine-readable advisory AC-table reconciliation payload.
+
+    Mirrors the report's advisory sections for ``--json`` consumers: the
+    ``modified`` criteria (each with ``original_text`` and ``justification``,
+    mapped to the ``adjusted`` verdict) and the criteria whose table status is
+    a genuine gap (``unmet``/``partial``) — a ``met`` criterion is never a gap.
+    ``advisory: true`` marks the block as informational: it never drives
+    ``ready_to_close``.
+    """
+    modified = _modified_ac_criteria(ac_results)
+    gaps = [
+        {"text": r.get("text"), "table_status": r.get("table_status")}
+        for r in _advisory_gap_criteria(ac_results)
+    ]
+    for child in child_results or []:
+        child_id = child.get("id") if isinstance(child, dict) else None
+        child_acs = child.get("ac_results", []) if isinstance(child, dict) else []
+        for entry in _modified_ac_criteria(child_acs):
+            modified.append({**entry, "child_id": child_id})
+        for gap in _advisory_gap_criteria(child_acs):
+            gaps.append({
+                "text": gap.get("text"),
+                "table_status": gap.get("table_status"),
+                "child_id": child_id,
+            })
+    return {
+        "advisory": True,
+        "modified_criteria": modified,
+        "gap_criteria": gaps,
+        "note": (
+            "AC status is advisory in this phase (ContextHub decision Q3): "
+            "a `modified` status maps to the audit's `adjusted` verdict and "
+            "never gates closure; a `met` criterion is never a gap."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Phase 2 file-scope manifest (SA-0MSAIXI1E005SZPV)
 # ---------------------------------------------------------------------------
 
@@ -8921,8 +9226,16 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     lines.append("")
     lines.append("## Acceptance Criteria Status")
     lines.append("")
-    lines.append("| # | Criterion | Verdict | Evidence |")
-    lines.append("|---|-----------|---------|----------|")
+    # Advisory AC-table status (SA-0MWY747SX001YBR6): the column only appears
+    # when at least one criterion came from the acceptance-criteria table, so
+    # an un-migrated/prose report keeps its historical layout byte-for-byte.
+    show_table_status = _has_table_status(ac_results)
+    if show_table_status:
+        lines.append("| # | Criterion | Verdict | Table status | Evidence |")
+        lines.append("|---|-----------|---------|--------------|----------|")
+    else:
+        lines.append("| # | Criterion | Verdict | Evidence |")
+        lines.append("|---|-----------|---------|----------|")
 
     if ac_results and ac_results[0].get("text") == "No acceptance criteria defined.":
         lines.append("")
@@ -8930,9 +9243,21 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     else:
         for i, r in enumerate(ac_results, 1):
             evidence = r.get("evidence", "") or ""
-            lines.append(
-                f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
-            )
+            if show_table_status:
+                table_status = r.get("table_status") or "—"
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {table_status} | {evidence} |"
+                )
+            else:
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
+                )
+
+    # Advisory ``modified`` criteria (SA-0MWY747SX001YBR6): a re-worded row is
+    # surfaced with its preserved original wording and justification under the
+    # audit's ``adjusted`` verdict. Advisory only — never a closure gate; the
+    # section is omitted entirely when no criterion is ``modified``.
+    lines.extend(_modified_criteria_note(ac_results))
 
     # Merge gate evidence (SA-0MT456M27001LRTL): the Phase 1 gate's
     # integration check command + result, recorded in the persisted report
@@ -9255,9 +9580,17 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
         "",
         "## Acceptance Criteria Status",
         "",
-        "| # | Criterion | Verdict | Evidence |",
-        "|---|-----------|---------|----------|",
     ])
+
+    # Advisory AC-table status (SA-0MWY747SX001YBR6): the column only appears
+    # when the child's criteria came from the acceptance-criteria table.
+    show_table_status = _has_table_status(ac_results)
+    if show_table_status:
+        lines.append("| # | Criterion | Verdict | Table status | Evidence |")
+        lines.append("|---|-----------|---------|--------------|----------|")
+    else:
+        lines.append("| # | Criterion | Verdict | Evidence |")
+        lines.append("|---|-----------|---------|----------|")
 
     if not ac_results:
         lines.append("")
@@ -9265,11 +9598,19 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     else:
         for i, r in enumerate(ac_results, 1):
             evidence = r.get("evidence", "") or ""
-            lines.append(
-                f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
-            )
+            if show_table_status:
+                table_status = r.get("table_status") or "—"
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {table_status} | {evidence} |"
+                )
+            else:
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
+                )
 
-    # Variance Decisions section for child report
+    # Advisory ``modified`` criteria, shown with original text + justification.
+    lines.extend(_modified_criteria_note(ac_results))
+
     variance_criteria = [
         {"index": i + 1, "text": r["text"], "evidence": r.get("evidence", "") or ""}
         for i, r in enumerate(ac_results)
@@ -9711,14 +10052,11 @@ def _demote_met_to_partial(results: list[dict]) -> list[dict]:
     """
     demoted: list[dict] = []
     for r in results:
+        item = dict(r)
         if r["verdict"] == VERDICT_MET:
-            demoted.append({
-                "text": r["text"],
-                "verdict": VERDICT_PARTIAL,
-                "evidence": "pending deep code review (Phase 1 blocked)",
-            })
-        else:
-            demoted.append(dict(r))
+            item["verdict"] = VERDICT_PARTIAL
+            item["evidence"] = "pending deep code review (Phase 1 blocked)"
+        demoted.append(item)
     return demoted
 
 
@@ -9976,8 +10314,12 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
     the same fallback chain.
     """
     child_desc = child.get("description", "")
-    child_acs = _extract_acs(child_desc)
-    fallback_met = [
+    child_id = child.get("id", "")
+    child_rows = _read_acs_rows(
+        child_id, child_desc, runner, worklog_dir,
+    )
+    child_acs = _acs_from_rows(child_rows)
+    fallback_met = _attach_ac_table_metadata([
         {
             "text": ac,
             "verdict": VERDICT_MET,
@@ -9988,10 +10330,10 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
         }
         for ac in child_acs
         if ac != "No acceptance criteria defined."
-    ]
+    ], child_rows)
 
     try:
-        data = _run_wl(runner, ["wl", "audit-show", child.get("id", ""), "--json"],
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
                        worklog_dir=worklog_dir)
     except RuntimeError:
         return fallback if fallback is not None else fallback_met
@@ -10005,7 +10347,7 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
         return fallback if fallback is not None else fallback_met
     parsed = _parse_audit_report_acs(raw_output)
     if parsed:
-        return parsed
+        return _attach_ac_table_metadata(parsed, child_rows)
     return fallback if fallback is not None else fallback_met
 
 
@@ -10048,36 +10390,35 @@ def _phase1_review_children_batched(
     Never raises: a Pi ``RuntimeError`` records a script failure and degrades
     every child to ``partial``.
     """
-    prepared: list[tuple[int, dict, list[str]]] = []
+    prepared: list[tuple[int, dict, list[str], list[dict]]] = []
+    results: dict[int, list[dict]] = {}
     for ci, child in pending_children:
-        acs = _extract_acs(child.get("description", ""))
+        rows = _read_acs_rows(
+            child.get("id", ""), child.get("description", ""), runner,
+        )
+        acs = _acs_from_rows(rows)
         if acs and acs[0] != "No acceptance criteria defined.":
-            prepared.append((ci, child, acs))
-
-    # A child with no ACs needs no model call; start from its own result.
-    results: dict[int, list[dict]] = {
-        ci: [
-            {"text": ac, "verdict": VERDICT_PARTIAL,
-             "evidence": "No acceptance criteria to screen."}
-            for ac in _extract_acs(child.get("description", ""))
-        ]
-        for ci, child in pending_children
-        if not (_extract_acs(child.get("description", ""))
-                and _extract_acs(child.get("description", ""))[0]
-                != "No acceptance criteria defined.")
-    }
+            prepared.append((ci, child, acs, rows))
+        else:
+            # A child with no ACs needs no model call; start from its own
+            # result, carrying the (usually prose) table metadata.
+            results[ci] = _attach_ac_table_metadata([
+                {"text": ac, "verdict": VERDICT_PARTIAL,
+                 "evidence": "No acceptance criteria to screen."}
+                for ac in acs
+            ], rows)
     if not prepared:
         return results
 
     entries = [
         {"child": ci, "index": j, "text": ac}
-        for ci, _child, acs in prepared
+        for ci, _child, acs, _rows in prepared
         for j, ac in enumerate(acs)
     ]
     children_block = "\n\n".join(
         f"### child={ci} — {child.get('id', '')}: {child.get('title', '')}\n"
         f"{_build_file_scope_manifest(child, [], runner=runner)}"
-        for ci, child, _acs in prepared
+        for ci, child, _acs, _rows in prepared
     )
     prompt = (
         f"[READ-ONLY AUDIT] You are performing a read-only audit. "
@@ -10172,7 +10513,7 @@ def _phase1_review_children_batched(
         ac_idx = item.get("index")
         if isinstance(child_idx, int) and isinstance(ac_idx, int):
             answers[(child_idx, ac_idx)] = item
-    for ci, child, acs in prepared:
+    for ci, child, acs, rows in prepared:
         ac_results: list[dict] = []
         for j, ac in enumerate(acs):
             item = answers.get((ci, j), {})
@@ -10201,7 +10542,7 @@ def _phase1_review_children_batched(
                     "verdict": VERDICT_PARTIAL,
                     "evidence": evidence,
                 })
-        results[ci] = ac_results
+        results[ci] = _attach_ac_table_metadata(ac_results, rows)
     return results
 
 
@@ -10249,7 +10590,8 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
     sequential Phase 1 child path).
     """
     child_desc = child.get("description", "")
-    child_acs = _extract_acs(child_desc)
+    child_rows = _read_acs_rows(child.get("id", ""), child_desc, runner)
+    child_acs = _acs_from_rows(child_rows)
     child_ac_results: list[dict] = []
     if child_acs and child_acs[0] != "No acceptance criteria defined.":
         child_ac_list = json.dumps([
@@ -10309,7 +10651,7 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                 }
                 for ac in child_acs
             ]
-            return ci, child_ac_results
+            return ci, _attach_ac_table_metadata(child_ac_results, child_rows)
         screen_model = phase1_model
         try:
             result, batch, raw_text = _call_phase1_screen(
@@ -10442,7 +10784,7 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     "verdict": "partial",
                     "evidence": evidence,
                 })
-    return ci, child_ac_results
+    return ci, _attach_ac_table_metadata(child_ac_results, child_rows)
 
 
 def _parent_has_gaps(ac_results: list[dict]) -> bool:
@@ -10819,6 +11161,15 @@ def _build_issue_json(
         "provider_error_count": provider_error_count,
         "summary": summary,
         "acceptance_criteria": ac_results,
+        # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): a
+        # `modified` table status maps onto the audit's `adjusted` verdict and
+        # is surfaced with its original wording + justification; `met` is not
+        # a gap. Advisory only — ``ready_to_close`` below is computed from the
+        # audit verdicts and never from this block (AC status never gates
+        # closure in this phase).
+        "ac_table_reconciliation": _ac_table_reconciliation_payload(
+            ac_results, child_results,
+        ),
         "children": child_results,
         # Child-assessment reason diagnostics (SA-0MVAWFYZE0040SQ3 AC3):
         # mapping of child id → reason code, and a compact list of
@@ -11042,7 +11393,7 @@ def _deep_analyze_child(
             for i in range(len(updated_child_acs)):
                 prev_evidence = _evidence_text(updated_child_acs[i].get("evidence"))
                 updated_child_acs[i] = {
-                    "text": updated_child_acs[i]["text"],
+                    **dict(updated_child_acs[i]),
                     "verdict": VERDICT_PARTIAL,
                     "evidence": ((f"{prev_evidence} " if prev_evidence else "") + diag),
                 }
@@ -11057,22 +11408,24 @@ def _deep_analyze_child(
                 deep_verdict = _normalize_verdict(item.get("verdict", ""))
                 deep_evidence = _evidence_text(item.get("evidence"))
                 if deep_verdict:
+                    # Preserve advisory AC-table metadata on the criterion.
+                    base = dict(updated_child_acs[i])
                     initial = updated_child_acs[i]["verdict"]
                     if initial == VERDICT_MET and deep_verdict == VERDICT_MET:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": VERDICT_MET,
                             "evidence": deep_evidence or updated_child_acs[i].get("evidence", ""),
                         }
                     elif initial == VERDICT_MET and deep_verdict != VERDICT_MET:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": deep_verdict,
                             "evidence": f"Phase 1: {updated_child_acs[i].get('evidence', '')}; Phase 2 deep analysis: {deep_evidence}",
                         }
                     else:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": deep_verdict,
                             "evidence": deep_evidence or updated_child_acs[i].get("evidence", ""),
                         }
@@ -11100,16 +11453,19 @@ def _apply_deep_verdicts(
         deep_evidence = _evidence_text(item.get("evidence"))
         if not deep_verdict:
             continue
+        # Preserve any advisory metadata (e.g. AC-table status) already on the
+        # criterion (SA-0MWY747SX001YBR6): only the verdict and evidence change.
+        base = dict(updated[i])
         initial = updated[i]["verdict"]
         if initial == VERDICT_MET and deep_verdict == VERDICT_MET:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": VERDICT_MET,
                 "evidence": deep_evidence or updated[i].get("evidence", ""),
             }
         elif initial == VERDICT_MET and deep_verdict != VERDICT_MET:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": deep_verdict,
                 "evidence": (
                     f"Phase 1: {updated[i].get('evidence', '')}; "
@@ -11118,7 +11474,7 @@ def _apply_deep_verdicts(
             }
         else:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": deep_verdict,
                 "evidence": deep_evidence or updated[i].get("evidence", ""),
             }
@@ -12039,6 +12395,12 @@ class _AuditContext:
     phase binds them explicitly for the merge gate's evidence resolution
     (SA-0MTQAF62U0085BEV)."""
     acs: list = field(default_factory=list)
+    ac_rows: list = field(default_factory=list)
+    """Structured acceptance-criteria rows (``text``, ``status``,
+    ``original_text``, ``justification``, ``source``) read table-first via
+    ``_read_acs_rows`` (SA-0MWY747SX001YBR6). ``acs`` stays the ordered list
+    of criterion texts used by prompts; ``ac_rows`` supplies the advisory
+    per-criterion status that the report reconciles."""
     content_fingerprint: str | None = None
     cq_findings: list = field(default_factory=list)
     cq_fixes_applied: int = 0
@@ -15147,7 +15509,8 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     except Exception as exc:  # noqa: BLE001 -- code_quality module not available, skip gracefully
         cq_skipped_reason = str(exc)
 
-    acs = _extract_acs(description)
+    ac_rows = _read_acs_rows(issue_id, description, runner, worklog_dir)
+    acs = _acs_from_rows(ac_rows)
 
     # ------------------------------------------------------------------
     # Accepted false positives (SA-0MVZNECSD005XB42 AC3): a producer who
@@ -15242,6 +15605,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     ctx.fp_screen_results = fp_screen_results
     ctx.remediation_results = remediation_results
     ctx.acs = acs
+    ctx.ac_rows = ac_rows
     return None
 
 
@@ -15872,6 +16236,11 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
         }]
 
 
+    # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): record each
+    # criterion's table status (``modified`` -> ``adjusted``) and, for a
+    # ``modified`` row, its original wording and justification. Purely
+    # informative — verdicts and the closure decision are unchanged.
+    ac_results = _attach_ac_table_metadata(ac_results, ctx.ac_rows)
     ctx.ac_results = ac_results
     ctx.ac_fallback_used = ac_fallback_used
 
@@ -17072,6 +17441,13 @@ def _phase_report(ctx: _AuditContext) -> int:
         )
 
         def _assemble_report() -> str:
+            # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): re-attach
+            # the parent's per-criterion table metadata from the rows read at
+            # fetch time so Phase 2 (which rebuilds verdict dicts) and the
+            # bounded re-ask cannot drop a ``modified`` row's original wording
+            # or justification. Child criteria are attached when their verdicts
+            # are built, and Phase 2 preserves those keys.
+            _attach_ac_table_metadata(ac_results, ctx.ac_rows)
             assembled = _assemble_issue_report(
                 work_item, ac_results, child_results,
                 code_quality_findings=cq_findings,

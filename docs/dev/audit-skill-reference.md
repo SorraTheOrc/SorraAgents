@@ -336,6 +336,52 @@ Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 
 **Tests (AC4).** `skill/audit/tests/fixtures/contaminated_launch.py` builds an offline, `tmp_path`-only bare-remote fixture: a clean clone at `origin/dev`, and a **dirty** clone carrying one un-pushed commit touching a harness file and six commits behind `origin/dev`, with a tracked git submodule and no `node_modules`. `skill/audit/tests/test_audit_runner_contaminated_launch.py` exercises the production helpers and the `_phase_gate` F3 path: clean is fresh/proceeds, the dirty main checkout is refused before F3, and F3 runs in the execution worktree on a cache miss.
 
+## Acceptance-criteria source: the AC table (SA-0MWY747SX001YBR6)
+
+Acceptance criteria are read **table-first**, not parsed out of the description
+prose. `_read_acs_rows()` delegates to the shared reader
+`skill/shared/tree_coverage.py::fetch_acceptance_criteria`, so:
+
+- a **migrated store** is read from the worklog `acceptance_criteria` table
+  (`wl ac show <id> --json`) and each criterion arrives as an addressable row
+  with `status`, `original_text` and `justification`, marked
+  `source="table"` (the audit's `AC_TABLE_SOURCE`);
+- a store that has **not** run `wl doctor upgrade` (the `ac` command is
+  unknown, exits non-zero, returns non-JSON, or reports
+  `{"success": false}`) falls back to the `## Acceptance Criteria` prose,
+  marked `source="prose"` (`AC_PROSE_SOURCE`). If neither path yields a
+  criterion, the historical `"No acceptance criteria defined."` sentinel is
+  kept so the zero-AC warning path is unchanged.
+
+The parent's rows are read once in `_phase_fetch_and_cq` (`ctx.ac_rows`) and
+child rows are read when each child's verdicts are built. Reading is read-only:
+the table is never written to.
+
+**Vocabulary mapping — `modified` ↔ `adjusted`.** The table's published
+status vocabulary is `met`, `unmet`, `partial`, `modified`; the audit's verdict
+vocabulary is `met`, `unmet`, `partial`, `adjusted`. The two line up
+one-for-one except `modified` ↔ `adjusted`, which both mean "implemented with
+acceptable variance from the original wording" (`AC_STATUS_TO_VERDICT` /
+`_table_status_to_verdict`). A `modified` row is reported under the audit's
+`adjusted` verdict, carrying its preserved `original_text` and the
+`justification` for the change.
+
+**Reconciliation in the report.** When at least one criterion came from the
+table, the `## Acceptance Criteria Status` table gains a `Table status` column.
+Criteria with a `modified` status are surfaced under `### Modified criteria
+(advisory)` with their original wording and justification. A `met` criterion
+is **never** an advisory gap, and `modified`/`adjusted` is acceptable variance;
+only `unmet`/`partial` table statuses are advisory gaps
+(`_advisory_gap_criteria`, mirrored in the `--json` payload as
+`ac_table_reconciliation`).
+
+**Status is advisory (ContextHub decision Q3).** No verdict is changed and no
+closure decision is made from the AC-table status: `ready_to_close` continues to
+be computed from the audit verdicts and code-quality findings, and a `met`
+table status never overrides a failing verdict. A prose (un-migrated) report
+keeps its historical layout byte-for-byte — the table-status column and the
+modified-criteria section appear only when table statuses exist.
+
 ## Freshness Gate
 
 Short-circuits item-level audits when a recent, valid audit exists to avoid unnecessary model calls.
