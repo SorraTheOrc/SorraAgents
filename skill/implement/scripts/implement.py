@@ -2029,7 +2029,10 @@ def _prose_blocker_ids(description: str) -> list[str]:
     return found
 
 
-def _prose_blockers(child: dict[str, Any]) -> list[dict[str, Any]]:
+def _prose_blockers(
+    child: dict[str, Any],
+    parent_id: str = "",
+) -> list[dict[str, Any]]:
     """Resolve the blocker ids declared in a child's ``Blocked by …`` line.
 
     Each id is resolved with :func:`wl_show`, which maps an id prefix to the
@@ -2041,15 +2044,29 @@ def _prose_blockers(child: dict[str, Any]) -> list[dict[str, Any]]:
     check it. A parser failure never raises — the caller's verdict stays
     fail-closed.
 
+    The *parent id* is excluded from the blocker list: the invoked parent's
+    own id (``parent_id``) and the child's recorded ``parentId`` are filtered
+    out **before** the ``wl_show`` resolution loop so that a circular mention
+    of the driving parent on a prose ``Blocked by`` line never holds the child
+    (SA-0MX0S170T00012IY).
+
     Args:
         child: The child work-item dict (``description`` is read).
+        parent_id: The invoked parent id. If non-empty, any prose blocker id
+            matching this value or the child's own ``parentId`` is excluded
+            from resolution.
 
     Returns:
         One payload per declared blocker, each tagged ``blocker_source:
         "prose"``; unresolved payloads also carry ``unresolved: True``.
     """
     payloads: list[dict[str, Any]] = []
+    child_parent_id = str(child.get("parentId", ""))
     for blocker_id in _prose_blocker_ids(str(child.get("description", ""))):
+        # Exclude the driving parent id — circular prose mentions must never
+        # hold the child (SA-0MX0S170T00012IY).
+        if parent_id and blocker_id in (parent_id, child_parent_id):
+            continue
         item: dict[str, Any] = {}
         try:
             item = wl_show(blocker_id)
@@ -16919,7 +16936,9 @@ def phase_parent(
         # (SA-0MVTUFL0U0000NV2 AC3).
         child_blockers = wl_dep_blockers(cid) if cid else []
         blockers_map[cid] = child_blockers
-        prose_blockers = _prose_blockers(child) if child_status == "blocked" else []
+        prose_blockers = _prose_blockers(
+            child, parent_id=work_item_id
+        ) if child_status == "blocked" else []
         merged_blockers = list(child_blockers)
         for payload in prose_blockers:
             if not any(

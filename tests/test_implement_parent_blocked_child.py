@@ -784,13 +784,6 @@ class TestProseBlockerRevalidation:
         entry = _classifications(report)["SA-A"]
         assert "WL-0MWXFFD9N0050SP5" in entry["external_blockers"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red-first: SA-0MX0S170T00012IY the invoked parent id on a "
-            "Blocked by line is treated as a blocker"
-        ),
-    )
     def test_invoked_parent_id_on_the_line_is_not_a_blocker(
         self, implement_mod
     ):
@@ -813,13 +806,6 @@ class TestProseBlockerRevalidation:
         )
         assert "SA-PARENT001" not in _all_blocker_ids(report)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red-first: SA-0MX0S170T00012IY a parent-id-only block is a "
-            "circular hold"
-        ),
-    )
     def test_recorded_parent_id_only_block_is_startable(
         self, implement_mod
     ):
