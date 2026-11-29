@@ -195,3 +195,74 @@ def test_worked_example_is_present(doc: Path) -> None:
         f"{doc.name} does not tell the operator how to resume after "
         "intervening in a blocked child's pane"
     )
+
+
+#: The model-pinning argv fragment both transports share, and the two
+#: documented spawner shapes that must show it (SA-0MWOVCJP3008A9BA / F5).
+MODEL_FLAGS: tuple[str, ...] = ("--provider", "--model")
+
+
+@pytest.mark.parametrize("doc", [DRIVE_DOC], ids=lambda p: p.name)
+def test_model_pinning_variables_are_documented(doc: Path) -> None:
+    """The reference names the override pair an operator sets to pin a model.
+
+    Reference-only on purpose: `SKILL.md` sits at its committed
+    startup-context cap, and pinning a model is an operator action rather
+    than part of the agent's drive workflow (SA-0MWOVCJP3008A9BA).
+    """
+    text = _read(doc)
+
+    for name in (implement.DRIVE_PROVIDER_ENV, implement.DRIVE_MODEL_ENV):
+        assert name in text, (
+            f"{name} is not documented in {doc.name} — an operator cannot "
+            "discover how to pin the model for a driven session"
+        )
+    for flag in MODEL_FLAGS:
+        assert flag in text, (
+            f"{flag} is not documented in {doc.name} — the docs must show "
+            "the resolved model reaching the child's argv"
+        )
+
+
+def test_documented_model_fragment_is_what_the_shared_helper_builds() -> None:
+    """Both spawners use `_provider_model_argv`; pin its documented shape."""
+    assert implement._provider_model_argv(
+        "Local Proxy/deepseek-ai/deepseek-v4-flash"
+    ) == [
+        "--provider",
+        "Local Proxy",
+        "--model",
+        "deepseek-ai/deepseek-v4-flash",
+    ], (
+        "a model id containing a slash must survive whole and a provider "
+        "with a space must stay one argv token"
+    )
+    # The direct/manual caller shape keeps the pre-existing argv unchanged.
+    assert implement._provider_model_argv(None) == []
+
+
+@pytest.mark.parametrize("doc", [DRIVE_DOC], ids=lambda p: p.name)
+def test_both_spawner_argv_shapes_are_documented(doc: Path) -> None:
+    """An operator can see exactly what each transport forwards (AC)."""
+    text = " ".join(_read(doc).split())
+
+    assert (
+        'pi -p "/skill:implement <child>" --provider <provider> --model <model>'
+        in text
+    ), f"{doc.name} must print the headless spawner's model-pinned argv"
+    assert (
+        "herdr agent start drive-<child> --kind pi --pane <id> -- "
+        "--provider <provider> --model <model>" in text
+    ), f"{doc.name} must print the pane spawner's model-pinned argv"
+
+
+def test_a_glob_is_never_forwarded_literally() -> None:
+    """The docs promise and the helper enforces the concrete-pair rule."""
+    text = " ".join(_read(DRIVE_DOC).split())
+
+    assert "forwarded literally" in text, (
+        "the reference must state that a glob is never forwarded to `pi`"
+    )
+    assert "never" in text.lower() and "glob" in text.lower()
+    with pytest.raises(ValueError):
+        implement._provider_model_argv("MunitoAI/*")
