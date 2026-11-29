@@ -1272,6 +1272,7 @@ def test_main_delegates_to_parallel_collector(monkeypatch):
 
     monkeypatch.setattr(mod, "StatusLifecycle",
                         lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(mod, "read_acceptance_criteria", lambda *a, **k: [])
     monkeypatch.setattr(
         mod, "run_wl_show",
         lambda *a, **k: {"id": "SA-0TESTPARALLEL01",

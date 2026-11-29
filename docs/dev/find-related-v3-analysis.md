@@ -104,3 +104,24 @@ result ranking is (match count desc, score asc, id asc). Search fan-out is
 unchanged (≤ `MAX_SEARCH_KEYWORDS` = 8). The soft top-3
 `MAX_WORK_ITEM_RESULTS` cap and the `(+N more)` report compaction are
 untouched.
+## 7. v6 follow-up — acceptance criteria from the table (SA-0MWY745L0004MERP)
+
+find-related previously derived keywords from the whole description text,
+which includes the `## Acceptance Criteria` prose section. The worklog now
+stores acceptance criteria as addressable rows in the `acceptance_criteria`
+table (read via `wl ac show <id> --json`), so an AC should not be re-parsed
+out of prose.
+
+v6 routes AC reads through the shared reader
+(`shared.tree_coverage.fetch_acceptance_criteria`):
+
+- A **migrated** store supplies AC rows from the table; the description's
+  `## Acceptance Criteria` prose section is stripped before tokenizing, so the
+  table wording — not stale prose — feeds the keyword sweep (no double
+  counting).
+- A **pre-migration** store (no `wl ac` command) still works: the shared
+  reader's documented prose fallback returns the criteria, which reproduce the
+  previous keyword behaviour exactly.
+- `wl show` is still fetched for the title and description; only AC text comes
+  from the reader. AC reads are best-effort and read-only — a failure degrades
+  to the legacy description path rather than aborting related-work discovery.
