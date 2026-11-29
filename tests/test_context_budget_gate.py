@@ -77,9 +77,13 @@ def test_context_budget_thresholds_file_is_valid() -> None:
 #: by SA-0MWMRHW01009Q22Q for the mandatory finish-push narrative (a lost push
 #: race rebuilds the rebased tree before the retry push and a rebuild failure
 #: fails closed), which cannot live only in the reference because the agent
-#: reads the brief, not the reference, while finishing. The cap still ratchets:
-#: a further increase is a conscious budget revision, not a silent regrowth.
-SKILL_IMPLEMENT_MD_CAP = 23150
+#: reads the brief, not the reference, while finishing. Raised again to 23,950 B
+#: by SA-0MWY746QB002OXI2 for the mandatory Step 4 acceptance-criteria contract
+#: (read the `acceptance_criteria` table via `wl ac show`, the documented prose
+#: fallback for un-migrated stores, and the advisory-status caveat) — the same
+#: brief-over-reference rationale. The cap still ratchets: a further increase is
+#: a conscious budget revision, not a silent regrowth.
+SKILL_IMPLEMENT_MD_CAP = 23950
 
 
 def test_skill_implement_md_is_gated_at_or_below_cap() -> None:

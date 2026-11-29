@@ -154,8 +154,10 @@ class TestImplementBodyThresholdCommitted:
         # 22,500 B for the mandatory skill-session vs work-item AC note
         # (SA-0MUUI6ZCX001RO8V); 23,150 B for the mandatory finish-push
         # narrative — a lost push race rebuilds before the retry push and a
-        # rebuild failure fails closed (SA-0MWMRHW01009Q22Q).
-        assert data["skill_implement_md"] <= 23150
+        # rebuild failure fails closed (SA-0MWMRHW01009Q22Q); 23,950 B for the
+        # mandatory Step 4 acceptance-criteria contract — table read, prose
+        # fallback and the advisory-status caveat (SA-0MWY746QB002OXI2).
+        assert data["skill_implement_md"] <= 23950
 
 
 # ── Bypass and fail-open behaviour ──────────────────────────────────────────

@@ -196,6 +196,15 @@ pre-push hook enforces it alongside the startup thresholds.
 > was revised to **23,150 B** and the committed `skill_implement_md` threshold
 > to **23,076 B** (the measured body). Detail stays in
 > `docs/dev/implement-skill-reference.md`; the brief carries only the rule.
+>
+> **Table-backed AC read contract (2026-11-29, SA-0MWY746QB002OXI2):** Step 4
+> must read acceptance criteria from the worklog `acceptance_criteria` table
+> (`wl ac show <id> --json`), state the documented prose fallback for
+> un-migrated stores (`wl doctor upgrade` absent / empty table) and the
+> advisory-status caveat — all mandatory brief content an agent reads while
+> implementing. The body grew to **23,829 B**, so the committed
+> `skill_implement_md` threshold was revised to **23,840 B** and the
+> `SKILL_IMPLEMENT_MD_CAP` to **23,950 B**. Conscious, recorded revision.
 
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):

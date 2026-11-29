@@ -5513,8 +5513,39 @@ anything. Every test must assert observable behaviour via the public API.
 
 ### Relocated: Step 4 — Understand the work item
 
-The item is already claimed from Step 1. Fetch `wl show <work-item-id> --json`;
-pay attention to `description`, `acceptance criteria`, `comments`. Restate
+The item is already claimed from Step 1. **Acceptance criteria are read from
+the worklog `acceptance_criteria` table**, not parsed out of the description
+prose:
+
+```bash
+wl ac show <work-item-id> --json
+```
+
+Each criterion arrives as an addressable row — `id`, `text`, `position`,
+`status` (`met`/`unmet`/`partial`/`modified`), plus `originalText` and
+`modificationJustification` for a `modified` row — so cite criteria by their
+stable `id` and restate their per-criterion status. On a migrated store the
+table, not the `## Acceptance Criteria` section, is the source of truth for
+criteria.
+
+**Fallback for un-migrated stores.** A store that has not run
+`wl doctor upgrade` has no `ac` command, and an item may have no rows even
+after migration. When `wl ac show` fails (unknown subcommand, non-zero exit,
+non-JSON output, `{"success": false}`) or returns an empty table, fall back to
+`wl show <work-item-id> --json` and read the `## Acceptance Criteria` prose
+section. The shared reader
+`skill/shared/tree_coverage.py::fetch_acceptance_criteria` implements exactly
+this order, marking table rows `source="table"` and fallback rows
+`source="prose"`, so no skill re-implements the fallback.
+
+**AC status is advisory in this phase** (ContextHub decision Q3). The back-fill
+leaves 15,172 criteria `unmet`, so **no skill gates closure on AC status**: it
+is a progress hint, and the completion test remains the criteria themselves. A
+`modified` row carries its pre-change wording in `originalText` and the reason
+in `modificationJustification`.
+
+`wl show <work-item-id> --json` is still fetched for `description`, `status`,
+`stage` and `comments` — the AC table carries criteria only. Restate
 ACs/status; surface blockers/dependencies/missing requirements; inspect linked
 PRDs/plans/docs; confirm expected tests/validation.
 

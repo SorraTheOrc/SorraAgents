@@ -182,9 +182,23 @@ rule](../../docs/dev/worktree-isolation.md#stale-worktree-debris-the-prune-remed
 
 4. Understand the work item
 
-Fetch `wl show <work-item-id> --json`; read `description`, acceptance criteria
-and `comments`. Restate ACs/status; surface blockers/dependencies; inspect
-linked PRDs/plans/docs.
+Read acceptance criteria from the worklog `acceptance_criteria` table:
+
+```bash
+wl ac show <work-item-id> --json
+```
+
+Each criterion is an addressable row (`id`, `text`, `position`, `status`, plus
+`originalText`/`modificationJustification` for `modified`) — cite criteria by
+`id` and per-criterion status, not as a prose checklist. **Fallback:** a store
+that has not run `wl doctor upgrade` has no `wl ac`; when it fails or returns
+no rows, read the `## Acceptance Criteria` prose from `wl show` instead (see
+the reader `shared/tree_coverage.py::fetch_acceptance_criteria`,
+`source="table"` vs `source="prose"`). **AC status is advisory** (ContextHub
+decision Q3): no skill gates closure on AC status yet — back-filled `unmet`
+rows are a progress hint, not the completion test. Still fetch `wl show` for
+`description`, `status`, `stage` and `comments`; restate ACs/status; surface
+blockers/dependencies; inspect linked PRDs/plans/docs.
 
 - **Rejected audits:** fetch `wl audit-show <work-item-id> --json` and
   `wl comment list <work-item-id> --json`; act on the **most recent** rejection.
