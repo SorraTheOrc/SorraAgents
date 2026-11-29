@@ -4741,12 +4741,13 @@ resolved against the main checkout root, not `cwd`.)
 (SA-0MVTUFL0U0000NV2).** A `blocked` child is re-validated on every run
 instead of being treated as startable or honoured forever.
 
-- **`Blocked by` parsing rule (narrow).** Only one explicit `Blocked by …`
-  line is read — case-insensitive, tolerating the bold/labelled form
-  (`**Blocked by (SorraAgents):** `SA-…``) and a plain `Blocked by:` — and only
-  work-item ids on that line are collected. An `Unblock condition:` line or a
-  `Related work` list is never parsed. Malformed or empty input yields "no
-  blocker", never an exception: the verdict then stays fail-closed
+- **`Blocked by` parsing rule (narrow).** Every explicit `Blocked by …` line
+  is read — case-insensitive, tolerating the bold/labelled form
+  (`**Blocked by (SorraAgents):** `SA-…``) and a plain `Blocked by:` — and
+  work-item ids from all matching lines are collected in first-seen order with
+  duplicates collapsed. An `Unblock condition:` line or a `Related work` list
+  is never parsed. Malformed or empty input yields "no blocker", never an
+  exception: the verdict then stays fail-closed
   (`unvalidated`).
 - **Per-child fields** (`report["children"]` and the `children_processed`
   verdicts): `action: "skip-blocked"`, `blocking_ids` (the ids that hold it),

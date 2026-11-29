@@ -2004,30 +2004,28 @@ WORK_ITEM_ID_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-[A-Z0-9]{2,})\b")
 
 
 def _prose_blocker_ids(description: str) -> list[str]:
-    """Extract blocker ids from an explicit ``Blocked by …`` line only.
+    """Extract blocker ids from every explicit ``Blocked by …`` line.
 
     Tolerates the bold/labelled cross-project form
     (``**Blocked by (SorraAgents):** `SA-…```) and a plain ``Blocked by:``
-    (case-insensitive). Only the first matching line is read, and only ids on
-    that line are returned, so an ``Unblock condition:`` line or a
-    ``Related work`` list can never be mistaken for a blocker.
+    (case-insensitive). Every matching line is read and ids are collected in
+    first-seen order with duplicates collapsed, so an ``Unblock condition:``
+    line or a ``Related work`` list is never mistaken for a blocker.
 
     Args:
         description: The child's work-item description.
 
     Returns:
-        The blocker ids in first-seen order (empty when there is no explicit
-        ``Blocked by`` line).
+        The blocker ids in first-seen order with duplicates collapsed
+        (empty when there is no explicit ``Blocked by`` line).
     """
     if not isinstance(description, str) or not description.strip():
         return []
-    match = BLOCKED_BY_LINE_RE.search(description)
-    if match is None:
-        return []
     found: list[str] = []
-    for work_item_id in WORK_ITEM_ID_RE.findall(match.group(0)):
-        if work_item_id not in found:
-            found.append(work_item_id)
+    for match in BLOCKED_BY_LINE_RE.finditer(description):
+        for work_item_id in WORK_ITEM_ID_RE.findall(match.group(0)):
+            if work_item_id not in found:
+                found.append(work_item_id)
     return found
 
 

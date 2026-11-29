@@ -602,13 +602,6 @@ class TestProseBlockerParser:
         assert implement_mod._prose_blocker_ids("Blocked by:") == []
         assert implement_mod._prose_blocker_ids(None) == []
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red-first: SA-0MX0S170T00012IY _prose_blocker_ids reads only the "
-            "first Blocked by line"
-        ),
-    )
     def test_reads_every_blocked_by_line_in_first_seen_order(
         self, implement_mod
     ):
@@ -625,13 +618,6 @@ class TestProseBlockerParser:
             "WL-0MWXFFD9N0050SP5",
         ]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red-first: SA-0MX0S170T00012IY a Duplicate id on a second line is "
-            "not deduped across lines"
-        ),
-    )
     def test_deduplicates_an_id_repeated_across_lines(self, implement_mod):
         """An id named on both lines appears once, at its first position."""
         description = (
@@ -764,13 +750,6 @@ class TestProseBlockerRevalidation:
         assert h.calls["phase_start"] == ["SA-A"]
         assert "unresolved_blockers" not in report
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red-first: SA-0MX0S170T00012IY a cross-project hold on the "
-            "second Blocked by line is dropped"
-        ),
-    )
     def test_second_line_cross_project_blocker_is_skip_blocked(
         self, implement_mod
     ):
