@@ -201,6 +201,25 @@ class TestFakeRunnerMigrated:
         assert show["workItem"]["description"] == PROSE_DESCRIPTION
         assert children["children"] == [{"id": "SA-CHILD", "title": "child"}]
 
+    def test_list_parent_serves_direct_children(self):
+        """``wl list --parent`` is the form ``_wl_show_children`` reads."""
+        runner = fx.make_migrated_runner(ITEM)
+        runner.set_children(ITEM, [{"id": "SA-CHILD", "title": "child"}])
+
+        proc = runner(["wl", "list", "--parent", ITEM, "--json"])
+
+        assert proc.returncode == 0
+        payload = json.loads(proc.stdout)
+        assert payload["workItems"] == [{"id": "SA-CHILD", "title": "child"}]
+
+    def test_list_parent_without_registered_children_is_empty(self):
+        runner = fx.make_migrated_runner(ITEM)
+
+        proc = runner(["wl", "list", "--parent", ITEM, "--json"])
+
+        assert proc.returncode == 0
+        assert json.loads(proc.stdout)["workItems"] == []
+
     def test_unhandled_command_fails_loudly(self):
         runner = fx.make_migrated_runner(ITEM)
 

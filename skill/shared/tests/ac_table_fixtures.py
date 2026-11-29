@@ -434,7 +434,12 @@ class FakeAcTableRunner:
     def set_children(
         self, work_item_id: str, children: Sequence[dict[str, Any]]
     ) -> None:
-        """Register the children returned by ``wl show <id> --children --json``."""
+        """Register the item's direct children.
+
+        They are returned by both ``wl list --parent <id> --json`` (the shape
+        ``shared.tree_coverage._wl_show_children`` reads) and
+        ``wl show <id> --children --json`` (the legacy descendant form).
+        """
         self._children[work_item_id] = list(children)
 
     def set_dependencies(
@@ -489,6 +494,13 @@ class FakeAcTableRunner:
                         "dependencies": self._dependencies.get(work_item_id, []),
                     }
                 )
+            if key == "list:parent":
+                return _coerce_response(
+                    {
+                        "success": True,
+                        "workItems": self._children.get(work_item_id, []),
+                    }
+                )
             if key == "show:children":
                 return _coerce_response({"success": True, "children": []})
             if key == "show":
@@ -531,9 +543,15 @@ class FakeAcTableRunner:
 
 
 def _response_key(tokens: Sequence[str]) -> str | None:
-    """Classify a ``wl`` command as ``show``, ``show:children`` or ``dep:list``."""
+    """Classify a ``wl`` command as a readable store query.
+
+    Recognised keys are ``show``, ``show:children``, ``list:parent`` (direct
+    children, the form ``_wl_show_children`` uses) and ``dep:list``.
+    """
     if "dep" in tokens and "list" in tokens:
         return "dep:list"
+    if "list" in tokens and "--parent" in tokens:
+        return "list:parent"
     if "show" in tokens:
         return "show:children" if "--children" in tokens else "show"
     return None
