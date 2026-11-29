@@ -3,7 +3,10 @@
 Provides functions for:
   - Fetching the full descendant tree of a work item
   - Ordering siblings by ``wl dep`` edges (topological) then listed order
-  - Extracting acceptance criteria from work item descriptions
+  - Reading acceptance criteria from the worklog table (``wl ac show``) with a
+    documented prose fallback for pre-migration stores
+  - Extracting acceptance criteria from work item descriptions (the legacy
+    fallback used when the table is unavailable)
   - Computing whether child ACs collectively cover parent ACs
   - Auto-closing unambiguous coverage gaps
   - Detecting and reporting unresolvable conflicts
@@ -86,6 +89,15 @@ TRIAGE_TAG = "test-failure"
 TRIAGE_EXCLUSION_REASON = (
     "triage-generated (test-failure tag); not a plan decomposition"
 )
+
+#: Source marker for criteria read from the worklog ``acceptance_criteria``
+#: table through ``wl ac show <id> --json``.
+AC_SOURCE_TABLE = "table"
+
+#: Source marker for criteria parsed from the ``## Acceptance Criteria`` prose
+#: section of a work item description. This is the documented legacy fallback
+#: for stores that have not run ``wl doctor upgrade``.
+AC_SOURCE_PROSE = "prose"
 
 #: Diagnostic used when an ``## Acceptance Criteria`` section exists but no
 #: entries could be parsed (fail-closed guard).
@@ -640,11 +652,147 @@ def extract_acs_from_item(
     work_item_id: str,
     runner: Any | None = None,
 ) -> list[str]:
-    """Extract ACs from a work item by fetching it via ``wl show``."""
+    """Extract AC texts from a work item through the shared AC reader.
+
+    Delegates to :func:`fetch_acceptance_criteria`, so a migrated store is read
+    from the ``acceptance_criteria`` table (``wl ac show <id> --json``) and a
+    pre-migration store falls back to the description prose. Only the criterion
+    text is returned because the coverage comparison compares strings; callers
+    that need row identity or status use :func:`fetch_acceptance_criteria`.
+    """
+    return [
+        row["text"]
+        for row in fetch_acceptance_criteria(work_item_id, runner=runner)
+        if isinstance(row.get("text"), str)
+    ]
+
+
+def _normalise_ac_table_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Map a ``wl ac show`` CLI row onto the reader-level row shape.
+
+    The producer serialises camelCase field names (``originalText``,
+    ``modificationJustification``, ``workItemId``); skills read the snake_case
+    names documented on :func:`fetch_acceptance_criteria`. Both spellings are
+    accepted so a payload that already uses the reader names also works.
+    """
+    return {
+        "id": row.get("id"),
+        "text": row.get("text"),
+        "position": row.get("position"),
+        "status": row.get("status"),
+        "original_text": row.get("originalText", row.get("original_text")),
+        "justification": row.get(
+            "modificationJustification", row.get("justification")
+        ),
+        "work_item_id": row.get("workItemId", row.get("work_item_id")),
+    }
+
+
+def _parse_ac_table_response(proc: Any) -> list[dict[str, Any]] | None:
+    """Parse a ``wl ac show --json`` process into normalised rows.
+
+    Returns ``None`` when the table is unreadable — a non-zero exit, non-JSON
+    output, an ``{"success": false}`` payload, or a JSON document with no
+    criteria list. Returns an empty list for a readable table with no rows.
+    Both accepted JSON shapes are tolerated: an object carrying ``criteria``
+    and a bare array of rows.
+
+    Rows whose ``text`` is not a string are dropped: they cannot be compared
+    by the coverage helpers, and a payload with no usable row degrades to the
+    prose fallback rather than raising.
+    """
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and data.get("success") is False:
+        return None
+    if isinstance(data, list):
+        rows: Any = data
+    elif isinstance(data, dict):
+        rows = data.get("criteria")
+    else:
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [
+        _normalise_ac_table_row(row)
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("text"), str)
+    ]
+
+
+def fetch_acceptance_criteria(
+    work_item_id: str,
+    runner: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Read a work item's acceptance criteria, table first, prose fallback.
+
+    Reads the worklog ``acceptance_criteria`` table through
+    ``wl ac show <id> --json`` (with the usual ``resolve_worklog_flags``
+    injection) so every criterion arrives as an addressable row:
+
+    ``id``, ``text``, ``position``, ``status``, ``original_text``,
+    ``justification``, ``work_item_id`` and ``source``.
+
+    ``status`` is the table's vocabulary (``met``, ``unmet``, ``partial`` or
+    ``modified``); a ``modified`` row carries the pre-change wording in
+    ``original_text`` and the reason in ``justification``.
+
+    **Prose fallback.** A store that has not run ``wl doctor upgrade`` has no
+    ``ac`` command, and an item may have no rows even after migration. When the
+    CLI is unavailable (unknown subcommand / non-zero exit), returns non-JSON,
+    reports ``{"success": false}``, or returns an empty table, the reader falls
+    back to :func:`extract_acceptance_criteria` over the item's description —
+    the documented legacy path — and marks every row ``source="prose"`` with
+    the table-only fields (``id``, ``status``, ``original_text``,
+    ``justification``) set to ``None``.
+
+    The reader is **read-only**: it never writes to the acceptance-criteria
+    table (or any other worklog state).
+
+    Arguments:
+        work_item_id: The work item whose criteria to read.
+        runner: Optional test runner (see ``_execute_subprocess``).
+
+    Returns:
+        One row per criterion in criterion order, or an empty list when
+        neither the table nor the prose section yields criteria.
+    """
+    cmd = ["wl", "ac", "show", work_item_id, "--json"]
+    cmd[1:1] = resolve_worklog_flags(cmd)
+    proc = _execute_subprocess(cmd, runner=runner)
+
+    table_rows = _parse_ac_table_response(proc)
+    if table_rows:
+        for row in table_rows:
+            row["source"] = AC_SOURCE_TABLE
+        return table_rows
+
+    logger.debug(
+        "acceptance-criteria table unavailable target=%s; using prose fallback",
+        work_item_id,
+    )
     description = _fetch_item_description(work_item_id, runner=runner)
     if description is None:
         return []
-    return extract_acceptance_criteria(description)
+    return [
+        {
+            "id": None,
+            "text": text,
+            "position": position,
+            "status": None,
+            "original_text": None,
+            "justification": None,
+            "work_item_id": work_item_id,
+            "source": AC_SOURCE_PROSE,
+        }
+        for position, text in enumerate(
+            extract_acceptance_criteria(description)
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------

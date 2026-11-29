@@ -25,14 +25,19 @@ import json
 
 import pytest
 from shared.tests.ac_table_fixtures import (
+    AC_STATUSES,
     PRE_MIGRATION_MODES,
+    default_criteria,
+    make_migrated_runner,
     make_pre_migration_runner,
+    migrated_payload,
 )
 from shared.tree_coverage import (
     apply_coverage_review,
     compute_coverage,
     extract_acceptance_criteria,
     extract_acs_from_item,
+    fetch_acceptance_criteria,
     fetch_descendant_tree,
     is_triage_generated_child,
     jaccard_similarity,
@@ -1686,9 +1691,144 @@ class TestPreMigrationStoreFallback:
             "First AC",
             "Second AC",
         ]
-        # Every read went through the fixture runner, never a real subprocess.
+        # The reader tried the AC table first, then fell back to the
+        # description. Every read went through the fixture runner, never a
+        # real subprocess.
         assert runner.calls
-        assert all(call[:2] == ["wl", "show"] for call in runner.calls)
+        assert runner.calls[0][:3] == ["wl", "ac", "show"]
+        assert [call for call in runner.calls if call[:2] == ["wl", "show"]]
+        assert all(
+            call[:2] == ["wl", "show"] or call[:3] == ["wl", "ac", "show"]
+            for call in runner.calls
+        )
+
+
+class TestFetchAcceptanceCriteria:
+    """The shared AC reader: table first, prose as the documented fallback.
+
+    Contract: SA-0MWY743AP002657H (shared AC reader with prose fallback). The
+    reader is read-only and must keep working against a store that has not run
+    ``wl doctor upgrade``.
+    """
+
+    ITEM = "SA-01"
+
+    def test_table_path_returns_one_structured_row_per_criterion(self):
+        runner = make_migrated_runner(self.ITEM)
+
+        rows = fetch_acceptance_criteria(self.ITEM, runner=runner)
+
+        expected = default_criteria(self.ITEM)
+        assert [row["text"] for row in rows] == [r["text"] for r in expected]
+        assert [row["status"] for row in rows] == list(AC_STATUSES)
+        assert [row["position"] for row in rows] == [0, 1, 2, 3]
+        assert all(row["id"] for row in rows)
+        assert all(row["source"] == "table" for row in rows)
+
+    def test_table_path_preserves_modified_metadata(self):
+        runner = make_migrated_runner(self.ITEM)
+
+        modified = [
+            row
+            for row in fetch_acceptance_criteria(self.ITEM, runner=runner)
+            if row["status"] == "modified"
+        ]
+
+        assert len(modified) == 1
+        assert modified[0]["original_text"]
+        assert modified[0]["justification"]
+        assert modified[0]["original_text"] != modified[0]["text"]
+
+    def test_reader_queries_the_ac_table_first(self):
+        runner = make_migrated_runner(self.ITEM)
+
+        fetch_acceptance_criteria(self.ITEM, runner=runner)
+
+        assert runner.calls[0] == ["wl", "ac", "show", self.ITEM, "--json"]
+
+    def test_reader_is_read_only(self):
+        """The reader must never write to the acceptance-criteria table."""
+        runner = make_migrated_runner(self.ITEM)
+
+        fetch_acceptance_criteria(self.ITEM, runner=runner)
+
+        write_verbs = {"add", "create", "update", "delete", "close", "comment"}
+        for call in runner.calls:
+            assert not (write_verbs & set(call)), call
+        assert runner.calls == [["wl", "ac", "show", self.ITEM, "--json"]]
+
+    @pytest.mark.parametrize("mode", PRE_MIGRATION_MODES)
+    def test_fallback_marks_rows_source_prose(self, mode):
+        runner = make_pre_migration_runner(
+            mode,
+            self.ITEM,
+            "## Acceptance Criteria\n- First AC\n- Second AC\n",
+        )
+
+        rows = fetch_acceptance_criteria(self.ITEM, runner=runner)
+
+        assert [row["text"] for row in rows] == ["First AC", "Second AC"]
+        assert [row["position"] for row in rows] == [0, 1]
+        assert all(row["source"] == "prose" for row in rows)
+        # No table metadata exists for a prose row.
+        assert all(row["id"] is None for row in rows)
+        assert all(row["status"] is None for row in rows)
+        assert all(row["original_text"] is None for row in rows)
+        assert all(row["justification"] is None for row in rows)
+
+    def test_empty_table_falls_back_to_prose(self):
+        """A migrated store with no rows for this item is the fallback state."""
+        runner = make_migrated_runner(self.ITEM, criteria=[])
+        runner.set_description(
+            self.ITEM, "## Acceptance Criteria\n- Only prose\n"
+        )
+
+        rows = fetch_acceptance_criteria(self.ITEM, runner=runner)
+
+        assert [row["text"] for row in rows] == ["Only prose"]
+        assert all(row["source"] == "prose" for row in rows)
+
+    def test_missing_item_returns_empty(self):
+        runner = make_migrated_runner(self.ITEM, criteria=[])
+
+        assert fetch_acceptance_criteria(self.ITEM, runner=runner) == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param("object", id="object-with-criteria"),
+            pytest.param("array", id="bare-array"),
+        ],
+    )
+    def test_json_shape_tolerance(self, payload):
+        """Both ``{criteria: [...]}`` and a bare array are accepted."""
+        migrated = migrated_payload(self.ITEM)
+        raw = migrated if payload == "object" else migrated["criteria"]
+
+        class _RawAcRunner:
+            def __call__(self, cmd):
+                if "ac" in cmd:
+                    return _FakeResult(json.dumps(raw))
+                return _FakeResult("{}", returncode=1)
+
+        rows = fetch_acceptance_criteria(self.ITEM, runner=_RawAcRunner())
+
+        assert [row["text"] for row in rows] == [
+            r["text"] for r in migrated["criteria"]
+        ]
+        assert all(row["source"] == "table" for row in rows)
+
+    def test_extract_acs_from_item_delegates_to_the_table(self):
+        """The string-returning helper reads table rows, not stale prose."""
+        runner = make_migrated_runner(self.ITEM)
+        runner.set_description(
+            self.ITEM, "## Acceptance Criteria\n- Stale prose AC\n"
+        )
+
+        acs = extract_acs_from_item(self.ITEM, runner=runner)
+
+        assert acs == [r["text"] for r in default_criteria(self.ITEM)]
+        assert "Stale prose AC" not in acs
 
 
 # =========================================================================
