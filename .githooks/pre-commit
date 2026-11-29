@@ -1,0 +1,89 @@
+#!/bin/sh
+# worklog:pre-commit-hook:v1
+#
+# Refuse a commit on `dev` in the MAIN checkout (SA-0MWM8XZNI0028SRU).
+#
+# The published-tip invariant that `implement.py start` relies on assumes the
+# main checkout's `dev` is only ever advanced by a FAST-FORWARD from an
+# already-pushed tip. A commit made directly on `dev` in the main checkout —
+# by an ad-hoc agent session or a skill helper — poisons that shared ref and
+# makes `implement.py start` refuse every new worktree ("local dev is not a
+# known pushed tip") until someone reconciles it by hand. This hook closes the
+# window at commit time: the commit is never created.
+#
+# It is deliberately narrow — the commit is refused ONLY when ALL hold:
+#   1. this is the MAIN checkout (a linked worktree has a distinct git-dir);
+#   2. the current branch is `dev` (a detached HEAD is allowed);
+#   3. there is at least one commit (an unborn branch is allowed, so a fresh
+#      project's initial commit is never blocked);
+#   4. the operator override is not set.
+#
+# The policy is mirrored in Python by `skill/shared/main_checkout_guard.py`,
+# which the audit and code-review commit helpers call. Both read the same
+# override variable.
+#
+# Legitimate operations this hook must never fire on:
+#   * `implement.py finish` — commits in a linked worktree (different git-dir);
+#   * its post-push fast-forward of the main checkout's `dev` — a fast-forward,
+#     not a commit;
+#   * `wl sync` — commits in a detached temporary worktree on
+#     `refs/worklog/data`, so both the worktree and detached-HEAD checks allow.
+#
+# Deliberate operator hot-fix escape hatch:
+#   ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1 git commit ...
+# (or the git-native `git commit --no-verify`).
+
+# ── 1. Operator override ────────────────────────────────────────────────────
+override="$(printf '%s' "${ALLOW_MAIN_CHECKOUT_DEV_COMMIT:-}" | tr '[:upper:]' '[:lower:]')"
+case "$override" in
+    1|true|yes|on) exit 0 ;;
+esac
+
+# ── 2. Locate the checkout and its git directories ──────────────────────────
+# Fail open on anything we cannot resolve: the guard must never block work
+# because it cannot determine the repository state.
+toplevel="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+[ -n "$toplevel" ] || exit 0
+
+git_dir_rel="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+common_dir_rel="$(git rev-parse --git-common-dir 2>/dev/null)" || exit 0
+[ -n "$git_dir_rel" ] || exit 0
+[ -n "$common_dir_rel" ] || exit 0
+
+# Resolve both to absolute paths so a relative `.git` and a worktree's absolute
+# `<main>/.git/worktrees/<name>` compare correctly.
+abs_git_dir="$(cd "$git_dir_rel" 2>/dev/null && pwd)" || exit 0
+abs_common_dir="$(cd "$common_dir_rel" 2>/dev/null && pwd)" || exit 0
+[ -n "$abs_git_dir" ] || exit 0
+[ -n "$abs_common_dir" ] || exit 0
+
+# A linked worktree has a distinct git-dir -> always allow.
+[ "$abs_git_dir" = "$abs_common_dir" ] || exit 0
+
+# ── 3. Current branch must be `dev` ─────────────────────────────────────────
+branch="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
+[ "$branch" = "dev" ] || exit 0
+
+# ── 4. Allow an unborn branch (a fresh project's initial commit) ────────────
+git rev-parse --verify HEAD >/dev/null 2>&1 || exit 0
+
+# ── Refuse ------------------------------------------------------------------
+cat >&2 <<'EOF'
+
+⛔ Refusing to commit on 'dev' in the main checkout.
+
+The main checkout's dev must only fast-forward from an already-pushed tip (the
+published-tip invariant). A commit made here poisons the shared ref and makes
+`implement.py start` refuse every new worktree until it is reconciled.
+
+Make the change in a worktree instead:
+    python3 ~/.pi/agent/skills/implement/scripts/implement.py start <WORK-ITEM-ID>
+
+For a deliberate operator hot-fix, re-run with the documented override:
+    ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1 git commit ...
+(or 'git commit --no-verify').
+
+To reconcile already-unpushed dev commits:
+    scripts/reconcile-unpushed-dev.sh
+EOF
+exit 1

@@ -2958,6 +2958,85 @@ remote-tracking base ref; `--track` still records
 `branch.<new>.merge = refs/heads/<parent>`, so `finish`'s push-to-`dev` path is
 unchanged.
 
+### Unpushed-commit attribution (`start`)
+
+A graft-safe `origin` fork still leaves foreign commits on the local branch,
+and the operator must eventually reconcile them. So that this is **one step**
+instead of a manual log trawl, an origin-fork start whose local branch is
+**ahead** of (or **diverged** from) the published tip scans the commit
+**subjects** of `origin/<parent>..<parent>` for work-item ids
+(`_unpushed_dev_commits`, via `WORK_ITEM_ID_RE`) and records them in
+`report["steps"]["worktree_base"]["unpushed_commits"]`:
+
+```jsonc
+[{"sha": "…", "short_sha": "…", "subject": "fix: … (SA-0M…)",
+  "work_items": ["SA-0M…"]}]
+```
+
+The start/resume worklog comment then carries an `Unpushed dev commits: N … —
+owning work items: …; reconcile with scripts/reconcile-unpushed-dev.sh`
+line. The scan is best-effort: an unreadable log leaves the field absent and
+never fails the start, and a commit whose subject names no work-item id is
+reported as `no work-item id in the subject` rather than dropped. The refused
+branch (retained as a defensive path) names the same owners.
+
+## Main-checkout dev-commit guard (SA-0MWM8XZNI0028SRU)
+
+The published-tip invariant above assumes the main checkout's `dev` is only
+advanced by a **fast-forward** from an already-pushed tip. A commit made
+directly on `dev` in the main checkout — by an ad-hoc agent session or a skill
+helper — poisons the shared ref: `implement.py start` then refuses every new
+worktree until the foreign commits are reconciled. Three cooperating guards
+close that path, sharing one policy and one operator override:
+
+1. **The skill commit helpers refuse.** `audit`'s
+   `_commit_config_remediation` (and its `_run_remediation_loop` caller, which
+   returns before touching the tree) and `code-review`/`code_review`'s
+   `_commit_changes` call
+   `skill/shared/main_checkout_guard.py::main_checkout_dev_commit_refusal`.
+   They create **no commit** when the target is the main checkout on `dev`.
+2. **`.githooks/pre-commit` refuses at commit time.** A zero-width window —
+   the commit is never created — for any `git commit` (including an ad-hoc
+   agent commit the helpers never saw). Installed/refreshed idempotently by
+   `scripts/install_pi.sh` beside the pre-push hook; carry the
+   `# worklog:pre-commit-hook:vN` marker.
+3. **`scripts/reconcile-unpushed-dev.sh` makes recovery one step.**
+
+Both the Python guard and the hook detect the **main checkout** with
+`git rev-parse --git-dir` = `--git-common-dir` (a linked worktree has a
+distinct git-dir) and the current branch with `git symbolic-ref --short HEAD`
+(a detached `HEAD` is never `dev`). They fail **open** on an unresolved state
+and allow an **unborn** branch, so a fresh project's initial commit is never
+blocked. The policy never fires on legitimate operations: `finish` commits in
+a linked worktree, its post-push fast-forward is not a commit, and `wl sync`
+commits in a detached temporary worktree on `refs/worklog/data`.
+
+**Operator override.** A deliberate hot-fix on `dev` in the main checkout
+remains possible via `ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1` (read by both halves)
+or the git-native `git commit --no-verify`.
+
+### Recovering from unpushed `dev` commits
+
+```bash
+# Show origin/dev..dev with the owning work item(s) parsed from the subjects.
+scripts/reconcile-unpushed-dev.sh --list
+scripts/reconcile-unpushed-dev.sh --list --json   # machine-readable
+
+# Publish the commits (the default, non-destructive action).
+scripts/reconcile-unpushed-dev.sh --push --yes
+
+# Or discard them — destructive; the helper requires `--yes` (or an
+# interactive 'reset' confirmation) and refuses on a non-interactive stdin.
+scripts/reconcile-unpushed-dev.sh --reset --yes
+```
+
+With no action flag the helper is interactive (push is the default choice);
+with a non-interactive stdin it is **list-only** so a piped run never mutates
+the ref. `git fetch origin dev` grounds the comparison on a current tip; a
+failed fetch falls back to the last-known `origin/dev`, matching the offline
+contract of `_resolve_start_base`. The helper never force-pushes and only
+ever operates on `dev`.
+
 The parent-branch refresh (`_sync_parent_branch`) reports the same `ahead` /
 `behind` counts (via `git rev-list --left-right --count`) on every safe-skip
 path where they are computable — `dirty_working_tree`, `fetch_failed`,

@@ -56,6 +56,7 @@ SA-0MT2Q10PX0078DEM, SA-0MSTMAPL40019JX5).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 from collections.abc import Callable
@@ -65,6 +66,13 @@ from typing import Any
 import tomllib
 
 from .detection import detect_languages, get_linters_for_language, probe_linter
+
+try:
+    from shared.main_checkout_guard import main_checkout_dev_commit_refusal
+except ModuleNotFoundError:  # pragma: no cover - defensive, shared always ships
+    main_checkout_dev_commit_refusal = None  # type: ignore[assignment]
+
+LOG = logging.getLogger("code_review.linter_runner")
 
 # ---------------------------------------------------------------------------
 # Severity classification
@@ -680,6 +688,13 @@ def _commit_changes(
 ) -> bool:
     """Stage and commit any changes made by a linter.
 
+    Refuses — returning ``False`` without staging or committing — when the
+    commit would land on ``dev`` in the **main checkout**: that poisons the
+    shared ref and blocks every worktree start (SA-0MWM8XZNI0028SRU). A
+    deliberate operator hot-fix can opt in with
+    ``ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1``. The guard fails open when the
+    checkout state cannot be determined (a bare ``root`` in a unit test).
+
     Args:
         root: The project root path.
         linter_name: The name of the linter (for commit message).
@@ -690,6 +705,12 @@ def _commit_changes(
     """
     if runner is None:
         runner = _run_subprocess
+
+    if main_checkout_dev_commit_refusal is not None:
+        refusal = main_checkout_dev_commit_refusal(root)
+        if refusal:
+            LOG.warning("linter auto-fix commit skipped: %s", refusal)
+            return False
 
     try:
         # Check if there are changes to commit

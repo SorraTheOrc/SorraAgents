@@ -133,6 +133,9 @@ from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 try:
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
+    from shared.main_checkout_guard import (
+        main_checkout_dev_commit_refusal,
+    )
     from shared.process_semaphore import (
         DEFAULT_MAX_WORKERS,
         ENV_MAX_WORKERS,
@@ -14963,7 +14966,20 @@ def _commit_config_remediation(runner: Runner, config_path: Path,
     the message references the work item — F2 AC3). Returns the short
     commit sha, or None when the commit failed (nothing to commit, git
     error).
+
+    Refuses — returning ``None`` without staging or committing — when the
+    commit would land on ``dev`` in the **main checkout**: that poisons the
+    shared ref and blocks every worktree start (SA-0MWM8XZNI0028SRU). A
+    deliberate operator hot-fix can opt in with
+    ``ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1``.
     """
+    refusal = main_checkout_dev_commit_refusal(project_root)
+    if refusal:
+        print(
+            f"audit remediation commit skipped: {refusal}",
+            file=sys.stderr,
+        )
+        return None
     try:
         rel = config_path.relative_to(project_root)
     except ValueError:
@@ -15144,6 +15160,20 @@ def _run_remediation_loop(
         "fp_screen_results": fp_screen_results,
     }
     _apply_audit_waivers(results["fp_screen_results"], waivers)
+    # Never apply a remediation we cannot commit: a per-file-ignores edit left
+    # uncommitted in the main checkout's ``dev`` would dirty the shared
+    # checkout and block every worktree start / finish gate
+    # (SA-0MWM8XZNI0028SRU). This is the same policy as
+    # ``_commit_config_remediation``'s own guard, applied *before* the working
+    # tree is touched so the refusal leaves no residue.
+    remediation_refusal = main_checkout_dev_commit_refusal(project_root)
+    if remediation_refusal:
+        print(
+            f"audit remediation skipped: {remediation_refusal}",
+            file=sys.stderr,
+        )
+        results["remediation_refused"] = remediation_refusal
+        return results
     try:
         from code_review.scripts.code_quality import run_code_quality
         from code_review.scripts.linter_runner import (

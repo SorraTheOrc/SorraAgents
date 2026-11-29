@@ -421,6 +421,35 @@ if [ "${PI_SKIP_HOOK_INSTALL:-0}" != "1" ]; then
         printf '%s\n' "$identity_output" >&2
       fi
     fi
+
+    # 6. Install/refresh the main-checkout pre-commit guard
+    #    (SA-0MWM8XZNI0028SRU). It refuses a commit on `dev` in the main
+    #    checkout so an ad-hoc agent commit cannot poison the published-tip
+    #    invariant that `implement.py start` depends on. Idempotent, with the
+    #    same version-marker refresh contract as the pre-push hook above
+    #    (`# worklog:pre-commit-hook:vN`): copied when missing or when the
+    #    installed marker differs from the source. Installed into the *current
+    #    project's* .githooks/ beside the pre-push hook, so a fresh project's
+    #    initial commit is never blocked (the hook allows an unborn branch).
+    PRECOMMIT_SRC="$SRC_DIR/.githooks/pre-commit"
+    PRECOMMIT_DST="$GITHOOKS_DIR/pre-commit"
+    if [ -f "$PRECOMMIT_SRC" ]; then
+      PRECOMMIT_SRC_MARKER="$(grep -m1 '^# worklog:pre-commit-hook:' "$PRECOMMIT_SRC" 2>/dev/null || true)"
+      PRECOMMIT_DST_MARKER="$(grep -m1 '^# worklog:pre-commit-hook:' "$PRECOMMIT_DST" 2>/dev/null || true)"
+      if [ ! -f "$PRECOMMIT_DST" ]; then
+        cp "$PRECOMMIT_SRC" "$PRECOMMIT_DST"
+        chmod +x "$PRECOMMIT_DST"
+        echo "Installed pre-commit main-checkout guard: $PRECOMMIT_DST"
+      elif [ -n "$PRECOMMIT_SRC_MARKER" ] && [ "$PRECOMMIT_DST_MARKER" != "$PRECOMMIT_SRC_MARKER" ]; then
+        cp "$PRECOMMIT_SRC" "$PRECOMMIT_DST"
+        chmod +x "$PRECOMMIT_DST"
+        echo "Refreshed pre-commit main-checkout guard: $PRECOMMIT_DST ($PRECOMMIT_DST_MARKER -> $PRECOMMIT_SRC_MARKER)"
+      else
+        echo "OK: pre-commit main-checkout guard already present: $PRECOMMIT_DST"
+      fi
+    else
+      echo "WARNING: source pre-commit hook not found at $PRECOMMIT_SRC; skipping pre-commit guard install" >&2
+    fi
   else
     echo "WARNING: not inside a git repo; skipping pre-push hook wiring" >&2
   fi

@@ -9003,6 +9003,76 @@ def _ahead_behind_counts(
         return None, None
 
 
+def _unpushed_dev_commits(
+    repo_root: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> list[dict[str, Any]]:
+    """List ``origin/<parent>..<parent>`` commits with their owning work items.
+
+    Each entry is ``{"sha", "short_sha", "subject", "work_items"}`` where
+    ``work_items`` are the work-item ids parsed from the commit **subject**
+    (``WORK_ITEM_ID_RE``). Naming the owning work item(s) of every unpushed
+    commit turns reconciliation into one step instead of a manual log trawl
+    (SA-0MWM8XZNI0028SRU); ``scripts/reconcile-unpushed-dev.sh`` renders the
+    same attribution in pure shell.
+
+    Best-effort: a failed ``git log`` (no such ref, not a repository) yields an
+    empty list and never fails a start.
+    """
+    result = run_cmd(
+        [
+            "git",
+            "log",
+            "--no-merges",
+            "--format=%H%x1f%s",
+            f"refs/remotes/origin/{parent_branch}..refs/heads/{parent_branch}",
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if result.returncode != 0:
+        return []
+    commits: list[dict[str, Any]] = []
+    for line in result.stdout.splitlines():
+        if "\x1f" not in line:
+            continue
+        full_sha, subject = line.split("\x1f", 1)
+        sha = full_sha.strip()
+        if not sha:
+            continue
+        commits.append(
+            {
+                "sha": sha,
+                "short_sha": sha[:12],
+                "subject": subject.strip(),
+                "work_items": WORK_ITEM_ID_RE.findall(subject),
+            }
+        )
+    return commits
+
+
+def _unpushed_dev_attribution_note(
+    commits: list[dict[str, Any]], parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> str | None:
+    """Render the work-item attribution of unpushed commits for a start comment.
+
+    Returns ``None`` when there is nothing to attribute, so a clean start's
+    comment is unchanged.
+    """
+    if not commits:
+        return None
+    owners: list[str] = []
+    for commit in commits:
+        for work_item in commit.get("work_items", []):
+            if work_item not in owners:
+                owners.append(work_item)
+    owner_text = ", ".join(owners) if owners else "no work-item id in the subject"
+    return (
+        f"- Unpushed {parent_branch} commits: {len(commits)} "
+        f"(origin/{parent_branch}..{parent_branch}) — owning work items: "
+        f"{owner_text}; reconcile with scripts/reconcile-unpushed-dev.sh"
+    )
+
+
 def _add_sync_counts(
     result: dict[str, Any], repo_root: str, parent_branch: str
 ) -> dict[str, Any]:
@@ -13520,6 +13590,19 @@ def _phase_start_locked(
             "reason": refresh_result.get("reason"),
         }
         report["steps"]["worktree_base"] = base_resolution
+        # Attribute any commits the local branch carries that origin does not
+        # to their owning work items (SA-0MWM8XZNI0028SRU). A start that forks
+        # from origin is graft-safe, but it must still name whose unpushed
+        # commits are pending so reconciliation is one step instead of a
+        # manual log trawl. Best-effort: an unreadable log leaves the field
+        # absent and never fails the start.
+        if (base_resolution.get("ahead") or 0) > 0 or base_resolution["method"] == "refused":
+            base_resolution["unpushed_commits"] = _unpushed_dev_commits(
+                repo_root, parent_branch
+            )
+        unpushed_note = _unpushed_dev_attribution_note(
+            base_resolution.get("unpushed_commits", []), parent_branch
+        )
         if base_resolution["method"] == "refused":
             msg = (
                 f"Cannot create a worktree for {work_item_id}: "
@@ -13535,6 +13618,7 @@ def _phase_start_locked(
                 "(it carries commits origin/dev does not have).\n"
                 f"- local dev: {base_resolution.get('local_tip')}\n"
                 f"- origin/dev: {base_resolution.get('remote_tip')}\n"
+                f"{unpushed_note + chr(10) if unpushed_note else ''}"
                 "Resolve the branch (push the local commits, or reset with "
                 "operator confirmation), then re-run start.",
             )
@@ -13572,6 +13656,8 @@ def _phase_start_locked(
             f"{worktree_base} ({base_resolution.get('reason', 'in_sync')}"
             f"{counts}{refresh_note})"
         )
+        if unpushed_note:
+            worktree_base_note = f"{worktree_base_note}\n{unpushed_note}"
         LOG.info(
             "Creating worktree at %s from base %s (verified published "
             "ref: %s)...",
