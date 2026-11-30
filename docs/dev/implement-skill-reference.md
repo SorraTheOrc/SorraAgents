@@ -2187,7 +2187,13 @@ by `phase_drive`; the leaf was not):
   load-flake retry deliberately does not match) is reported as a
   **build/resolution diagnosis** naming `packages/shared/dist` (push reason
   `stale_shared_build`), never as a failure of the pushed change set — and it
-  still blocks, so a genuine red is never hidden.
+  still blocks, so a genuine red is never hidden. The same classification
+  applies on a non-fast-forward **retry** push: the recovery rebase runs in the
+  push loop's `try` body (not inside its `except` handler), so a gate refusal
+  on the retried tree flows through the ordinary gate handler and keeps its
+  real reason — a genuine red stays `test_failure`, a stale build stays
+  `stale_shared_build` — instead of being misreported as another
+  `non_fast_forward`.
 - **Load-flake gate failures are labelled, not misread as code failures
   (AC7).** When a gate refusal's stderr names suite *load* errors (`Cannot
   find package …`, `Cannot find module …`, `MODULE_NOT_FOUND` — a missing

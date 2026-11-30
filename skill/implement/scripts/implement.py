@@ -15066,9 +15066,78 @@ def phase_finish(
                 nff_retries = 0
                 push_attempt = 0
                 freshness_builds: list[dict[str, Any]] = []
+                # A non-fast-forward defers its rebase-and-retry to the next
+                # iteration's try body (never the ``except`` handler), so a
+                # gate refusal on the *retry* push is classified by the same
+                # ``except PushGateFailureError`` handler as any other push.
+                pending_nff: PushNonFastForwardError | None = None
                 while True:
                     push_attempt += 1
                     try:
+                        if pending_nff is not None:
+                            # AC2: recover from the deferred non-fast-forward.
+                            # Doing the recovery in the try body (not inside
+                            # ``except PushNonFastForwardError``) is
+                            # load-bearing: an exception raised in an
+                            # ``except`` clause bypasses the try's sibling
+                            # handlers, so a genuine-red (or stale-dist) gate
+                            # refusal on the retry push would otherwise be
+                            # misreported as yet another non-fast-forward
+                            # (SA-0MWMRHW01009Q22Q AC2/AC3).
+                            exc = pending_nff
+                            pending_nff = None
+                            ff_retry: dict[str, Any] = {}
+                            rebase_build: dict[str, Any] = {}
+                            commit_hash = _recover_non_fast_forward_push(
+                                worktree_path=worktree_path,
+                                repo_root=repo_root,
+                                branch=branch,
+                                commit_hash=commit_hash,
+                                exc=exc,
+                                work_item_id=work_item_id,
+                                evidence_out=push_evidence,
+                                parent_branch=parent_branch,
+                                ff_retry_out=ff_retry,
+                                rebase_round=nff_retries,
+                                rebase_build_out=rebase_build,
+                            )
+                            # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
+                            # fast-forward retry, and treat its own churn as
+                            # finish's (never as a foreign mutation).
+                            if ff_retry:
+                                local_dev_fast_forward["retry"] = ff_retry
+                                report["steps"]["local_dev_fast_forward"] = (
+                                    local_dev_fast_forward
+                                )
+                                main_checkout_guard["own_churn"] = list(
+                                    main_checkout_guard.get("own_churn") or []
+                                ) + list(ff_retry.get("own_churn") or [])
+                            # The rebase rewrote HEAD; keep the reported commit
+                            # in sync.
+                            report["steps"]["commit"]["hash"] = commit_hash
+                            report["steps"]["push"] = {
+                                "success": True,
+                                "outcome": "pushed",
+                                "recovered": "non_fast_forward",
+                                "hash": commit_hash,
+                                "gate_evidence": push_evidence,
+                            }
+                            if rebase_build:
+                                # AC1 (SA-0MWMRHW01009Q22Q): record the rebuild
+                                # the retry push was gated on, so the report
+                                # proves the tree was built between the rebase
+                                # and the retry.
+                                report["steps"]["push"]["rebase_build"] = (
+                                    rebase_build
+                                )
+                            report["steps"]["push"].update(
+                                _push_retry_trail_fields(push_evidence)
+                            )
+                            # An interruption from here on names the rebased
+                            # replacement hash, which is the commit that
+                            # actually landed.
+                            _set_finish_progress(commit=commit_hash, pushed=True)
+                            break
                         # AC2 (mechanism B, SA-0MWMRHW01009Q22Q): never push a
                         # tree newer than the last build. A rebase/amend/
                         # ``git pull`` that changed ``HEAD^{tree}`` since the
@@ -15291,101 +15360,13 @@ def phase_finish(
                             nff_retries,
                             DEFAULT_INFRA_RETRY_LIMIT,
                         )
-                        ff_retry: dict[str, Any] = {}
-                        rebase_build: dict[str, Any] = {}
-                        try:
-                            commit_hash = _recover_non_fast_forward_push(
-                                worktree_path=worktree_path,
-                                repo_root=repo_root,
-                                branch=branch,
-                                commit_hash=commit_hash,
-                                exc=exc,
-                                work_item_id=work_item_id,
-                                evidence_out=push_evidence,
-                                parent_branch=parent_branch,
-                                ff_retry_out=ff_retry,
-                                rebase_round=nff_retries,
-                                rebase_build_out=rebase_build,
-                            )
-                        except PostRebaseBuildFailureError as build_exc:
-                            # Fail closed (AC5, SA-0MWMRHW01009Q22Q): the
-                            # rebuild after the recovery rebase failed, so the
-                            # retry push is never attempted — an unbuilt tree
-                            # is never gated. The rebuild helper posted the
-                            # actionable comment already; record the failure
-                            # for the report and stop (no retry round).
-                            report["steps"]["push"] = {
-                                "success": False,
-                                "outcome": "push_failed",
-                                "reason": "post_rebase_build_failed",
-                                "hash": commit_hash,
-                                "worktree_path": worktree_path,
-                                "rebase_round": nff_retries,
-                                "build": dict(build_exc.build_entry or {}),
-                            }
-                            report["steps"]["local_dev_restore"] = (
-                                _restore_local_dev_after_failed_push(
-                                    repo_root,
-                                    local_dev_fast_forward,
-                                    parent_branch,
-                                )
-                            )
-                            raise RuntimeError(
-                                "git push to dev not attempted: "
-                                f"{build_exc}"
-                            ) from build_exc
-                        except PushNonFastForwardError:
-                            # AC2: dev advanced *again* during the recovery
-                            # push — bounded rebase-and-retry rather than a
-                            # hard failure (the work landed; the remote keeps
-                            # racing).
-                            LOG.warning(
-                                "Rebase-and-retry round %d/%d: dev advanced "
-                                "again during recovery; retrying within the "
-                                "bounded budget.",
-                                nff_retries,
-                                DEFAULT_INFRA_RETRY_LIMIT,
-                            )
-                            _push_retry_sleep(
-                                _drive_infra_backoff_delay(nff_retries)
-                            )
-                            continue
-                        # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
-                        # fast-forward retry, and treat its own churn as
-                        # finish's (never as a foreign mutation).
-                        if ff_retry:
-                            local_dev_fast_forward["retry"] = ff_retry
-                            report["steps"]["local_dev_fast_forward"] = (
-                                local_dev_fast_forward
-                            )
-                            main_checkout_guard["own_churn"] = list(
-                                main_checkout_guard.get("own_churn") or []
-                            ) + list(ff_retry.get("own_churn") or [])
-                        # The rebase rewrote HEAD; keep the reported commit in
-                        # sync.
-                        report["steps"]["commit"]["hash"] = commit_hash
-                        report["steps"]["push"] = {
-                            "success": True,
-                            "outcome": "pushed",
-                            "recovered": "non_fast_forward",
-                            "hash": commit_hash,
-                            "gate_evidence": push_evidence,
-                        }
-                        if rebase_build:
-                            # AC1 (SA-0MWMRHW01009Q22Q): record the rebuild the
-                            # retry push was gated on, so the report proves the
-                            # tree was built between the rebase and the retry.
-                            report["steps"]["push"]["rebase_build"] = (
-                                rebase_build
-                            )
-                        report["steps"]["push"].update(
-                            _push_retry_trail_fields(push_evidence)
-                        )
-                        # An interruption from here on names the rebased
-                        # replacement hash, which is the commit that actually
-                        # landed.
-                        _set_finish_progress(commit=commit_hash, pushed=True)
-                        break
+                        # Defer the recovery to the next iteration's try body
+                        # (see the ``pending_nff`` branch above), so a gate
+                        # refusal on the retry push flows through
+                        # ``except PushGateFailureError`` and is reported with
+                        # its real reason instead of as a non-fast-forward.
+                        pending_nff = exc
+                        continue
                     except (PushTransportLostError, PushTransportExhaustedError) as exc:
                         # AC3/AC5 (SA-0MWWNHLQQ002TFZR,
                         # SA-0MW22SEMV00230O5): the transport never completed

@@ -718,6 +718,79 @@ def test_finish_fails_closed_when_the_post_rebase_rebuild_fails(sandbox):
     assert reset_calls, f"item was not reset to open: {status_mock.call_args_list}"
 
 
+def test_genuine_red_on_the_rebased_tree_still_blocks_and_keeps_the_item_open(
+    sandbox,
+):
+    """AC3 (SA-0MWMRHW01009Q22Q): the post-rebase rebuild must not weaken the
+    gate. A genuine source-level failure on the freshly rebuilt, rebased tree
+    still blocks the retry push, is reported as a red suite (never excused as
+    a stale/infrastructure condition), and resets the item to ``open``."""
+    pushes: list[tuple] = []
+    order: list[str] = []
+    comments: list[str] = []
+    status_mock = MagicMock()
+    calls = {"n": 0}
+    genuine_red_stderr = (
+        "FAILED tests/test_widget.py::test_widget_counts - AssertionError: "
+        "expected 2 got 3"
+    )
+
+    def nff_then_genuine_red(cwd, branch, commit_hash=None, **kwargs):
+        calls["n"] += 1
+        order.append("push")
+        evidence = kwargs.get("evidence_out")
+        if calls["n"] == 1:
+            # dev advanced concurrently: the first push loses the race.
+            raise implement.PushNonFastForwardError(
+                commit_hash or "x",
+                branch,
+                "non-fast-forward",
+                "git rebase origin/dev",
+            )
+        # The retry push gates the rebuilt tree and fails for real.
+        evidence.update(
+            {
+                "success": False,
+                "gate_reason": implement.GATE_FAILURE_TESTS,
+                "stderr_tail": genuine_red_stderr,
+                "attempts": 1,
+                "retry_trail": [],
+            }
+        )
+        return False
+
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(implement, "run_build", side_effect=_recording_build(order)),
+        patch.object(implement, "git_push_to_dev", side_effect=nff_then_genuine_red),
+        patch.object(
+            implement,
+            "wl_add_comment",
+            side_effect=lambda *args, **kwargs: comments.append(args[1]) or True,
+        ),
+        patch.object(implement.StatusLifecycle, "update_status", status_mock),
+        patch.object(implement, "_push_retry_sleep", lambda seconds: None),
+    ):
+        report = implement.phase_finish("SA-TEST", json_output=True, no_refactor=True)
+
+    assert report["success"] is False, report["message"]
+    # The rebuild ran between the rebase and the retry push, so the gate really
+    # measured the rebuilt tree — and still found a genuine red.
+    assert order == ["build", "push", "build", "push"], order
+    assert calls["n"] == 2, calls
+    push_step = report["steps"]["push"]
+    assert push_step["outcome"] == "push_failed", push_step
+    assert push_step["reason"] == implement.GATE_FAILURE_TESTS, push_step
+    # A genuine red is never excused as a stale-dist/infrastructure condition.
+    assert push_step["reason"] != "stale_shared_build", push_step
+    reset_calls = [
+        call
+        for call in status_mock.call_args_list
+        if len(call.args) > 1 and call.args[1] == "open"
+    ]
+    assert reset_calls, f"item was not reset to open: {status_mock.call_args_list}"
+
+
 # ---------------------------------------------------------------------------
 # AC2 — a stale shared build is a build/resolution diagnosis, never a failure
 # of the pushed change set

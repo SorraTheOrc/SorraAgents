@@ -155,9 +155,13 @@ const payload3 = {
   acceptance_criteria: (fixture.acceptance_criteria || []).map(row),
 };
 const canonical3 = canonicalJson(payload3);
+// Pin schema 2 explicitly: ContextHub's shipped default schema advanced to 3
+// when WL-0MWXJH6GF004A7KF landed, but this known-answer compares the legacy
+// (v2) payload — an unpinned call would silently start comparing schema 3.
 const schema2 = computeContentFingerprint({
   title: fixture.title || '',
   description: fixture.description || '',
+  schema: 2,
 });
 console.log(JSON.stringify({ canonical3, schema3: sha256Hex(canonical3), schema2 }));
 """
