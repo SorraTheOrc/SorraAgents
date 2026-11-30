@@ -14212,6 +14212,9 @@ def phase_finish(
     violation = _worktree_placement_violation(
         worktree_path,
         parent_branch=state.parent_branch if state else DEFAULT_PARENT_BRANCH,
+        baseline=read_session_baseline(
+            worktree_path, work_item_id
+        ),
     )
     if violation:
         msg = violation
@@ -22587,6 +22590,112 @@ def _placement_path_listing(paths: list[str], parent_branch: str) -> str:
     )
 
 
+#: Stable phrasing for the pre-existing-dirt clause of the baseline-aware
+#: placement violation (RISE-0MWOIAXAG008HMK3 AC3). Written once and shared
+#: by both violation builders so a red drive always uses the same wording,
+#: and only when a recorded session baseline carries the pre-existing dirt.
+PRE_EXISTING_DIRT_CLAUSE = (
+    "Already dirty before this session — present in the recorded session "
+    "baseline, so this dirt pre-dates the child's session and is NOT "
+    "attributable to the child."
+)
+
+
+def _preexisting_dirt_clause(
+    surfaces: dict[str, Any], offender: dict[str, Any], paths: list[str]
+) -> str:
+    """Render the pre-existing-dirt clause for one offending surface.
+
+    The baseline record maps each surface to the dirty paths observed before
+    the child's session could write. Paths already listed as post-baseline
+    offenders are excluded so no message names a path twice; a dirty
+    submodule's *inner* paths (from the baseline's expanded entry) are
+    labelled exactly like the offender expansion does. Returns ``""`` when
+    no pre-existing path remains, so a violation without pre-existing dirt
+    carries no pre-dates clause (AC3).
+
+    Args:
+        surfaces: The baseline's ``surfaces`` mapping (surface abs path →
+            snapshot entry with ``dirty`` paths).
+        offender: One offender dict with a ``surface`` abs-path key.
+        paths: The post-baseline offender paths for that surface.
+
+    Returns:
+        The labelled clause (with a path listing), or ``""``.
+    """
+    entry = surfaces.get(offender.get("surface")) or {}
+    if not isinstance(entry, dict):
+        return ""
+    base_dirty = set(entry.get("dirty") or [])
+    preexisting = sorted(p for p in base_dirty if p not in paths)
+    return _render_preexisting_clause(preexisting)
+
+
+def _render_preexisting_clause(preexisting: list[str]) -> str:
+    """Render the pre-dates clause for a known pre-existing path list.
+
+    Returns ``""`` for an empty list, so a violation with no pre-existing
+    dirt carries no pre-dates clause (AC3).
+    """
+    if not preexisting:
+        return ""
+    return (
+        f"\n{PRE_EXISTING_DIRT_CLAUSE}\n"
+        f"{_printable_path_listing(preexisting)}"
+    )
+
+
+def _split_offending_by_baseline(
+    baseline: dict[str, Any] | None,
+    surface: Path,
+    offending: list[str],
+) -> tuple[list[str], list[str]]:
+    """Split *offending* into ``(post_baseline, pre_existing)`` paths.
+
+    *offending* is a surface's **full** dirty set (used by the finish-time
+    guard, which does not itself compare against a baseline). When a baseline
+    is supplied, its recorded dirty paths for that surface split the set:
+    paths absent from the baseline are *post-baseline* (attributable to the
+    child), paths present are *pre-existing* (they pre-date the session).
+
+    With no baseline — or a baseline that does not cover the surface — every
+    path is treated as post-baseline, so the message is byte-identical to the
+    legacy wording and detection is never weakened.
+
+    Args:
+        baseline: The session-baseline record (or raw surface mapping), or
+            ``None``.
+        surface: The change surface the offending paths belong to.
+        offending: The surface's full dirty path list.
+
+    Returns:
+        A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
+        union is exactly *offending* (no path is dropped or duplicated).
+    """
+    surfaces = _baseline_surfaces(baseline)
+    entry = surfaces.get(str(surface.resolve())) or {}
+    if not isinstance(entry, dict):
+        return list(offending), []
+    base_dirty = set(entry.get("dirty") or [])
+    if not base_dirty:
+        return list(offending), []
+    post = sorted(p for p in offending if p not in base_dirty)
+    pre = sorted(p for p in offending if p in base_dirty)
+    return post, pre
+
+
+def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the ``surfaces`` mapping of a baseline record (or ``{}``)."""
+    if not isinstance(baseline, dict):
+        return {}
+    raw = baseline.get("surfaces")
+    if isinstance(raw, dict):
+        return raw
+    # A raw surface mapping (surface abs-path keys → entries) is also
+    # accepted, mirroring :func:`_foreign_surface_offenders_since`.
+    return baseline if all(isinstance(k, str) for k in baseline) else {}
+
+
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
 #: (created by ``implement.py start``) and ``audit-exec-<WORK-ITEM-ID>`` (the
 #: audit runner's sandbox). Both name their owning work item, so a worktree
@@ -22801,6 +22910,7 @@ def _worktree_placement_violation(
     cwd: str | None = None,
     repo_root: str | None = None,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
+    baseline: dict[str, Any] | None = None,
 ) -> str | None:
     """Return an error message when implementation work landed outside the worktree.
 
@@ -22828,6 +22938,11 @@ def _worktree_placement_violation(
             ``os.getcwd()``).
         repo_root: Main repo root (defaults to discovery from *cwd*).
         parent_branch: Branch the worktree forked from (default: ``dev``).
+        baseline: Optional session-baseline record. When supplied, the
+            sibling-branch message splits its dirty paths into post-baseline
+            offenders and pre-existing dirt, adding the pre-dates clause
+            (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged: a dirty live
+            sibling containing cwd is still a violation.
 
     Returns:
         An actionable error message string (naming both roots when the work
@@ -22862,7 +22977,20 @@ def _worktree_placement_violation(
             offending = _main_checkout_offending_paths(
                 str(sibling), expected_dirty=sibling_expected
             )
-            evidence = _placement_path_listing(offending, parent_branch)
+            # Split the full dirty set into post-baseline offenders and
+            # pre-existing dirt when a baseline was supplied, so the clause
+            # names only what pre-dates the session and no path is listed
+            # twice (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged.
+            post, pre = _split_offending_by_baseline(
+                baseline, sibling, offending
+            )
+            if post:
+                evidence = _placement_path_listing(post, parent_branch)
+            elif not pre:
+                evidence = _placement_path_listing(offending, parent_branch)
+            else:
+                evidence = ""
+            pre_clause = _render_preexisting_clause(pre)
             return (
                 f"Work done outside the worktree: uncommitted changes were "
                 f"found in the sibling worktree {sibling} while this "
@@ -22870,7 +22998,7 @@ def _worktree_placement_violation(
                 f"write only inside its own worktree ({wt} — the "
                 f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
                 f"another work item and racing its session is forbidden. "
-                f"{evidence}\n"
+                f"{evidence}{pre_clause}\n"
                 f"Move these changes into {wt} (or discard them), then "
                 f"re-run `implement.py finish`."
             )
@@ -23231,18 +23359,28 @@ def _format_baseline_violation(
     root: Path,
     offenders: list[dict[str, Any]],
     parent_branch: str,
+    baseline: dict[str, Any] | None = None,
 ) -> str:
     """Render a post-baseline placement violation naming paths and roots.
 
     Every offending surface is named with the paths that appeared since the
     baseline (and a note when the surface only gained commits), and the
     child's own worktree is always named so the operator knows where the work
-    belongs.
+    belongs. When *baseline* records pre-existing dirt on an offending
+    surface, the message adds a labelled pre-dates clause naming those paths
+    (RISE-0MWOIAXAG008HMK3 AC3), so the operator can tell "this child wrote
+    here" from "this was already dirty".
     """
+    surfaces: dict[str, Any] = {}
+    if isinstance(baseline, dict):
+        raw = baseline.get("surfaces", baseline)
+        if isinstance(raw, dict):
+            surfaces = raw
     parts: list[str] = []
     for offender in offenders:
         surface = Path(offender["surface"])
         paths = list(offender.get("paths") or [])
+        pre_clause = _preexisting_dirt_clause(surfaces, offender, paths)
         if surface.resolve() == root.resolve():
             parts.append(
                 f"Child {child_id} produced changes in the main checkout at "
@@ -23250,6 +23388,7 @@ def _format_baseline_violation(
                 f"baseline. The worktree has no changes (no dirty files and "
                 f"no commits ahead of {parent_branch}). Offending "
                 f"main-checkout paths:\n{_printable_path_listing(paths)}"
+                f"{pre_clause}"
             )
             continue
         ahead_note = (
@@ -23266,6 +23405,7 @@ def _format_baseline_violation(
             f"work did not land in its own worktree — `cwd` is not sufficient "
             f"and a sibling worktree belongs to another work item. "
             f"{_placement_path_listing(paths, parent_branch)}"
+            f"{pre_clause}"
         )
     return (
         "\n\n".join(parts)
@@ -23406,7 +23546,7 @@ def _child_main_checkout_violation(
         if not reportable:
             return None
         return _format_baseline_violation(
-            child_id, wt, root, reportable, parent_branch
+            child_id, wt, root, reportable, parent_branch, baseline
         )
 
     offending = _main_checkout_offending_paths(str(root), expected_dirty=root_expected)

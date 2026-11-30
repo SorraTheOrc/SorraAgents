@@ -2164,8 +2164,16 @@ class TestBaselineAwareGenuineStray:
 
         assert violation is not None
         assert "stray-main.txt" in violation
-        assert "preexisting-main.txt" not in violation
         assert str(canonical_child) in violation
+        # The pre-existing dirt is named, but only in the labelled pre-dates
+        # clause — never as an offending (post-baseline) path
+        # (RISE-0MWOIAXAG008HMK3 AC3).
+        offending_part, _, clause_part = violation.partition(
+            implement.PRE_EXISTING_DIRT_CLAUSE
+        )
+        assert "stray-main.txt" in offending_part
+        assert "preexisting-main.txt" not in offending_part
+        assert "preexisting-main.txt" in clause_part
 
     def test_post_baseline_sibling_write_still_fails_closed(
         self, rooted_repo: Path, canonical_child: Path
@@ -2181,7 +2189,15 @@ class TestBaselineAwareGenuineStray:
         assert violation is not None
         assert "stray-sibling.ts" in violation
         assert str(live) in violation
-        assert "preexisting-sibling.ts" not in violation
+        # The pre-existing sibling dirt is named, but only in the labelled
+        # pre-dates clause, never as an offending path
+        # (RISE-0MWOIAXAG008HMK3 AC3).
+        offending_part, _, clause_part = violation.partition(
+            implement.PRE_EXISTING_DIRT_CLAUSE
+        )
+        assert "stray-sibling.ts" in offending_part
+        assert "preexisting-sibling.ts" not in offending_part
+        assert "preexisting-sibling.ts" in clause_part
 
     def test_preexisting_dirt_only_is_no_violation(
         self, rooted_repo: Path, canonical_child: Path
@@ -2221,3 +2237,149 @@ class TestBaselineAwareGenuineStray:
         assert report["success"] is False
         assert report["placement_violation"] is True
         assert str(live) in report["message"]
+
+
+class TestViolationMessageNamesPreExistingDirt:
+    """AC3: the message states which dirt pre-dates the child's session.
+
+    A post-baseline write that coexists with pre-existing dirt produces a
+    message that names the child worktree, the specific changed paths AND the
+    recorded pre-existing dirt — explicitly labelled as pre-dating the
+    session. A violation with no pre-existing dirt contains no pre-dates
+    clause, and a surface that gained commits is described as new, distinct
+    from the pre-existing-dirt clause.
+    """
+
+    def _violation(
+        self, rooted_repo: Path, canonical_child: Path, baseline
+    ) -> str | None:
+        with _patch_wl_show({LIVE_ITEM: {"id": LIVE_ITEM, "status": "in-progress"}}):
+            return implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+                baseline=baseline,
+            )
+
+    def test_post_baseline_sibling_write_names_preexisting_dirt(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        # Track the parent dirs so the nested dirt surfaces as individual
+        # paths in ``git status`` (an untracked dir would collapse to ``?? src/``).
+        docs = live / "docs" / "dev"
+        docs.mkdir(parents=True, exist_ok=True)
+        (docs / ".keep").write_text("k\n", encoding="utf-8")
+        src = live / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / ".keep").write_text("k\n", encoding="utf-8")
+        gs.commit_all(live, "track dir scaffolding")
+        (docs / "notes.md").write_text("x\n", encoding="utf-8")
+        baseline = _establish_baseline(canonical_child)
+
+        (live / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        # names the child's own worktree and the specific changed path
+        assert str(canonical_child) in violation
+        assert "src/new.py" in violation
+        # states the recorded pre-existing dirt pre-dates the session
+        assert "docs/dev/notes.md" in violation
+        assert "pre-dates" in violation
+        # no path is listed twice (offender list and pre-existing group)
+        assert violation.count("src/new.py") == 1
+        assert violation.count("docs/dev/notes.md") == 1
+
+    def test_no_preexisting_dirt_has_no_predates_clause(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        baseline = _establish_baseline(canonical_child)
+
+        (rooted_repo / "stray-main.txt").write_text("x\n", encoding="utf-8")
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert str(canonical_child) in violation
+        assert "stray-main.txt" in violation
+        assert "pre-dates" not in violation
+
+    def test_surface_that_gained_commits_is_stated_as_new(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+
+        _commit(live, "sibling-commit.ts", branch_tag=LIVE_ITEM)
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert str(live) in violation
+        assert "gained commits ahead" in violation
+        # the commit note is distinct from a pre-existing-dirt clause
+        assert "pre-dates" not in violation
+
+
+class TestWorktreePlacementViolationPreDates:
+    """AC3: the finish-time builder emits the same pre-dates clause.
+
+    ``_worktree_placement_violation`` is the cwd-sensitive finish guard. Its
+    sibling branch must split a dirty sibling into post-baseline offenders and
+    pre-existing dirt when a session baseline is supplied, keeping detection
+    unchanged and never listing a path twice (RISE-0MWOIAXAG008HMK3 AC3).
+    """
+
+    def _violation(
+        self, rooted_repo: Path, canonical_child: Path, cwd: Path, baseline
+    ):
+        with _patch_wl_show({LIVE_ITEM: {"id": LIVE_ITEM, "status": "in-progress"}}):
+            return implement._worktree_placement_violation(
+                str(canonical_child),
+                cwd=str(cwd),
+                repo_root=str(rooted_repo),
+                parent_branch=PARENT_BRANCH,
+                baseline=baseline,
+            )
+
+    def _seed_sibling(self, live: Path) -> None:
+        docs = live / "docs" / "dev"
+        docs.mkdir(parents=True, exist_ok=True)
+        (docs / ".keep").write_text("k\n", encoding="utf-8")
+        src = live / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / ".keep").write_text("k\n", encoding="utf-8")
+        gs.commit_all(live, "track dir scaffolding")
+        (docs / "notes.md").write_text("x\n", encoding="utf-8")
+
+    def test_sibling_branch_splits_offenders_and_preexisting_dirt(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        self._seed_sibling(live)
+        baseline = _establish_baseline(canonical_child)
+
+        (live / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        violation = self._violation(rooted_repo, canonical_child, live, baseline)
+
+        assert violation is not None
+        offending_part, _, clause_part = violation.partition(
+            implement.PRE_EXISTING_DIRT_CLAUSE
+        )
+        assert "src/new.py" in offending_part
+        assert "docs/dev/notes.md" not in offending_part
+        assert "docs/dev/notes.md" in clause_part
+        assert violation.count("src/new.py") == 1
+        assert violation.count("docs/dev/notes.md") == 1
+
+    def test_sibling_branch_without_baseline_has_no_predates_clause(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        self._seed_sibling(live)
+
+        violation = self._violation(rooted_repo, canonical_child, live, None)
+
+        assert violation is not None
+        assert "docs/dev/notes.md" in violation
+        assert implement.PRE_EXISTING_DIRT_CLAUSE not in violation

@@ -444,6 +444,16 @@ mistaken for work — and it disappears with the worktree.
   violation. The message names the offending paths, the offending sibling
   root(s) and the child's own worktree, and says so when a surface only gained
   commits.
+- **Pre-existing dirt is named, never silently buried.** When the offending
+  surface also held dirt at the baseline, the violation message adds a
+  separate, clearly labelled clause — `PRE_EXISTING_DIRT_CLAUSE` — naming
+  those paths and stating that they pre-date the child's session and are not
+  attributable to the child. The clause is emitted by both violation builders
+  (`_child_main_checkout_violation` via `_format_baseline_violation`, and the
+  sibling branch of `_worktree_placement_violation`), always through
+  `_printable_path_listing`/`_placement_path_listing`, so a path is never
+  listed twice and a violation with no pre-existing dirt carries no pre-dates
+  clause (RISE-0MWOIAXAG008HMK3 AC3).
 - **Never silently exempts.** A missing baseline is filled with an ambient one
   (the never-spawned child); a corrupt, unreadable or foreign-child baseline is
   **not** trusted, and the guard falls back to the legacy full scan. The
@@ -481,6 +491,11 @@ bare submodule path (RISE-0MWOIAXAG008HMK3 AC1/AC2).
 The declarations are pinned by
 `skill/implement/tests/test_drive_sibling_worktree_stray.py`
 (`TestPerWorktreeExpectedDirtyResolution`, `TestSubmoduleNoiseIsNotASurface`).
+The pre-existing-dirt wording is pinned by the same file's
+`TestViolationMessageNamesPreExistingDirt` (the `_child_main_checkout_violation`
+message contract) and `TestWorktreePlacementViolationPreDates` (the finish-time
+sibling branch), plus the two `TestBaselineAwareGenuineStray` cases that now
+assert pre-existing dirt appears **only** in the pre-dates clause.
 
 ### Driven-child red-gate stop rule
 

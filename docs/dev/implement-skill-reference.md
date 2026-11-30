@@ -628,12 +628,26 @@ the legacy full scan unchanged (no existing caller regresses).
   `None` and the legacy full scan applies. The genuine post-baseline write
   still fails closed, naming the offending paths, the offending sibling
   root(s) and the child's own worktree.
+- **Pre-existing dirt is labelled, not hidden (RISE-0MWOIAXAG008HMK3 AC3).**
+  When an offending surface was already dirty at the baseline, both violation
+  builders — `_format_baseline_violation` (used by
+  `_child_main_checkout_violation`) and the sibling branch of
+  `_worktree_placement_violation` — add a labelled pre-dates clause
+  (`PRE_EXISTING_DIRT_CLAUSE`) naming those paths and stating that they
+  pre-date the session and are not attributable to the child. The finish-time
+  guard gains the same clause by receiving the worktree's persisted session
+  baseline (`read_session_baseline(worktree_path, work_item_id)`) from
+  `phase_finish`; its detection is unchanged, so a dirty live sibling holding
+  cwd still fails closed. Pre-existing paths are excluded from the offender
+  listing, so no path is named twice, and a violation with no pre-existing
+  dirt carries no pre-dates clause.
 
 Regression coverage:
 `skill/implement/tests/test_drive_sibling_worktree_stray.py`
 (`TestForeignSurfaceSnapshotPrimitive`, `TestSessionBaselineRecord`,
 `TestNeverSpawnedChildIgnoresAmbientDirt`, `TestDriveSpawnsDespiteAmbientDirt`,
-`TestBaselineAwareGenuineStray`).
+`TestBaselineAwareGenuineStray`, `TestViolationMessageNamesPreExistingDirt`,
+`TestWorktreePlacementViolationPreDates`).
 
 ### The test suite is driven-session independent (SA-0MWJHN2I8005E7BK)
 
