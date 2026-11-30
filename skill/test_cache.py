@@ -40,6 +40,15 @@ module adds a caching layer so repeated verification is cheap:
   Failed (non-zero-exit) runs use a short 5-minute TTL instead
   (SA-0MSJELL44009XYIL) so transient infra failures are not re-served as
   current results.
+  A failed entry is also re-executed when the workspace **build output** was
+  written after the verdict was recorded (WL-0MWRZZ98Y007RKZ4): build output
+  is gitignored, so a rebuild never changes the git-state key, and without
+  this rule a red caused by a stale/missing build was replayed for the whole
+  failed-run TTL after the documented `npm run build:shared` remedy. The
+  comparison is bounded to the known build preconditions (the resolved
+  `@worklog/shared` `dist/` and the repository root `dist/`, see
+  :func:`newest_build_artefact_mtime`); green entries pay no filesystem cost
+  and are served exactly as before.
 - **Correctness first**: a hit requires the git state to match AND the run to
   be within the TTL. Corrupt/unreadable entries degrade to a fresh run and
   never raise into the caller. ``force`` / ``no_cache`` bypass the cache.
@@ -921,6 +930,195 @@ def _entry_dir(
 
 
 # ---------------------------------------------------------------------------
+# Build-artefact freshness for cached failures
+# ---------------------------------------------------------------------------
+
+#: Specifier segments the run-once preflight resolves to prove which
+#: ``@worklog/shared`` package a run actually loads. Mirrored from ContextHub's
+#: ``tests/shared-dist-guard.ts`` (``SHARED_BUILD_SPECIFIER``); the artefact
+#: tail is appended to locate the file the package ``exports`` map resolves.
+_SHARED_PACKAGE_SEGMENTS = ("node_modules", "@worklog", "shared")
+_SHARED_ARTEFACT_RELPATH = ("dist", "worklog-paths.js")
+
+#: Bounded ancestor levels walked when locating the repository root (mirrors
+#: the preflight's ``REPO_ROOT_SEARCH_DEPTH``).
+_REPO_ROOT_SEARCH_DEPTH = 8
+
+#: Dependency fields scanned for a local ``@worklog/shared`` declaration.
+_DEPENDENCY_FIELDS = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+#: Prefixes that declare ``@worklog/shared`` as a local, in-repo dependency.
+_LOCAL_DEPENDENCY_PREFIXES = ("file:", "workspace:", "link:")
+
+
+def _realpath(path: Path) -> Path:
+    """Resolve *path* through symlinks, falling back to it unchanged."""
+    try:
+        return Path(os.path.realpath(path))
+    except OSError:  # pragma: no cover - defensive
+        return path
+
+
+def _newest_mtime(path: Path) -> float | None:
+    """Newest mtime (epoch seconds) of *path* or any file under it, else None.
+
+    A missing/unreadable path yields ``None`` so callers can distinguish
+    "absent" from "old". Mirrors the preflight's ``newestSourceMtime`` walk;
+    it is only ever called for a *failed* cache lookup, never on a green hit.
+    """
+    try:
+        if path.is_file():
+            return path.stat().st_mtime
+        if not path.is_dir():
+            return None
+    except OSError:
+        return None
+    newest: float | None = None
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                mtime = (Path(dirpath) / name).stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest:
+                newest = mtime
+    return newest
+
+
+def _looks_like_worklog_repo(directory: Path) -> bool:
+    """Whether *directory* is a Worklog repository root.
+
+    Mirrors the preflight's ``looksLikeWorklogRepo``: the workspace package
+    manifest, a surviving ``packages/shared`` directory, or a root manifest
+    that declares ``@worklog/shared`` as a local dependency (which survives a
+    whole-directory wipe of ``packages/shared``).
+    """
+    try:
+        if (directory / "packages" / "shared" / "package.json").is_file():
+            return True
+        if (directory / "packages" / "shared").is_dir():
+            return True
+    except OSError:  # pragma: no cover - defensive
+        pass
+    try:
+        manifest = json.loads((directory / "package.json").read_text())
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    for field in _DEPENDENCY_FIELDS:
+        section = manifest.get(field)
+        if not isinstance(section, dict):
+            continue
+        declared = section.get("@worklog/shared")
+        if isinstance(declared, str) and declared.startswith(
+            _LOCAL_DEPENDENCY_PREFIXES
+        ):
+            return True
+    return False
+
+
+def _repo_root_from_cwd(cwd: Path) -> Path | None:
+    """Walk up from *cwd* (bounded) to the nearest Worklog repository root."""
+    directory = cwd
+    for _depth in range(_REPO_ROOT_SEARCH_DEPTH + 1):
+        if _looks_like_worklog_repo(directory):
+            return directory
+        parent = directory.parent
+        if parent == directory:
+            return None
+        directory = parent
+    return None
+
+
+def _repo_root_from_package_dir(package_dir: Path) -> Path | None:
+    """``<root>/packages/shared`` -> ``<root>``; ``None`` when relocated.
+
+    A package outside a ``packages/`` workspace directory (a relocated bundle)
+    yields ``None`` so the cache never names a guessed rebuild root.
+    """
+    packages_dir = package_dir.parent
+    if packages_dir.name != "packages":
+        return None
+    return packages_dir.parent
+
+
+def _resolve_shared_package_dir(cwd: Path) -> tuple[Path, Path] | None:
+    """Return ``(package_dir, repo_root)`` for the shared build a run loads.
+
+    Mirrors the preflight's resolution: first the package the run actually
+    loads, found through ``node_modules/@worklog/shared/dist/worklog-paths.js``
+    (symlinks followed, walking up from ``cwd``); failing that, the artefact
+    expected under a discoverable repository root. ``None`` (fail-closed)
+    when neither resolves — an unbuilt/relocated checkout keeps today's
+    replay behaviour rather than entering a re-run loop.
+    """
+    for base in (cwd, *cwd.parents):
+        candidate = base.joinpath(
+            *_SHARED_PACKAGE_SEGMENTS, *_SHARED_ARTEFACT_RELPATH
+        )
+        try:
+            exists = candidate.exists()
+        except OSError:  # pragma: no cover - defensive
+            exists = False
+        if not exists:
+            continue
+        # ``<package_dir>/dist/worklog-paths.js`` -> ``<package_dir>``.
+        package_dir = _realpath(candidate).parent.parent
+        repo_root = _repo_root_from_package_dir(package_dir)
+        if repo_root is None:
+            return None  # relocated bundle — never guess a root
+        return package_dir, repo_root
+
+    repo_root = _repo_root_from_cwd(cwd)
+    if repo_root is None:
+        return None
+    return repo_root / "packages" / "shared", repo_root
+
+
+def _build_artefact_roots(cwd: Path) -> list[Path]:
+    """Bounded build-artefact directories that are test preconditions.
+
+    The set is deliberately small: the resolved ``@worklog/shared`` package's
+    ``dist/`` plus the repository root's ``dist/``. Enumerating arbitrary
+    gitignored paths would be unbounded and slow.
+    """
+    resolved = _resolve_shared_package_dir(cwd)
+    if resolved is None:
+        return []
+    package_dir, repo_root = resolved
+    roots: list[Path] = []
+    for root in (package_dir / "dist", repo_root / "dist"):
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError:  # pragma: no cover - defensive
+            continue
+    return roots
+
+
+def newest_build_artefact_mtime(cwd: str | Path | None = None) -> float | None:
+    """Newest mtime (epoch seconds) of the bounded build artefacts at *cwd*.
+
+    Returns ``None`` when no build artefact resolves (missing/unreadable
+    ``packages/shared/dist``, no discoverable repository root) so the
+    failure-invalidation gate in :func:`lookup` degrades to today's replay
+    behaviour instead of raising or forcing a re-run loop.
+    """
+    roots = _build_artefact_roots(Path(cwd or os.getcwd()).resolve())
+    newest: float | None = None
+    for root in roots:
+        mtime = _newest_mtime(root)
+        if mtime is not None and (newest is None or mtime > newest):
+            newest = mtime
+    return newest
+
+
+# ---------------------------------------------------------------------------
 # Lookup / store
 # ---------------------------------------------------------------------------
 
@@ -973,8 +1171,20 @@ def lookup(
     ``None`` when nothing was observed) and ``abort_notice`` (a human-readable
     sentence). The green verdict is still served — the abort is reported
     alongside it, never silently accepted as green.
+
+    **A cached failure is invalidated when the build output was written after
+    the verdict was recorded** (WL-0MWRZZ98Y007RKZ4). Build output is
+    gitignored by design, so a rebuild never changes the git-state key; a red
+    verdict whose cause was a stale/missing build would otherwise be replayed
+    for the whole failed-run TTL after the documented ``npm run build:shared``
+    remedy. On an entry with ``exit_code != 0`` the newest mtime of the bounded
+    build artefacts (:func:`newest_build_artefact_mtime`) is compared with the
+    entry's ``completed_at``; a newer artefact is a miss. A green entry
+    (``exit_code == 0``) is served exactly as today, so the pass contract and
+    the audit cache are unchanged.
     """
-    entry_dir = _entry_dir(command, git_state, cwd or os.getcwd(), test_type)
+    cwd_path = Path(cwd or os.getcwd()).resolve()
+    entry_dir = _entry_dir(command, git_state, cwd_path, test_type)
     meta_path = entry_dir / "metadata.json"
     try:
         meta = json.loads(meta_path.read_text())
@@ -1002,6 +1212,23 @@ def lookup(
     effective_ttl = ttl if exit_code == 0 else min(ttl, FAILED_RUN_TTL_SECONDS)
     if time.time() - completed_at > effective_ttl:
         return None  # expired TTL
+
+    # A cached failure is not replayed once the workspace build output has
+    # been written since the verdict was recorded (WL-0MWRZZ98Y007RKZ4). Build
+    # output is gitignored, so it never changes the git-state key: without this
+    # gate the documented `npm run build:shared` remedy appears not to work and
+    # the stale red is re-served for the whole failed-run TTL. Green entries
+    # pay no filesystem cost (exit_code == 0 short-circuits) and are served
+    # exactly as today.
+    if exit_code != 0:
+        newest_artefact = newest_build_artefact_mtime(cwd_path)
+        if newest_artefact is not None and newest_artefact > completed_at:
+            LOG.info(
+                "test cache: cached failure for %r invalidated — build output "
+                "was written after the verdict was recorded",
+                command,
+            )
+            return None
 
     return {
         "stdout": stdout,
@@ -1798,6 +2025,7 @@ __all__ = [
     "is_abort_result",
     "lookup",
     "mirror_cache_entries",
+    "newest_build_artefact_mtime",
     "normalize_test_command",
     "query_cached",
     "run_cached",

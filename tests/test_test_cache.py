@@ -778,6 +778,230 @@ def test_failed_run_ttl_constant_is_short() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Build-artefact failure invalidation (WL-0MWRZZ98Y007RKZ4)
+#
+# Build output is gitignored, so a rebuild never changes the git-state cache
+# key. A cached FAILURE whose cause was a stale/missing build therefore used to
+# be replayed for the whole failed-run TTL even after `npm run build:shared`.
+# These tests pin the invalidation contract with controlled mtimes (never
+# wall-clock timing): a hit before the artefact write, a miss after it.
+# ---------------------------------------------------------------------------
+
+
+def _materialise_shared_build(repo: Path) -> Path:
+    """Create a resolvable ``@worklog/shared`` build the cache can see.
+
+    Mirrors a real checkout: ``packages/shared/dist`` holds the artefact the
+    package ``exports`` map resolves, and ``node_modules/@worklog/shared`` is a
+    symlink to the package (the link farm the runner loads). The returned path
+    is the artefact whose mtime a rebuild would refresh.
+    """
+    shared = repo / "packages" / "shared"
+    dist = shared / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    artefact = dist / "worklog-paths.js"
+    artefact.write_text("module.exports = {};\n")
+    (shared / "package.json").write_text('{"name": "@worklog/shared"}\n')
+    worklog_dir = repo / "node_modules" / "@worklog"
+    worklog_dir.mkdir(parents=True, exist_ok=True)
+    link = worklog_dir / "shared"
+    if not link.exists():
+        os.symlink("../../packages/shared", link)
+    return artefact
+
+
+@pytest.fixture
+def artefact_repo(git_repo: Path) -> Path:
+    """A git repo with a gitignored, resolvable shared build.
+
+    ``packages/``, ``node_modules/`` and ``dist/`` are gitignored so writing
+    build output leaves the git-state fingerprint unchanged — exactly the
+    condition under which the old cache replayed a stale red.
+    """
+    (git_repo / ".gitignore").write_text("node_modules/\ndist/\npackages/\n")
+    git(git_repo, "add", ".gitignore")
+    git(git_repo, "commit", "-q", "-m", "ignore build output")
+    _materialise_shared_build(git_repo)
+    return git_repo
+
+
+def _set_mtime(path: Path, epoch: float) -> None:
+    """Pin *path*'s mtime explicitly so the test never depends on the clock."""
+    os.utime(path, (epoch, epoch))
+
+
+def test_newest_build_artefact_mtime_resolves_shared_dist(
+    artefact_repo: Path,
+) -> None:
+    """The helper resolves the shared build the run loads (bounded artefact set)."""
+    from test_cache import newest_build_artefact_mtime
+
+    artefact = _materialise_shared_build(artefact_repo)
+    _set_mtime(artefact, 1_000_000.0)
+    assert newest_build_artefact_mtime(artefact_repo) == 1_000_000.0
+
+
+def test_newest_build_artefact_mtime_is_none_without_a_build(
+    git_repo: Path,
+) -> None:
+    """No resolvable build => None (fail-closed, no invalidation, no loop)."""
+    from test_cache import newest_build_artefact_mtime
+
+    assert newest_build_artefact_mtime(git_repo) is None
+
+
+def test_cached_pass_survives_a_build_artefact_write(artefact_repo: Path) -> None:
+    """AC1: a cached pass is still served after a build-style artefact write."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert first["cached"] is False
+    assert calls == ["npm --silent test"]
+
+    # A build-style write newer than the green verdict must NOT invalidate it.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    second = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert second["cached"] is True
+    assert calls == ["npm --silent test"]  # the pass was not re-executed
+
+
+def test_cached_failure_invalidated_by_newer_build_artefact(
+    artefact_repo: Path,
+) -> None:
+    """AC2/AC3: replay before the rebuild, re-execute after it (red-first)."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert first["cached"] is False
+    assert first["exit_code"] == 1
+
+    # Same git state, no rebuild: the failure is replayed (cache hit).
+    replayed = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
+
+    # A build-style artefact write newer than the verdict: the failure must be
+    # re-executed, not replayed, and the refreshed verdict stored.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    rerun = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert rerun["cached"] is False
+    assert rerun["exit_code"] == 0
+    assert len(calls) == 2
+
+    # The refreshed green entry now serves (the invalidation is not sticky).
+    served = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert served["cached"] is True
+    assert len(calls) == 2
+
+
+def test_query_cached_misses_a_failure_after_a_build_write(
+    artefact_repo: Path,
+) -> None:
+    """Read-only consumers (audit) also stop seeing the rebuilt-over red."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert query_cached("npm test", cwd=str(artefact_repo)) is not None
+
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    assert query_cached("npm test", cwd=str(artefact_repo)) is None
+
+
+def test_root_dist_write_invalidates_cached_failure(git_repo: Path) -> None:
+    """AC2: the root ``dist/`` is part of the bounded artefact set too."""
+    (git_repo / ".gitignore").write_text("dist/\n")
+    (git_repo / "package.json").write_text(
+        '{"name": "root", '
+        '"dependencies": {"@worklog/shared": "file:packages/shared"}}\n'
+    )
+    git(git_repo, "add", ".gitignore", "package.json")
+    git(git_repo, "commit", "-q", "-m", "declare a local shared dependency")
+    root_dist = git_repo / "dist"
+    root_dist.mkdir()
+    artefact = root_dist / "index.js"
+    artefact.write_text("// built\n")
+
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert first["cached"] is False
+    replayed = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert replayed["cached"] is True
+
+    _set_mtime(artefact, first["completed_at"] + 60)
+    rerun = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls)
+    )
+    assert rerun["cached"] is False
+    assert len(calls) == 2
+
+
+def test_cached_failure_replayed_when_no_build_artefact_resolves(
+    git_repo: Path,
+) -> None:
+    """AC4: a never-built checkout keeps today's replay (no re-run loop)."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert first["cached"] is False
+    replayed = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
+
+
+def test_older_build_artefact_does_not_invalidate_cached_failure(
+    artefact_repo: Path,
+) -> None:
+    """An artefact older than the verdict (no rebuild) keeps the failure cached."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    # Explicitly *older* than the verdict: nothing was rebuilt since.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] - 60
+    )
+    replayed = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
 # PATH augmentation for user-installed executables (SA-0MSUZAJPC003BS66)
 # ---------------------------------------------------------------------------
 

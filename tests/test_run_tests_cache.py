@@ -8,6 +8,8 @@ All tests use a stub/temp git repo so no real suite is ever executed.
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -342,6 +344,68 @@ def test_expired_ttl_causes_reexecution(
     assert code == 0
     assert len(fake_run) == 2
     assert out["suites"]["pytest"]["cached"] is False
+
+
+# ---------------------------------------------------------------------------
+# Build-artefact failure invalidation (WL-0MWRZZ98Y007RKZ4)
+#
+# End-to-end proof at the runner level: a cached red is replayed on unchanged
+# state, but a build-style artefact write (invisible to the git fingerprint)
+# forces re-execution — the `cached` flag flips from replayed to executed.
+# ---------------------------------------------------------------------------
+
+
+def _materialise_shared_build(repo: Path) -> Path:
+    """Create a gitignored, resolvable shared build under *repo*.
+
+    Returns the artefact path a rebuild would refresh.
+    """
+    (repo / ".gitignore").write_text("node_modules/\ndist/\npackages/\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore build output")
+    shared = repo / "packages" / "shared"
+    (shared / "dist").mkdir(parents=True)
+    artefact = shared / "dist" / "worklog-paths.js"
+    artefact.write_text("module.exports = {};\n")
+    (shared / "package.json").write_text('{"name": "@worklog/shared"}\n')
+    worklog_dir = repo / "node_modules" / "@worklog"
+    worklog_dir.mkdir(parents=True)
+    os.symlink("../../packages/shared", worklog_dir / "shared")
+    return artefact
+
+
+def test_rebuild_invalidates_cached_failure_at_runner_level(
+    cache_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """AC5: the run JSON's ``cached`` flag flips to executed after a rebuild."""
+    artefact = _materialise_shared_build(cache_repo)
+    calls: list[str] = []
+
+    def failing(cmd: list[str], **kwargs) -> SimpleNamespace:
+        calls.append(" ".join(cmd))
+        return SimpleNamespace(
+            returncode=1, stdout="FAILED tests/test_x.py::test_y\n1 failed\n", stderr=""
+        )
+
+    monkeypatch.setattr(rt, "_run_cmd", failing)
+
+    _code, out = run_main_json(capsys, ["--suite", "pytest", "--json"])
+    assert out["suites"]["pytest"]["cached"] is False
+    assert len(calls) == 1
+
+    # Unchanged git state, no rebuild: the red verdict is replayed.
+    _code, out = run_main_json(capsys, ["--suite", "pytest", "--json"])
+    assert out["suites"]["pytest"]["cached"] is True
+    assert len(calls) == 1
+
+    # A build-style artefact write newer than the verdict forces execution.
+    future = time.time() + 60
+    os.utime(artefact, (future, future))
+    _code, out = run_main_json(capsys, ["--suite", "pytest", "--json"])
+    assert out["suites"]["pytest"]["cached"] is False
+    assert len(calls) == 2
 
 
 # ---------------------------------------------------------------------------
