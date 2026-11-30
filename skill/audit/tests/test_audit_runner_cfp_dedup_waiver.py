@@ -540,6 +540,16 @@ def _run_issue(updates: list, *, existing_chores: list[dict]) -> int:
             return_value={"success": True, "findings": [finding],
                           "fixes_applied": 0},
         ),
+        # The remediation path refuses to touch a ``dev`` main checkout
+        # (SA-0MWM8XZNI0028SRU) and its commit helper refuses too. This
+        # end-to-end gate test is about producer-flag bookkeeping, not about
+        # where the suite runs, so the guard is allowed and the commit is
+        # stubbed — otherwise the outcome would depend on the checkout's
+        # branch (green in a worktree, red in the main checkout).
+        mock.patch.object(audit_runner, "main_checkout_dev_commit_refusal",
+                          return_value=None),
+        mock.patch.object(audit_runner, "_commit_config_remediation",
+                          return_value="deadbee"),
     ):
         return audit_runner.cmd_issue(
             "TEST-1", persist=False, force=True, runner=runner,
