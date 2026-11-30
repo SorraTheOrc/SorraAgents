@@ -1,8 +1,9 @@
-#!/usr/bin/env python3
 # <!-- REFACTOR-SA-0MX1XR4MH004PXIA
 # smell: formatting
 # severity: low
-# description: Shebang is present but file is not executable
+# description: Shebang is present but file is not executable (shebang removed:
+# this is a pytest module, not a script, matching the other 67 audit test
+# modules that carry no shebang)
 # -->
 """Tests: the audit reconciles acceptance criteria with the AC table.
 
