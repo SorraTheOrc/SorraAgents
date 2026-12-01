@@ -102,6 +102,31 @@ class TestIntakeCwdIndependence:
             assert cmd[:4] == ["wl", "--worklog-dir", "/fake/proj/.worklog", "update"]
             assert "--status" in cmd and "in_progress" in cmd
 
+    def test_start_cli_defaults_assignee_to_intake(self):
+        """``intake.py start <id>`` with no ``--assignee`` claims with Intake.
+
+        AC1 of SA-0MWFK93W1002Y67W: the documented CLI default must be
+        honoured rather than silently overridden by argparse's ``None``
+        default, which ``main()`` forwards into ``cmd_start``.
+        """
+        assert (
+            intake.build_parser().parse_args(["start", "TEST-123"]).assignee
+            == "Intake"
+        )
+        with (
+            mock.patch("shared.status_lifecycle.subprocess.run") as m,
+            mock.patch(
+                "shared.status_lifecycle.worklog_dir_flag",
+                return_value=[],
+            ),
+        ):
+            m.return_value = _ok_proc(["wl"])
+            assert intake.main(["start", "TEST-123"]) == 0
+            cmd = m.call_args[0][0]
+            assert "--status" in cmd and "in_progress" in cmd
+            assert "--assignee" in cmd
+            assert cmd[cmd.index("--assignee") + 1] == "Intake"
+
     def test_cmd_abort_injects_worklog_dir(self):
         """cmd_abort (via StatusLifecycle.update_status) gets the flag too."""
         with (

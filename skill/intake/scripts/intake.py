@@ -560,8 +560,8 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("item_id", help="Work item ID (e.g. SA-XXXX)")
     start_parser.add_argument(
         "--assignee", "-a",
-        default=None,
-        help="Optional assignee name",
+        default="Intake",
+        help="Assignee name (defaults to Intake)",
     )
 
     # finish
