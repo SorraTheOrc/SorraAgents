@@ -161,6 +161,24 @@ class TestApprovalGate(unittest.TestCase):
         )
         self.assertEqual(approved, [])
 
+    def test_prompt_show_actions_false_suppresses_the_table(self):
+        """A caller that already rendered the table can suppress the repeat."""
+        rendered = []
+        tables.prompt_for_approval(
+            _ACTIONS, input_fn=lambda _: "1", output_fn=rendered.append,
+            show_actions=False,
+        )
+        joined = "\n".join(rendered)
+        self.assertNotIn("## Proposed actions", joined)
+        self.assertIn("Approve which actions?", joined)
+
+    def test_prompt_show_actions_defaults_to_rendering(self):
+        rendered = []
+        tables.prompt_for_approval(
+            _ACTIONS, input_fn=lambda _: "1", output_fn=rendered.append
+        )
+        self.assertEqual("\n".join(rendered).count("## Proposed actions"), 1)
+
     def test_render_approval_gate_includes_findings(self):
         out = tables.render_approval_gate(
             _metrics(),

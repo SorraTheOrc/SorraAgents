@@ -12,6 +12,7 @@ Covers:
 """
 
 import importlib.util
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -144,6 +145,72 @@ class TestOrchestratorGate(unittest.TestCase):
         self.assertEqual(result["outcome"]["executed"], [])
         self.assertEqual(result["outcome"]["approved_count"], 0)
         self.assertTrue(result["actions"])
+
+
+class TestRowAccuracy(unittest.TestCase):
+    """AC6: approving row *n* approves exactly that displayed row.
+
+    ``analyze_pressures()`` attaches the same contributor list to every
+    elevated pressure, so this fixture used to display each ``renice`` twice —
+    making numbered rows ambiguous and double-counting approvals.
+    """
+
+    def _metrics(self):
+        return {
+            "memory_usage": {"value": 97.0, "status": "critical", "description": "m"},
+            "swap_usage": {"value": 80.0, "status": "warning", "description": "s"},
+            "rss_breakdown": {"value": [
+                {"name": "node", "total_rss_bytes": 3200 * 1024 ** 2,
+                 "process_count": 1, "pids": [(55, 3200 * 1024 ** 2)]},
+                {"name": "pi", "total_rss_bytes": 2400 * 1024 ** 2,
+                 "process_count": 1, "pids": [(56, 2400 * 1024 ** 2)]},
+                {"name": "chrome-headless", "total_rss_bytes": 1600 * 1024 ** 2,
+                 "process_count": 1, "pids": [(57, 1600 * 1024 ** 2)]},
+            ], "status": "low"},
+            "stale_lock_files": {"value": 0, "status": "low", "description": "n"},
+        }
+
+    def test_approving_row_n_approves_that_row(self):
+        output: list[str] = []
+        result = evaluate.run_workflow(
+            metrics_fn=self._metrics,
+            ancestry_fn=_safe_ancestry,
+            input_fn=lambda _: "2",
+            output_fn=output.append,
+            dry_run=True,
+        )
+        rows = [
+            line for line in "\n".join(output).splitlines()
+            if re.match(r"^\| \d+ \|", line)
+        ]
+        self.assertEqual(len(rows), len(result["actions"]))
+        targets = [row.split("|")[3].strip() for row in rows]
+        self.assertEqual(len(targets), len(set(targets)),
+                         f"duplicate displayed rows: {targets}")
+
+        approved = result["approved"]
+        self.assertEqual(len(approved), 1)
+        self.assertIs(approved[0], result["actions"][1])
+        self.assertIn(approved[0]["target"]["name"], targets[1])
+
+    def test_approved_plus_declined_equals_displayed_rows(self):
+        output: list[str] = []
+        result = evaluate.run_workflow(
+            metrics_fn=self._metrics,
+            ancestry_fn=_safe_ancestry,
+            input_fn=lambda _: "1,3",
+            output_fn=output.append,
+            dry_run=True,
+        )
+        displayed = len([
+            line for line in "\n".join(output).splitlines()
+            if re.match(r"^\| \d+ \|", line)
+        ])
+        outcome = result["outcome"]
+        self.assertEqual(
+            outcome["approved_count"] + outcome["declined_count"], displayed
+        )
+        self.assertEqual(displayed, 3)
 
 
 if __name__ == "__main__":

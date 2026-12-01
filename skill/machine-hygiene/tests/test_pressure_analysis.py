@@ -7,6 +7,8 @@ Covers:
 - AC3: propose_remediations() emits kill/renice/prune/pace with targets
 - AC4: risk assessment (low/medium/high) from ancestry
 - AC5: rank_actions() orders by impact-to-risk ratio
+- dedupe: propose_remediations()/rank_actions() emit one action per
+  (action, target pids, scope) key, keeping the first occurrence
 """
 
 import importlib.util
@@ -282,6 +284,114 @@ class TestRankActions(unittest.TestCase):
         b = pa._action("kill", {"pids": [1]}, "r", "i", "medium", "medium")
         ranked = pa.rank_actions([a, b])
         self.assertEqual([x["action"] for x in ranked], ["kill", "renice"])
+
+
+# ---------------------------------------------------------------------------
+# Action dedupe
+# ---------------------------------------------------------------------------
+
+def _two_memory_metrics_three_contributors():
+    """AC1 fixture: memory_usage + swap_usage, three RSS contributors.
+
+    ``analyze_pressures()`` attaches the same contributor list to every
+    elevated pressure, so the pressures x contributors loop proposes the same
+    ``renice`` once per elevated memory metric.
+    """
+    return {
+        "memory_usage": {"value": 97.0, "status": "critical", "description": "mem"},
+        "swap_usage": {"value": 80.0, "status": "warning", "description": "swap"},
+        "rss_breakdown": {"value": [
+            {"name": name, "total_rss_bytes": rss, "process_count": 1,
+             "pids": [(pid, rss)]}
+            for name, pid, rss in (
+                ("node", 55, 3 * 1024 ** 3),
+                ("pi", 56, 2 * 1024 ** 3),
+                ("chrome-headless", 57, 1024 ** 3),
+            )
+        ], "status": "low"},
+    }
+
+
+def _dedupe_keys(actions):
+    return [
+        (a["action"], frozenset(a["target"].get("pids") or []),
+         a["target"].get("scope"))
+        for a in actions
+    ]
+
+
+class TestProposeRemediationsDedupe(unittest.TestCase):
+    def test_two_elevated_memory_metrics_emit_one_renice_per_target(self):
+        """AC1: duplicates collapse to exactly one action per dedupe key."""
+        pressures = pa.analyze_pressures(
+            _two_memory_metrics_three_contributors(), ancestry_fn=_stub_ancestry
+        )
+        actions = pa.propose_remediations(pressures)
+        renames = [a for a in actions if a["action"] == "renice"]
+        self.assertEqual(len(renames), 3)
+        self.assertEqual(
+            [a["target"]["name"] for a in renames],
+            ["node", "pi", "chrome-headless"],
+        )
+        keys = _dedupe_keys(actions)
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_dedupe_actions_is_keep_first(self):
+        """AC2: the surviving action is the first emitted duplicate."""
+        first = pa._action("renice", {"name": "node", "pids": [55]},
+                           "r1", "i1", "medium", "low")
+        duplicate = pa._action("renice", {"name": "node", "pids": [55]},
+                               "r2", "i2", "medium", "high")
+        other = pa._action("kill", {"name": "grep", "pids": [9]},
+                           "r3", "i3", "high", "low")
+        deduped = pa.dedupe_actions([first, other, duplicate])
+        self.assertEqual(len(deduped), 2)
+        self.assertIs(deduped[0], first)
+        self.assertIs(deduped[1], other)
+        self.assertEqual(deduped[0]["reason"], "r1")
+        self.assertEqual(deduped[0]["risk"], "low")
+
+    def test_dedupe_key_distinguishes_pid_sets_and_scopes(self):
+        """Distinct targets are never merged; pid order does not matter."""
+        one_pid = pa._action("renice", {"name": "node", "pids": [55]},
+                             "r", "i", "medium", "low")
+        two_pids = pa._action("renice", {"name": "node", "pids": [55, 56]},
+                              "r", "i", "medium", "low")
+        two_pids_reordered = pa._action(
+            "renice", {"name": "node", "pids": [56, 55]}, "r", "i",
+            "medium", "low"
+        )
+        pace = pa._action("pace", {"scope": "concurrent-sessions"},
+                          "r", "i", "medium", "low")
+        prune = pa._action("pace", {"scope": "stale-lock-files"},
+                           "r", "i", "medium", "low")
+        deduped = pa.dedupe_actions(
+            [one_pid, two_pids, two_pids_reordered, pace, prune]
+        )
+        self.assertEqual([id(a) for a in deduped],
+                         [id(one_pid), id(two_pids), id(pace), id(prune)])
+
+
+class TestRankActionsDedupe(unittest.TestCase):
+    def test_rank_actions_dedupes_keep_first(self):
+        """AC3: a caller handing duplicates to rank_actions gets none back."""
+        first = pa._action("renice", {"name": "node", "pids": [55]},
+                           "r1", "i1", "medium", "low")
+        duplicate = pa._action("renice", {"name": "node", "pids": [55]},
+                               "r2", "i2", "medium", "high")
+        ranked = pa.rank_actions([first, duplicate])
+        self.assertEqual(len(ranked), 1)
+        self.assertIs(ranked[0], first)
+
+    def test_rank_actions_of_proposals_has_no_duplicates(self):
+        """AC3: dedupe happens before ranking."""
+        pressures = pa.analyze_pressures(
+            _two_memory_metrics_three_contributors(), ancestry_fn=_stub_ancestry
+        )
+        ranked = pa.rank_actions(pa.propose_remediations(pressures))
+        keys = _dedupe_keys(ranked)
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(len(ranked), 3)
 
 
 if __name__ == "__main__":
