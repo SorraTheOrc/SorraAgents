@@ -2431,25 +2431,17 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   // Wrapper-only flags (e.g. --skip-checks) must not reach the merge script,
   // which rejects unknown arguments (SA-0MSKYGAWJ0009M3P).
   const forwardedArgs = releaseScriptForwardArgs(args);
-  const child = spawnSync('bash', [selectedScript, ...forwardedArgs], {
-    encoding: 'utf-8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: RELEASE_SCRIPT_TIMEOUT_MS,
-  });
 
-  // Timeout: spawnSync reports a timed-out child with `error.code ===
-  // 'ETIMEDOUT'` (status null, signal SIGTERM). Fail loudly — the Code Freeze
-  // marker is cleared by the caller's finally on every exit path (exit code
-  // 10, see SKILL.md).
-  if (child.error && child.error.code === 'ETIMEDOUT') {
+  // Shared recovery report for the two abnormal terminations below: a
+  // timed-out merge script and one that died without an exit status leave the
+  // same mess behind (partial bump on an orphan `release/dev-to-main-*`
+  // branch), so both restore the start branch and account for this run's
+  // orphan branch(es) (SA-0MWXIXV2R008MRT3, MS-0MX6N0WQ6003ZWVW).
+  const reportReleaseRecovery = (headline) => {
     const {
       restoredBranch, restoreFailed, deletedBranches, skippedBranches, finalHead,
     } = recoverFromReleaseTimeout(startBranch, preRunBranches);
-    const parts = [
-      `Release script timed out after ${Math.round(RELEASE_SCRIPT_TIMEOUT_MS / 1000)}s ` +
-      'and was terminated.',
-      'The Code Freeze marker has been cleared.',
-    ];
+    const parts = [headline, 'The Code Freeze marker has been cleared.'];
     if (restoredBranch) {
       parts.push(`The main checkout was restored to the "${restoredBranch}" branch.`);
     } else if (restoreFailed) {
@@ -2477,10 +2469,50 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       parts.push(`Post-recovery HEAD is "${finalHead}".`);
     }
     console.error(parts.join(' '));
+  };
+
+  const child = spawnSync('bash', [selectedScript, ...forwardedArgs], {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: RELEASE_SCRIPT_TIMEOUT_MS,
+  });
+
+  const timedOut = Boolean(child.error && child.error.code === 'ETIMEDOUT');
+  const spawnError = timedOut ? null : (child.error || null);
+  // `spawnSync` leaves `status` null when the child never produced an exit
+  // status — it was killed by a signal, or could not be spawned at all.
+  const noExitStatus = child.status === null || child.status === undefined;
+
+  // Timeout: spawnSync reports a timed-out child with `error.code ===
+  // 'ETIMEDOUT'` (status null, signal SIGTERM). Fail loudly — the Code Freeze
+  // marker is cleared by the caller's finally on every exit path (exit code
+  // 10, see SKILL.md).
+  if (timedOut) {
+    reportReleaseRecovery(
+      `Release script timed out after ${Math.round(RELEASE_SCRIPT_TIMEOUT_MS / 1000)}s ` +
+      'and was terminated.',
+    );
     return finish(10);
   }
 
-  const exitCode = child.status || 0;
+  // No exit status means the merge script was terminated by a signal (OOM
+  // killer, operator kill) or could not be started (`EAGAIN`/`ENOMEM` under
+  // host pressure). Coercing that into success (`child.status || 0`) reported
+  // a release that never ran, ran the post-release steps against a tree with
+  // no release, and skipped the recovery entirely — so fail closed through the
+  // same recovery and exit 1 (MS-0MX6N0WQ6003ZWVW).
+  if (noExitStatus || spawnError) {
+    reportReleaseRecovery(
+      spawnError
+        ? `Release script could not be started (${spawnError.code || spawnError.message}); ` +
+          'nothing was released.'
+        : `Release script was terminated by ${child.signal || 'a signal'} without an exit ` +
+          'status; nothing was released.',
+    );
+    return finish(1);
+  }
+
+  const exitCode = child.status;
   const stdout = child.stdout || '';
 
   // Print the release script output so the user can see progress

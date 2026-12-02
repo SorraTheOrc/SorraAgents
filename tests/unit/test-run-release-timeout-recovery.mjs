@@ -183,6 +183,41 @@ function branches(repo) {
     .filter((b) => b.length > 0);
 }
 
+/**
+ * Wrapper output for a run that terminated without an exit status.
+ *
+ * The wrapper fails closed on such a run (exit 1) instead of reporting
+ * success (MS-0MX6N0WQ6003ZWVW). It is either a signal death or a spawn that
+ * never started — both are host conditions, so they say nothing about the
+ * timeout contract under test.
+ */
+const NO_EXIT_STATUS_OUTPUT =
+  /could not be started|terminated by (SIG[A-Z]+|a signal) without an exit status/;
+
+/**
+ * Run a timeout-contract case, tolerating ONE host-induced abnormal run.
+ *
+ * These cases prove the spawn-timeout path (`SHIP_RELEASE_TIMEOUT_MS=2000`)
+ * restores the start branch and accounts for orphan release branches. The
+ * timeout itself is real wall-clock behaviour, so on a saturated host the
+ * spawn can fail (`EAGAIN`/`ENOMEM`) or the child can be killed by an external
+ * signal before the 2 s budget elapses. Such a run exercises no part of the
+ * timeout contract, so it is retried once; any other outcome (including a
+ * genuine contract failure) is returned immediately. The deterministic
+ * signal-death regression below never retries.
+ *
+ * @param {{ repo: string, runReleasePath: string, binDir: string }} layout
+ */
+function runTimeoutCase(layout) {
+  const args = ['--skip-checks'];
+  const env = { SHIP_RELEASE_TIMEOUT_MS: '2000' };
+  const first = runWrapper(layout, args, env);
+  if (first.status === 1 && NO_EXIT_STATUS_OUTPUT.test(first.stderr || '')) {
+    return runWrapper(layout, args, env);
+  }
+  return first;
+}
+
 function currentBranch(repo) {
   return gitOk(['rev-parse', '--abbrev-ref', 'HEAD'], repo).trim();
 }
@@ -244,9 +279,7 @@ describe('release-script timeout: recovery', () => {
       ].join('\n'),
     });
 
-    const res = runWrapper(layout, ['--skip-checks'], {
-      SHIP_RELEASE_TIMEOUT_MS: '2000',
-    });
+    const res = runTimeoutCase(layout);
 
     assert.equal(
       res.status,
@@ -286,9 +319,7 @@ describe('release-script timeout: recovery', () => {
       ].join('\n'),
     });
 
-    const res = runWrapper(layout, ['--skip-checks'], {
-      SHIP_RELEASE_TIMEOUT_MS: '2000',
-    });
+    const res = runTimeoutCase(layout);
 
     assert.equal(res.status, 10, `expected exit 10; stderr: ${res.stderr}`);
     const remaining = branches(layout.repo);
@@ -318,9 +349,7 @@ describe('release-script timeout: recovery', () => {
       ].join('\n'),
     });
 
-    const res = runWrapper(layout, ['--skip-checks'], {
-      SHIP_RELEASE_TIMEOUT_MS: '2000',
-    });
+    const res = runTimeoutCase(layout);
 
     assert.equal(res.status, 10, `expected exit 10; stderr: ${res.stderr}`);
     assert.ok(
@@ -344,9 +373,7 @@ describe('release-script timeout: recovery', () => {
       ].join('\n'),
     });
 
-    const res = runWrapper(layout, ['--skip-checks'], {
-      SHIP_RELEASE_TIMEOUT_MS: '2000',
-    });
+    const res = runTimeoutCase(layout);
 
     assert.equal(res.status, 10, `expected exit 10; stderr: ${res.stderr}`);
     assert.ok(
@@ -358,7 +385,55 @@ describe('release-script timeout: recovery', () => {
   });
 });
 
-// ── 3. Normal (non-timeout) path unchanged ──────────────────────────────────
+// ── 3. Abnormal termination: never reported as a successful release ─────────
+
+describe('release-script abnormal termination', () => {
+  test('a script killed by a signal fails closed instead of reporting success', () => {
+    const layout = buildRepoLayout({
+      // Creates the release branch the merge script would create, then dies by
+      // SIGKILL — the signature of an OOM kill or an external kill.
+      releaseScript: [
+        '#!/usr/bin/env bash',
+        'git checkout -b release/dev-to-main-KILLED origin/main',
+        'kill -9 $$',
+        '',
+      ].join('\n'),
+    });
+
+    const res = runWrapper(layout, ['--skip-checks'], {
+      // Generous budget: this case must never depend on the timeout firing.
+      SHIP_RELEASE_TIMEOUT_MS: '60000',
+    });
+
+    assert.equal(
+      res.status,
+      1,
+      `a signal-killed release script must exit 1 (never 0 = "released"); got ${res.status}; stderr: ${res.stderr}`,
+    );
+    assert.match(res.stderr, /terminated by SIGKILL without an exit status/);
+    assert.match(res.stderr, /nothing was released/);
+
+    // The post-release steps must never run against an unreleased tree.
+    assert.doesNotMatch(res.stderr, /Unable to determine released version/);
+
+    // Same recovery as the timeout path: start branch restored, this run's
+    // orphan branch deleted and named, Code Freeze marker cleared.
+    assert.equal(currentBranch(layout.repo), 'dev', 'checkout must be restored to dev');
+    const remaining = branches(layout.repo);
+    assert.ok(
+      !remaining.includes('release/dev-to-main-KILLED'),
+      `orphan release branch must be deleted; remaining: ${remaining.join(', ')}`,
+    );
+    assert.match(res.stderr, /restored to the "dev" branch/i);
+    assert.match(res.stderr, /deleted: .*release\/dev-to-main-KILLED/);
+    assert.ok(
+      !existsSync(join(layout.repo, '.worklog', 'code-freeze.json')),
+      'Code Freeze marker must be cleared after an aborted release',
+    );
+  });
+});
+
+// ── 4. Normal (non-timeout) path unchanged ──────────────────────────────────
 
 describe('release-script timeout: normal path unchanged', () => {
   test('a fast successful script exits 0 and leaves the branch untouched', () => {

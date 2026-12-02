@@ -287,7 +287,7 @@ While a release runs, the ship skill sets a **Code Freeze marker** at `.worklog/
 | Code | Meaning |
 |------|---------|
 | 0 | Success — a normal release completed, or (for `--finish-release <version>`) the verified post-release tail completed with no merge/PR/tag/bump/freeze |
-| 1 | General error |
+| 1 | General error — including a **release script that terminated without an exit status**: killed by a signal (OOM killer, operator kill) or a spawn that never started (`EAGAIN`/`ENOMEM` under host pressure). The wrapper fails closed — it runs the same recovery as the timeout path (restore the start branch, delete/name this run's orphan `release/dev-to-main-*` branch), names the signal or spawn error, and exits 1 rather than reporting an unrun release as successful (MS-0MX6N0WQ6003ZWVW) |
 | 2 | Missing release script |
 | 3 | Unmerged branches found |
 | 4 | PR merge failed |
