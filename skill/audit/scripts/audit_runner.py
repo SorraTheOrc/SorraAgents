@@ -9848,18 +9848,26 @@ def _persist_child_audit(
     parent-persisted child audits stay content-gate-able on future runs
     (LP-0MSQ32MF200675AR).
 
-    **Lifecycle neutrality (SA-0MVI35BIU002MTZQ AC1/AC2).** A child audit
-    persisted by a parent run is a read-only side effect of the parent: it
-    must never change the child's lifecycle. ``wl audit-set
-    --ready-to-close no`` unconditionally reverts a ``completed``/
-    ``in_review`` item to ``open``/``plan_complete`` (a deliberate primitive
-    for independently re-audited items, WL-0MSKHYI5U0069FVV), so after
-    persisting we restore the captured pre-persist (status, stage) when the
-    readback shows the primitive changed it. *runner* (the parent's
-    injectable runner) is used for the readback/restore; when omitted (unit
-    tests / callers without one) no restore is attempted. The restore also
-    un-blocks any dependent the transient reversion cascaded to ``blocked``
-    (the worklog dependency engine reconciles on the child's update).
+    **Lifecycle neutrality (SA-0MVI35BIU002MTZQ AC1/AC2,
+    WL-0MX58L8GA003HXM6).** A child audit persisted by a parent run is a
+    read-only side effect of the parent: it must never change the child's
+    lifecycle. Two layers enforce that:
+
+    1. ``persist_audit(..., preserve_lifecycle=True)`` writes the verdict with
+       ``--preserve-lifecycle``, so ``wl`` never demotes the child — no
+       demotion means no restore, which removes the race that used to leave a
+       delivered child parked at ``open``/``plan_complete``
+       (SA-0MX613YUO004C5ZL).
+    2. The captured pre-persist (status, stage) is still restored when the
+       readback shows the lifecycle moved — the safety net for a child demoted
+       by a legacy ``wl`` build (or by an injected ``persist_audit`` that
+       predates the keyword). A restore that cannot be confirmed is persisted
+       as a comment on the child naming the prior lifecycle, never
+       stderr-only. *runner* (the parent's injectable runner) is used for the
+       readback/restore; when omitted (unit tests / callers without one) no
+       restore is attempted. The restore also un-blocks any dependent the
+       transient reversion cascaded to ``blocked`` (the worklog dependency
+       engine reconciles on the child's update).
 
     Returns (rc, report_text).
     rc == 0 on success; rc == PERSIST_CONTENT_INVALID (4) when only the
@@ -9880,7 +9888,7 @@ def _persist_child_audit(
         content_fingerprint=content_fingerprint,
     )
 
-    rc = persist_audit(child_id, report, worklog_dir=worklog_dir)
+    rc = _persist_child_report(child_id, report, worklog_dir)
     if runner is not None:
         # Undo the `audit-set` reversion side effect immediately so the
         # demotion window is as short as possible (dependents blocked by the
@@ -9893,6 +9901,73 @@ def _persist_child_audit(
             runner=runner, worklog_dir=worklog_dir,
         )
     return rc, report
+
+
+def _persist_child_report(child_id: str, report: str, worklog_dir: str | None) -> int:
+    """Persist a cascade child audit with lifecycle preservation.
+
+    A child verdict persisted by its parent's audit is a read-only side effect:
+    it is written with ``preserve_lifecycle=True`` so ``wl`` never demotes the
+    child in the first place (WL-0MX58L8GA003HXM6, SA-0MX613YUO004C5ZL AC2).
+    No demotion means no restore, which removes the race that left delivered
+    children parked at ``open``/``plan_complete``.
+
+    Injected/stubbed ``persist_audit`` callables that predate the
+    ``preserve_lifecycle`` keyword still work: a ``TypeError`` naming that
+    keyword falls back to the legacy call, and the captured-pre-audit restore
+    below remains the safety net (including for a legacy ``wl`` build, where
+    ``persist_audit`` itself degrades to the legacy write).
+    """
+    try:
+        return persist_audit(
+            child_id, report, worklog_dir=worklog_dir, preserve_lifecycle=True,
+        )
+    except TypeError as exc:
+        if "preserve_lifecycle" not in str(exc):
+            raise
+        print(
+            "Warning: persist_audit does not accept preserve_lifecycle; "
+            "falling back to the legacy demote-then-restore child persist.",
+            file=sys.stderr,
+        )
+        return persist_audit(child_id, report, worklog_dir=worklog_dir)
+
+
+def _record_child_lifecycle_failure(
+    child_id: str,
+    pre_status: str,
+    pre_stage: str,
+    reason: str,
+    runner: Runner,
+    worklog_dir: str | None = None,
+) -> None:
+    """Persist a comment naming the prior lifecycle when a restore fails.
+
+    A restore failure used to be stderr-only while the audit still exited 0,
+    so a demoted delivered child could go unnoticed until the parent epic
+    audit failed (WL-0MX58L8GA003HXM6 AC1). The comment is the durable record;
+    the stderr warning stays as the operator's immediate signal.
+    """
+    comment = (
+        "Audit lifecycle restore FAILED: this child audit was persisted by its "
+        f"parent's audit and the child was demoted. The restore to "
+        f"{pre_status}/{pre_stage} could not be confirmed ({reason}). "
+        f"Recovery: if the delivered work is already merged, run "
+        f"`wl update {child_id} --status {pre_status} --stage {pre_stage}`."
+    )
+    try:
+        _run_wl(
+            runner,
+            ["wl", "comment", "add", child_id,
+             "--comment", comment, "--author", "audit-runner", "--json"],
+            worklog_dir=worklog_dir,
+        )
+    except RuntimeError as exc:
+        print(
+            f"Warning: could not record the failed lifecycle restore on "
+            f"{child_id}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _restore_child_pre_audit_lifecycle(
@@ -9931,6 +10006,10 @@ def _restore_child_pre_audit_lifecycle(
             "parent-persisted audit (wl show failed); skipping restore.",
             file=sys.stderr,
         )
+        _record_child_lifecycle_failure(
+            child_id, pre_status, pre_stage, "wl show readback failed",
+            runner, worklog_dir,
+        )
         return False
     if actual == (safe_status, safe_stage):
         return True
@@ -9947,6 +10026,10 @@ def _restore_child_pre_audit_lifecycle(
             f"lifecycle ({safe_status}/{safe_stage}): {exc}",
             file=sys.stderr,
         )
+        _record_child_lifecycle_failure(
+            child_id, safe_status, safe_stage, f"wl update failed: {exc}",
+            runner, worklog_dir,
+        )
         return False
     after = _read_item_lifecycle_state(runner, child_id, worklog_dir)
     if after != (safe_status, safe_stage):
@@ -9955,6 +10038,10 @@ def _restore_child_pre_audit_lifecycle(
             f"({safe_status}/{safe_stage}) not confirmed (readback "
             f"{after}); manual check recommended.",
             file=sys.stderr,
+        )
+        _record_child_lifecycle_failure(
+            child_id, safe_status, safe_stage,
+            f"readback after restore was {after}", runner, worklog_dir,
         )
         return False
     print(

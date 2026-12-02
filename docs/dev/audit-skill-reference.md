@@ -877,8 +877,17 @@ and its reversion cascades `blocked` through the worklog dependency engine.
 
 **Contract.**
 
+- **The demotion no longer happens at all (SA-0MX613YUO004C5ZL,
+  WL-0MX58L8GA003HXM6).** `_persist_child_audit` persists with
+  `persist_audit(..., preserve_lifecycle=True)`, which forwards
+  `--preserve-lifecycle` to both `wl audit-set` and `wl update --audit-text`.
+  The verdict is stored and the child's lifecycle is never touched, so there
+  is no demotion window to race and no restore to lose. A `wl` build that
+  predates the flag is detected (unknown option) and the write is retried
+  without it, which is exactly when the restore safety net below applies.
 - `_persist_child_audit` captures the child's pre-audit `(status, stage)` and,
-  immediately after persisting, calls `_restore_child_pre_audit_lifecycle`.
+  when the readback shows the lifecycle moved anyway (legacy `wl`), calls
+  `_restore_child_pre_audit_lifecycle`.
   The restore is readback-verified and only issues `wl update` when the live
   state actually diverged (which can only be the reversion), so a passing
   `Yes` persist stays byte-identically untouched.
@@ -888,8 +897,13 @@ and its reversion cascades `blocked` through the worklog dependency engine.
   transient cascade (dependents blocked between the revert and the restore)
   and guarantees the full child set is byte-identical after a parent run.
 - Both paths are best-effort and never fatal: the audit report is
-  authoritative even if a restore could not be confirmed (a warning names the
-  child for manual follow-up).
+  authoritative even if a restore could not be confirmed. A failure — readback
+  unavailable, `wl update` error, or an unconfirmed readback — is **persisted
+  as a comment on the child** naming the prior lifecycle and the recovery
+  command (`wl update <child> --status <status> --stage <stage>`), not just
+  printed to stderr, so a delivered child can never be silently parked out of
+  `in_review` (WL-0MX58L8GA003HXM6 AC1). The context/cross-repo contract is
+  documented in ContextHub `docs/dev/audit-child-lifecycle.md`.
 - **Tainted verdicts take the same restore path.** An infra-fallback `No`
   (parse failure, timeout, provider error, concurrency limit) is not an
   explicit model assessment and must never demote a child — the same rule
