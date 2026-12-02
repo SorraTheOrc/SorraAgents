@@ -41,8 +41,9 @@ AC mapping
   success, refusal and an unexpected exception: the lock is free afterwards,
   so a later finish is never wedged, and a losing handle never drops the real
   holder's lock.
-- AC6 ``test_red_first_pin_finish_has_no_child_lock_contract_yet`` — pins the
-  red-first premise (today ``phase_finish`` reports no ``steps.child_lock``).
+- AC6 (restored green): the regression module passes and the existing
+  ``test_finish_main_checkout_lock.py``, ``test_drive_child_lock.py`` and
+  ``test_phase_start_child_lock.py`` suites stay green.
 
 Report contract pinned for ``SA-0MX4SK5L9009YWBS``
 --------------------------------------------------
@@ -59,20 +60,12 @@ Report contract pinned for ``SA-0MX4SK5L9009YWBS``
   (the same rule as the ``start`` reclamation report,
   ``RECLAIM_REPORTED_KEYS``).
 
-Test-first convention (strict ``xfail``)
-----------------------------------------
-Every new-behaviour test carries ``@pytest.mark.xfail(strict=True, ...)``
-naming ``SA-0MX4SK5L9009YWBS``: the module is green today (the tests are red
-for the *right* reason — there is no child-lock integration at all), and the
-implementation item removes the markers once the contract holds. A **strict**
-marker makes an unexpected pass fail loudly, so a marker can never silently
-outlive the behaviour it pins.
-
-``test_red_first_pin_finish_has_no_child_lock_contract_yet`` is deliberately
-**not** an xfail: it asserts the *current* absence and therefore fails (with
-an actionable message) the moment the integration lands — which is exactly the
-signal that the xfail markers must be removed and this pin retired. It must not
-survive into the green tree.
+Test-first convention (now live)
+-------------------------------
+This module began as a red-first contract (strict ``xfail``) for
+``SA-0MX4SK5L9009YWBS``. The implementation landed, so the markers were removed
+and the red-first pin retired: every test here is now the live expectation.
+A regression in the per-child finish lock turns the suite red.
 
 Harness notes
 -------------
@@ -139,20 +132,6 @@ IMPLEMENT_PY = REPO_ROOT / "skill" / "implement" / "scripts" / "implement.py"
 #: isolates the lock store) and the subprocess fixture uses a prefix that does
 #: not match this repository's own store — never a real item.
 ITEM_ID = "QZ-FINISHLOCK"
-
-#: Pending implementation item that turns this red-first contract green.
-PENDING_ITEM = "SA-0MX4SK5L9009YWBS"
-
-XFAIL_REASON = (
-    f"red-first contract for the per-child finish lock; pending {PENDING_ITEM} "
-    "(finish acquires the per-child lock)"
-)
-
-
-def _xfail_pending():
-    """Strict xfail marker for the not-yet-implemented contract."""
-    return pytest.mark.xfail(strict=True, reason=XFAIL_REASON)
-
 
 # ---------------------------------------------------------------------------
 # Load-scaled budgets (never a sleep-as-assertion, test-writing-guidelines §11)
@@ -296,6 +275,12 @@ class _RecordingLock:
     def token(self) -> str:
         return self._inner.token
 
+    @property
+    def work_item_id(self) -> str:
+        # The signal handler reads this to tell a start interruption from a
+        # finish one; a faithful proxy keeps the wrapper transparent.
+        return self._inner.work_item_id
+
     def acquire(self):
         calls = self._calls
         result = self._inner.acquire()
@@ -393,7 +378,7 @@ def _finish_harness(
             # A test that deliberately provokes the unexpected-exception branch
             # must not emit ``LOG.exception``: the test-skill runner classifies
             # an ``ERROR`` log record as a suite failure even when the test
-            # xfails.
+            # provokes the branch deliberately.
             stack.enter_context(patch.object(implement.LOG, "exception"))
         stack.enter_context(
             patch.object(implement, "_discover_worktree", return_value=worktree)
@@ -571,7 +556,6 @@ def _overlap_two_finishes(tmp_path: Path, store: Path) -> Overlap:
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_two_finishes_for_one_item_never_overlap(tmp_path, isolated_implement_child_lock_store):
     """Exactly one of two overlapping finishes reaches commit/push."""
     overlap = _overlap_two_finishes(tmp_path, isolated_implement_child_lock_store)
@@ -597,7 +581,6 @@ def test_two_finishes_for_one_item_never_overlap(tmp_path, isolated_implement_ch
     assert lock_step["path"] == str(overlap.lock_path)
 
 
-@_xfail_pending()
 def test_refused_finish_names_the_holder_and_the_lock_path(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -643,7 +626,6 @@ def test_refused_finish_names_the_holder_and_the_lock_path(
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_losing_finish_never_starts_the_prelock_full_suite(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -670,7 +652,6 @@ def test_losing_finish_never_starts_the_prelock_full_suite(
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_driven_finish_with_the_propagated_token_reenters(
     tmp_path, isolated_implement_child_lock_store, monkeypatch
 ):
@@ -708,7 +689,6 @@ def test_driven_finish_with_the_propagated_token_reenters(
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_dead_pid_lock_is_reclaimed_and_recorded(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -752,7 +732,6 @@ def _assert_lock_is_free(store: Path) -> None:
         probe.release()
 
 
-@_xfail_pending()
 def test_lock_is_released_after_a_successful_finish(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -765,7 +744,6 @@ def test_lock_is_released_after_a_successful_finish(
     _assert_lock_is_free(isolated_implement_child_lock_store)
 
 
-@_xfail_pending()
 def test_lock_is_released_after_an_unexpected_exception(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -785,7 +763,6 @@ def test_lock_is_released_after_an_unexpected_exception(
     _assert_lock_is_free(isolated_implement_child_lock_store)
 
 
-@_xfail_pending()
 def test_a_refused_finish_never_drops_the_real_holders_lock(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -888,7 +865,6 @@ def _subprocess_env(store: Path) -> dict[str, str]:
     return env
 
 
-@_xfail_pending()
 def test_a_real_finish_subprocess_is_refused_while_the_lock_is_held(
     tmp_path, isolated_implement_child_lock_store
 ):
@@ -938,34 +914,92 @@ def test_a_real_finish_subprocess_is_refused_while_the_lock_is_held(
 
 
 # ---------------------------------------------------------------------------
-# AC6 - red-first pin (retire when the integration lands)
+# S4 - finish progress is recorded before the commit (signal accuracy)
 # ---------------------------------------------------------------------------
 
 
-def test_red_first_pin_finish_has_no_child_lock_contract_yet(
-    tmp_path, isolated_implement_child_lock_store
-):
-    """Pins that ``phase_finish`` takes **no** per-child lock today.
+def test_finish_records_progress_before_the_commit(tmp_path):
+    """The finish context is live before Step 1, with an empty commit.
 
-    This is the red-first premise, deliberately live (not ``xfail``): it passes
-    against the current ``phase_finish`` and **fails** the moment
-    ``SA-0MX4SK5L9009YWBS`` lands the integration. That failure is the signal
-    to remove every ``_xfail_pending()`` marker in this module and retire this
-    pin — the module must not carry a stale expectation into the green tree.
+    The per-child lock alone would make an early SIGINT look like a ``start``
+    interruption (the handler's start branch keys on "no worktree yet"). The
+    finish phase therefore records its progress at entry: the item, the
+    worktree and an empty commit, so the handler can tell the two phases apart.
     """
-    store = isolated_implement_child_lock_store
-    with _finish_harness(tmp_path):
+    observed: dict[str, object] = {}
+
+    def gate_hook() -> None:
+        observed["progress"] = dict(implement._finish_progress_global)
+        observed["work_item_id_global"] = implement._work_item_id_global
+        observed["worktree_path_global"] = implement._worktree_path_global
+        observed["child_lock_held"] = implement._child_lock_global is not None
+
+    with _finish_harness(tmp_path, gate_hook=gate_hook):
         report = _finish()
 
-    if "child_lock" in report["steps"]:
-        pytest.fail(
-            "The per-child finish lock has landed. Retire this pin and remove "
-            "the strict xfail markers in test_finish_child_lock.py; the "
-            "contract is now the live expectation."
-        )
-
     assert report["success"] is True, report.get("message")
-    assert not lock_file_path(ITEM_ID, store).exists(), (
-        "phase_finish wrote a per-child lock file but reported no child_lock "
-        "step"
-    )
+    assert observed["child_lock_held"] is True
+    progress = observed["progress"]
+    assert isinstance(progress, dict)
+    assert progress["work_item_id"] == ITEM_ID
+    assert progress["commit"] == "", progress
+    assert progress["worktree_path"] == str(tmp_path / "wt")
+    assert observed["work_item_id_global"] == ITEM_ID
+    assert observed["worktree_path_global"] == str(tmp_path / "wt")
+
+
+def test_early_signal_during_finish_records_a_finish_interruption(tmp_path):
+    """A signal before the commit names a finish interruption, not a start one.
+
+    Runs the real ``_handle_signal_cleanup`` from inside the would-be-commit
+    gate (after the lock is held, before Step 4) and asserts the retained-state
+    record is the finish one: it carries the intervention marker and says no
+    commit existed. The misleading "Start phase interrupted before the worktree
+    was created" comment must never be posted for a finish.
+    """
+    import signal
+
+    comments: list[str] = []
+    fired = {"done": False}
+
+    def gate_hook() -> None:
+        if fired["done"]:
+            return
+        fired["done"] = True
+        with (
+            patch.object(implement, "_safety_reset_if_in_progress"),
+            patch.object(
+                implement,
+                "cleanup_worktree_processes",
+                return_value=_cleanup_result(),
+            ),
+            patch.object(implement, "_remove_worktree", return_value=True),
+            patch.object(implement, "_restore_repo_state"),
+            patch.object(implement, "_remove_gate_index"),
+            # Keep the production lock held so the finish continues normally;
+            # the phase's own finally releases it.
+            patch.object(implement, "_release_child_lock"),
+        ):
+            implement._handle_signal_cleanup(signal.SIGTERM)
+
+    def _comment(_wid: str, body: str) -> bool:
+        comments.append(body)
+        return True
+
+    with _finish_harness(tmp_path, gate_hook=gate_hook) as mocks:
+        mocks["comment"].side_effect = _comment
+        report = _finish()
+
+    interruptions = [
+        body
+        for body in comments
+        if body.startswith(implement.INTERRUPTION_COMMENT_MARKER)
+    ]
+    assert len(interruptions) == 1, comments
+    assert "SIGTERM" in interruptions[0]
+    assert "Commit: none" in interruptions[0]
+    assert not any(
+        "Start phase interrupted before the worktree was created" in body
+        for body in comments
+    ), comments
+    assert report["success"] is True, report.get("message")

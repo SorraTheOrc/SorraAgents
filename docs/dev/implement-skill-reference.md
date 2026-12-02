@@ -2827,6 +2827,7 @@ that asserts observable behaviour (no source greps).
 | `write_state` / `remove_state` | `<worktree>/.implement_state.json` | the own worktree | confined | `test_finish_write_surface_confinement.py::test_state_file_surface_stays_inside_the_worktree` |
 | `_remove_worktree` | `git worktree remove` plus a manual `shutil.rmtree` fallback | `repo_root` / the named worktree | **not confined — fixed here**: the fallback ran unconditionally and deleted any directory outside the repo that lacked `.git/`; a new gate refuses every target git does not register as a worktree of `repo_root` (and fails closed when the registry is unreadable) | `test_finish_write_surface_confinement.py::test_remove_worktree_refuses_a_directory_outside_the_repository`, `test_finish_write_surface_confinement.py::test_remove_worktree_refuses_when_ownership_cannot_be_proven`, `test_finish_write_surface_confinement.py::test_remove_worktree_removes_only_the_registered_worktree` |
 | `acquire_main_checkout_lock` | `<repo_root>/.worklog/locks/main-checkout.lock` | `repo_root` | confined | `skill/implement/tests/test_finish_main_checkout_lock.py` |
+| `phase_finish` per-child lock (`_new_child_lock` / `WorkItemLock`) | `<worklog>/locks/child-<id>.lock` — owner metadata written through the locked descriptor | the worklog store | confined — never inside a worktree; test-isolated through `IMPLEMENT_CHILD_LOCK_DIR` | `skill/implement/tests/test_finish_child_lock.py` |
 | `would_be_commit_index` / `_remove_gate_index` | a temporary index inside the checkout's git directory | `repo_root/.git` | confined | `skill/implement/tests/test_finish_gate_temp_index.py` |
 | `wl_add_comment` (the guard's fail-loud comment) | the worklog store, through the `wl` CLI | n/a (store, not a checkout) | confined — no checkout file is touched | `test_finish_write_surface_confinement.py::test_wl_add_comment_writes_the_worklog_store_not_the_checkout` |
 | `StatusLifecycle` / `_safety_reset_if_in_progress` | the worklog store | n/a (store, not a checkout) | confined — no checkout file is touched | `tests/test_assignee_release_all_skills.py` |
@@ -3493,13 +3494,14 @@ when the shared build output (`packages/shared/dist`) is missing — see the
 
 `implement.py start` serialises the critical section of one work item — the
 work-item claim plus worktree creation/resume — with a **per-work-item
-exclusive lock**. It exists because two concurrent `implement.py drive`
+exclusive lock**. `implement.py finish` takes the same lock for its own
+critical section (see [Finish holds the per-child lock](#finish-holds-the-per-child-lock-sa-0mx4sk5l9009ywbs)). It exists because two concurrent `implement.py drive`
 invocations could previously spawn two child sessions for the same child in the
 same worktree: both wrote the same files, untracked work was replaced, and one
 session's `finish` removed the worktree under the other
 (SA-0MVOABYW00004978). The primitive lives in
-`skill/shared/work_item_lock.py`; `phase_start` is the single choke point, so
-`drive`, `parent` and a manual `start` all share it.
+`skill/shared/work_item_lock.py`; `phase_start` and `phase_finish` are the
+choke points, so `drive`, `parent` and a manual `start`/`finish` all share it.
 
 ### Lock path and owner metadata
 
@@ -3577,6 +3579,67 @@ equality:
   `start`/`finish` for the same child id) are therefore never falsely blocked.
 - A process with a different or absent token is a different owner, even if it
   happens to share the pid.
+
+### Finish holds the per-child lock (SA-0MX4SK5L9009YWBS)
+
+`phase_finish` acquires the **same** per-work-item lock (it is not a second
+lock) after the worktree, placement and main-checkout snapshot resolution and
+holds it for Steps 1-15 — the refactor, the build, the changed-scope gate, the
+pre-lock full-suite verdict (`resolve_prelock_full_suite_verdict`), the
+main-checkout lock, the commit, the push, the worktree removal and the
+terminal write. It releases it on success, on every classified abort, on an
+unexpected exception and on `SIGINT`/`SIGTERM`. This closes the 2026-11-20
+incident (`RISE-0MWJHQYEI008ERIB`): a duplicate `finish` could previously
+commit `30934b6` and launch an orphaned push while the first finish was still
+resolving its pre-lock full-suite verdict, and the running finish then aborted
+as `reason: infrastructure` although the commit existed.
+
+- **Refusal is fail-closed and writes nothing.** A contender that does not
+  acquire the lock returns `success: false`, `action: "skipped-held"`,
+  `held_by` (the holder's `agent`/`pid`/`session_id`/`started_at`/`token`),
+  `lock_path` and an actionable `message` naming the holder and the remedy.
+  It runs no build, gate, pre-lock verdict, commit, push or comment, and it
+  leaves the item in its prior state. The refusal fires **before** Step 1, so
+  it also precedes the expensive pre-lock full-suite verdict.
+- **Re-entrancy is token-based.** A driven child session and `parent`'s
+  `_run_finish` subprocess inherit `IMPLEMENT_CHILD_LOCK_TOKEN`; their
+  `finish` re-enters the holder chain's lock (`reentrant: true`) and is never
+  refused. A different live owner is still refused.
+- **Dead-pid reclamation is surfaced.** A lock whose recorded pid is dead is
+  reclaimed at acquisition and reported in `steps.child_lock.reclaimed`
+  (`agent`/`pid`/`session_id`/`started_at`; never the ownership `token`), with
+  the reclamation logged and recorded in `warnings`/`reclaimed_from`.
+- **Signal accuracy.** The phase records its progress (item, worktree,
+  branch, empty commit) at entry, so a `SIGINT`/`SIGTERM` before the commit
+  names a *finish* interruption — never the misleading
+  `Start phase interrupted before the worktree was created…` comment the
+  child lock alone would trigger for a finish.
+
+`report["steps"]["child_lock"]` is emitted on every finish path (including a
+refusal or an unexpected exception):
+
+| Field | Meaning |
+|---|---|
+| `acquired` | `true` when this run owns the critical section (a real `flock` **or** a token re-entrant no-op), `false` on a refusal |
+| `holder` | The owner metadata on success, the blocking holder's metadata on a refusal (the same shape as `held_by`) |
+| `reentrant` | `true` when acquisition was a token-based re-entrant no-op |
+| `reclaimed` | The reclaimed dead holder's `agent`/`pid`/`session_id`/`started_at`, or `null` |
+| `path` | The lock file, `<worklog>/locks/child-<id>.lock` |
+| `waited_seconds` | The measured non-blocking acquisition time (acquisition never waits; a live holder is refused, not waited out) |
+
+**Lock ordering invariant: per-child lock first, main-checkout lock second —
+never the reverse.** `phase_finish` acquires the per-child lock before Step 3c
+acquires the main-checkout lock, and no code path may hold the main-checkout
+lock while acquiring the per-child lock, so the two finish locks cannot
+deadlock.
+
+**Failure classification.** The refusal is recorded as the structured
+`steps.child_lock` entry, so `classify_finish_failure` resolves
+`(child_lock, lock_held)` to kind **`unknown`** — deliberately **never**
+`infrastructure`. A duplicate finish is contention between live sessions, not
+a host fault, and must never be retried on the drive infra budget that exists
+for transient refusals. The regression pin is
+`skill/implement/tests/test_finish_child_lock.py`.
 
 ### Driven sessions: the driver holds the child's lock (SA-0MW7LMUUQ00701KJ)
 
@@ -5417,6 +5480,16 @@ runs reported success.
   [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md#verified-reversible-local-dev-sync-and-post-push-ancestry-assertion-sa-0mvpzg7a0000n66u).
 
 ### When `finish` refuses
+
+**Per-child lock held by a duplicate finish.** Nothing changed: a contender
+for the same item that cannot take the per-child lock returns
+`action: "skipped-held"` with the holder and the remedy, and runs no build,
+gate, pre-lock verdict, commit or push (see
+[Finish holds the per-child lock](#finish-holds-the-per-child-lock-sa-0mx4sk5l9009ywbs)).
+Read the holder from `report["held_by"]`, `report["lock_path"]` or
+`<worklog>/locks/child-<id>.lock`; a dead holder's pid is reclaimed
+automatically (and surfaced in `steps.child_lock.reclaimed`). Re-run `finish`
+once the live holder finishes — never start a second writer.
 
 **Lock refused.** Nothing changed: the checkout, the work item and the branch
 are untouched (no status write, no comment). Read the holder from the refusal

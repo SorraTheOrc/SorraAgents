@@ -1416,6 +1416,27 @@ def _release_child_lock() -> None:
         lock.release()
 
 
+def _release_child_lock_handle(lock: WorkItemLock) -> None:
+    """Release *lock*, clearing the global only while it still names it.
+
+    The module-level :data:`_child_lock_global` is the signal handler's handle
+    and assumes the production shape: one lifecycle phase per process. Two
+    in-process ``phase_finish`` runs in different threads (the concurrent
+    test harnesses) can overwrite it, so a plain :func:`_release_child_lock`
+    would release a sibling's kernel lock and leak its own. Releasing the
+    *local* handle and clearing the global only on a match keeps each handle's
+    release its own and never drops a sibling's lock.
+
+    Args:
+        lock: The handle this phase acquired (a fresh, re-entrant or refused
+            handle).
+    """
+    global _child_lock_global
+    if _child_lock_global is lock:
+        _child_lock_global = None
+    lock.release()
+
+
 def _child_lock_token(base: dict[str, str] | None = None) -> str | None:
     """Return the explicit lock ownership token of the current holder chain.
 
@@ -9683,12 +9704,17 @@ FINISH_GATE_REFUSALS: frozenset[tuple[str, str]] = frozenset({
 
 #: Consultation order for the structured ``steps`` payload of a failing
 #: ``finish`` report. When several steps failed, the first in this order is
-#: the primary cause; the pre-lock dev-push full-suite resolution
-#: (``full_suite_prelock``, SA-0MWFJS3820032YB4) comes first because it runs
-#: before the lock, then the mandated prefix (``main_checkout_lock`` → … →
-#: ``ancestry_assertion``), then the two vocabulary steps that return before
-#: the lock step (``worktree_placement``, ``diff``).
+#: the primary cause; the per-child lock refusal (``child_lock``,
+#: SA-0MX4SK5L9009YWBS) comes first because it is decided before any step runs
+#: and classifies ``unknown`` (a live holder is contention, never a host
+#: fault — a duplicate finish must not be retried as ``infrastructure``). The
+#: pre-lock dev-push full-suite resolution (``full_suite_prelock``,
+#: SA-0MWFJS3820032YB4) then comes next because it runs before the lock, then
+#: the mandated prefix (``main_checkout_lock`` → … → ``ancestry_assertion``),
+#: then the two vocabulary steps that return before the lock step
+#: (``worktree_placement``, ``diff``).
 FINISH_STEP_PRECEDENCE: tuple[str, ...] = (
+    "child_lock",
     "full_suite_prelock",
     "main_checkout_lock",
     "main_checkout_guard",
@@ -9722,7 +9748,7 @@ def _failing_step_reason(step: str, entry: Any) -> Any | None:
         return None
     if not isinstance(entry, dict):
         return None
-    if step == "main_checkout_lock":
+    if step in ("main_checkout_lock", "child_lock"):
         return "lock_held" if entry.get("acquired") is False else None
     if step == "main_checkout_guard":
         return "fail" if entry.get("verdict") == "fail" else None
@@ -14144,6 +14170,22 @@ def phase_finish(
     ``phase_start``. If the current directory is outside the worktree and the
     main checkout holds uncommitted changes, finish refuses (step 0).
 
+    **Per-child lock (SA-0MX4SK5L9009YWBS).** After the worktree, placement and
+    main-checkout snapshot resolution, ``finish`` acquires the per-work-item
+    lock (``_new_child_lock`` -> ``shared.work_item_lock``, the same lock
+    ``start`` and ``drive`` take) and holds it for Steps 1-15, releasing it on
+    success, on every classified abort, on an unexpected exception and on
+    SIGINT/SIGTERM. A duplicate ``finish`` for the same item is therefore
+    refused (``action: "skipped-held"``) before it can build, run the pre-lock
+    full-suite verdict, commit or push; a holder chain re-enters by its
+    ownership token. **Lock ordering invariant: per-child lock first,
+    main-checkout lock second — never the reverse.** The acquisition here
+    precedes Step 3c, and no path may hold the main-checkout lock while
+    acquiring the per-child lock, so the two ``finish`` locks cannot deadlock.
+    The lock outcome is reported in ``report["steps"]["child_lock"]``
+    (``acquired``, ``holder``, ``reentrant``, ``reclaimed``, ``path``,
+    ``waited_seconds``).
+
     Args:
         work_item_id: The work item ID.
         json_output: If True, output JSON.
@@ -14367,6 +14409,190 @@ def phase_finish(
         wl_add_comment(work_item_id, msg)
         return violations
 
+    # ── Step 0.85: Acquire the per-child lock (serialise duplicate finishes) ──
+    # ``start`` and ``drive`` already gate the item's critical section on the
+    # per-work-item flock (``shared.work_item_lock``); ``finish`` is the last
+    # lifecycle phase that did not, so a duplicate finish could commit/push
+    # while the first was still resolving Step 3b's pre-lock full-suite
+    # verdict — the 2026-11-20 incident where the running finish saw its ref
+    # move and aborted as ``reason: infrastructure`` even though the commit
+    # existed (RISE-0MWJHQYEI008ERIB). The lock is taken here, after the
+    # worktree/placement/main-checkout snapshot resolution (so the guard's
+    # mutation window is unchanged) and before Step 1, and is released on
+    # every exit path below.
+    #
+    # Lock ordering invariant: **per-child lock first, main-checkout lock
+    # second — never the reverse.** No code path may hold the main-checkout
+    # lock while acquiring the per-child lock; the acquisition here precedes
+    # Step 3c, so the two ``finish`` locks can never deadlock.
+    child_lock_started = time.monotonic()
+    try:
+        lock = _new_child_lock(work_item_id)
+        lock_result = lock.acquire()
+    except (OSError, RuntimeError) as exc:
+        msg = (
+            f"Cannot acquire the per-child lock for {work_item_id}: {exc}. "
+            "Refusing to finish (fail closed) because exclusive ownership "
+            "cannot be guaranteed."
+        )
+        LOG.error(msg)
+        report["success"] = False
+        report["message"] = msg
+        report["steps"]["child_lock"] = {
+            "acquired": False,
+            "holder": None,
+            "reentrant": False,
+            "reclaimed": None,
+            "path": "",
+            "waited_seconds": round(time.monotonic() - child_lock_started, 3),
+        }
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {msg}\n")
+        return report
+
+    child_lock_waited = round(time.monotonic() - child_lock_started, 3)
+    if not lock_result.acquired:
+        # Fail closed and actionable: report the holder and the lock path, and
+        # write nothing. The refusal fires before the refactor/build/gate, so a
+        # contender can never commit or push behind the holder's back.
+        _skipped_held_report(
+            report, work_item_id, lock_result.held_by, lock_result.path,
+        )
+        report["steps"]["child_lock"] = {
+            "acquired": False,
+            "holder": lock_result.held_by,
+            "reentrant": False,
+            "reclaimed": None,
+            "path": str(lock_result.path),
+            "waited_seconds": child_lock_waited,
+        }
+        lock.release()  # a losing handle never held the kernel lock: no-op
+        LOG.warning("%s", report["message"])
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {report['message']}\n")
+        return report
+
+    _set_child_lock(lock)
+    if lock_result.reentrant:
+        LOG.info(
+            "Re-entered the per-child lock for %s by ownership token "
+            "(holder chain); not blocked.",
+            work_item_id,
+        )
+    elif lock_result.reclaimed:
+        # Logged AND surfaced in the report (never only in the log).
+        LOG.warning(
+            "%s", _record_child_lock_reclamation(report, work_item_id, lock_result)
+        )
+    report["steps"]["child_lock"] = {
+        "acquired": True,
+        "holder": lock_result.owner,
+        "reentrant": bool(lock_result.reentrant),
+        "reclaimed": (
+            {
+                key: (lock_result.reclaimed or {}).get(key)
+                for key in RECLAIM_REPORTED_KEYS
+            }
+            if lock_result.reclaimed
+            else None
+        ),
+        "path": str(lock_result.path),
+        "waited_seconds": child_lock_waited,
+    }
+    # Record the finish context before Step 1 so a SIGINT/SIGTERM in the long
+    # pre-commit window names a *finish* interruption (with the worktree) and
+    # never the misleading "start interrupted before the worktree was created"
+    # comment the child lock alone would otherwise trigger.
+    _store_signal_globals(worktree_path, work_item_id, repo_root)
+    _set_finish_progress(
+        work_item_id=work_item_id,
+        worktree_path=worktree_path,
+        branch=branch,
+        commit="",
+    )
+
+    try:
+        return _phase_finish_locked(
+            report,
+            work_item_id,
+            json_output=json_output,
+            no_refactor=no_refactor,
+            commit_msg_override=commit_msg_override,
+            max_retry=max_retry,
+            keep_worktree=keep_worktree,
+            verification_only=verification_only,
+            worktree_path=worktree_path,
+            parent_branch=parent_branch,
+            branch=branch,
+            repo_root=repo_root,
+            main_checkout_guard=main_checkout_guard,
+            _abort_on_main_checkout_violation=_abort_on_main_checkout_violation,
+            _record_main_checkout_verify=_record_main_checkout_verify,
+        )
+    finally:
+        # Released on EVERY exit path from the critical section (success, a
+        # classified abort, an unexpected exception): the kernel also releases
+        # the flock if this process dies, and the signal handler releases it
+        # explicitly before ``os._exit``. Release this run's own handle so an
+        # in-process sibling finish can never have its lock dropped instead.
+        _release_child_lock_handle(lock)
+
+
+def _phase_finish_locked(
+    report: dict[str, Any],
+    work_item_id: str,
+    *,
+    json_output: bool,
+    no_refactor: bool,
+    commit_msg_override: str | None,
+    max_retry: int,
+    keep_worktree: bool,
+    verification_only: bool,
+    worktree_path: str,
+    parent_branch: str,
+    branch: str,
+    repo_root: str,
+    main_checkout_guard: dict[str, Any],
+    _abort_on_main_checkout_violation: Callable[[str, list[str]], None],
+    _record_main_checkout_verify: Callable[..., list[str]],
+) -> dict[str, Any]:
+    """Run finish Steps 1-15 while the per-child lock is held.
+
+    Extracted from :func:`phase_finish` at the pre-lock/post-lock boundary
+    (mirroring ``phase_start`` / ``_phase_start_locked``) so the per-child
+    lock covers the whole dangerous window: the refactor, the build, the
+    changed-scope gate, Step 3b's pre-lock full-suite verdict, the
+    main-checkout lock, the commit, the push and the terminal write. The
+    caller (:func:`phase_finish`) owns the acquire/release; every ``return``
+    and raised exception here unwinds through its ``finally``.
+
+    Args:
+        report: The finish report being assembled (mutated in place).
+        work_item_id: The work item being finished.
+        json_output: If True, emit JSON on the early-abort paths.
+        no_refactor: If True, skip the refactor step.
+        commit_msg_override: Custom commit message.
+        max_retry: Max test-fix retries.
+        keep_worktree: Defer worktree removal (``--keep-worktree``).
+        verification_only: Opt in to finalising an item with no commit.
+        worktree_path: The resolved worktree for this item.
+        parent_branch: The shared parent branch this finish syncs and
+            verifies against.
+        branch: The worktree's feature branch name.
+        repo_root: The resolved main checkout root.
+        main_checkout_guard: The Step 0.75 guard dict (mutated in place).
+        abort_on_main_checkout_violation: The Step 0.75 closure that verifies
+            the main checkout and raises on foreign churn.
+        record_main_checkout_verify: The Step 0.75 closure that records a
+            guard verify on a pre-push abort or advisory path.
+
+    Returns:
+        Dict with result information.
+    """
     # ── Step 1: Refactor step ──────────────────────────────────────
     if not no_refactor:
         LOG.info("Running refactor step...")
