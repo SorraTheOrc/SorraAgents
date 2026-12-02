@@ -464,11 +464,14 @@ _ITEM = {"id": "TEST-1", "title": "Tracked false positive",
 _YES_REPORT = "Ready to close: Yes\n\n## Summary\nNothing to do."
 
 
-def _issue_runner(updates: list, *, existing_chores: list[dict]):
+def _issue_runner(updates: list, *, existing_chores: list[dict],
+                  commands: list[list[str]] | None = None):
     """Mock ``wl`` runner for an end-to-end ``cmd_issue`` run."""
     created: list[str] = ["CHORE-1"]
 
     def _side(cmd):
+        if commands is not None:
+            commands.append(list(cmd))
         joined = " ".join(cmd)
         if " list " in f" {joined} ":
             return SimpleNamespace(
@@ -523,9 +526,12 @@ def _issue_runner(updates: list, *, existing_chores: list[dict]):
     return runner
 
 
-def _run_issue(updates: list, *, existing_chores: list[dict]) -> int:
+def _run_issue(updates: list, *, existing_chores: list[dict],
+               refusal: str | None = None,
+               commands: list[list[str]] | None = None) -> int:
     finding = _finding()
-    runner = _issue_runner(updates, existing_chores=existing_chores)
+    runner = _issue_runner(updates, existing_chores=existing_chores,
+                           commands=commands)
     with (
         mock.patch.object(audit_runner, "_phase_merge_gate",
                           return_value=None),
@@ -547,7 +553,7 @@ def _run_issue(updates: list, *, existing_chores: list[dict]) -> int:
         # stubbed — otherwise the outcome would depend on the checkout's
         # branch (green in a worktree, red in the main checkout).
         mock.patch.object(audit_runner, "main_checkout_dev_commit_refusal",
-                          return_value=None),
+                          return_value=refusal),
         mock.patch.object(audit_runner, "_commit_config_remediation",
                           return_value="deadbee"),
     ):
@@ -563,6 +569,46 @@ def _terminal_update(updates: list) -> list[str]:
     if cmd[:1] == ["wl"] and len(cmd) >= 3 and cmd[1] == "--worklog-dir":
         cmd = ["wl"] + cmd[3:]
     return cmd
+
+
+# The sibling fix that restores the tracked-work-items block on a refused
+# remediation (SA-0MX36X40C0006637 AC5). These cases are red-first: a strict
+# xfail names the blocking fix item so the tree stays green until it lands, and
+# the fix must remove the markers (precedent: ``test_finish_child_lock.py``).
+REFUSAL_FIX_ITEM = "SA-0MX36XCJE0088IGL"
+
+#: The actionable refusal ``main_checkout_dev_commit_refusal`` returns when the
+#: audit runs from the ``dev`` main checkout. Patched in, never read from the
+#: ambient checkout, so the cases are deterministic in a worktree too (AC5).
+REFUSAL_MESSAGE = (
+    "Refusing to commit on 'dev' in the main checkout "
+    "(/home/rgardler/projects/SorraAgents): the main checkout's dev must "
+    "only fast-forward from an already-pushed tip"
+)
+
+
+def _xfail_refused_tracking():
+    """Strict xfail for the refused-remediation-tracking contract."""
+    return pytest.mark.xfail(
+        strict=True,
+        reason=(
+            f"blocked on {REFUSAL_FIX_ITEM} "
+            "(refused remediation must still track CFP chores)"
+        ),
+    )
+
+
+def _cfp_create_commands(commands: list[list[str]]) -> list[list[str]]:
+    """``wl create`` commands that mint a CFP tracking chore.
+
+    Filters on the ``CFP-Chore-Key`` dedup marker so an unrelated ``wl
+    create`` (e.g. the quality-epic collaborator) is never mistaken for the
+    tracking chore under test.
+    """
+    return [
+        c for c in _create_commands(commands)
+        if audit_runner.CFP_CHORE_KEY_PREFIX in " ".join(c)
+    ]
 
 
 class TestPassingAuditFlagGatingEndToEnd:
@@ -587,3 +633,55 @@ class TestPassingAuditFlagGatingEndToEnd:
         assert rc == 0
         cmd = _terminal_update(updates)
         assert cmd[cmd.index("--needs-producer-review") + 1] == "yes"
+
+    @_xfail_refused_tracking()
+    def test_refused_remediation_tracked_cfp_writes_no_producer_flag(self):
+        """AC2: a refused remediation still tracks an already-tracked CFP.
+
+        The refusal skips only the config-edit/commit path, so the tracked-
+        work-items block must still run: the existing ``CHORE-9`` is reused
+        and the terminal update must NOT re-arm ``--needs-producer-review``.
+        """
+        key = audit_runner._fp_finding_key(_finding())
+        updates: list = []
+        commands: list = []
+        rc = _run_issue(
+            updates,
+            existing_chores=[_chore_item("CHORE-9", key)],
+            refusal=REFUSAL_MESSAGE,
+            commands=commands,
+        )
+        assert rc == 0
+        cmd = _terminal_update(updates)
+        assert "--needs-producer-review" not in cmd
+        assert cmd == [
+            "wl", "update", "TEST-1",
+            "--status", "completed", "--stage", "in_review",
+            "--assignee", "", "--json",
+        ]
+        # The existing chore is reused — the refusal must not mint a new one.
+        assert _cfp_create_commands(commands) == []
+
+    @_xfail_refused_tracking()
+    def test_refused_remediation_untracked_cfp_creates_one_chore_and_flags_once(
+        self,
+    ):
+        """AC3: a refused remediation still surfaces an untracked CFP once.
+
+        Exactly one tracking chore is created and the terminal update writes
+        ``--needs-producer-review yes`` exactly once — the "flag the producer
+        once" half of AC2 is preserved even when the config fix is refused.
+        """
+        updates: list = []
+        commands: list = []
+        rc = _run_issue(
+            updates,
+            existing_chores=[],
+            refusal=REFUSAL_MESSAGE,
+            commands=commands,
+        )
+        assert rc == 0
+        cmd = _terminal_update(updates)
+        assert cmd.count("--needs-producer-review") == 1
+        assert cmd[cmd.index("--needs-producer-review") + 1] == "yes"
+        assert len(_cfp_create_commands(commands)) == 1
