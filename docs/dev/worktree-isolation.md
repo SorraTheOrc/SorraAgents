@@ -403,6 +403,16 @@ see why a previously-blocking tree no longer blocks. Nothing is ever pruned
 here: the tree is still the operator's to remove (see
 [the prune remedy](#stale-worktree-debris-the-prune-remedy)).
 
+A **third** class is filtered for concurrent drives: a sibling whose owning
+item holds a **live `child-<id>.lock` from a different session** is being
+written by that session, not by the child under check — see
+[concurrent drives in one checkout](implement-skill-reference.md#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm).
+No lock, a stale lock or a lock held by this very session keeps the surface
+reportable, so genuine stray writes remain fail-closed. Two `implement.py
+drive` runs can therefore share one checkout without aborting each other's
+children with a false-positive placement violation
+(MS-0MX65PZJN008S1BM).
+
 The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive and
 symmetric: when `finish` runs from a cwd that resolves into a registered
 sibling worktree, that sibling's changes are checked as its own write surface

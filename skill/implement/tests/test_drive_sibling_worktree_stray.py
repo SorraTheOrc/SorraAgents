@@ -35,6 +35,7 @@ guards are never re-implemented.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -53,6 +54,7 @@ for _path in (str(REPO_ROOT), str(_SKILLS_ROOT)):
     sys.path.insert(0, _path)
 
 from shared import git_sandbox as gs
+from shared.work_item_lock import ENV_LOCK_TOKEN, WorkItemLock, lock_file_path
 
 from skill.implement.scripts import implement
 
@@ -2383,3 +2385,257 @@ class TestWorktreePlacementViolationPreDates:
         assert violation is not None
         assert "docs/dev/notes.md" in violation
         assert implement.PRE_EXISTING_DIRT_CLAUSE not in violation
+
+
+# ---------------------------------------------------------------------------
+# A concurrent sibling session's work is not evidence (MS-0MX65PZJN008S1BM)
+# ---------------------------------------------------------------------------
+#
+# Incident: two ``implement.py drive`` runs raced in the same checkout. While
+# drive B's child was actively writing in its own worktree ``wl-B2-...``,
+# drive A's guard scanned that sibling, saw its dirty set grow since A's
+# child's baseline, and attributed B2's work to A's child — failing the chain
+# closed with a false-positive placement violation.
+#
+# Contract pinned here:
+#
+# - A sibling whose owning item holds a **live child lock from a different
+#   session** is being written by that concurrent session, so it is never
+#   evidence of a stray write by the child under check. Both guards
+#   (``_child_main_checkout_violation`` and ``_worktree_placement_violation``)
+#   route through ``_is_live_foreign_surface``, so one exemption covers both.
+# - No lock and a stale lock keep the surface reportable (genuine stray writes
+#   stay fail-closed). A lock held by *this very* session is also reportable:
+#   the session being checked is the one that wrote there.
+# - The exemption is reported, never silent.
+
+CURRENT_SESSION = "sess-current-checker"
+OTHER_SESSION = "sess-concurrent-drive"
+
+
+@contextlib.contextmanager
+def _held_child_lock(store: Path, item_id: str, session_id: str):
+    """Hold a real per-child lock for *item_id* in the isolated store."""
+    lock = WorkItemLock(
+        item_id, agent="other-drive", session_id=session_id, worklog_dir=store
+    )
+    result = lock.acquire()
+    assert result.acquired is True, result
+    try:
+        yield result
+    finally:
+        lock.release()
+
+
+def _write_stale_lock(store: Path, item_id: str, session_id: str) -> None:
+    """Write a lock file whose holder is gone (no flock held)."""
+    path = lock_file_path(item_id, store)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "agent": "dead-session",
+                "pid": 999999,
+                "session_id": session_id,
+                "started_at": "2020-01-01T00:00:00+00:00",
+                "token": "dead-token",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class TestConcurrentSessionLockExemption:
+    """A live sibling lock from another session is never attributable."""
+
+    @pytest.fixture(autouse=True)
+    def _pin_lock_identity(self, monkeypatch: pytest.MonkeyPatch):
+        """Pin this process's session and clear any ambient holder chain."""
+        monkeypatch.setenv("PI_SESSION_ID", CURRENT_SESSION)
+        monkeypatch.delenv(ENV_LOCK_TOKEN, raising=False)
+        monkeypatch.setattr(implement, "_child_lock_global", None)
+        yield
+        lock = implement._child_lock_global
+        if lock is not None:
+            lock.release()
+
+    def _dirty_live_sibling(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> Path:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        (live / "stray.py").write_text("x = 1\n", encoding="utf-8")
+        return live
+
+    def _live_item(self) -> dict:
+        return {"id": LIVE_ITEM, "title": "Live sibling", "status": "in-progress"}
+
+    def test_different_session_live_lock_is_not_a_foreign_surface(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+
+        with (
+            _held_child_lock(
+                isolated_implement_child_lock_store, LIVE_ITEM, OTHER_SESSION
+            ),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+        ):
+            assert (
+                implement._is_live_foreign_surface(
+                    live, canonical_child, rooted_repo
+                )
+                is False
+            )
+
+    def test_out_of_the_checkout_guard_admits_a_clean_child(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        """AC1/AC2: the drive-loop guard no longer refuses the clean child."""
+        self._dirty_live_sibling(rooted_repo, canonical_child)
+
+        with (
+            _held_child_lock(
+                isolated_implement_child_lock_store, LIVE_ITEM, OTHER_SESSION
+            ),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+        ):
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+            )
+
+        assert violation is None
+
+    def test_finish_guard_admits_cwd_in_the_concurrent_sibling(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        """AC1: the cwd-sensitive finish guard shares the exemption."""
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+
+        with (
+            _held_child_lock(
+                isolated_implement_child_lock_store, LIVE_ITEM, OTHER_SESSION
+            ),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+        ):
+            violation = implement._worktree_placement_violation(
+                str(canonical_child),
+                cwd=str(live),
+                repo_root=str(rooted_repo),
+                parent_branch=PARENT_BRANCH,
+            )
+
+        assert violation is None
+
+    def test_no_lock_keeps_the_surface_reportable(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        """AC3: with no lock the dirt is still attributed (genuine stray)."""
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+        assert (
+            implement._probe_child_lock(LIVE_ITEM) is None
+        ), "precondition: no live lock"
+
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+            )
+
+        assert violation is not None
+        assert str(live) in violation
+        assert "stray.py" in violation
+
+    def test_stale_lock_keeps_the_surface_reportable(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        """AC3: a dead holder's lock file does not exempt the surface."""
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+        _write_stale_lock(
+            isolated_implement_child_lock_store, LIVE_ITEM, OTHER_SESSION
+        )
+        assert implement._probe_child_lock(LIVE_ITEM) is None
+
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+            )
+
+        assert violation is not None
+        assert str(live) in violation
+
+    def test_lock_held_by_this_same_session_is_still_reportable(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+    ) -> None:
+        """A lock held by the checked session is not a concurrent race."""
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+
+        with (
+            _held_child_lock(
+                isolated_implement_child_lock_store, LIVE_ITEM, CURRENT_SESSION
+            ),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+        ):
+            assert (
+                implement._is_live_foreign_surface(
+                    live, canonical_child, rooted_repo
+                )
+                is True
+            )
+
+    def test_exemption_is_logged_never_silent(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        isolated_implement_child_lock_store: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        live = self._dirty_live_sibling(rooted_repo, canonical_child)
+
+        with (
+            _held_child_lock(
+                isolated_implement_child_lock_store, LIVE_ITEM, OTHER_SESSION
+            ),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+            caplog.at_level(
+                logging.INFO, logger="implement.scripts.implement"
+            ),
+        ):
+            implement._is_live_foreign_surface(live, canonical_child, rooted_repo)
+
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "implement.scripts.implement"
+        ]
+        assert any(
+            "live child lock from a different session" in message
+            and OTHER_SESSION in message
+            and str(live) in message
+            for message in messages
+        ), messages

@@ -1364,6 +1364,20 @@ def _child_lock_dir(work_item_id: str) -> Path | None:
         return None
 
 
+def _current_session_id() -> str:
+    """Return this process's session identity for lock attribution.
+
+    Mirrors :func:`_new_child_lock`: the ambient ``PI_SESSION_ID`` when the
+    process runs inside a Pi session, otherwise a pid-derived fallback. Two
+    processes that share this value belong to the same session (or one's
+    holder chain), so they are attributed to each other.
+
+    Returns:
+        The current session's identifier string.
+    """
+    return os.environ.get("PI_SESSION_ID") or f"pid-{os.getpid()}"
+
+
 def _new_child_lock(work_item_id: str) -> WorkItemLock:
     """Build the per-work-item lock handle for *work_item_id*.
 
@@ -1380,7 +1394,7 @@ def _new_child_lock(work_item_id: str) -> WorkItemLock:
     worklog_dir = _child_lock_dir(work_item_id)
     kwargs: dict[str, Any] = {
         "agent": os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
-        "session_id": os.environ.get("PI_SESSION_ID") or f"pid-{os.getpid()}",
+        "session_id": _current_session_id(),
     }
     if worklog_dir is not None:
         kwargs["worklog_dir"] = worklog_dir
@@ -22745,6 +22759,43 @@ def _worktree_owner_is_terminal(worktree_path: str | Path) -> bool | None:
     return _is_terminal_child(item)
 
 
+def _sibling_lock_is_different_live_session(
+    sibling_path: str | Path,
+) -> tuple[bool, str | None]:
+    """Whether a sibling's owning item is held by another live session.
+
+    A sibling worktree whose owning item has a **live** ``child-<id>.lock``
+    held by a *different* session is being written by that concurrent session,
+    so its dirt is not evidence that *this* child strayed into it
+    (MS-0MX65PZJN008S1BM). The child-lock probe is the same evidence the lock
+    primitive already relies on, so attribution stays fail-closed everywhere
+    else: no work-item id in the directory name, no lock, a stale lock
+    (reported ``None`` by the probe), unreadable/unknown holder metadata, or a
+    lock held by *this very* session all keep the surface reportable.
+
+    Args:
+        sibling_path: The registered sibling worktree under consideration.
+
+    Returns:
+        ``(True, holder_session_id)`` when a different live session holds the
+        owning item's lock, else ``(False, None)``.
+    """
+    item_id = _worktree_path_to_item_id(sibling_path)
+    if not item_id:
+        return False, None
+    holder = _probe_child_lock(item_id)
+    if not holder:
+        return False, None
+    holder_session = str(holder.get("session_id") or "")
+    # Unknown/unreadable holder metadata stays fail-closed; a lock held by the
+    # current session is this session's own re-entrant chain, not a race.
+    if not holder_session or holder_session == "unknown":
+        return False, None
+    if holder_session == _current_session_id():
+        return False, None
+    return True, holder_session
+
+
 def _is_live_foreign_surface(
     sibling: str | Path,
     worktree_path: str | Path,
@@ -22754,7 +22805,8 @@ def _is_live_foreign_surface(
 
     A dirty sibling only means "a child wrote outside its worktree" when the
     surface could belong to a **live** session and is in scope for this
-    repository. Two kinds of surface never qualify (WL-0MWQLHDOS006CAIH):
+    repository. Three kinds of surface never qualify (WL-0MWQLHDOS006CAIH,
+    MS-0MX65PZJN008S1BM):
 
     1. **Out-of-scope debris.** A sibling outside the repository's worktree
        root (``.worklog/worktrees/`` — scratch trees under ``/tmp``, ad-hoc
@@ -22766,12 +22818,18 @@ def _is_live_foreign_surface(
     2. **Terminal-owner debris.** A leftover tree whose owning work item is
        terminal (``completed``/``in_review``/``done``/``deleted``) has no live
        session to race; its dirt predates the run. Wherever it lives.
+    3. **Concurrently held debris.** A sibling whose owning item holds a
+       **live child lock from a different session** is being written by that
+       concurrent session, not by this child (two ``implement.py drive`` runs
+       in one checkout, MS-0MX65PZJN008S1BM). No lock, a stale lock or a lock
+       held by this very session keeps the surface reportable (see
+       :func:`_sibling_lock_is_different_live_session`).
 
     Unresolved ownership stays fail-closed (see
-    :func:`_worktree_owner_is_terminal`). The worklog lookup is reached only
-    from a dirty-surface scan, so the guards' fast paths (the child's own
-    worktree carries work; no dirty siblings) never pay for a ``wl``
-    subprocess.
+    :func:`_worktree_owner_is_terminal`). The worklog lookup and the child-lock
+    probe are reached only from a dirty-surface scan, so the guards' fast paths
+    (the child's own worktree carries work; no dirty siblings) never pay for a
+    ``wl`` subprocess or a lock probe.
 
     Args:
         sibling: The registered sibling worktree under consideration.
@@ -22811,6 +22869,21 @@ def _is_live_foreign_surface(
             "is never evidence of a stray write.",
             sibling_path,
             _worktree_path_to_item_id(sibling_path),
+        )
+        return False
+
+    held_by_other, holder_session = _sibling_lock_is_different_live_session(
+        sibling_path
+    )
+    if held_by_other:
+        LOG.info(
+            "Ignoring registered worktree %s: its owning work item %s holds "
+            "a live child lock from a different session (%s), so its dirt is "
+            "that concurrent session's work, not evidence of a stray write "
+            "by this child.",
+            sibling_path,
+            _worktree_path_to_item_id(sibling_path),
+            holder_session,
         )
         return False
     return True

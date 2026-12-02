@@ -703,9 +703,16 @@ order, and is applied at both `_child_main_checkout_violation` and
    `_worktree_owner_is_terminal`, which answers live / terminal / unresolved. A
    `completed`/`in_review`/`done`/`deleted` owner has no live session to race,
    so its dirt predates the run — wherever the tree lives.
-3. **Everything else is evidence.** A dirty, in-scope sibling of a
-   **non-terminal** item still fails the run closed with the unchanged
-   message naming the sibling and its paths.
+3. **Concurrently held ⇒ never evidence.** A sibling whose owning item holds
+   a **live `child-<id>.lock` from a different session** is being written by
+   that concurrent session, not by the child under check
+   (`_sibling_lock_is_different_live_session`, MS-0MX65PZJN008S1BM). This is
+   the lock-based exemption that lets two `implement.py drive` runs share one
+   checkout — see [Concurrent drives in one
+   checkout](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm).
+4. **Everything else is evidence.** A dirty, in-scope sibling of a
+   **non-terminal** item with no such lock still fails the run closed with the
+   unchanged message naming the sibling and its paths.
 
 Unresolved ownership is **fail-closed**: an untagged directory name
 (`wl-test-ff`), an unavailable `wl`, or a lookup that returns another item
@@ -717,7 +724,9 @@ programmatically — the tree stays the operator's decision.
 **Bounded cost.** The filter runs only for a sibling that is already known to
 be dirty, and the worklog lookup only for an in-scope dirty sibling: the
 child's own worktree carrying work, or a registry with no dirty trees, still
-costs no `wl` subprocess.
+costs no `wl` subprocess. The child-lock probe (a `stat`, an `open` and a
+non-blocking `flock`) likewise runs only for a dirty, in-scope, non-terminal
+sibling.
 
 ### The prune remedy (`scripts/hygiene_check.sh`)
 
@@ -743,6 +752,57 @@ Regression coverage:
 `TestDebrisSkipIsReported`) and `tests/test_implement_stash_hygiene.py`
 (`TestDebrisWorktreeReports`). Documentation of record:
 [worktree isolation](worktree-isolation.md#the-placement-guard).
+
+## Concurrent drives in one checkout (MS-0MX65PZJN008S1BM)
+
+Two `implement.py drive` runs may legitimately share one checkout. Each drive
+spawns a child session that writes in **its own** worktree, so while drive B's
+child is mid-write in `wl-B2-…`, drive A's guard sees that sibling's dirty set
+*genuinely grow* since A's child's baseline. The terminal-owner filter above
+does not help — B2's item is `in-progress` and its session is very much alive
+— so before this change drive A aborted its own child with a false-positive
+placement violation naming B2's paths (observed 2026-12-02 between
+`MS-0MX5VC4C10071IW9` and `MS-0MX54S4JV005J92H`; the only workaround was
+per-child `start`/`finish` by hand).
+
+### The lock-based exemption
+
+A sibling whose owning item already holds a **live child lock** is, by the
+same evidence the child lock relies on, being worked by a session. When that
+holder's `session_id` (`_probe_child_lock` returns the live holder metadata)
+differs from the current session (`_current_session_id`, the same value
+`_new_child_lock` records), the sibling's dirt is that concurrent session's
+work and `_is_live_foreign_surface` returns `False`. One exemption covers both
+placement guards because `_child_main_checkout_violation` and
+`_worktree_placement_violation` both route through `_is_live_foreign_surface`.
+
+Attribution stays fail-closed everywhere else:
+
+- **No lock** — nothing proves another session is writing, so the dirt is
+  still attributable (the genuine stray write of SA-0MW5FIJNQ002Z24I).
+- **Stale lock** — `_probe_child_lock` reclaims a dead holder as `None`, so a
+  leftover lock file never exempts a surface.
+- **Unreadable/unknown metadata** — reported as an `unknown` holder, so it is
+  not treated as a different live session.
+- **Same session** — a lock held by *this very* session is this session's own
+  re-entrant holder chain, not a concurrent race, so it stays reportable.
+
+**Accepted risk.** While the sibling's owner holds a live lock, a genuine
+stray write by our child *into that live sibling* is no longer attributed.
+This is accepted: the concurrent-write race is far more common than a child
+deliberately writing into a sibling another session is actively editing, and a
+write into a sibling with no live lock still fails closed.
+
+**Bounded cost.** The probe runs only for a dirty, in-scope, non-terminal
+sibling, after the worklog lookup, and costs a `stat`, an `open` and a
+non-blocking `flock` — never a `wl` subprocess.
+
+Regression coverage:
+`skill/implement/tests/test_drive_sibling_worktree_stray.py`
+(`TestConcurrentSessionLockExemption`): different-session live lock ⇒ not
+attributable at both guards; no lock / stale lock / same-session lock ⇒ still
+attributable; the exemption is logged. Cross-reference:
+[worktree isolation — concurrent drives](worktree-isolation.md#concurrent-drives-in-one-checkout).
 
 ## Assignee release when a kill cannot run an exit hook (SA-0MVVF75ZA007XNKB)
 
@@ -5033,7 +5093,10 @@ Guards (deterministic, in `phase_parent`):
   (`_is_live_foreign_surface`, WL-0MWQLHDOS006CAIH): stale debris — a tree
   outside the repository's worktree root, or one whose owning work item is
   terminal — is never evidence (see
-  [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)).
+  [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)),
+  and neither is a sibling whose owning item holds a live child lock from a
+  different session (a concurrent drive; MS-0MX65PZJN008S1BM — see
+  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)).
   A child whose last session died before producing any work is exempt: the
   driver's recorded spawn-failure evidence
   (`<worktree>/.worklog/spawn-failure.json`) makes the foreign dirt
