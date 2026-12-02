@@ -1450,3 +1450,43 @@ class TestEnsureWorktreeSubmodules:
             audit_runner.subprocess, "run", return_value=ok,
         ):
             assert audit_runner._ensure_worktree_submodules(tmp_path) is True
+
+
+class TestIntegrationWorktreeSubmoduleNodeModules:
+    """RISE-0MX5MG7A7007FILH: the merge-gate worktree gets the same submodule
+    ``node_modules`` links as the execution worktree, from the owning repo."""
+
+    def test_integration_worktree_links_submodule_node_modules(
+        self, tmp_path: Path,
+    ) -> None:
+        _wl, owning, _shas = _make_real_repo(tmp_path)
+        ctx = _make_ctx(owning_root=str(owning), runner=_git_runner(owning))
+        branch = "wl-WL-0MSI4TAT70058921-rename-tab"
+        calls: list[tuple[Path, Path]] = []
+
+        def fake_link(worktree_path: Path, host_root: Path) -> list[str]:
+            calls.append((worktree_path, host_root))
+            return [
+                "submodule node_modules symlinked into worktree: core/node_modules"
+            ]
+
+        with (
+            mock.patch.object(
+                audit_runner, "_link_submodule_node_modules",
+                side_effect=fake_link,
+            ),
+            mock.patch(
+                "test.scripts.run_tests.run_suite",
+                return_value=_GREEN_SUITE,
+            ),
+        ):
+            ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
+
+        assert ok is True, evidence
+        assert calls, evidence
+        worktree_path, host_root = calls[0]
+        assert worktree_path == owning / ".worklog" / "worktrees" / (
+            f"audit-merge-{ctx.issue_id}"
+        )
+        assert host_root == owning
+        assert "submodule node_modules symlinked into worktree" in evidence

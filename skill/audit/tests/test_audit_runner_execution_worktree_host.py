@@ -223,3 +223,149 @@ class TestRemoveExecutionWorktree:
         assert "Execution worktree cleanup failed" in err
         assert str(worktree) in err
         assert "git worktree remove exploded" in err
+
+
+# ---------------------------------------------------------------------------
+# 4. Submodule dependency links (RISE-0MX5MG7A7007FILH)
+#
+# The execution worktree mirrors `implement.py start`: it links each checked
+# out submodule's node_modules (tce-the-rising's `core/node_modules`) from the
+# host checkout. Without it a checkout-relative rot-check (the expected-dirty
+# declaration test asserting every ignoreDirtyPaths entry exists) fails in the
+# audit worktree while the bootstrapped implement worktree is green — triage
+# then files a spurious `test-failure` child that blocks the audited item.
+# ---------------------------------------------------------------------------
+
+def _gitmodules(worktree: Path, *paths: str) -> None:
+    """Write a `.gitmodules` declaring *paths* (git's own file format)."""
+    body = "".join(
+        f'[submodule "{path}"]\n\tpath = {path}\n\turl = /nowhere/{path}\n'
+        for path in paths
+    )
+    (worktree / ".gitmodules").write_text(body, encoding="utf-8")
+
+
+def _checkout_submodule(worktree: Path, path: str) -> None:
+    """Pretend `git submodule update --init` populated *path*."""
+    directory = worktree / path
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+
+
+class TestSubmoduleNodeModulesLink:
+    def test_execution_worktree_links_core_node_modules_from_the_host(
+        self, tmp_path,
+    ):
+        """AC1/AC2: the rot-check's `core/node_modules` exists in the audit
+        worktree, linked from the host checkout."""
+        owning_root = tmp_path / "worklog-owner"
+        code_root = tmp_path / "code-repo"
+        owning_root.mkdir()
+        (code_root / "core" / "node_modules").mkdir(parents=True)
+
+        def init_submodules(worktree: Path) -> bool:
+            _gitmodules(worktree, "core")
+            _checkout_submodule(worktree, "core")
+            return True
+
+        with mock.patch.object(
+            audit_runner, "_ensure_worktree_submodules",
+            side_effect=init_submodules,
+        ):
+            path, evidence = audit_runner._create_execution_worktree(
+                owning_root, _fake_git_runner([]), "RISE-1", code_root=code_root,
+            )
+
+        assert path is not None, evidence
+        link = path / "core" / "node_modules"
+        assert link.is_symlink(), evidence
+        assert Path(link).resolve() == (
+            code_root / "core" / "node_modules"
+        ).resolve()
+        assert (
+            "submodule node_modules symlinked into worktree: core/node_modules"
+            in evidence
+        )
+
+    def test_missing_host_submodule_node_modules_is_a_noop(self, tmp_path):
+        """AC2: a host checkout without `core/node_modules` gets no symlink."""
+        owning_root = tmp_path / "worklog-owner"
+        owning_root.mkdir()
+
+        def init_submodules(worktree: Path) -> bool:
+            _gitmodules(worktree, "core")
+            _checkout_submodule(worktree, "core")
+            return True
+
+        with mock.patch.object(
+            audit_runner, "_ensure_worktree_submodules",
+            side_effect=init_submodules,
+        ):
+            path, evidence = audit_runner._create_execution_worktree(
+                owning_root, _fake_git_runner([]), "RISE-2",
+            )
+
+        assert path is not None, evidence
+        assert not (path / "core" / "node_modules").exists()
+        assert "submodule node_modules symlinked" not in evidence
+
+    def test_existing_worktree_entry_is_never_overwritten(self, tmp_path):
+        """AC2: a `core/node_modules` already present in the worktree (a real
+        install the caller created) is preserved."""
+        owning_root = tmp_path / "worklog-owner"
+        owning_root.mkdir()
+        (owning_root / "core" / "node_modules").mkdir(parents=True)
+
+        def init_submodules(worktree: Path) -> bool:
+            _gitmodules(worktree, "core")
+            _checkout_submodule(worktree, "core")
+            existing = worktree / "core" / "node_modules"
+            existing.mkdir()
+            (existing / "marker").write_text("real\n", encoding="utf-8")
+            return True
+
+        with mock.patch.object(
+            audit_runner, "_ensure_worktree_submodules",
+            side_effect=init_submodules,
+        ):
+            path, evidence = audit_runner._create_execution_worktree(
+                owning_root, _fake_git_runner([]), "RISE-3",
+            )
+
+        assert path is not None, evidence
+        existing = path / "core" / "node_modules"
+        assert not existing.is_symlink(), evidence
+        assert (existing / "marker").read_text(encoding="utf-8") == "real\n"
+
+    def test_uninitialised_submodule_is_skipped(self, tmp_path):
+        """AC2: never fabricate a link inside an empty gitlink (the ordering
+        hazard that blocks `git submodule update --init`)."""
+        owning_root = tmp_path / "worklog-owner"
+        owning_root.mkdir()
+        (owning_root / "core" / "node_modules").mkdir(parents=True)
+        (owning_root / ".gitmodules").write_text(
+            '[submodule "core"]\n\tpath = core\n\turl = /nowhere/core\n',
+            encoding="utf-8",
+        )
+
+        evidence = audit_runner._link_submodule_node_modules(
+            owning_root, owning_root,
+        )
+
+        assert evidence == []
+
+    def test_declared_paths_ignore_absolute_and_escaping_entries(self, tmp_path):
+        """AC2: `.gitmodules` entries outside the repository are ignored — a
+        protective filter, never a path-construction hazard."""
+        (tmp_path / ".gitmodules").write_text(
+            '[submodule "ok"]\n\tpath = core\n'
+            '[submodule "abs"]\n\tpath = /etc\n'
+            '[submodule "up"]\n\tpath = ../elsewhere\n',
+            encoding="utf-8",
+        )
+
+        assert audit_runner._declared_submodule_paths(tmp_path) == ["core"]
+
+    def test_missing_gitmodules_declares_no_paths(self, tmp_path):
+        """AC2: a repo without submodules is unaffected."""
+        assert audit_runner._declared_submodule_paths(tmp_path) == []

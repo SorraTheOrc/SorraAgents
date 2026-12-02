@@ -13029,6 +13029,10 @@ def _integrate_into_dev(ctx: _AuditContext,
             evidence.append("submodules initialised in integration worktree")
         else:
             evidence.append("submodule initialisation skipped/failed (best-effort)")
+        # Same submodule dependency links as the execution worktree, so the
+        # merge-gate suite cannot fail for the same materialisation reason
+        # (RISE-0MX5MG7A7007FILH).
+        evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
 
         # Build + test (build → test → commit order per AGENTS.md).
         # node_modules is shared via symlink (implement-skill convention,
@@ -13212,6 +13216,88 @@ def _ensure_worktree_submodules(worktree_path: Path) -> bool:
     return proc.returncode == 0
 
 
+_SUBMODULE_PATH_RE = re.compile(r"^\s*path\s*=\s*(?P<value>.+?)\s*$")
+
+
+def _declared_submodule_paths(worktree_path: Path) -> list[str]:
+    """Repository-relative submodule paths declared by ``.gitmodules``.
+
+    ``git worktree add`` leaves every tracked gitlink empty, so the paths are
+    read from the checkout's own ``.gitmodules`` — the file git itself uses.
+    A missing/unreadable file, or an entry that is absolute or escapes the
+    repository, is ignored: the caller is best-effort and never raises.
+    """
+    try:
+        text = (worktree_path / ".gitmodules").read_text(
+            encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return []
+    paths: list[str] = []
+    for line in text.splitlines():
+        match = _SUBMODULE_PATH_RE.match(line)
+        if not match:
+            continue
+        value = match.group("value").strip().strip('"')
+        if not value or Path(value).is_absolute() or ".." in Path(value).parts:
+            continue
+        paths.append(value)
+    return paths
+
+
+def _link_submodule_node_modules(worktree_path: Path, host_root: Path) -> list[str]:
+    """Link each checked-out submodule's ``node_modules`` from *host_root*.
+
+    RISE-0MX5MG7A7007FILH: mirrors ``implement.py start``, which materialises
+    the main checkout's *nested* dependency trees inside a linked worktree
+    (``core/node_modules`` for tce-the-rising's ``core`` submodule). Without
+    it, a checkout-relative rot-check — the expected-dirty declaration test
+    asserting every ``ignoreDirtyPaths`` entry exists in *this* checkout —
+    fails deterministically in an audit worktree even though the tree is
+    green in a bootstrapped implement worktree. Triage then files a spurious
+    ``test-failure`` child that blocks the audited item's closure.
+
+    Ordered **after** :func:`_ensure_worktree_submodules`: a ``node_modules``
+    symlink created inside a still-empty gitlink blocks
+    ``git submodule update --init`` (SA-0MVTOR53E003IIEQ).
+
+    A link is created only when **all** of these hold:
+
+    - the host checkout materialises ``<host_root>/<path>/node_modules``;
+    - the submodule is actually checked out in the worktree (its ``.git``
+      entry exists) — never fabricate a directory the branch does not have;
+    - the worktree has no entry at ``<worktree>/<path>/node_modules`` (never
+      overwrite; a dangling symlink counts as an entry).
+
+    Best-effort and fail-open: returns human-readable evidence lines and
+    never raises, so the bootstrap can never abort an audit.
+    """
+    evidence: list[str] = []
+    for rel_path in _declared_submodule_paths(worktree_path):
+        submodule_dir = worktree_path / rel_path
+        host_modules = host_root / rel_path / "node_modules"
+        target = submodule_dir / "node_modules"
+        if not (submodule_dir / ".git").exists():
+            continue
+        if not host_modules.exists():
+            continue
+        if os.path.lexists(target):
+            continue
+        try:
+            target.symlink_to(host_modules, target_is_directory=True)
+        except OSError as exc:
+            evidence.append(
+                f"submodule node_modules symlink failed for {rel_path}: {exc} "
+                "(best-effort)"
+            )
+            continue
+        evidence.append(
+            "submodule node_modules symlinked into worktree: "
+            f"{rel_path}/node_modules"
+        )
+    return evidence
+
+
 def _execution_worktree_host(code_root: str | Path | None,
                              owning_root: Path) -> Path:
     """Root that hosts the F3 execution worktree.
@@ -13294,6 +13380,12 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
             evidence.append("submodules initialised in execution worktree")
         else:
             evidence.append("submodule initialisation skipped/failed (best-effort)")
+        # Submodule dependency links (``core/node_modules``) BEFORE the root
+        # node_modules symlink and after submodule init (ordering hazard
+        # SA-0MVTOR53E003IIEQ): mirrors ``implement.py start`` so a
+        # checkout-relative rot-check sees the same materialised paths it
+        # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
+        evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
         # Reuse the merge-gate node_modules symlink convention
         # (SA-0MSGS763C006SM1B): never npm-install inside a worktree.
         if (host_root / "node_modules").exists() \

@@ -334,6 +334,23 @@ Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 
 **File-scope base (AC3).** The Phase 1/2 file-scope manifest's repository index resolves against `ctx.execution_root` (the fresh worktree) so evidence never reflects a stale/dirty layout; changed-file and touched-file resolution retain the guard-protected owning runner (after AC2, an ahead/divergent main checkout is refused, and a clean launch's tree is identical).
 
+**Submodule dependency links (RISE-0MX5MG7A7007FILH).** Both bootstrap paths
+(the execution worktree and the merge-gate integration worktree) call
+`_link_submodule_node_modules(worktree, host_root)` immediately after
+`_ensure_worktree_submodules` — never before it, because a `node_modules` link
+inside a still-empty gitlink blocks `git submodule update --init`
+(SA-0MVTOR53E003IIEQ). For every `.gitmodules` path whose submodule is checked
+out in the worktree and whose `node_modules` exists in the host checkout, it
+symlinks `<worktree>/<path>/node_modules` to `<host>/<path>/node_modules`
+(`core/node_modules` for tce-the-rising's `core` submodule). This mirrors
+`implement.py start`'s nested-`node_modules` bootstrap, so a
+checkout-relative rot-check — `tests/infra/implement_extension_declaration.test.ts`
+asserts that every `ignoreDirtyPaths` entry is materialised in the checkout it
+runs in — passes in an audit worktree instead of failing on `core/node_modules`
+and having triage file a spurious blocking `test-failure` child. A missing host
+path, an uninitialised submodule and an existing worktree entry are all left
+alone: the link is best-effort and never overwrites.
+
 **Tests (AC4).** `skill/audit/tests/fixtures/contaminated_launch.py` builds an offline, `tmp_path`-only bare-remote fixture: a clean clone at `origin/dev`, and a **dirty** clone carrying one un-pushed commit touching a harness file and six commits behind `origin/dev`, with a tracked git submodule and no `node_modules`. `skill/audit/tests/test_audit_runner_contaminated_launch.py` exercises the production helpers and the `_phase_gate` F3 path: clean is fresh/proceeds, the dirty main checkout is refused before F3, and F3 runs in the execution worktree on a cache miss.
 
 ## Acceptance-criteria source: the AC table (SA-0MWY747SX001YBR6)
