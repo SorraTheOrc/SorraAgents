@@ -531,9 +531,9 @@ a tree whose **owning work item is terminal** (`completed`, `in_review`,
 id in the directory name, or `wl show` unavailable — stays fail-closed, and the
 trees are never removed automatically.
 
-`scripts/hygiene_check.sh` reports both classes so the operator knows exactly
-what to remove, in text and in `--json`
-(`{"check":"debris_worktrees","status":"notice","outside_root":[…],"terminal_owner":[…],"remedy":…}`),
+`scripts/hygiene_check.sh` reports all three classes so the operator knows
+exactly what to remove, in text and in `--json`
+(`{"check":"debris_worktrees","status":"notice","outside_root":[…],"terminal_owner":[…],"unresolved_owner":[…],"remedy":…}`),
 and prints the remedy. The finding is a **notice**, not a warning: this check
 never raises the script's exit code, so every pre-existing check keeps its
 exit-code and warning semantics (a checkout may legitimately carry a registered
@@ -544,8 +544,29 @@ tree outside the root, e.g. a manual experiment):
 git worktree remove <path> && git worktree prune
 ```
 
-An owner that `wl show` cannot resolve is never guessed: such a tree is
-unreported here (fail-open) and keeps blocking the guard (fail-closed).
+#### Unresolved-owner debris (WL-0MWQXEMY10055KK3)
+
+A third class is a tree **under** the worktree root whose directory name
+carries a work-item id (`wl-<ID>-<slug>`, `audit-exec-<ID>`) that `wl show`
+reports as **missing** — the owner exists in no worklog. The rule is:
+
+- **Report it.** `hygiene_check.sh` surfaces it as `unresolved_owner`
+  (`{"path": …, "work_item": …}`) with the same prune remedy and the same
+  exit-code-neutral notice semantics as the other two classes.
+- **Keep the guard fail-closed.** Unlike a terminal owner, a missing owner is
+  *not* discounted as a foreign change surface: the placement guard keeps
+  counting the tree, so a clean epic child can still be refused until an
+  operator removes it. This is deliberate — an unattributable dirty tree must
+  never be silently ignored — and is pinned by
+  `skill/implement/tests/test_drive_sibling_worktree_stray.py`
+  (`test_unresolved_owner_is_reported_but_still_fails_closed`).
+
+Only a definitive "not found" answer classifies a tree as
+`unresolved_owner`. An owner that cannot be resolved because the worklog
+cannot answer at all — no `wl`, a timeout, unreadable output — or because the
+directory name carries no id (untagged scratch trees such as `wl-base-check`)
+is never guessed: such a tree is unreported here (fail-open) and keeps blocking
+the guard (fail-closed).
 
 ## The main checkout is a guarded surface
 

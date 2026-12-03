@@ -806,6 +806,41 @@ class TestChildMainCheckoutViolationDebrisFilter:
         assert violation is not None
         assert str(live) in violation
 
+    def test_unresolved_owner_is_reported_but_still_fails_closed(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """WL-0MWQXEMY10055KK3 AC2: reporting never weakens the guard.
+
+        A terminal-owner tree is discounted (its dirt predates the run), but a
+        tree whose owning item ``wl show`` cannot resolve stays a foreign
+        change surface. The hygiene check now reports that tree as
+        ``unresolved_owner`` (AC1); the placement guard keeps counting it, so
+        removing it remains an operator decision rather than an automatic
+        prune. See ``docs/dev/worktree-isolation.md``.
+        """
+        terminal = _canonical_worktree(rooted_repo, DEBRIS_ITEM)
+        (terminal / "old.py").write_text("x = 1\n", encoding="utf-8")
+        unresolved = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        (unresolved / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        def _fake(work_item_id: str) -> dict:
+            if work_item_id == DEBRIS_ITEM:
+                return {"id": DEBRIS_ITEM, "status": "completed"}
+            # The unresolved owner exists in no worklog.
+            return {}
+
+        with mock.patch.object(implement, "wl_show", _fake):
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+            )
+
+        assert violation is not None
+        assert str(unresolved) in violation
+        assert str(terminal) not in violation
+
     def test_child_holding_its_own_work_is_never_refused_and_skips_the_lookup(
         self, rooted_repo: Path, canonical_child: Path
     ) -> None:
