@@ -17,6 +17,14 @@ Acceptance criteria covered:
   falls back to the full suite with a logged warning otherwise.
 - AC4: repos without ``suiteCommands`` keep working through the test skill's
   own convention detection; a partial install degrades to the legacy path.
+
+Changed-scope convergence (SA-0MWGB34C5005COAY, parent SA-0MVEJIHIG003WTH9
+AC3): ``implement.py._run_changed_scope_selection`` and the test skill's
+public ``changed_scope_selection`` must select the exact same command set for
+the same changed files — including a multi-group change set (every matched
+group's commands, never a single truncated pick) and the ``None`` full-suite
+fallback. The runner is mocked at the ``guarded_run_all`` seam so the test
+observes the commands implement.py would actually execute.
 """
 from __future__ import annotations
 
@@ -419,3 +427,159 @@ class TestResolveFullSuiteCommands:
         mod = _load_implement()
 
         assert mod._resolve_full_suite_commands(str(repo)) is None
+
+
+# ---------------------------------------------------------------------------
+# Changed-scope convergence: implement.py selector vs run_tests.py selector
+# ---------------------------------------------------------------------------
+
+#: Three skill groups mirroring this repository's cross-skill layout. A change
+#: touching one file in each group's ``paths`` must select all three commands
+#: from both selectors (never a single arbitrary pick).
+_MULTI_GROUP_CONFIG = {
+    "groups": {
+        "audit": {
+            "commands": ["pytest -q -r a --disable-warnings skill/audit/tests/"],
+            "paths": ["skill/audit/**"],
+        },
+        "implement": {
+            "commands": [
+                "pytest -q -r a --disable-warnings skill/implement/tests/"
+            ],
+            "paths": ["skill/implement/**"],
+        },
+        "test": {
+            "commands": ["pytest -q -r a --disable-warnings skill/test/tests/"],
+            "paths": ["skill/test/**"],
+        },
+    },
+}
+
+
+def _make_group_repo(tmp_path: Path, config: dict) -> Path:
+    """Create a hermetic git repo on ``dev`` declaring *config* test groups.
+
+    Every group gets a script and a test directory under ``skill/<name>/`` so
+    a change to its script matches the group's ``paths``. The tree is committed
+    as the ``dev`` baseline; callers then dirty files to create the change set
+    ``compute_changed_files`` observes.
+    """
+    from shared.git_sandbox import commit_all, init_repo
+
+    repo = tmp_path / "repo"
+    for name in config["groups"]:
+        (repo / "skill" / name / "scripts").mkdir(parents=True)
+        (repo / "skill" / name / "tests").mkdir()
+        (repo / "skill" / name / "scripts" / f"{name}.py").write_text("x = 1\n")
+        (repo / "skill" / name / "tests" / f"test_{name}.py").write_text("\n")
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / ".pi").mkdir()
+    (repo / ".pi" / "test-config.json").write_text(json.dumps(config))
+    (repo / "README.md").write_text("# repo\n")
+    init_repo(repo)
+    commit_all(repo, "initial")
+    return repo
+
+
+class TestChangedScopeConvergence:
+    """Both selectors must agree for every changed-file shape.
+
+    ``changed_scope_selection`` is the test skill's public single source of
+    truth (``run_tests.py --scope changed``);
+    ``_run_changed_scope_selection`` is what ``implement.py`` executes for a
+    changed-scope finish gate. Mocking ``_guarded_run_all`` (the actual
+    runner seam) exposes exactly which commands implement.py would run, so the
+    assertion compares real selections rather than an internal helper.
+    """
+
+    def test_multi_group_change_set_runs_every_group_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC1: three matched groups run all three commands, identically."""
+        from test.scripts.run_tests import changed_scope_selection
+
+        repo = _make_group_repo(tmp_path, _MULTI_GROUP_CONFIG)
+        for name in ("audit", "implement", "test"):
+            (repo / "skill" / name / "scripts" / f"{name}.py").write_text(
+                "x = 2\n"
+            )
+
+        expected = changed_scope_selection(repo, base_ref="dev").commands
+        assert expected == [
+            "pytest -q -r a --disable-warnings skill/audit/tests/",
+            "pytest -q -r a --disable-warnings skill/implement/tests/",
+            "pytest -q -r a --disable-warnings skill/test/tests/",
+        ], expected
+
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        run, reason = mod._run_changed_scope_selection(str(repo), base_ref="dev")
+
+        assert captured == expected, f"got {captured}"
+        assert len(captured) == 3, (
+            "implement.py must not truncate a multi-group change to one group"
+        )
+        assert run is not None and run["success"] is True
+        assert reason == "changed-scope selection available"
+
+    def test_single_group_change_set_matches_selection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC2: a one-group change selects the identical single command."""
+        from test.scripts.run_tests import changed_scope_selection
+
+        config = {
+            "groups": {
+                "implement": {
+                    "commands": [
+                        "pytest -q -r a --disable-warnings skill/implement/tests/"
+                    ],
+                    "paths": ["skill/implement/**"],
+                },
+            },
+        }
+        repo = _make_group_repo(tmp_path, config)
+        (repo / "skill" / "implement" / "scripts" / "implement.py").write_text(
+            "x = 2\n"
+        )
+
+        expected = changed_scope_selection(repo, base_ref="dev").commands
+        assert expected == [
+            "pytest -q -r a --disable-warnings skill/implement/tests/"
+        ], expected
+
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        run, _reason = mod._run_changed_scope_selection(str(repo), base_ref="dev")
+
+        assert captured == expected, f"got {captured}"
+        assert run is not None and run["success"] is True
+
+    def test_no_match_returns_none_from_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC3: a docs-only change selects nothing from either selector.
+
+        ``changed_scope_selection`` returns ``None`` (the caller then runs the
+        full suite), and implement.py must agree — it must not invent a
+        command or run a stale selection.
+        """
+        from test.scripts.run_tests import changed_scope_selection
+
+        repo = _make_group_repo(tmp_path, _MULTI_GROUP_CONFIG)
+        (repo / "README.md").write_text("# repo — changed\n")
+
+        assert changed_scope_selection(repo, base_ref="dev").commands is None
+
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        run, reason = mod._run_changed_scope_selection(str(repo), base_ref="dev")
+
+        assert run is None, run
+        assert captured == [], (
+            "no command may run when the selector returns no subset"
+        )
+        assert reason, "a specific fallback reason must be reported"
