@@ -3016,7 +3016,8 @@ verdict for the would-be-commit tree *before* it takes the lock
 executing the suite. The lock covers only the mutations: commit →
 fast-forward → push → ancestry assertion. A **red** pre-lock verdict aborts
 before the lock — nothing is committed or pushed and the item is released to
-`open`. The guarantee is unchanged in both directions: the hook still binds
+`open` (unless it is a tree-identical own-branch move: see below). The
+guarantee is unchanged in both directions: the hook still binds
 its verdict to the pushed commit's tree (a different tree is a cache miss and
 the suite really runs), and a green pre-lock verdict is served *only* if the
 step-3d assertion proves the commit produces that same tree. Two escapes
@@ -3037,6 +3038,25 @@ is what survives a lost push race — see
   (`check_main_checkout_lock`) and any **tracked-file deletions** in the main
   checkout (`check_tracked_deletions`) in both human and `--json` output,
   reusing its existing git-status dirty-checkout detection.
+- **A tree-identical own-branch ref move is a parallel finish, not
+  infrastructure (SA-0MX4SK81O004QV5Y).** A guarded root's own checked-out
+  branch is deliberately monitored, so a duplicate `finish` racing this run's
+  pre-lock suite surfaces as a `moved ref refs/heads/wl-…` live-repo mutation,
+  which `_gate_failure_kind` would otherwise classify `reason:
+  infrastructure`. When that move is the **sole** mutation, it is this
+  checkout's **own** branch, and the moved-to commit's tree equals the
+  would-be-commit tree the verdict is bound to, the verdict is reclassified
+  `verdict: "concurrent_finish"`: `finish` continues into the ordinary
+  commit path instead of aborting to `open`. The entry records the `ref`, both
+  commits and both trees, and (when the caller knows the item id)
+  `attributable` — whether the moved commit's message names the item. If the
+  parallel run's commit already landed on `origin/<parent>`, the run converges
+  as `already_pushed` rather than refusing for a no-commit race. Every other
+  shape — a **different** tree, working-tree churn, or a main-checkout
+  mutation — keeps the red abort, and a different-tree move has both trees
+  named in its detail so the mismatch is diagnosable without re-running git.
+  The reclassified path never claims "nothing was committed or pushed": the
+  parallel run may well have published the tested content.
 
 The flock pattern mirrors `skill/shared/process_semaphore.py` (kernel-released
 locks, holder metadata for messages only). Regression pins:

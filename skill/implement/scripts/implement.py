@@ -3874,11 +3874,195 @@ def acquire_main_checkout_lock(
     )
 
 
+#: One rendered verdict-bearing entry of ``git_sandbox.describe_diff`` — the
+#: ``  moved ref      <ref>: <old> -> <new>`` / ``  added path     [<code>] …``
+#: lines. Section headers (``  in guarded checkout <path>:``) are not entries.
+_GUARDED_DIFF_ENTRY_RE = re.compile(
+    r"^\s{2,}(?:added|deleted|moved|changed) (?:ref|config|path)\b",
+    re.MULTILINE,
+)
+#: The ``  moved ref      <ref>: <old> -> <new>`` entry of a guard mutation.
+_GUARDED_DIFF_MOVED_REF_RE = re.compile(
+    r"^\s{2,}moved ref\s+(?P<ref>\S+):\s*"
+    r"(?P<old>[0-9a-f]{7,40})\s*->\s*(?P<new>[0-9a-f]{7,40})\s*$",
+    re.MULTILINE,
+)
+
+
+def _own_branch_ref(worktree_path: str) -> str:
+    """The fully-qualified ref of the branch checked out at *worktree_path*.
+
+    Returns ``""`` on a detached HEAD or any git failure, so a caller never
+    invents an own-branch identity it cannot prove.
+    """
+    result = run_cmd(
+        ["git", "symbolic-ref", "--quiet", "HEAD"],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _revision_tree(worktree_path: str, revision: str) -> str:
+    """Resolve *revision* to its tree sha with one git plumbing call.
+
+    Returns ``""`` when the revision cannot be resolved (a vanished object, a
+    detached/abbreviated sha), so a caller only compares trees it actually
+    read.
+    """
+    if not revision:
+        return ""
+    result = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}"],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _commit_message_references(
+    worktree_path: str, commit: str, work_item_id: str
+) -> bool:
+    """Whether *commit*'s message references *work_item_id*.
+
+    The attribution predicate a parallel finish's commit must satisfy: a
+    commit that does not name the item is never claimed as its work.
+    """
+    if not commit or not work_item_id:
+        return False
+    result = run_cmd(
+        ["git", "log", "-1", "--format=%B", commit],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    return result.returncode == 0 and work_item_id in result.stdout
+
+
+def _classify_concurrent_finish(
+    entry: dict[str, Any],
+    worktree_path: str,
+    gate_tree_sha: str,
+    test_result: dict[str, Any],
+    *,
+    work_item_id: str | None = None,
+) -> None:
+    """Reclassify a red verdict whose sole cause is a tree-identical ref move.
+
+    A guarded root's own checked-out branch is deliberately monitored
+    (SA-0MV8311B3005DNG8 AC1), so a parallel ``finish``'s commit on
+    ``refs/heads/wl-<id>-<slug>`` surfaces as a ``moved ref`` live-repo
+    mutation. The detector cannot, on its own, tell "another process committed
+    **the same content**" from "the suite corrupted the checkout"; the
+    difference is observable: a tree-identical parallel finish's new commit
+    resolves to the same tree the verdict is bound to (``gate_tree_sha``).
+
+    Mutates *entry* in place and only with evidence:
+
+    * The mutation must be the **sole** verdict-bearing difference and a move
+      of this checkout's **own** branch — a second mutation (working-tree
+      churn, a main-checkout deletion) or another ref keeps the red abort.
+    * The verdict must be red solely for ``GATE_FAILURE_INFRASTRUCTURE`` (a
+      genuine test failure, timeout or slot contention is never reclassified).
+    * Trees identical to the would-be-commit tree → ``success`` true and
+      ``verdict: "concurrent_finish"`` with the ref, both commits, both trees
+      and (when *work_item_id* is supplied) whether the moved commit's message
+      attributes it to the item.
+    * Trees differ → the red abort stays, but ``detail`` names the tested tree
+      and the moved-to commit's tree so the mismatch is diagnosable without
+      re-running git.
+
+    Args:
+        entry: The red pre-lock verdict entry (mutated in place).
+        worktree_path: The guarded root whose own branch moved.
+        gate_tree_sha: The would-be-commit tree the verdict is bound to.
+        test_result: The runner result carrying ``live_repo_mutation``.
+        work_item_id: The item id the moved commit should attribute to, when
+            the caller knows it (the finish path does; the boundary tests may
+            not). Omitted, no attribution is claimed.
+    """
+    if not gate_tree_sha or entry.get("success"):
+        return
+    if _gate_failure_kind(test_result) != GATE_FAILURE_INFRASTRUCTURE:
+        return
+    mutation = test_result.get("live_repo_mutation")
+    if not isinstance(mutation, str) or not mutation.strip():
+        return
+    if len(_GUARDED_DIFF_ENTRY_RE.findall(mutation)) != 1:
+        # A second mutation is present: only the own-branch ref move alone is
+        # a parallel finish, never a move combined with real churn.
+        return
+    moved = _GUARDED_DIFF_MOVED_REF_RE.search(mutation)
+    if not moved:
+        return
+    ref = moved.group("ref")
+    own_ref = _own_branch_ref(worktree_path)
+    if not own_ref or ref != own_ref:
+        return
+    old_commit = moved.group("old")
+    new_commit = moved.group("new")
+    old_tree = _revision_tree(worktree_path, old_commit)
+    new_tree = _revision_tree(worktree_path, new_commit)
+    if not old_tree or not new_tree:
+        return
+    evidence: dict[str, Any] = {
+        "ref": ref,
+        "old_commit": old_commit,
+        "new_commit": new_commit,
+        "old_tree": old_tree,
+        "new_tree": new_tree,
+    }
+    if work_item_id:
+        evidence["attributable"] = _commit_message_references(
+            worktree_path, new_commit, work_item_id
+        )
+    entry.update(evidence)
+    if new_tree == gate_tree_sha:
+        entry["success"] = True
+        entry["verdict"] = "concurrent_finish"
+        # The run did not fail infrastructure: the moved commit holds exactly
+        # the content the verdict tested.
+        entry.pop("reason", None)
+        entry.pop("failure_kind", None)
+        entry.pop("detail", None)
+        LOG.info(
+            "Pre-lock full-suite verdict: a tree-identical move of this "
+            "checkout's own branch %s (%s -> %s) is a parallel finish for the "
+            "tested tree %s — continuing as verdict=concurrent_finish (the "
+            "parallel run committed, and may have pushed, the tested content; "
+            "this run does not claim nothing was published).",
+            ref,
+            old_commit,
+            new_commit,
+            gate_tree_sha,
+        )
+        return
+    # Trees differ: the moved commit is not the content the verdict tested.
+    # Keep the red abort, but name both trees so the mismatch is diagnosable.
+    note = (
+        "\n\nOwn-branch ref move is NOT the tested tree: "
+        f"{ref} moved {old_commit} -> {new_commit}; the tested (would-be-commit) "
+        f"tree is {gate_tree_sha} but the moved-to commit's tree is {new_tree}. "
+        "This is not a tree-identical parallel finish, so the gate stays red."
+    )
+    entry["detail"] = (entry.get("detail") or "") + note
+
+
 def resolve_prelock_full_suite_verdict(
     worktree_path: str,
     gate_tree: dict[str, Any] | None,
     *,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
+    work_item_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the dev-push full-suite verdict **before** the finish lock.
 
@@ -3990,6 +4174,13 @@ def resolve_prelock_full_suite_verdict(
         entry["reason"] = "full_suite_red"
         entry["failure_kind"] = _gate_failure_kind(result)
         entry["detail"] = _gate_failure_detail(result)
+        _classify_concurrent_finish(
+            entry,
+            worktree_path,
+            tree,
+            result,
+            work_item_id=work_item_id,
+        )
     LOG.info(
         "Pre-lock full-suite verdict for tree %s: %s (%s, %.1fs, no lock held)",
         tree,
@@ -4005,18 +4196,36 @@ def _prelock_full_suite_failure_message(
 ) -> str:
     """Abort message for a red pre-lock full-suite verdict.
 
-    The suite ran against the would-be-commit tree *before* the lock, so
-    nothing was committed or pushed: the failure is the **dev-push gate's**
-    verdict, resolved early, rather than a finish-gate failure
+    The suite ran against the would-be-commit tree *before* the lock, so this
+    run committed nothing: the failure is the **dev-push gate's** verdict,
+    resolved early, rather than a finish-gate failure
     (SA-0MWFJS3820032YB4).
+
+    When the verdict recorded an **own-branch ref move** (a parallel finish
+    that moved the branch to a different tree), the message must not claim
+    "nothing was committed or pushed": that run may well have committed and
+    pushed, and the tree mismatch is exactly why the gate is red
+    (SA-0MX4SK81O004QV5Y AC5).
     """
     kind = verdict.get("failure_kind") or "unknown"
     detail = verdict.get("detail") or ""
+    situation = (
+        "Resolved before the finish lock was taken, so nothing was committed "
+        "or pushed and local dev was not advanced.\n"
+    )
+    if verdict.get("ref"):
+        situation = (
+            f"The guarded checkout's own branch {verdict.get('ref')} moved "
+            f"{verdict.get('old_commit')} -> {verdict.get('new_commit')} during "
+            "the run, but the moved-to commit's tree is not the "
+            "would-be-commit tree this verdict is bound to. A parallel run may "
+            "have committed (and possibly pushed) different content; this run "
+            "committed and pushed nothing.\n"
+        )
     return (
         "Dev-push full-suite verdict is RED for tree "
         f"{verdict.get('tree')} (reason: {kind}).\n"
-        "Resolved before the finish lock was taken, so nothing was committed "
-        "or pushed and local dev was not advanced.\n\n"
+        f"{situation}\n"
         f"{detail}\n\n"
         f"Nothing is attributable to {work_item_id} yet; the item is "
         "released to open.\n"
@@ -10476,6 +10685,48 @@ def _commit_is_on_origin_dev(
     return result
 
 
+def _concurrent_finish_convergence(
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str,
+    new_commit: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Converge a reclassified concurrent finish whose commit already landed.
+
+    A tree-identical parallel finish may have committed **and pushed** the
+    change set this run's pre-lock verdict was bound to. By the time this run
+    reaches the commit step the worktree is clean and the parallel commit can
+    be no longer *ahead* of ``origin/<parent>`` — the ordinary
+    :func:`_commit_attribution` then reports nothing to reuse and the no-commit
+    refusal would release the item to ``open`` for a race it did not cause
+    (SA-0MX4SK81O004QV5Y AC2).
+
+    Returns ``{"commit": <sha>, "already_pushed": <verdict>}`` only when the
+    moved commit both names *work_item_id* (never claim another item's work)
+    and is remote-verified as an ancestor of the pushed parent branch.
+    ``None`` otherwise, so a genuinely unattributable move still takes the
+    ordinary refusal path.
+    """
+    commit = (new_commit or "").strip()
+    if not commit:
+        return None
+    if not _commit_message_references(worktree_path, commit, work_item_id):
+        return None
+    landed = _commit_is_on_origin_dev(repo_root, commit, parent_branch)
+    if not landed.get("verified"):
+        return None
+    LOG.info(
+        "Reclassified parallel finish: commit %s attributable to %s is "
+        "already on origin/%s — converging as already_pushed instead of "
+        "refusing for a no-commit race.",
+        commit,
+        work_item_id,
+        parent_branch,
+    )
+    return {"commit": commit, "already_pushed": landed}
+
+
 def _assert_commit_on_origin_dev(
     repo_root: str,
     commit_hash: str,
@@ -14912,7 +15163,8 @@ def _phase_finish_locked(
     # pushed, and the hook's own tree binding remains the authority on what
     # the pushed commit is allowed to be.
     prelock_verdict = resolve_prelock_full_suite_verdict(
-        worktree_path, gate_tree, parent_branch=parent_branch
+        worktree_path, gate_tree, parent_branch=parent_branch,
+        work_item_id=work_item_id,
     )
     report["steps"]["full_suite_prelock"] = prelock_verdict
     if prelock_verdict["attempted"] and not prelock_verdict["success"]:
@@ -15078,6 +15330,28 @@ def _phase_finish_locked(
                 )
                 attributed_prior_hash = attribution.hash
 
+            # A reclassified concurrent finish (SA-0MX4SK81O004QV5Y): the
+            # parallel run moved this checkout's own branch to the tested
+            # tree, so its commit holds the change set this run would have
+            # committed. When that commit is already published, the ordinary
+            # attribution (which requires the commit to be *ahead* of
+            # origin/<parent>) cannot see it; converge as ``already_pushed``
+            # rather than refusing the terminal write for a no-commit race
+            # this run did not cause (AC2).
+            concurrent_convergence: dict[str, Any] | None = None
+            if (
+                not commit_created
+                and not attributed_prior_hash
+                and prelock_verdict.get("verdict") == "concurrent_finish"
+            ):
+                concurrent_convergence = _concurrent_finish_convergence(
+                    repo_root,
+                    worktree_path,
+                    work_item_id,
+                    str(prelock_verdict.get("new_commit") or ""),
+                    parent_branch,
+                )
+
             if commit_created:
                 commit_hash = created_hash or git_get_commit_hash(worktree_path)
                 report["steps"]["commit"] = {
@@ -15107,6 +15381,24 @@ def _phase_finish_locked(
                     commit_hash,
                     parent_branch,
                     work_item_id,
+                )
+            elif concurrent_convergence:
+                # The parallel finish's commit already holds the tested tree
+                # and is published: converge without re-pushing (AC2).
+                commit_hash = concurrent_convergence["commit"]
+                report["steps"]["commit"] = {
+                    "success": True,
+                    "committed": True,
+                    "created": False,
+                    "hash": commit_hash,
+                    "message": commit_msg,
+                    "attributed": "concurrent_finish_already_pushed",
+                    "already_pushed": concurrent_convergence["already_pushed"],
+                }
+                LOG.info(
+                    "No new commit; the parallel finish's commit %s is "
+                    "already published — converging as already_pushed.",
+                    commit_hash,
                 )
             else:
                 # No commit attributable to this item. Never surface the
@@ -15185,7 +15477,11 @@ def _phase_finish_locked(
             # one or when a prior run of the worktree did (interrupted-push
             # recovery, AC1). Everything that names "the item's commit" keys
             # off this, never off ``commit_created`` alone.
-            has_item_commit = commit_created or bool(attributed_prior_hash)
+            has_item_commit = (
+                commit_created
+                or bool(attributed_prior_hash)
+                or concurrent_convergence is not None
+            )
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
             # here on names the committed (and, after Step 6, published) work

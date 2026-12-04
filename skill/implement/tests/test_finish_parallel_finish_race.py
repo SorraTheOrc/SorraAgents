@@ -4,7 +4,7 @@
 # severity: medium
 # description: Import block is un-sorted or un-formatted
 # -->
-"""Red-first contract: a tree-identical parallel-finish ref move is *classified*.
+"""Contract: a tree-identical parallel-finish ref move is *classified*.
 
 Two ``finish`` runs for one work item can race the pre-lock dev-push full-suite
 verdict (Step 3b, ``resolve_prelock_full_suite_verdict``). The live-repo guard
@@ -19,11 +19,11 @@ The difference between "another process committed the **same content**" and
 "the suite corrupted the checkout" is observable: the new commit's tree equals
 the would-be-commit tree (``gate_tree["tree"]``) the verdict is bound to.
 
-This module is the **red-first behavioural contract** for the classification
-item ``SA-0MX4SK81O004QV5Y`` (*Classify a tree-identical own-branch ref move as
-a parallel finish*). It exercises the real ``shared.git_sandbox`` snapshot /
-diff helpers over a real throwaway git repository, so every commit and tree sha
-is genuine (``git rev-parse <sha>^{tree}`` is meaningful), and stubs only the
+This module is the behavioural contract for the classification landed by
+``SA-0MX4SK81O004QV5Y`` (*Classify a tree-identical own-branch ref move as a
+parallel finish*). It exercises the real ``shared.git_sandbox`` snapshot / diff
+helpers over a real throwaway git repository, so every commit and tree sha is
+genuine (``git rev-parse <sha>^{tree}`` is meaningful), and stubs only the
 ``implement.run_tests`` boundary with a ``live_repo_mutation`` payload shaped
 exactly as ``run_tests._detect_live_repo_mutation`` renders it.
 
@@ -33,31 +33,25 @@ AC mapping
   pre-lock verdict caused **only** by a tree-identical move of the guarded
   root's own branch resolves ``success`` true and ``verdict``
   ``"concurrent_finish"`` (with the ref and the old/new commits and both trees
-  recorded, and no ``failure_kind``). Strict xfail until the classification
-  lands.
-- AC1 premise ``test_red_first_pin_no_concurrent_finish_verdict_yet`` — live
-  pin that today **no** ``concurrent_finish`` verdict exists; it fails (with an
-  actionable message) the moment the classification lands and must then be
-  retired alongside the xfail markers. It must not survive into the green tree.
-- AC2 ``test_different_tree_ref_move_stays_infrastructure_red`` — the same ref
-  move to a commit with a **different** tree still fails red with
-  ``failure_kind: infrastructure`` and the mutation text names both trees (the
-  would-be-commit tree and the moved-to commit's tree — the comparison the
-  classifier performs). Strict xfail: today the guard's text names commits
-  only.
+  recorded, and no ``failure_kind``).
 - AC3 ``test_working_tree_churn_is_never_reclassified`` — a tree-identical ref
   move **plus** working-tree churn in a guarded path keeps
-  ``GATE_FAILURE_INFRASTRUCTURE``. Live: it must stay green before and after.
+  ``GATE_FAILURE_INFRASTRUCTURE``.
 - AC4 ``test_main_checkout_mutation_is_never_reclassified`` — main-checkout
   churn plus a tree-identical worktree ref move still fails infrastructure.
-  Live: it must stay green before and after.
-- AC5 ``test_ac1_ac2_tests_carry_a_strict_xfail_naming_the_pending_item`` —
-  the module-level convention: every AC1/AC2 behaviour test carries a
-  ``strict`` xfail naming :data:`PENDING_ITEM`, so an unexpected pass fails
-  loudly instead of silently outliving the behaviour.
+- AC2 ``test_different_tree_ref_move_stays_infrastructure_red`` — the same ref
+  move to a commit with a **different** tree still fails red with
+  ``failure_kind: infrastructure`` and the detail names both trees (the
+  would-be-commit tree and the moved-to commit's tree — the comparison the
+  classifier performs).
+- AC3 (report) ``test_concurrent_finish_records_attributability`` — the verdict
+  records whether the moved commit's message attributes it to the item.
+- AC2 (convergence) ``test_concurrent_finish_converges_when_already_pushed`` —
+  a reclassified finish whose moved commit is already published converges as
+  ``already_pushed`` instead of refusing for a no-commit race.
 
-Report contract pinned for ``SA-0MX4SK81O004QV5Y``
---------------------------------------------------
+Report contract for ``SA-0MX4SK81O004QV5Y``
+-------------------------------------------
 For a tree-identical own-branch ref move, the pre-lock verdict entry adds::
 
     {
@@ -68,6 +62,7 @@ For a tree-identical own-branch ref move, the pre-lock verdict entry adds::
         "new_commit": "<sha>",
         "old_tree": "<sha>",      # tree of the old commit
         "new_tree": "<sha>",      # tree of the parallel commit (== gate tree)
+        "attributable": True,     # only when the caller knows the item id
         # no "failure_kind": the run did not fail infrastructure
     }
 
@@ -75,16 +70,6 @@ For a different-tree move the entry stays ``success: False`` / ``verdict:
 "red"`` / ``failure_kind: "infrastructure"``, and its ``detail`` (which embeds
 the mutation text) names both the would-be-commit (gate) tree and the moved-to
 commit's tree.
-
-Test-first convention (strict ``xfail``)
-----------------------------------------
-Every new-behaviour test carries ``@pytest.mark.xfail(strict=True, ...)`` naming
-``SA-0MX4SK81O004QV5Y``: the module is green today because the new behaviour is
-absent, not because the fixture is broken (the live negative tests and the live
-red-first pin share the same fixture builder, so a broken fixture turns the
-module **red**). The classification item removes the markers once the contract
-holds; a strict marker makes an unexpected pass fail loudly, so a marker can
-never silently outlive the behaviour it pins.
 
 Harness notes
 -------------
@@ -136,20 +121,6 @@ ITEM_ID = "SA-PARALLELFINISH"
 #: The worktree branch finish forks from ``dev`` (``wl-<id>-<slug>``).
 BRANCH = f"wl-{ITEM_ID}-parallel-finish-race"
 REF = f"refs/heads/{BRANCH}"
-
-#: Pending implementation item that turns this red-first contract green.
-PENDING_ITEM = "SA-0MX4SK81O004QV5Y"
-
-XFAIL_REASON = (
-    "red-first contract for the concurrent-finish classification; pending "
-    f"{PENDING_ITEM} (a tree-identical own-branch ref move is classified as a "
-    "parallel finish, not infrastructure)"
-)
-
-
-def _xfail_pending():
-    """Strict xfail marker for the not-yet-implemented contract."""
-    return pytest.mark.xfail(strict=True, reason=XFAIL_REASON)
 
 
 # ---------------------------------------------------------------------------
@@ -284,13 +255,17 @@ def _build_race(
 
 
 def _prelock_verdict(
-    race: Race, monkeypatch: pytest.MonkeyPatch
+    race: Race,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    work_item_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the pre-lock verdict with ``run_tests`` stubbed at the boundary.
 
     The payload is the ``live_repo_mutation`` shape ``guarded_run_all`` returns
     for a failing guarded run: no structured failures, no notices, and the real
-    rendered mutation text.
+    rendered mutation text. *work_item_id* is forwarded so the attribution
+    evidence can be asserted when the caller knows the item.
     """
     result = {
         "success": False,
@@ -304,7 +279,7 @@ def _prelock_verdict(
     }
     monkeypatch.setattr(implement, "run_tests", lambda *args, **kwargs: dict(result))
     return implement.resolve_prelock_full_suite_verdict(
-        str(race.worktree), race.gate_tree
+        str(race.worktree), race.gate_tree, work_item_id=work_item_id
     )
 
 
@@ -313,7 +288,6 @@ def _prelock_verdict(
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_tree_identical_own_branch_move_is_a_parallel_finish(tmp_path, monkeypatch):
     """A tree-identical own-branch ref move resolves as a parallel finish.
 
@@ -338,37 +312,18 @@ def test_tree_identical_own_branch_move_is_a_parallel_finish(tmp_path, monkeypat
     assert entry["new_tree"] == race.new_tree, entry
 
 
-# ---------------------------------------------------------------------------
-# AC1 premise — live pin: today there is no concurrent_finish verdict yet
-# ---------------------------------------------------------------------------
+def test_concurrent_finish_records_attributability(tmp_path, monkeypatch):
+    """AC3 (report): the verdict records whether the move attests the item.
 
-
-def test_red_first_pin_no_concurrent_finish_verdict_yet(tmp_path, monkeypatch):
-    """Pins that the classifier emits **no** ``concurrent_finish`` verdict today.
-
-    Deliberately live (not ``xfail``): it passes against the current classifier
-    and **fails** the moment ``SA-0MX4SK81O004QV5Y`` lands the classification.
-    That failure is the signal to remove every ``_xfail_pending()`` marker in
-    this module and retire this pin — the module must not carry a stale
-    expectation into the green tree. It also proves the fixture is real: a
-    broken fixture fails here, not silently inside a strict ``xfail``.
+    The moved commit's message references the item, so a caller that supplies
+    the item id records ``attributable: True`` alongside the other evidence.
     """
     race = _build_race(tmp_path)
 
-    if "concurrent_finish" in race.mutation:
-        pytest.fail(
-            "The guard now emits a concurrent_finish verdict. Retire this pin "
-            "and remove the strict xfail markers in "
-            "test_finish_parallel_finish_race.py; the contract is now the live "
-            "expectation."
-        )
+    entry = _prelock_verdict(race, monkeypatch, work_item_id=ITEM_ID)
 
-    entry = _prelock_verdict(race, monkeypatch)
-
-    assert entry.get("verdict") != "concurrent_finish", entry
-    assert entry["success"] is False, entry
-    assert entry["verdict"] == "red", entry
-    assert entry["failure_kind"] == implement.GATE_FAILURE_INFRASTRUCTURE, entry
+    assert entry["verdict"] == "concurrent_finish", entry
+    assert entry["attributable"] is True, entry
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +331,6 @@ def test_red_first_pin_no_concurrent_finish_verdict_yet(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@_xfail_pending()
 def test_different_tree_ref_move_stays_infrastructure_red(tmp_path, monkeypatch):
     """A ref move to a different tree is never reclassified.
 
@@ -465,34 +419,54 @@ def test_main_checkout_mutation_is_never_reclassified(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# AC5 — the strict-xfail convention names the pending item
+# AC2 (convergence) — an already-published parallel commit converges
 # ---------------------------------------------------------------------------
 
 
-#: The new-behaviour tests that must carry a strict xfail until the
-#: classification lands. Kept explicit so a renamed/removed test is noticed.
-_AC1_AC2_TESTS = (
-    "test_tree_identical_own_branch_move_is_a_parallel_finish",
-    "test_different_tree_ref_move_stays_infrastructure_red",
-)
+def test_concurrent_finish_converges_when_already_pushed(monkeypatch):
+    """AC2: a reclassified finish whose moved commit landed converges.
 
-
-def test_ac1_ac2_tests_carry_a_strict_xfail_naming_the_pending_item():
-    """Every AC1/AC2 test carries a strict xfail naming the pending item.
-
-    A ``strict`` marker makes an unexpected pass fail loudly; naming the pending
-    item keeps the commitment traceable. This meta-test is the live assertion of
-    the test-first convention, and is retired (with the markers) when the
-    classification lands.
+    When the parallel finish already pushed the tested tree, the moved commit
+    is no longer *ahead* of ``origin/dev``, so the ordinary attribution cannot
+    reuse it. :func:`_concurrent_finish_convergence` must instead report the
+    published, item-attributable commit so the run converges as
+    ``already_pushed`` and never releases the item to ``open`` for this race.
     """
-    module = sys.modules[__name__]
-    for name in _AC1_AC2_TESTS:
-        func = getattr(module, name)
-        marks = [mark for mark in getattr(func, "pytestmark", []) if mark.name == "xfail"]
-        assert marks, f"{name} must carry a strict xfail marker"
-        mark = marks[0]
-        assert mark.kwargs.get("strict") is True, f"{name} xfail must be strict: {mark}"
-        reason = str(mark.kwargs.get("reason", ""))
-        assert PENDING_ITEM in reason, (
-            f"{name} xfail reason must name {PENDING_ITEM}: {reason}"
+    landed = {"verified": True, "resolved_commit": "b" * 40}
+    monkeypatch.setattr(
+        implement, "_commit_message_references", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
+        implement, "_commit_is_on_origin_dev", lambda *a, **k: dict(landed)
+    )
+
+    convergence = implement._concurrent_finish_convergence(
+        "/main", "/worktree", ITEM_ID, "b" * 40, "dev"
+    )
+
+    assert convergence is not None, convergence
+    assert convergence["commit"] == "b" * 40
+    assert convergence["already_pushed"]["verified"] is True
+
+
+def test_convergence_is_refused_without_item_attribution(monkeypatch):
+    """AC2: an un-attributable move never converges.
+
+    A moved commit whose message does not name the item is never claimed; the
+    ordinary no-commit refusal must still apply.
+    """
+    monkeypatch.setattr(
+        implement, "_commit_message_references", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        implement,
+        "_commit_is_on_origin_dev",
+        lambda *a, **k: {"verified": True},
+    )
+
+    assert (
+        implement._concurrent_finish_convergence(
+            "/main", "/worktree", ITEM_ID, "b" * 40, "dev"
         )
+        is None
+    )
