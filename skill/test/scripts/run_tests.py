@@ -129,7 +129,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1076,40 +1076,52 @@ class ChangedScopeSelection(NamedTuple):
     """Result of changed-file → test-command selection.
 
     ``commands`` is ``None`` when no safe subset is available, in which case
-    ``reason`` names the specific cause. ``group`` records the named test
-    group that matched when selection came from ``.pi/test-config.json``.
+    ``reason`` names the specific cause. ``group`` records every named test
+    group that matched in ``.pi/test-config.json`` (``None`` when selection
+    came from file-level convention mapping). A change set can match more
+    than one group, so the result is a frozenset rather than a single name
+    (SA-0MWGB25NR009X9G0).
     """
 
     commands: list[str] | None
     reason: str
-    group: str | None = None
+    group: frozenset[str] | None = None
 
 
 def _changed_outside_group_paths(
-    changed: set[str], group_name: str, project_root: Path
+    changed: set[str], group_names: str | Iterable[str], project_root: Path
 ) -> set[str]:
-    """Return the changed paths the named group's ``paths`` spec does not cover.
+    """Return the changed paths no matched group's ``paths`` spec covers.
 
-    A matched group runs a *coarse* command set (e.g. one directory), so any
-    changed file outside its ``paths`` patterns is invisible to that command
-    and needs its own file-level selection
-    (SA-0MWA7OD8O001945I).
+    Each matched group runs a *coarse* command set (e.g. one directory), so a
+    changed file outside **every** matched group's ``paths`` patterns is
+    invisible to those commands and needs its own file-level selection
+    (SA-0MWA7OD8O001945I). Files under any matched group are already covered,
+    so the union of the matches is subtracted rather than a single group's
+    paths (SA-0MWGB25NR009X9G0).
 
     Args:
         changed: The changed-file set.
-        group_name: The group selected by :func:`select_group_from_changed_files`.
+        group_names: The group(s) selected by
+            :func:`select_group_from_changed_files` (a single name is still
+            accepted for convenience).
         project_root: Project root holding ``.pi/test-config.json``.
 
     Returns:
-        Changed paths not matched by any pattern in the group's ``paths``.
-        Empty when the group spec is unavailable (nothing to subtract, so the
-        caller keeps the historical group-only behaviour).
+        Changed paths not matched by any pattern in any matched group's
+        ``paths``. Empty when a spec is unavailable (nothing to subtract, so
+        the caller keeps the historical group-only behaviour).
     """
+    names = [group_names] if isinstance(group_names, str) else list(group_names)
     groups = _read_groups(project_root) or {}
-    spec = groups.get(group_name)
-    if spec is None:
+    paths_spec: list[str] = []
+    for name in names:
+        spec = groups.get(name)
+        if spec is None:
+            return set()
+        paths_spec.extend(spec.get("paths", []))
+    if not names:
         return set()
-    paths_spec = spec.get("paths", [])
     return {p for p in changed if not _paths_match_spec(p, paths_spec)}
 
 
@@ -1249,18 +1261,20 @@ def changed_scope_selection(
 
     Selection order:
 
-    1. **Declared ``groups``** in ``.pi/test-config.json`` — the smallest
-       group whose ``paths`` match a changed file wins and its ``commands``
-       run. Any changed file outside that group's ``paths`` is then unioned
-       in from the file-level selection below (group commands first, then
-       sorted file-level commands, de-duplicated), so a matched group can
-       never silently drop an edit-authored test file
-       (SA-0MWA7OD8O001945I). When nothing lies outside the group the result
-       is the group's commands alone, unchanged. When the outside files are
-       test/source files with no runnable file-level command, the selection
-       fails closed (``commands is None``) so the caller runs the full suite.
-       ``suiteCommands`` no longer disables selection: it defines the *full*
-       suite only, never the changed-scope subset.
+    1. **Declared ``groups``** in ``.pi/test-config.json`` — every group whose
+       ``paths`` match a changed file contributes its ``commands`` (the union,
+       in sorted group-name order), so a cross-skill change set runs all
+       affected suites (SA-0MWGB25NR009X9G0). Any changed file outside the
+       **union** of the matched groups' ``paths`` is then unioned in from the
+       file-level selection below (group commands first, then sorted
+       file-level commands, de-duplicated), so the matched groups can never
+       silently drop an edit-authored test file (SA-0MWA7OD8O001945I). When
+       nothing lies outside the union the result is the groups' commands
+       alone, unchanged. When the outside files are test/source files with no
+       runnable file-level command, the selection fails closed (``commands is
+       None``) so the caller runs the full suite. ``suiteCommands`` no longer
+       disables selection: it defines the *full* suite only, never the
+       changed-scope subset.
     2. **Convention mapping** — a changed test file itself, or a source whose
        stem maps to a test file (pytest, node ``.mjs``, vitest
        ``.test.ts``/``.spec.ts``).
@@ -1279,18 +1293,24 @@ def changed_scope_selection(
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_CHANGES)
 
     # 1. Declared named groups (coarser than file-level, but still targeted).
-    # A group's commands cover only its ``paths``; any changed file outside
-    # them is unioned in from the file-level selection rather than dropped
-    # (SA-0MWA7OD8O001945I). A group-only match keeps the historical result
-    # byte for byte.
-    # Single-group pick via the transitional shim: this call site becomes
-    # union-aware in SA-0MWGB25NR009X9G0, which replaces this with the
-    # frozenset selector and iterates every matched group.
-    group_name = select_single_group_from_changed_files(changed, root)
-    if group_name is not None:
-        group_cmds = group_commands(group_name, root)
-        if group_cmds:
-            uncovered = _changed_outside_group_paths(changed, group_name, root)
+    # Every matched group contributes its commands; a group's commands cover
+    # only its ``paths``, so any changed file outside the *union* of the
+    # matched groups' paths is unioned in from the file-level selection rather
+    # than dropped (SA-0MWA7OD8O001945I, SA-0MWGB25NR009X9G0). A group-only
+    # match keeps the historical result byte for byte.
+    group_names = select_group_from_changed_files(changed, root)
+    if group_names:
+        group_cmds: list[str] = []
+        matched: list[str] = []
+        # Sorted iteration keeps command order deterministic regardless of
+        # frozenset hash order.
+        for name in sorted(group_names):
+            cmds = group_commands(name, root)
+            if cmds:
+                group_cmds.extend(cmds)
+                matched.append(name)
+        if matched:
+            uncovered = _changed_outside_group_paths(changed, matched, root)
             extra_cmds: list[str] = []
             uncovered_selected: set[str] = set()
             if uncovered:
@@ -1301,22 +1321,29 @@ def changed_scope_selection(
                 }
                 extra_cmds = _commands_for_selected_tests(root, uncovered_selected)
                 if not extra_cmds and _selectable_changed(uncovered):
-                    # The group cannot prove coverage of those files and no
-                    # file-level command exists for them: fail closed to the
-                    # full suite instead of silently dropping a changed test
-                    # file (AC1). Non-selectable changes (docs, config) are
-                    # not tests and never force the fallback.
+                    # The matched groups cannot prove coverage of those files
+                    # and no file-level command exists for them: fail closed
+                    # to the full suite instead of silently dropping a changed
+                    # test file (AC1). Non-selectable changes (docs, config)
+                    # are not tests and never force the fallback.
                     return ChangedScopeSelection(
-                        None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_name
+                        None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_names
                     )
+            # _union_commands also guarantees a group matching several changed
+            # files contributes its command exactly once.
             commands = _union_commands(list(group_cmds), extra_cmds)
-            reason = f"matched group '{group_name}'"
+            quoted = ", ".join(f"'{name}'" for name in matched)
+            reason = (
+                f"matched group {quoted}"
+                if len(matched) == 1
+                else f"matched groups {quoted}"
+            )
             if extra_cmds:
                 reason += (
                     f" + {len(uncovered_selected)} changed test file(s) "
-                    "outside the group"
+                    "outside the matched group(s)"
                 )
-            return ChangedScopeSelection(commands, reason, group_name)
+            return ChangedScopeSelection(commands, reason, group_names)
 
     groups_declared = _read_groups(root) is not None
     if not _selectable_changed(changed):
@@ -1911,8 +1938,8 @@ def select_single_group_from_changed_files(
     changed files wins; fewest commands breaks ties) so callers that still
     expect one group name keep their current behaviour. Superseded by
     :func:`select_group_from_changed_files` — the union-aware call sites land
-    in SA-0MWGB25NR009X9G0 and SA-0MWGB41O9003B3ZH, after which this shim is
-    removed.
+    in SA-0MWGB25NR009X9G0 (run_tests.py) and SA-0MWGB41O9003B3ZH
+    (implement.py), after which this shim is removed.
 
     Returns:
         The single selected group name, or ``None`` for the ``full`` fallback.
