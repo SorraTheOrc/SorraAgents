@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.0 (2026-12-04)
+> **Release focus:** This release focuses on making audits and releases more reliable by reusing existing test results instead of re-running everything, and by preventing duplicate or parallel finishes from being falsely reported as infrastructure failures. It also improves work item tracking with clearer skill indicators and acceptance criteria IDs, while ensuring releases block on build errors and finish cleanly.
+### Features
+- Audits now explain failed test runs from existing gate results instead of re-running everything. (SA-0MWL8PX1Y004H3A8)
+- You’ll only be asked to review work that failed or changed, not passing re-audits. (SA-0MWJ8WGQD0073MG1)
+- Low-effort, low-risk items now skip the extra planning step and move straight to ready. (SA-0MWXJWZ3T0062HBI)
+- Release retries now resume from a prior green test run instead of re-running everything. (SA-0MWEURY420040OMD)
+- Work items now clearly show which skill is actively working on them. (SA-0MWFK93W1002Y67W)
+- Agents now track acceptance criteria by ID, so reworded criteria are clearly flagged instead of silently changing. (SA-0MWXFFD9N0050SP5)
+- Duplicate finishes can no longer cause false infrastructure failures. (SA-0MX4SK4K50025E2Q)
+- Parallel finishes are now correctly diagnosed instead of being falsely flagged as infrastructure failures. (SA-0MX4SK6SV007AT1U)
+- Stored audit results stay valid during the fingerprint upgrade, and editing a criterion now correctly marks audits stale. (SA-0MX1TWA02003XA6F)
+- Finishing a work item can no longer be disrupted by a duplicate finish, so completed work won't be falsely reported as failed. (SA-0MX4SK5L9009YWBS)
+- Release notes now include a project summary and change summary even without an external API key. (SA-0MX10FLAI002LEBE)
+- Duplicate finishes no longer trigger false infrastructure errors, so your work reaches review instead of being reset. (SA-0MX4SK81O004QV5Y)
+- Cross-skill changes now run every affected test suite before commit, not just one. (SA-0MVEJIHIG003WTH9)
+### Bug Fixes
+- Releases no longer time out early, and a timed-out release now resets cleanly so you can simply re-run it. (SA-0MWXIXV2R008MRT3)
+- Blocked work items now respect every blocker listed, so tasks no longer start early. (SA-0MX0S170T00012IY)
+- Fixed a test issue so developers can push updates to dev again without spurious failures. (SA-0MWZY32SU00771VB)
+- Cache-miss errors no longer appear as critical test failures, so agents aren't blocked by unfixable items. (SA-0MWOTZ17K005RH8P)
+- Releases now block on build or type errors, so broken updates can't reach you. (SA-0MWKQ5TXL005CLX5)
+- Audit reports no longer say "Ready to ship" when the audit actually failed. (SA-0MWIIOMY10054VJI)
+- Releases now always finish cleanly—announcements and item closures happen even if the final sync fails. (SA-0MWXIY8D2001DGZ0)
+- Lost push races no longer cause false test failures, so your work lands without manual rebuilds. (SA-0MWMRHW01009Q22Q)
+- Audits no longer leave already-tracked findings stuck in producer review. (SA-0MX36AZBZ0022QNN)
+- Audits no longer re-flag already-tracked false positives for review after a refused fix. (SA-0MX36X40C0006637)
+- Epic driving now works even when your repo has unrelated uncommitted changes. (SA-0MWL0XX88000E38K)
+- Test suite now passes reliably when run from the main checkout, so real issues aren't hidden by false failures. (SA-0MX36AKEJ002QQSV)
+- Parent audits no longer leave finished child tasks stuck in an earlier state, so shipped epics stay auditable. (SA-0MX613YUO004C5ZL)
+- Audits no longer re-flag already-tracked findings for review after a refused fix. (SA-0MX36XCJE0088IGL)
+- Stray commits on dev no longer block new worktrees, and any refusal now names the culprit. (SA-0MWM8XZNI0028SRU)
+- Epic auto-runs now start reliably and fail fast with a clear message if a model is unavailable. (SA-0MWOUI3Q0006TTSY)
+### Other
+- Cleaned up internal test code to keep future updates running smoothly. (SA-0MWI3MT6L004K1L7)
+- Keeps audit tests running smoothly with no impact on gameplay. (SA-0MX1XR4MH004PXIA)
+
 ## v0.2.0 (2026-11-26)
 > **Release focus:** This release focuses on making the development workflow more reliable and trustworthy, with fixes that prevent flaky test failures, lock conflicts, and false audit verdicts under heavy load or concurrent sessions. It also improves release automation and reporting, including automatic versioning with approval, clearer timeout diagnostics, and standup summaries presented as short themed stories.
 ### Features
