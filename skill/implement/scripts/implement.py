@@ -11963,10 +11963,13 @@ def _run_changed_scope_pytest(
 
     Returns ``None`` when no subset is possible so the caller falls back to
     the full suite: no dev baseline/changed files, only non-test changes, a
-    selection that resolves to non-pytest commands (this legacy channel can
-    only run pytest), or a partial skill install without the test skill's
-    selector. ``.pi/test-config.json`` ``suiteCommands`` does NOT disable
-    selection — it describes the full suite only (SA-0MVL7YOMJ006UMDO).
+    selection with no pytest command (this legacy channel can only run
+    pytest, so other toolings are dropped and the caller decides), or a
+    partial skill install without the test skill's selector. Every pytest
+    command in the union runs — a multi-group change set previously lost all
+    but the first (SA-0MWGB41O9003B3ZH). ``.pi/test-config.json``
+    ``suiteCommands`` does NOT disable selection — it describes the full
+    suite only (SA-0MVL7YOMJ006UMDO).
     npm / repo-script / override / unity toolings are not subsettable — the
     caller warns and runs full scope. The resolved-suite path uses
     :func:`_run_changed_scope_selection` instead, which runs any tooling.
@@ -11986,7 +11989,7 @@ def _run_changed_scope_pytest(
     if not pytest_cmds:
         return None
     run = _run_guarded_suite(
-        [pytest_cmds[0]],
+        pytest_cmds,
         cwd,
         scope="changed",
         base_ref=base_ref,
@@ -12176,48 +12179,48 @@ def _run_commands_direct(
 def _run_group_from_changed_files(
     cwd: str, base_ref: str | None = None, fingerprint: str | None = None
 ) -> dict[str, Any] | None:
-    """Try to select a named test group from changed files and run it.
+    """Try to select the named test group(s) matched by the changed files.
 
-    Uses the shared :func:`select_group_from_changed_files` to map touched
-    paths to the smallest sufficient group (SA-0MUJKF2HP001BR51).  When a
-    group is selected, its commands are executed through the cache.  Returns
-    None when no groups are defined or no group matches — the caller falls
-    back to the full suite.
+    Uses the shared union selector
+    (:func:`test.scripts.run_tests.changed_scope_selection`, which derives its
+    group set from :func:`select_group_from_changed_files`) so touched paths
+    map to **every** matching group rather than one arbitrary pick
+    (SA-0MUJKF2HP001BR51, SA-0MWGB41O9003B3ZH).  The selector owns the union:
+    it collects every matched group's commands in sorted group order, then
+    unions in a file-level command for any changed file outside the matched
+    groups' ``paths`` and de-duplicates the result (``_union_commands``).
+    Reusing it — instead of re-deriving the union here — is what keeps
+    implement.py's finish gate byte-identical to ``run_tests.py --scope
+    changed`` (parent AC3, SA-0MVEJIHIG003WTH9).
 
-    This runs BEFORE the existing changed-file → test-file selector because
+    All unioned commands are executed through the cache and labelled
+    ``group:<name>`` when one group matched, ``group:<a>,<b>,…`` (sorted)
+    when several did.  Returns None when the test skill is unavailable, no
+    groups are declared, no group matches, or the selector fails closed —
+    the caller then falls back to file-level changed scope and finally the
+    full suite.
+
+    This runs BEFORE the file-level changed-file → test-file selector because
     a group is a coarser but still targeted scope: an audit-skill change
     triggers the ``audit`` group (not every test in the repo).
     """
-    try:
-        import run_tests as _rt
-        from run_tests import (
-            group_commands as _group_cmds,
-        )
-        from run_tests import (
-            select_single_group_from_changed_files as _select_group,
-        )
-    except ImportError:
+    if _changed_scope_selection is None:
         return None
 
-    # Transitional single-group pick: the union-aware multi-group runner lands
-    # in SA-0MWGB41O9003B3ZH, which switches this call site to
-    # select_group_from_changed_files and runs every matched group.
-    changed = _rt.compute_changed_files(Path(cwd), base_ref=base_ref or "origin/dev")
-    if not changed:
-        return None
-
-    group_name = _select_group(changed, Path(cwd))
-    if group_name is None:
-        return None
-
-    group_cmds = _group_cmds(group_name, Path(cwd))
-    if group_cmds is None:
+    selection = _changed_scope_selection(
+        Path(cwd), base_ref=base_ref or "origin/dev"
+    )
+    # ``group`` arrived with the union-aware selector; a staged/partial
+    # install of an older test skill has no such field, and that must degrade
+    # to the file-level changed-scope path rather than raising mid-gate.
+    groups = getattr(selection, "group", None)
+    if not groups or not selection.commands:
         return None
 
     return _run_commands(
-        group_cmds,
+        list(selection.commands),
         cwd,
-        tooling=f"group:{group_name}",
+        tooling=f"group:{','.join(sorted(groups))}",
         scope="changed",
         fingerprint=fingerprint,
     )

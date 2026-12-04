@@ -583,3 +583,241 @@ class TestChangedScopeConvergence:
             "no command may run when the selector returns no subset"
         )
         assert reason, "a specific fallback reason must be reported"
+
+
+# ---------------------------------------------------------------------------
+# Multi-group union inside implement.py (SA-0MWGB41O9003B3ZH)
+# ---------------------------------------------------------------------------
+
+#: Two groups declaring the *same* command over different paths, so a change
+#: touching both must run the command exactly once (union de-duplication).
+_OVERLAPPING_COMMAND = "pytest -q -r a --disable-warnings skill/shared/tests/"
+_DUPLICATE_COMMAND_CONFIG = {
+    "groups": {
+        "alpha": {
+            "commands": [_OVERLAPPING_COMMAND],
+            "paths": ["skill/alpha/**"],
+        },
+        "beta": {
+            "commands": [_OVERLAPPING_COMMAND],
+            "paths": ["skill/beta/**"],
+        },
+    },
+}
+
+_IMPLEMENT_GROUP_CONFIG = {
+    "groups": {
+        "implement": {
+            "commands": [
+                "pytest -q -r a --disable-warnings skill/implement/tests/"
+            ],
+            "paths": ["skill/implement/**"],
+        },
+    },
+}
+
+
+class TestMultiGroupGroupSelection:
+    """``_run_group_from_changed_files`` runs the whole matched-group union.
+
+    The named-group path used to pick a single group
+    (``select_single_group_from_changed_files``); a cross-skill change set
+    must now run every matched group's commands, de-duplicated and in sorted
+    group order (SA-0MUJKF2HP001BR51, SA-0MWGB41O9003B3ZH).
+    """
+
+    def test_multi_group_change_runs_every_group_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Three matched groups ⇒ all three commands, labelled as the union."""
+        repo = _make_group_repo(tmp_path, _MULTI_GROUP_CONFIG)
+        for name in ("audit", "implement", "test"):
+            (repo / "skill" / name / "scripts" / f"{name}.py").write_text(
+                "x = 2\n"
+            )
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        result = mod._run_group_from_changed_files(str(repo), base_ref="dev")
+
+        assert captured == [
+            "pytest -q -r a --disable-warnings skill/audit/tests/",
+            "pytest -q -r a --disable-warnings skill/implement/tests/",
+            "pytest -q -r a --disable-warnings skill/test/tests/",
+        ], f"got {captured}"
+        assert result is not None, "a matched group must produce a run"
+        assert result["tooling"] == "group:audit,implement,test"
+        assert result["scope"] == "changed"
+
+    def test_single_group_change_keeps_single_group_label(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A one-group change keeps the historical ``group:<name>`` label."""
+        repo = _make_group_repo(tmp_path, _IMPLEMENT_GROUP_CONFIG)
+        (repo / "skill" / "implement" / "scripts" / "implement.py").write_text(
+            "x = 2\n"
+        )
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        result = mod._run_group_from_changed_files(str(repo), base_ref="dev")
+
+        assert captured == [
+            "pytest -q -r a --disable-warnings skill/implement/tests/"
+        ], f"got {captured}"
+        assert result is not None
+        assert result["tooling"] == "group:implement"
+
+    def test_shared_command_across_groups_runs_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two groups declaring the same command run it once, not twice."""
+        repo = _make_group_repo(tmp_path, _DUPLICATE_COMMAND_CONFIG)
+        for name in ("alpha", "beta"):
+            (repo / "skill" / name / "scripts" / f"{name}.py").write_text(
+                "x = 2\n"
+            )
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        result = mod._run_group_from_changed_files(str(repo), base_ref="dev")
+
+        assert captured == [_OVERLAPPING_COMMAND], f"got {captured}"
+        assert result is not None
+        assert result["tooling"] == "group:alpha,beta"
+
+    def test_matches_shared_selection_including_outside_group_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC3 convergence: the group path runs exactly what run_tests.py runs.
+
+        A change set touching a matched group **and** a test file outside
+        every group's ``paths`` must union in the file-level command too —
+        implement.py must never run a narrower set than
+        ``run_tests.py --scope changed``.
+        """
+        from test.scripts.run_tests import changed_scope_selection
+
+        repo = _make_group_repo(tmp_path, _IMPLEMENT_GROUP_CONFIG)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_extra.py").write_text("\n")
+        from shared.git_sandbox import commit_all
+
+        commit_all(repo, "add outside test")
+        (repo / "skill" / "implement" / "scripts" / "implement.py").write_text(
+            "x = 2\n"
+        )
+        (repo / "tests" / "test_extra.py").write_text("def test_extra(): pass\n")
+
+        expected = changed_scope_selection(repo, base_ref="dev").commands
+        assert expected and len(expected) == 2, expected
+
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        mod._run_group_from_changed_files(str(repo), base_ref="dev")
+
+        assert captured == expected, f"got {captured}"
+
+    def test_no_matching_group_returns_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A docs-only change selects no group: the caller falls back."""
+        repo = _make_group_repo(tmp_path, _MULTI_GROUP_CONFIG)
+        (repo / "README.md").write_text("# repo — changed\n")
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+
+        result = mod._run_group_from_changed_files(str(repo), base_ref="dev")
+
+        assert result is None
+        assert captured == [], f"got {captured}"
+
+
+class TestLegacyPytestScopeRunsWholeUnion:
+    """``_run_changed_scope_pytest`` runs every pytest command in the union.
+
+    The legacy pytest-only channel used to truncate the selection to
+    ``pytest_cmds[0]``, silently dropping the other matched groups' suites
+    (SA-0MWGB41O9003B3ZH).
+    """
+
+    def test_runs_every_pytest_command_from_the_union(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest_a = "pytest -q -r a --disable-warnings skill/audit/tests/"
+        node_cmd = "node --test tests/node/x.test.mjs"
+        pytest_b = "pytest -q -r a --disable-warnings skill/test/tests/"
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+        monkeypatch.setattr(
+            mod,
+            "_changed_scope_commands",
+            lambda *a, **k: [pytest_a, node_cmd, pytest_b],
+        )
+
+        result = mod._run_changed_scope_pytest(str(repo), base_ref="dev")
+
+        assert captured == [pytest_a, pytest_b], f"got {captured}"
+        assert result is not None
+        assert result["tooling"] == "pytest"
+        assert result["scope"] == "changed"
+
+    def test_aggregate_failure_still_blocks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failure across the union is reported, never swallowed."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        mod = _load_implement()
+        _record_runs(mod, monkeypatch, codes=1)
+        monkeypatch.setattr(
+            mod,
+            "_changed_scope_commands",
+            lambda *a, **k: ["pytest -q a/", "pytest -q b/"],
+        )
+
+        result = mod._run_changed_scope_pytest(str(repo), base_ref="dev")
+
+        assert result is not None
+        assert result["success"] is False
+
+    def test_no_pytest_command_returns_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The legacy channel only runs pytest: a node-only union falls back."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch)
+        monkeypatch.setattr(
+            mod,
+            "_changed_scope_commands",
+            lambda *a, **k: ["node --test tests/node/x.test.mjs"],
+        )
+
+        result = mod._run_changed_scope_pytest(str(repo), base_ref="dev")
+
+        assert result is None
+        assert captured == [], f"got {captured}"
+
+    def test_exit_4_usage_error_falls_back_to_full_scope(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """pytest exit 4 (no valid paths) is a fallback, not a phantom failure."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        mod = _load_implement()
+        captured = _record_runs(mod, monkeypatch, codes=4)
+        monkeypatch.setattr(
+            mod,
+            "_changed_scope_commands",
+            lambda *a, **k: ["pytest -q a/", "pytest -q b/"],
+        )
+
+        result = mod._run_changed_scope_pytest(str(repo), base_ref="dev")
+
+        assert result is None
+        assert len(captured) == 2, f"got {captured}"

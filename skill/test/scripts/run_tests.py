@@ -1928,41 +1928,6 @@ def select_group_from_changed_files(
     return frozenset(sorted(coverage))
 
 
-def select_single_group_from_changed_files(
-    changed_files: set[str] | None = None,
-    project_root: Path | None = None,
-) -> str | None:
-    """Transitional single-group pick for callers not yet union-aware.
-
-    Reproduces the historical selector exactly (the group covering the most
-    changed files wins; fewest commands breaks ties) so callers that still
-    expect one group name keep their current behaviour. Superseded by
-    :func:`select_group_from_changed_files` — the union-aware call sites land
-    in SA-0MWGB25NR009X9G0 (run_tests.py) and SA-0MWGB41O9003B3ZH
-    (implement.py), after which this shim is removed.
-
-    Returns:
-        The single selected group name, or ``None`` for the ``full`` fallback.
-    """
-    root = Path(project_root or REPO_ROOT).resolve()
-    if changed_files is None:
-        changed_files = compute_changed_files(root)
-    if not changed_files:
-        return None
-
-    coverage = _matching_group_coverage(changed_files, root)
-    if not coverage:
-        return None
-
-    groups = _read_groups(root) or {}
-    # Prefer the group covering the most changed files; command count
-    # (fewest) breaks ties.
-    return min(
-        coverage,
-        key=lambda g: (-coverage[g], len(groups.get(g, {}).get("commands", []))),
-    )
-
-
 def group_scope_commands(
     group_name: str,
     project_root: Path | None = None,
