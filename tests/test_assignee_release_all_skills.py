@@ -972,7 +972,10 @@ RELEASE_ROWS: tuple[ReleaseRow, ...] = (
         skill="implement",
         entry_point="phase_finish",
         source="implement/scripts/implement.py",
-        entry_points=("phase_finish",),
+        # ``_phase_finish_locked`` is the extracted body of ``phase_finish``
+        # (SA-0MX4SK5L9009YWBS): it owns the terminal/abort assignee release
+        # and is exercised by the same success/failure invocations below.
+        entry_points=("phase_finish", "_phase_finish_locked"),
         success=Invocation(
             label="finish",
             target_id="SA-MATRIXIMPL",
@@ -1660,6 +1663,16 @@ COVERED_BY_SKILL_TESTS: dict[str, dict[str, str]] = {
         "_restore_work_item_status": (
             "audit SIGTERM/SIGINT restore, covered by "
             "skill/audit/tests/test_audit_runner_abort_recovery.py"
+        ),
+    },
+    "intake/scripts/intake.py": {
+        "cmd_autoplan": (
+            "intake closing autoplan pre-check: the skip path releases any "
+            "claim with an explicit StatusLifecycle.update_status(..., "
+            "assignee=\"\") write, asserted by "
+            "skill/intake/tests/test_intake_autoplan.py "
+            "(test_skip_releases_the_assignee); the plan/error/unknown paths "
+            "write nothing at all, so they can never establish a hold"
         ),
     },
 }

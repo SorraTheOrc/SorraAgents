@@ -403,6 +403,16 @@ see why a previously-blocking tree no longer blocks. Nothing is ever pruned
 here: the tree is still the operator's to remove (see
 [the prune remedy](#stale-worktree-debris-the-prune-remedy)).
 
+A **third** class is filtered for concurrent drives: a sibling whose owning
+item holds a **live `child-<id>.lock` from a different session** is being
+written by that session, not by the child under check — see
+[concurrent drives in one checkout](implement-skill-reference.md#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm).
+No lock, a stale lock or a lock held by this very session keeps the surface
+reportable, so genuine stray writes remain fail-closed. Two `implement.py
+drive` runs can therefore share one checkout without aborting each other's
+children with a false-positive placement violation
+(MS-0MX65PZJN008S1BM).
+
 The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive and
 symmetric: when `finish` runs from a cwd that resolves into a registered
 sibling worktree, that sibling's changes are checked as its own write surface
@@ -410,6 +420,55 @@ sibling worktree, that sibling's changes are checked as its own write surface
 the main-checkout scan unchanged for every other cwd — and the same live-surface
 filter applies, after the child's own worktree and the sibling's dirt have been
 checked.
+
+### Ambient-dirt baselines: pre-existing dirt is never a placement violation
+
+On its own the guard above has no notion of *time*: a dirty main checkout or a
+dirty sibling worktree looks the same whether it pre-dates the run or was
+written by the child. On a long-lived checkout that holds other items'
+in-flight work, that made `parent`/`drive` refuse the common case — a
+**never-spawned** child whose own worktree is still empty — for every epic
+until the ambient dirt was cleaned (SA-0MWL0XX88000E38K). The guard is
+therefore **baseline-aware**.
+
+Before a child's session can write, a *session baseline*
+(`_snapshot_foreign_surfaces`) records, for every foreign change surface (the
+main checkout plus each registered sibling worktree), the dirty paths, their
+porcelain status and the surface HEAD. It is persisted in
+`<worktree>/.worklog/session-baseline.json` — under `.worklog/`, so it is never
+mistaken for work — and it disappears with the worktree.
+
+- **When it is captured/refreshed.** `implement.py start` records it once the
+  child's worktree exists; `implement.py drive` refreshes it immediately
+  **before** each spawned session; `implement.py parent` reads it. A
+  never-spawned child with no record yet gets an **ambient** baseline recorded
+  the first time `parent` checks it, so pre-existing dirt is never attributed
+  to a child whose session has not started.
+- **What counts as a post-baseline write.** `_foreign_surface_offenders_since`
+  reports only what grew since the baseline: a dirty path that is **new**, a
+  path whose porcelain status changed (e.g. `??` → `A`), or a surface whose
+  HEAD gained commits ahead of the parent branch. Everything already present
+  in the baseline is exempt.
+- **Still fails closed.** A genuine post-baseline write — into the main
+  checkout or into another item's linked worktree — is still a placement
+  violation. The message names the offending paths, the offending sibling
+  root(s) and the child's own worktree, and says so when a surface only gained
+  commits.
+- **Pre-existing dirt is named, never silently buried.** When the offending
+  surface also held dirt at the baseline, the violation message adds a
+  separate, clearly labelled clause — `PRE_EXISTING_DIRT_CLAUSE` — naming
+  those paths and stating that they pre-date the child's session and are not
+  attributable to the child. The clause is emitted by both violation builders
+  (`_child_main_checkout_violation` via `_format_baseline_violation`, and the
+  sibling branch of `_worktree_placement_violation`), always through
+  `_printable_path_listing`/`_placement_path_listing`, so a path is never
+  listed twice and a violation with no pre-existing dirt carries no pre-dates
+  clause (RISE-0MWOIAXAG008HMK3 AC3).
+- **Never silently exempts.** A missing baseline is filled with an ambient one
+  (the never-spawned child); a corrupt, unreadable or foreign-child baseline is
+  **not** trusted, and the guard falls back to the legacy full scan. The
+  spawn-failure exemption above still applies unchanged, and only ever for a
+  child the driver recorded as having produced no work.
 
 ### Per-worktree expected-dirty declarations and submodule surfaces
 
@@ -442,6 +501,11 @@ bare submodule path (RISE-0MWOIAXAG008HMK3 AC1/AC2).
 The declarations are pinned by
 `skill/implement/tests/test_drive_sibling_worktree_stray.py`
 (`TestPerWorktreeExpectedDirtyResolution`, `TestSubmoduleNoiseIsNotASurface`).
+The pre-existing-dirt wording is pinned by the same file's
+`TestViolationMessageNamesPreExistingDirt` (the `_child_main_checkout_violation`
+message contract) and `TestWorktreePlacementViolationPreDates` (the finish-time
+sibling branch), plus the two `TestBaselineAwareGenuineStray` cases that now
+assert pre-existing dirt appears **only** in the pre-dates clause.
 
 ### Driven-child red-gate stop rule
 
@@ -467,9 +531,9 @@ a tree whose **owning work item is terminal** (`completed`, `in_review`,
 id in the directory name, or `wl show` unavailable — stays fail-closed, and the
 trees are never removed automatically.
 
-`scripts/hygiene_check.sh` reports both classes so the operator knows exactly
-what to remove, in text and in `--json`
-(`{"check":"debris_worktrees","status":"notice","outside_root":[…],"terminal_owner":[…],"remedy":…}`),
+`scripts/hygiene_check.sh` reports all three classes so the operator knows
+exactly what to remove, in text and in `--json`
+(`{"check":"debris_worktrees","status":"notice","outside_root":[…],"terminal_owner":[…],"unresolved_owner":[…],"remedy":…}`),
 and prints the remedy. The finding is a **notice**, not a warning: this check
 never raises the script's exit code, so every pre-existing check keeps its
 exit-code and warning semantics (a checkout may legitimately carry a registered
@@ -480,8 +544,29 @@ tree outside the root, e.g. a manual experiment):
 git worktree remove <path> && git worktree prune
 ```
 
-An owner that `wl show` cannot resolve is never guessed: such a tree is
-unreported here (fail-open) and keeps blocking the guard (fail-closed).
+#### Unresolved-owner debris (WL-0MWQXEMY10055KK3)
+
+A third class is a tree **under** the worktree root whose directory name
+carries a work-item id (`wl-<ID>-<slug>`, `audit-exec-<ID>`) that `wl show`
+reports as **missing** — the owner exists in no worklog. The rule is:
+
+- **Report it.** `hygiene_check.sh` surfaces it as `unresolved_owner`
+  (`{"path": …, "work_item": …}`) with the same prune remedy and the same
+  exit-code-neutral notice semantics as the other two classes.
+- **Keep the guard fail-closed.** Unlike a terminal owner, a missing owner is
+  *not* discounted as a foreign change surface: the placement guard keeps
+  counting the tree, so a clean epic child can still be refused until an
+  operator removes it. This is deliberate — an unattributable dirty tree must
+  never be silently ignored — and is pinned by
+  `skill/implement/tests/test_drive_sibling_worktree_stray.py`
+  (`test_unresolved_owner_is_reported_but_still_fails_closed`).
+
+Only a definitive "not found" answer classifies a tree as
+`unresolved_owner`. An owner that cannot be resolved because the worklog
+cannot answer at all — no `wl`, a timeout, unreadable output — or because the
+directory name carries no id (untagged scratch trees such as `wl-base-check`)
+is never guessed: such a tree is unreported here (fail-open) and keeps blocking
+the guard (fail-closed).
 
 ## The main checkout is a guarded surface
 
@@ -560,6 +645,8 @@ revert another session's work without explicit permission.
 | A concurrent finish's full-suite run serialises the others behind the lock | `finish` resolves the dev-push gate's tree-keyed verdict for the would-be-commit tree **before** taking the lock; the push serves it (`verdict=cached`) and the lock covers only commit → fast-forward → push → ancestry assertion (SA-0MWFJS3820032YB4) | `skill/implement/tests/test_finish_main_checkout_lock.py` |
 | A finish commit never reaches `origin/dev` (including the rebased replacement hash produced by non-fast-forward recovery) | post-push ancestry assertion (`git merge-base --is-ancestor <commit> refs/remotes/origin/dev`) fails closed: worktree + branch retained, item `open`, refusal comment posted | `tests/test_implement_finish_local_dev_verified_sync.py` |
 | A failed push leaves local `dev` pointing at an unpushed commit (the 2026-10-25 orphan shape) | push-failure restore returns local `dev` to `refs/remotes/origin/dev` (`reset --merge` when checked out, never `--hard`; compare-and-swap `update-ref` otherwise) | `tests/test_implement_finish_local_dev_verified_sync.py` |
+| A commit is made directly on `dev` in the main checkout (an ad-hoc agent commit or a skill commit helper) | `.githooks/pre-commit` refuses at commit time (zero-width window) **and** the audit/code-review commit helpers refuse before staging (`skill/shared/main_checkout_guard.py`); `ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1` is the operator override (SA-0MWM8XZNI0028SRU) | `tests/test_pre_commit_main_checkout_guard.py`, `tests/test_commit_helpers_main_checkout_guard.py` |
+| Unpushed commits already sit on the main checkout's `dev` (the pushed-tip invariant is broken) | `implement.py start` forks the published tip and names the owning work items in its comment; `scripts/reconcile-unpushed-dev.sh` lists them (push default, `--reset` opt-in) (SA-0MWM8XZNI0028SRU) | `skill/implement/tests/test_start_base_resolution.py`, `tests/test_pre_commit_main_checkout_guard.py` |
 | A driven child writes to the main checkout instead of its worktree | placement guard in `phase_parent`/`phase_drive`: fails closed, names the offending paths, does not advance the parent | `skill/implement/tests/test_implement_parent_safety.py` |
 | A periodic/operator check of main-checkout hygiene | `scripts/hygiene_check.sh`: `main_checkout_lock` and `tracked_deletions` checks (human and `--json`) | `tests/test_implement_stash_hygiene.py` |
 | The shared workspace build output is missing, breaking `wl` | `wl` preflight (`src/cli.ts` in ContextHub): one actionable diagnostic and a non-zero exit instead of `ERR_MODULE_NOT_FOUND` | `tests/cli/missing-shared-dist.test.ts` (ContextHub), [dev note](https://github.com/SorraTheOrc/ContextHub/blob/dev/docs/dev/wl-shared-dist-diagnostic.md) |

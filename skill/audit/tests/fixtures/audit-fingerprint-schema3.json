@@ -1,0 +1,51 @@
+{
+  "_comment": [
+    "Executable contract for the schema-3 audit content fingerprint",
+    "(SA-0MX1TWA02003XA6F, child SA-0MX1UQJQ1007PEST).",
+    "",
+    "The hashed payload is built from `title`, `description` and the ordered",
+    "`acceptance_criteria` rows, each projected onto {id, position, text,",
+    "status} (the `original_text`/`justification` fixtures below are recorded",
+    "for a `modified` row but are NOT part of the digest; only the row's",
+    "current `text` and `status` are).",
+    "",
+    "`expected_canonical_json` is Python's",
+    "json.dumps(payload, sort_keys=True) — ensure_ascii=true, ', ' / ': '",
+    "separators, recursively sorted keys — and `expected_sha256` is the",
+    "sha256 of those UTF-8 bytes. Non-ASCII criterion text is deliberately",
+    "present so a canonical-JSON drift (ensure_ascii or separators) changes",
+    "the expected bytes. ContextHub's `computeContentFingerprint` must",
+    "reproduce the same digest for this payload."
+  ],
+  "schema": 3,
+  "title": "Audit content fingerprint schema 3 parity fixture",
+  "description": "Schema-3 fingerprint parity fixture for the SorraAgents audit skill.\n\n## Acceptance Criteria\n- The café criterion is recorded\n- über and AC ✅ survive canonical JSON\n- The digest matches ContextHub byte for byte\n",
+  "acceptance_criteria": [
+    {
+      "id": "SA-A0001",
+      "position": 0,
+      "text": "The café fixture is recorded",
+      "status": "met",
+      "original_text": null,
+      "justification": null
+    },
+    {
+      "id": "SA-A0002",
+      "position": 1,
+      "text": "über and AC ✅ survive canonical JSON escaping",
+      "status": "modified",
+      "original_text": "uber and AC survive plain ASCII",
+      "justification": "Non-ASCII coverage is required for the drift guard"
+    },
+    {
+      "id": "SA-A0003",
+      "position": 2,
+      "text": "The digest matches ContextHub byte for byte",
+      "status": "unmet",
+      "original_text": null,
+      "justification": null
+    }
+  ],
+  "expected_canonical_json": "{\"acceptance_criteria\": [{\"id\": \"SA-A0001\", \"position\": 0, \"status\": \"met\", \"text\": \"The caf\\u00e9 fixture is recorded\"}, {\"id\": \"SA-A0002\", \"position\": 1, \"status\": \"modified\", \"text\": \"\\u00fcber and AC \\u2705 survive canonical JSON escaping\"}, {\"id\": \"SA-A0003\", \"position\": 2, \"status\": \"unmet\", \"text\": \"The digest matches ContextHub byte for byte\"}], \"description_hash\": \"20845fb7e1a22f7876f4121f39c883ba196428fabc0f3ebd0c29cdb7f12e8035\", \"schema\": 3, \"title_hash\": \"3f8e99837a303a0d3d01528dfd21198cf41ad1ca937a9ca696b88bbbbfc9f503\"}",
+  "expected_sha256": "171cece429a82b76692c3efc0f0654a4478b681a441144b1cf8aea5a3bc2349d"
+}

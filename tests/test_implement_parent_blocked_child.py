@@ -10,6 +10,12 @@ skipped, and a stale block must never strand the child forever.
 re-validation), C3 (prose / cross-project blockers) and C4 (``drive``
 propagation) landed.
 
+**SA-0MX0S170T00012IY red-first matrix.** The multi-line prose ``Blocked by``
+parser tests and the parent-id exclusion flow tests were added as
+``xfail(strict=True)`` tracer bullets reproducing the two prose-blocker
+defects red; both implementation slices have landed, so every marker is
+removed and the whole file is green.
+
 Every test drives the production ``phase_parent`` / ``phase_drive`` through the
 shared harnesses (``tests.test_implement_parent_safety.ParentHarness`` and
 ``tests.test_implement_drive.ScriptedParent`` / ``RecordingSpawner``) — no
@@ -106,6 +112,34 @@ def _classifications(report: dict) -> dict[str, dict]:
 def _blob(report: dict) -> str:
     """The whole report as text, for "is this id named anywhere" assertions."""
     return json.dumps(report, default=str)
+
+
+def _all_blocker_ids(report: dict) -> set[str]:
+    """Every id that reached a blocker list in the report.
+
+    Scans the structured blocker fields only (``blocking_ids``,
+    ``stale_block_ids``, ``external_blockers``, ``blocker_details``,
+    ``unresolved_blockers`` and the report-level ``stale_blocks`` /
+    ``unresolved_blockers`` maps) — never free-text messages, which may
+    legitimately name the parent. Used to assert an excluded id appears in
+    **no** blocker list.
+    """
+    ids: set[str] = set()
+    for entry in report.get("children", []):
+        for key in ("blocking_ids", "stale_block_ids", "external_blockers"):
+            ids.update(str(value) for value in entry.get(key, []) or [])
+        for detail in entry.get("blocker_details", []) or []:
+            ids.add(str(detail.get("id", "")))
+        for detail in entry.get("unresolved_blockers", []) or []:
+            ids.add(str(detail.get("id", "")))
+    for entry in report.get("children_processed", []) or []:
+        ids.update(str(value) for value in entry.get("blocking_ids", []) or [])
+    for entry in report.get("stale_blocks", []) or []:
+        ids.update(str(value) for value in entry.get("blocking_ids", []) or [])
+    for child_id, blocker_ids in (report.get("unresolved_blockers") or {}).items():
+        ids.update(str(value) for value in blocker_ids)
+        ids.add(str(child_id))
+    return {value for value in ids if value}
 
 
 # ===========================================================================
@@ -568,6 +602,33 @@ class TestProseBlockerParser:
         assert implement_mod._prose_blocker_ids("Blocked by:") == []
         assert implement_mod._prose_blocker_ids(None) == []
 
+    def test_reads_every_blocked_by_line_in_first_seen_order(
+        self, implement_mod
+    ):
+        """Both ``Blocked by`` lines are read: ids from *every* matching line
+        are returned in first-seen order, with duplicates collapsed."""
+        description = (
+            "**Blocked by (SorraAgents):** SA-INCHAIN SA-DUP\n"
+            "**Blocked by (ContextHub):** WL-0MWXFFD9N0050SP5 SA-DUP\n"
+            "**Unblock condition:** both are in dev\n"
+        )
+        assert implement_mod._prose_blocker_ids(description) == [
+            "SA-INCHAIN",
+            "SA-DUP",
+            "WL-0MWXFFD9N0050SP5",
+        ]
+
+    def test_deduplicates_an_id_repeated_across_lines(self, implement_mod):
+        """An id named on both lines appears once, at its first position."""
+        description = (
+            "**Blocked by:** SA-ONCE\n"
+            "**Blocked by:** SA-ONCE SA-TWICE\n"
+        )
+        assert implement_mod._prose_blocker_ids(description) == [
+            "SA-ONCE",
+            "SA-TWICE",
+        ]
+
 
 class TestProseBlockerRevalidation:
     """Prose blockers gate the start exactly like dependency edges."""
@@ -688,6 +749,82 @@ class TestProseBlockerRevalidation:
 
         assert h.calls["phase_start"] == ["SA-A"]
         assert "unresolved_blockers" not in report
+
+    def test_second_line_cross_project_blocker_is_skip_blocked(
+        self, implement_mod
+    ):
+        """A child whose first ``Blocked by`` line is a terminal in-chain
+        blocker and whose second names a non-terminal cross-project blocker
+        is held by the cross-project blocker and never started."""
+        child = _child("SA-A", status="blocked")
+        child["description"] = (
+            "**Blocked by (SorraAgents):** SA-INCHAIN\n"
+            "**Blocked by (ContextHub):** WL-0MWXFFD9N0050SP5\n"
+            "**Unblock condition:** both are in dev\n"
+        )
+        h = ParentHarness(
+            implement_mod,
+            [child],
+            items={
+                "SA-INCHAIN": _item("SA-INCHAIN", "completed"),
+                "WL-0MWXFFD9N0050SP5": _item(
+                    "WL-0MWXFFD9N0050SP5", "open"
+                ),
+            },
+        )
+        report = h.run()
+
+        assert h.calls["phase_start"] == [], (
+            "a non-terminal cross-project blocker on a second line must hold "
+            "the child"
+        )
+        verdict = _entries(report)["SA-A"]
+        assert verdict["action"] == "skip-blocked"
+        assert verdict["blocking_ids"] == ["WL-0MWXFFD9N0050SP5"]
+        entry = _classifications(report)["SA-A"]
+        assert "WL-0MWXFFD9N0050SP5" in entry["external_blockers"]
+
+    def test_invoked_parent_id_on_the_line_is_not_a_blocker(
+        self, implement_mod
+    ):
+        """A line naming the invoked parent id plus a terminal real blocker
+        starts the child; the parent id reaches no blocker list."""
+        child = _child("SA-A", status="blocked")
+        child["description"] = (
+            "**Blocked by (SorraAgents):** SA-REALBLOCK SA-PARENT001\n"
+        )
+        h = ParentHarness(
+            implement_mod,
+            [child],
+            items={"SA-REALBLOCK": _item("SA-REALBLOCK", "completed")},
+        )
+        report = h.run(parent_id="SA-PARENT001")
+
+        assert h.calls["phase_start"] == ["SA-A"], (
+            "the invoked parent id must not hold the child once the real "
+            "blocker is terminal"
+        )
+        assert "SA-PARENT001" not in _all_blocker_ids(report)
+
+    def test_recorded_parent_id_only_block_is_startable(
+        self, implement_mod
+    ):
+        """A blocked child whose prose ``Blocked by`` line names only its
+        recorded parent id (and whose real dep-edge blocker is terminal) is
+        started rather than held."""
+        child = _child("SA-A", status="blocked")
+        child["parentId"] = "SA-PARENT001"
+        child["description"] = "**Blocked by (SorraAgents):** SA-PARENT001\n"
+        blockers = {"SA-A": [_blocker("SA-REALBLOCK", status="completed")]}
+        h = ParentHarness(
+            implement_mod, [child], blockers_map=blockers
+        )
+        report = h.run()
+
+        assert h.calls["phase_start"] == ["SA-A"], (
+            "the child's own parent id must never be a circular hold"
+        )
+        assert "SA-PARENT001" not in _all_blocker_ids(report)
 
 
 class TestDriveSkipBlockedGuard:

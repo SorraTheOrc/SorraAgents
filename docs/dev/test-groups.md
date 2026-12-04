@@ -86,10 +86,15 @@ When `run_tests.py` is invoked with `--scope changed` (or when
 `implement.py finish` runs in iteration mode), the selection follows this
 order:
 
-1. **Named group selection** — changed files are matched against each group's
-   `paths` spec.  The **smallest** (fewest commands) matching group is
-   selected.  The `full` group is excluded from selection — it is the
-   implicit fallback.
+1. **Named group union** — changed files are matched against each group's
+   `paths` spec, and **every** matching group is selected (not the smallest
+   one). Group commands run in sorted group-name order and are de-duplicated,
+   so a group matching several changed files contributes once.  The `full`
+   group is excluded from selection — it is the implicit fallback.  A changed
+   file outside the union of the matched groups' `paths` is unioned in from
+   step 2, so a mixed change set still runs the file-level selection.  A
+   group-only match emits exactly the group commands — the historical
+   single-group result (SA-0MVEJIHIG003WTH9).
 2. **Changed-file → test-file selector** — the convention mapping
    (source file → test file) is tried.  It understands pytest
    (`test_*.py`), node (`*.test.mjs`) and vitest/TypeScript
@@ -105,10 +110,11 @@ change (SA-0MVL7YOMJ006UMDO).
 
 ### Examples
 
-| Changed files                          | Selected group | Rationale                           |
+| Changed files                          | Selected group(s) | Rationale                           |
 |---------------------------------------|---------------|-------------------------------------|
 | `skill/audit/scripts/audit_runner.py` | `audit`       | Matches `skill/audit/**`            |
 | `skill/test/tests/test_foo.py`        | `test`        | Matches `skill/test/**`             |
+| `skill/audit/scripts/audit_runner.py` + `skill/test/scripts/run_tests.py` | `audit` + `test` | Both groups' `paths` match |
 | `docs/guide.md`                        | *full*        | No group matches → fallback         |
 | `package.json`                         | *full*        | No group matches → fallback         |
 
@@ -116,13 +122,18 @@ change (SA-0MVL7YOMJ006UMDO).
 
 During the build → test → commit loop in `implement.py finish`, the `run_tests`
 function (with `scope="changed"`) now tries group selection *before* the
-existing changed-file → test-file selector.  This means an audit-skill change
-runs only the `audit` group instead of every test in the repo, dramatically
-reducing iteration time.
+existing changed-file → test-file selector.  It calls the test skill's
+`changed_scope_selection()` directly rather than re-deriving the union, so the
+finish gate runs the **union of every matched group** — the same command set
+`run_tests.py --scope changed` produces for the same change set.  This means a
+cross-skill change runs each affected group's suite instead of one arbitrary
+pick, while a single-skill change still runs only its own group instead of
+every test in the repo (SA-0MVEJIHIG003WTH9).
 
-The full group remains the **gate** before pushing to `dev`/`main` —
-`implement.py finish` always runs the full suite as a final gate regardless of
-which group was used during iteration.
+The full suite remains the **integration gate** before pushing to `dev`:
+`implement.py finish` validates changed scope only, the pre-push hook runs
+`run_tests.py --scope full`, and the ship release gate re-runs it on the
+merged dev→main tree (SA-0MVECQUGF0064U81).
 
 ## Cache key compatibility
 
@@ -137,6 +148,7 @@ Tests live in `skill/test/tests/test_run_tests_groups.py` and cover:
 
 - Group config reading and schema validation.
 - CLI `--group` and `--list-groups` argument handling.
-- Changed-file → group selector logic (matching, specificity, fallback).
+- Changed-file → group selector logic (matching, union across groups,
+  fallback).
 - `implement.py` import-level integration checks.
 - `group_commands` and `group_scope_commands` resolution.

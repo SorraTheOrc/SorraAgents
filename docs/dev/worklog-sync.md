@@ -188,6 +188,80 @@ Normal sync behavior on repos with commits is unchanged.
   worklog package, re-apply the patch (or verify the source change is
   shipped upstream). Regression coverage: `tests/test_wl_sync_no_commits.py`.
 
+## Recovering a corrupt remote worklog ref (empty object)
+
+A bare mirror's `refs/worklog/data` can end up pointing at a **zero-byte
+(truncated) object**, typically after an interrupted write or an unclean host
+shutdown. Because git must walk the object to advertise and verify the ref,
+every fetch/push that touches it fails, and the connectivity check in
+`receive-pack` rejects *unrelated* pushes to the same remote — so `wl sync`
+and plain `git push` both fail even though the local store is healthy.
+
+**Symptom.** Ref enumeration and fetch fail on the corrupt object, and `wl
+sync` aborts at the pull step:
+
+```
+$ git -C <remote>.git for-each-ref
+error: object file <remote>.git/objects/c0/c4efa… is empty
+fatal: missing object c0c4efa… for refs/worklog/data
+$ wl sync
+Local state: N work items, M comments
+Pulling latest changes from git…
+✗ Sync failed: …
+```
+
+**Diagnosis.** Resolve the ref, run a full fsck, and look for 0-byte loose
+objects:
+
+```bash
+git -C <remote>.git rev-parse --verify refs/worklog/data   # broken tip
+git -C <remote>.git fsck --full                            # names the empty/corrupt objects
+find <remote>.git/objects -type f -size 0                  # the 0-byte objects
+```
+
+Note the valid worklog-data commits the remote *still holds* (fsck usually
+reports them as dangling). The local `.worklog/worklog.db` (SQLite) is the
+authoritative store and is independent of this damage — confirm it is intact
+with `wl status`.
+
+**Repair** (destructive on shared infrastructure — **operator authorisation and
+a verified backup are mandatory**):
+
+```bash
+# 1. Back up the bare mirror (copy, do not move).
+cp -a <remote>.git /tmp/<remote>.bak
+git -C /tmp/<remote>.bak fsck --full           # verify the backup is readable
+
+# 2. Retarget the ref to a valid worklog-data commit already present.
+#    The empty object carries no recoverable history, so this is a retarget,
+#    not a data extraction. Prefer the newest history-bearing tip.
+git -C <remote>.git update-ref refs/worklog/data <verified-tip>
+
+# 3. Remove the empty objects named by fsck.
+rm <remote>.git/objects/<xx>/<rest>             # for each 0-byte object
+
+# 4. Confirm the repair.
+git -C <remote>.git fsck --full                 # no empty/corrupt/missing objects
+git -C <remote>.git for-each-ref refs/worklog   # resolves cleanly
+
+# 5. Reconcile and republish the current local store.
+wl sync
+```
+
+`wl sync` builds its push from the **remote tracking ref** after a successful
+fetch and commits the local JSONL on top, so retargeting to any valid tip is
+enough for the next sync to fast-forward.
+
+**Safety.**
+
+- Take a verified backup before any `update-ref` or object deletion.
+- **Never** run `wl import` (it replaces the whole store) and never
+  reinitialise `.worklog/worklog.db` — the SQLite store is the recovery source,
+  not a casualty.
+- After repairing the ref, `wl sync` republishes the authoritative local store,
+  so reconcile item/comment counts (`wl status`) before and after to prove no
+  data was lost.
+
 ## Held claims survive background syncs
 
 Background syncs (`wl sync --if-idle` from herdr's auto-sync timer, auto-sync

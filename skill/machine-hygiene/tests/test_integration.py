@@ -13,10 +13,12 @@ Covers:
 import contextlib
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SKILL_DIR = Path(__file__).resolve().parents[1]
 
@@ -238,6 +240,88 @@ class TestTemporaryProcFixtures(unittest.TestCase):
         self.assertEqual(info["name"], "grep")
         self.assertEqual(info["session"], 7)
         self.assertEqual(info["systemd_unit"], "session-7.scope")
+
+
+class TestSingleRenderPerRun(unittest.TestCase):
+    """AC4/AC5: findings tables are printed exactly once per run.
+
+    Drives the orchestrator the way the CLI does — the gate output arrives
+    through ``output_fn`` and the final report is rendered afterwards — so the
+    duplicate-render regression (3x proposed actions, 2x before) fails here.
+    """
+
+    def _metrics(self):
+        m = _base_metrics()
+        m["memory_usage"] = {"value": 97.0, "status": "critical", "description": "m"}
+        m["swap_usage"] = {"value": 80.0, "status": "warning", "description": "s"}
+        m["rss_breakdown"] = {"value": [
+            {"name": "node", "total_rss_bytes": 3200 * 1024 ** 2,
+             "process_count": 1, "pids": [(55, 3200 * 1024 ** 2)]},
+            {"name": "pi", "total_rss_bytes": 2400 * 1024 ** 2,
+             "process_count": 1, "pids": [(56, 2400 * 1024 ** 2)]},
+            {"name": "chrome-headless", "total_rss_bytes": 1600 * 1024 ** 2,
+             "process_count": 1, "pids": [(57, 1600 * 1024 ** 2)]},
+        ], "status": "low"}
+        return m
+
+    def _run_cli_like(self, **kwargs):
+        output: list[str] = []
+        result = evaluate.run_workflow(
+            metrics_fn=self._metrics,
+            ancestry_fn=_safe_ancestry,
+            output_fn=output.append,
+            dry_run=True,
+            **kwargs,
+        )
+        output.append(evaluate.render_human(result))
+        return result, "\n".join(output)
+
+    def test_interactive_run_renders_each_findings_table_once(self):
+        """AC4: gate output plus final report show each table once."""
+        result, output = self._run_cli_like(input_fn=lambda _: "all")
+        self.assertEqual(len(result["actions"]), 3)
+        self.assertEqual(output.count("## Proposed actions"), 1)
+        self.assertEqual(output.count("## Before"), 1)
+        self.assertEqual(output.count("| # | Action"), 1)
+
+    def test_auto_approve_run_renders_each_findings_table_once(self):
+        """AC5: the ``--yes`` path still shows each table exactly once."""
+        result, output = self._run_cli_like(auto_approve=True)
+        self.assertEqual(output.count("## Proposed actions"), 1)
+        self.assertEqual(output.count("## Before"), 1)
+        self.assertEqual(result["outcome"]["approved_count"], 3)
+
+    def test_dry_run_previews_every_action_without_executing(self):
+        """AC5: ``--dry-run`` still previews and never executes."""
+        result = evaluate.run_workflow(
+            metrics_fn=self._metrics,
+            ancestry_fn=_safe_ancestry,
+            auto_approve=True,
+            dry_run=True,
+        )
+        self.assertEqual(result["outcome"]["executed"], [])
+        self.assertTrue(result["outcome"]["dry_run"])
+        self.assertEqual(
+            result["outcome"]["approved_count"], len(result["actions"])
+        )
+
+    def test_json_payload_shape_is_unchanged(self):
+        """AC5: the ``--json`` payload keeps its documented shape."""
+        with mock.patch.object(
+            evaluate._metrics, "collect_metrics", self._metrics
+        ), mock.patch.object(evaluate._pa, "find_ancestry", _safe_ancestry):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = evaluate.main(["--json", "--yes", "--dry-run"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(
+            list(payload),
+            ["before", "pressures", "actions", "approved_count",
+             "declined_count", "results", "after"],
+        )
+        self.assertEqual(len(payload["actions"]), 3)
+        self.assertEqual(payload["approved_count"], 3)
 
 
 class TestImportSideEffects(unittest.TestCase):

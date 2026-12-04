@@ -20,7 +20,7 @@ Usage
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -313,12 +313,48 @@ def _action(
     }
 
 
+def _action_key(action: dict[str, Any]) -> tuple[Any, frozenset[Any], Any]:
+    """Return the identity key of *action* for de-duplication.
+
+    The key is ``(action, frozenset(target pids), target scope)``: the same
+    remediation aimed at the same target processes is one action no matter how
+    many pressures suggested it.
+    """
+    target = action.get("target") or {}
+    return (
+        action.get("action"),
+        frozenset(target.get("pids") or []),
+        target.get("scope"),
+    )
+
+
+def dedupe_actions(actions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return *actions* with duplicates removed, keeping the first occurrence.
+
+    ``analyze_pressures()`` attaches the same contributor list to every
+    elevated pressure, so the pressures x contributors loop proposes the same
+    ``renice`` once per elevated memory metric. Keep-first makes the surviving
+    action field-for-field identical to the first emitted duplicate and leaves
+    the relative order of distinct actions unchanged.
+    """
+    seen: set[tuple[Any, frozenset[Any], Any]] = set()
+    unique: list[dict[str, Any]] = []
+    for action in actions:
+        key = _action_key(action)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(action)
+    return unique
+
+
 def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Propose remediation actions for *pressures*.
 
     Emits, per pressure: ``kill`` for runaway ephemeral tools, ``renice`` for
     other large contributors, ``prune`` for zombies/stale locks and ``pace``
-    for sustained CPU/load pressure.
+    for sustained CPU/load pressure. One action is emitted per distinct
+    target: the same target suggested by several pressures is emitted once.
     """
     actions: list[dict[str, Any]] = []
 
@@ -383,7 +419,7 @@ def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]
 
     # Stale lock files are reported by metrics but not a pressure metric; add
     # a prune proposal when present.
-    return actions
+    return dedupe_actions(actions)
 
 
 def propose_remediations_from_metrics(
@@ -422,8 +458,12 @@ def propose_remediations_from_metrics(
 def rank_actions(actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Rank *actions* by impact-to-risk ratio (highest first).
 
-    Ties are broken by impact score, then by action name for determinism.
+    Duplicates are removed first (keep-first), so a caller passing an
+    un-deduplicated list still gets one row per distinct target. Ties are
+    broken by impact score, then by action name for determinism.
     """
+    actions = dedupe_actions(actions)
+
     def key(action: dict[str, Any]) -> Any:
         ratio = action["impact_score"] / max(action["risk_score"], 1)
         return (-ratio, -action["impact_score"], action["action"], str(action.get("target")))

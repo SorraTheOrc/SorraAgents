@@ -152,8 +152,12 @@ class TestImplementBodyThresholdCommitted:
         # 20,000 B originally (SA-0MVYDCUWA001Z8K0); 22,000 B after the
         # no-op finish contract moved into the brief (SA-0MW74IL6B001AMQN);
         # 22,500 B for the mandatory skill-session vs work-item AC note
-        # (SA-0MUUI6ZCX001RO8V).
-        assert data["skill_implement_md"] <= 22500
+        # (SA-0MUUI6ZCX001RO8V); 23,150 B for the mandatory finish-push
+        # narrative — a lost push race rebuilds before the retry push and a
+        # rebuild failure fails closed (SA-0MWMRHW01009Q22Q); 23,950 B for the
+        # mandatory Step 4 acceptance-criteria contract — table read, prose
+        # fallback and the advisory-status caveat (SA-0MWY746QB002OXI2).
+        assert data["skill_implement_md"] <= 23950
 
 
 # ── Bypass and fail-open behaviour ──────────────────────────────────────────

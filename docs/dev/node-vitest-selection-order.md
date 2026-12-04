@@ -25,9 +25,13 @@ reference for the gate behaviour is this page plus `docs/dev/test-skill-referenc
 For a node/vitest repository, the changed-scope gate resolves its commands in
 **exactly** this order, stopping at the first step that yields a subset:
 
-1. **Named groups** — `.pi/test-config.json` `groups` whose `paths` match a
-   changed file (smallest sufficient group; the `full` group is skipped here
-   and only ever used as the fallback). SA-0MUJKF2HP001BR51.
+1. **Named groups — the union of every match** — every `.pi/test-config.json`
+   `groups` entry whose `paths` match a changed file contributes its commands,
+   in sorted group-name order and de-duplicated (a group matching several
+   changed files contributes once); the `full` group is skipped here and only
+   ever used as the fallback. A changed file outside the union of the matched
+   groups' `paths` is unioned in from step 2 rather than silently dropped.
+   SA-0MUJKF2HP001BR51, SA-0MVEJIHIG003WTH9.
 2. **Convention mapping** — changed-file → test-file by stem:
    - a changed `*.test.ts` / `*.spec.ts` itself selects that file;
    - a changed source selects the vitest test with the same stem —

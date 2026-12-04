@@ -123,6 +123,43 @@ Instead:
   `o=m=p` payload (exit code 6, explicit `error`) before any `wl update`, so a
   zero-derived `Extra Small`/`Low` can never be persisted by any caller.
 
+## Acceptance-criteria source: the AC table
+
+Acceptance criteria are read **table-first**, not parsed out of the description
+prose. The plan skill's AC coverage review reads both the parent and each
+child through the shared reader
+`skill/shared/tree_coverage.py::fetch_acceptance_criteria`, so:
+
+- a **migrated store** is read from the worklog `acceptance_criteria` table
+  (`wl ac show <id> --json`) and each criterion arrives as an addressable row
+  with `id`, `text`, `position`, `status` (and, for a `modified` row, the
+  preserved `original_text` plus its `justification`), marked `source="table"`
+  (`AC_SOURCE_TABLE`);
+- a store that has **not** run `wl doctor upgrade` has no `ac` command. When
+  `wl ac show` is unknown, exits non-zero, returns non-JSON, reports
+  `{"success": false}` or returns an empty table, the reader falls back to the
+  `## Acceptance Criteria` prose section and marks every row `source="prose"`
+  (`AC_SOURCE_PROSE`), with the table-only fields (`id`, `status`,
+  `original_text`, `justification`) set to `None`.
+
+The read is **read-only** — the table is never written to from this
+repository. The table itself is delivered by the ContextHub dependency
+`WL-0MWXBHODR002ZLJG` (Add a table for ACs); the migration plan is tracked by
+`SA-0MWXFFD9N0050SP5`.
+
+**Coverage identity.** `compute_coverage` compares table-backed criteria by
+row identity when *both* sides are table-backed: a child row sharing the parent
+row's stable `id` (or the same verbatim wording, including a `modified` row's
+preserved `original_text`) covers it regardless of wording. When either side is
+prose, the historical Jaccard similarity comparison over criterion text is used
+unchanged.
+
+**Status is advisory** (ContextHub decision Q3). The back-fill leaves 15,172
+criteria `unmet`, so **no skill gates closure on AC status**: a parent row whose
+status is `met` is never reported as an uncovered gap (status can only remove a
+gap), and a `modified` row is reported with its original wording and
+justification. The completion test remains the criteria themselves.
+
 ## AC coverage review: whole criteria and the mapping convention
 
 `extract_acceptance_criteria` (in `skill/shared/tree_coverage.py`) extracts each

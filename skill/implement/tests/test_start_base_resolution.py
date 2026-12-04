@@ -421,3 +421,116 @@ def test_phase_start_bases_a_worktree_on_the_pushed_tip(tmp_path: Path):
     assert _rev(wt_path) == base
     # Clean up the real worktree created by this test.
     gs.run_git(main, ["worktree", "remove", "--force", str(wt_path)], check=True)
+
+
+# ---------------------------------------------------------------------------
+# Unpushed-commit attribution (SA-0MWM8XZNI0028SRU)
+# ---------------------------------------------------------------------------
+
+
+def test_unpushed_dev_commits_attributes_work_items_from_subjects(
+    tmp_path: Path,
+):
+    """``_unpushed_dev_commits`` parses the owning work item out of each subject."""
+    _remote, main, _base = _repo_on_dev(tmp_path)
+    _commit(
+        main,
+        "fix.txt",
+        "f\n",
+        "fix: reconcile the thing (SA-0MABCDEFG0012345)",
+    )
+    _commit(main, "chore.txt", "c\n", "chore: no id in this subject")
+
+    commits = implement._unpushed_dev_commits(str(main), "dev")
+
+    assert len(commits) == 2, commits
+    owners = [c["work_items"] for c in commits]
+    assert ["SA-0MABCDEFG0012345"] in owners, owners
+    assert [] in owners, owners
+    for commit in commits:
+        assert commit["sha"] and commit["short_sha"] and commit["subject"]
+
+
+def test_unpushed_dev_commits_is_empty_when_in_sync(tmp_path: Path):
+    """A local ``dev`` equal to ``origin/dev`` has nothing to attribute."""
+    _remote, main, _base = _repo_on_dev(tmp_path)
+
+    assert implement._unpushed_dev_commits(str(main), "dev") == []
+
+
+def test_attribution_note_names_owners_and_the_reconcile_helper():
+    note = implement._unpushed_dev_attribution_note(
+        [
+            {"work_items": ["SA-0MOWNER00001234A"]},
+            {"work_items": ["SA-0MOWNER00001234A"]},  # deduplicated
+            {"work_items": []},
+        ]
+    )
+
+    assert note is not None
+    assert "2" in note  # commit count
+    assert "SA-0MOWNER00001234A" in note
+    assert "reconcile-unpushed-dev.sh" in note
+
+
+def test_attribution_note_is_none_without_commits():
+    assert implement._unpushed_dev_attribution_note([]) is None
+
+
+def test_phase_start_names_unpushed_owners_in_the_start_comment(
+    tmp_path: Path,
+):
+    """An origin-fork start names the owning work items of the unpushed commits.
+
+    The start still succeeds (it forks the published tip), but its comment must
+    attribute the foreign commits so reconciliation is one step
+    (SA-0MWM8XZNI0028SRU).
+    """
+    _remote, main, _base = _repo_on_dev(tmp_path)
+    _commit(
+        main,
+        "foreign.txt",
+        "f\n",
+        "fix: foreign change (SA-0MABCDEFG0012345)",
+    )
+
+    comments: list[str] = []
+
+    def recording_worktree_add(branch, path, base):
+        gs.run_git(
+            main,
+            ["worktree", "add", "--track", "-b", branch, str(path), base],
+            check=True,
+        )
+        return True
+
+    def recording_add_comment(_work_item_id, comment, *args, **kwargs):
+        comments.append(comment)
+        return True
+
+    with _phase_start_harness(
+        work_item=_WORK_ITEM, repo_root=str(main)
+    ) as mocks, patch.object(
+        implement, "git_worktree_add", side_effect=recording_worktree_add
+    ):
+        mocks["wl_add_comment"].side_effect = recording_add_comment
+        report = implement.phase_start(
+            "WL-TESTBASE", json_output=True, no_refactor=True
+        )
+
+    assert report["success"] is True, report
+    base = report["steps"]["worktree_base"]
+    assert base["method"] == "origin_fork", base
+    assert base["unpushed_commits"], base
+    assert base["unpushed_commits"][0]["work_items"] == ["SA-0MABCDEFG0012345"]
+    start_comment = next(
+        (c for c in comments if c.startswith("Implementation started")), None
+    )
+    assert start_comment is not None, comments
+    assert "SA-0MABCDEFG0012345" in start_comment, start_comment
+    assert "reconcile-unpushed-dev.sh" in start_comment, start_comment
+    # Clean up the real worktree created by this test.
+    wt_path = main / ".worklog" / "worktrees"
+    created = list(wt_path.glob("wl-WL-TESTBASE-*")) if wt_path.exists() else []
+    for path in created:
+        gs.run_git(main, ["worktree", "remove", "--force", str(path)], check=False)

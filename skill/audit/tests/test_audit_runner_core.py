@@ -22,6 +22,23 @@ from audit.tests.wl_helpers import stateful_wl_side_effect
 
 
 @pytest.fixture(autouse=True)
+def _no_ac_rows():
+    """Pin the schema-3 AC-row source to the deterministic no-rows digest.
+
+    The stale-fingerprint gate re-derives under the STORED (v3) schema and
+    would otherwise follow the runner's ``wl ac show`` prose fallback with
+    an extra ``wl show``, breaking the show-count pin this module asserts.
+    Pinning the fetch to ``[]`` keeps the digest/no-extra-show semantics;
+    the criterion-aware rows/prose paths are covered in
+    ``test_audit_runner_fingerprint_schema3.py``.
+    """
+    with mock.patch.object(
+        audit_runner, "fetch_acceptance_criteria", return_value=[]
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _free_audit_slot():
     """Neutralize the host-wide audit semaphore for deterministic unit tests.
 
@@ -2912,6 +2929,9 @@ class TestWlShowDedup:
         parent_shows = [
             c for c in calls if "show" in c and "TEST-1" in c
             and "--children" not in c
+            # ``wl ac show`` is the acceptance-criteria table read, not a
+            # duplicate ``wl show`` (SA-0MWY747SX001YBR6).
+            and "ac" not in c
         ]
         # Exactly one fetch: the pre-audit status capture. The single extra
         # readback is the post-update lifecycle verification
@@ -2934,6 +2954,9 @@ class TestWlShowDedup:
         assert rc == 0
         child_shows = [
             c for c in calls if "show" in c and "CHILD-1" in c
+            # ``wl ac show`` is the acceptance-criteria table read, not a
+            # per-child ``wl show`` (SA-0MWY747SX001YBR6).
+            and "ac" not in c
         ]
         assert child_shows == [], \
             f"unexpected per-child wl show: {child_shows}"

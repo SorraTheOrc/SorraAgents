@@ -123,6 +123,47 @@ def _inline_or_file_flags(report_text: str, inline_flag: str):
             pass
 
 
+#: ``wl`` flag that persists an audit verdict without the lifecycle side
+#: effect (WL-0MX58L8GA003HXM6). Used for *cascade* writes — a parent audit
+#: persisting a child audit must never move the child, which is a read-only
+#: side effect of the parent run (SA-0MX613YUO004C5ZL).
+PRESERVE_LIFECYCLE_FLAG = "--preserve-lifecycle"
+
+
+def _looks_like_unknown_option(proc) -> bool:
+    """True when a wl invocation was rejected because it does not know an option.
+
+    A ``wl`` build older than ``--preserve-lifecycle`` (WL-0MX58L8GA003HXM6)
+    rejects the flag with an unknown-option error. That is a *capability* gap,
+    not a persist failure, so the caller retries without the flag and falls
+    back to the legacy lifecycle handling (SA-0MX613YUO004C5ZL AC1).
+    """
+    stderr = (getattr(proc, "stderr", "") or "").lower()
+    return "unknown option" in stderr or "unknown argument" in stderr
+
+
+def _run_audit_write(runner: Callable, build_cmd: Callable, lifecycle_flags: list[str],
+                     *, label: str):
+    """Run a wl audit write, degrading gracefully on a legacy ``wl``.
+
+    *build_cmd(flags)* returns the full argv with *flags* inserted at the
+    caller's chosen position. When *lifecycle_flags* is non-empty and the
+    installed ``wl`` rejects the flag as unknown, the write is retried without
+    it so the verdict is still persisted (the legacy demote-then-restore
+    behaviour then applies).
+    """
+    proc = runner(build_cmd(lifecycle_flags), check=False, text=True, capture_output=True)
+    if lifecycle_flags and _looks_like_unknown_option(proc):
+        print(
+            f"wl rejected {lifecycle_flags[0]} ({label}); this wl build predates "
+            "lifecycle-preserving audit writes — retrying with the legacy "
+            "lifecycle handling.",
+            file=sys.stderr,
+        )
+        proc = runner(build_cmd([]), check=False, text=True, capture_output=True)
+    return proc
+
+
 #: Rejection kinds for the final ``wl update --audit-text`` step, used to
 #: keep the fallback notice truthful (SA-0MW0LRBJM008Q2MC). Only a genuine
 #: malformed-JSON rejection carries :data:`PERSIST_CONTENT_INVALID` semantics;
@@ -661,7 +702,8 @@ def _maybe_lower_priority(issue_id: str, wl_bin: str, runner: Callable,
 
 def persist_audit(issue_id: str, report_text: str, wl_bin: str = "wl",
                   runner: Callable = None, _fail: bool = False,  # noqa: RUF013
-                  worklog_dir: str | None = None) -> int:
+                  worklog_dir: str | None = None,
+                  preserve_lifecycle: bool = False) -> int:
     """Persist the given report_text to the work item using wl audit-set.
 
     Return codes:
@@ -693,6 +735,16 @@ def persist_audit(issue_id: str, report_text: str, wl_bin: str = "wl",
       path is cwd-independent exactly like the runner's READ path
       (SA-0MSKQERKH002IBLG), for the runner, child audits, the re-ask
       path, and the standalone CLI alike.
+
+    * preserve_lifecycle: when True, both audit writes carry
+      ``--preserve-lifecycle`` so the verdict is persisted WITHOUT the
+      lifecycle side effect. Required for *cascade* writes — a parent audit
+      persisting a child audit must never demote the child; the old
+      demote-then-restore dance raced and a lost restore left a delivered
+      child parked at ``open``/``plan_complete`` (WL-0MX58L8GA003HXM6,
+      SA-0MX613YUO004C5ZL). A ``wl`` build that does not know the flag is
+      detected and the write is retried without it, so persistence never
+      fails over a missing capability.
 
     The report is checked against *issue_id* before persisting (identity
     guard): a report that clearly references a different work item (one
@@ -739,17 +791,24 @@ def persist_audit(issue_id: str, report_text: str, wl_bin: str = "wl",
     # Build the command as an argv list to avoid shell quoting pitfalls.
     # Reports over the inline size limit are handed to wl via a temporary
     # file (``--audit-file``) so the argv never trips the OS limit (E2BIG).
-    with _inline_or_file_flags(report_text, "--raw-output") as report_flags:
-        cmd = [
-            wl_bin, "audit-set", issue_id,
-            "--ready-to-close", ready,
-            "--summary", summary,
-            *report_flags,
-            "--json"
-        ]
-        cmd[1:1] = _worklog_flags(cmd, worklog_dir)
+    lifecycle_flags = [PRESERVE_LIFECYCLE_FLAG] if preserve_lifecycle else []
 
-        proc = runner(cmd, check=False, text=True, capture_output=True)
+    with _inline_or_file_flags(report_text, "--raw-output") as report_flags:
+        def _build_audit_set(flags: list[str]) -> list[str]:
+            cmd = [
+                wl_bin, "audit-set", issue_id,
+                "--ready-to-close", ready,
+                "--summary", summary,
+                *report_flags,
+                *flags,
+                "--json"
+            ]
+            cmd[1:1] = _worklog_flags(cmd, worklog_dir)
+            return cmd
+
+        proc = _run_audit_write(
+            runner, _build_audit_set, lifecycle_flags, label="audit-set",
+        )
 
     # If wl returned non-zero, bubble up the failure and print diagnostics.
     if getattr(proc, "returncode", 1) != 0:
@@ -786,10 +845,15 @@ def persist_audit(issue_id: str, report_text: str, wl_bin: str = "wl",
 
     def _run_audit_text_update(text: str):
         with _inline_or_file_flags(text, "--audit-text") as text_flags:
-            cmd = [wl_bin, "update", issue_id, *text_flags]
-            cmd[1:1] = _worklog_flags(cmd, worklog_dir)
-            cmd.append("--json")
-            return runner(cmd, check=False, text=True, capture_output=True)
+            def _build_update(flags: list[str]) -> list[str]:
+                cmd = [wl_bin, "update", issue_id, *text_flags, *flags]
+                cmd[1:1] = _worklog_flags(cmd, worklog_dir)
+                cmd.append("--json")
+                return cmd
+
+            return _run_audit_write(
+                runner, _build_update, lifecycle_flags, label="update --audit-text",
+            )
 
     # ── Header-first submission (SA-0MW0LRBJM008Q2MC) ──
     # ``wl update --audit-text`` only accepts a first non-empty line of
@@ -950,6 +1014,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", "-f", type=Path, help="Path to a file containing the audit report")
     p.add_argument("--wl-bin", default="wl", help="Path to the wl CLI (default: wl)")
     p.add_argument(
+        "--preserve-lifecycle", action="store_true",
+        help="Persist the verdict without the lifecycle side effect "
+             "(cascade audit: a parent audit persisting a child audit must "
+             "never move the child).",
+    )
+    p.add_argument(
         "--worklog-dir", default=None,
         help="Explicit worklog directory (highest precedence). When omitted, "
              "the worklog store is auto-resolved from the work-item id prefix "
@@ -993,6 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
     rc = persist_audit(
         args.issue_id, report_text,
         wl_bin=args.wl_bin, worklog_dir=args.worklog_dir,
+        preserve_lifecycle=args.preserve_lifecycle,
     )
     return rc
 

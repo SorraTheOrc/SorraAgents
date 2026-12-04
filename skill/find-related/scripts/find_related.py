@@ -5,6 +5,15 @@ Fetches a work item, derives keywords from its title/description, searches
 Worklog and the repository for related items, generates a concise Markdown
 report, and updates the work-item description.
 
+v6 (SA-0MWY745L0004MERP) acceptance-criteria reads:
+  - Acceptance criteria are read through the shared table-first reader
+    (`shared.tree_coverage.fetch_acceptance_criteria`, i.e. `wl ac show
+    <id> --json`) instead of being re-parsed from the `## Acceptance
+    Criteria` prose in a full `wl show`. Pre-migration stores keep working
+    through the reader's documented prose fallback.
+  - `wl show` is still fetched for the title and description keyword
+    derivation; only the AC text is sourced from the reader.
+
 v5 (SA-0MUG4654N000DFLQ) runtime changes:
   - The bounded per-keyword search fan-out runs concurrently (bounded
     ThreadPoolExecutor, MAX_SEARCH_WORKERS): independent `wl search`
@@ -79,6 +88,7 @@ try:
         resolve_worklog_dir,
         resolve_worklog_flags,
     )
+    from shared.tree_coverage import fetch_acceptance_criteria
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 
@@ -260,7 +270,49 @@ def _tokenize(text: str) -> list[str]:
     ]
 
 
-def extract_keywords(title: str, description: str) -> list[str]:
+# Acceptance-criteria section boundaries. The section starts at the
+# ``## Acceptance Criteria`` heading (any heading level, as the shared reader
+# matches) and runs to the next top-level (``##``) heading. Used only when the
+# shared AC reader has supplied rows, so the criteria text comes from the
+# table (or its prose fallback) rather than being re-parsed here.
+_AC_HEADING_RE = re.compile(
+    r"^#+\s+Acceptance\s+Criteria", re.IGNORECASE | re.MULTILINE
+)
+_AC_NEXT_TOP_HEADING_RE = re.compile(r"^##\s+", re.MULTILINE)
+
+
+def strip_acceptance_criteria_section(text: str) -> str:
+    """Return *text* with its ``## Acceptance Criteria`` section removed.
+
+    The criteria themselves are read through the shared AC reader (table
+    first, prose fallback); stripping the prose section here avoids counting
+    it twice and ensures a migrated store's table rows — the source of truth
+    — are what feed keyword extraction.
+    """
+    heading = _AC_HEADING_RE.search(text)
+    if heading is None:
+        return text
+    boundary = _AC_NEXT_TOP_HEADING_RE.search(text, heading.end())
+    end = boundary.start() if boundary is not None else len(text)
+    return text[: heading.start()] + text[end:]
+
+
+def _ac_row_text(entry: Any) -> str | None:
+    """Return the criterion text from a reader row (or a bare string)."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        text = entry.get("text")
+        if isinstance(text, str):
+            return text
+    return None
+
+
+def extract_keywords(
+    title: str,
+    description: str,
+    acceptance_criteria: Iterable[Any] | None = None,
+) -> list[str]:
     """Derive conservative, signal-weighted keywords from title/description.
 
     Returns unique, lowercased keywords ordered by **descending weight**
@@ -287,11 +339,31 @@ def extract_keywords(title: str, description: str) -> list[str]:
     IDs, "matched", "repository", "worktrees") must never become search
     keywords, or every run re-extracts them and the search fan-out grows
     unbounded (feedback loop).
+
+    **Acceptance criteria (SA-0MWY745L0004MERP).** When *acceptance_criteria*
+    rows are supplied (from the shared AC reader), the description's
+    ``## Acceptance Criteria`` prose section is stripped and each row's
+    ``text`` contributes body-weight tokens instead. A migrated store
+    therefore feeds keywords from its AC table rows — the source of truth —
+    while a pre-migration store's prose-fallback rows reproduce the previous
+    behaviour. With no rows the description is tokenized unchanged, so direct
+    callers keep the legacy behaviour.
     """
     weights: dict[str, int] = {}
     for token in _tokenize(title):
         weights[token] = weights.get(token, 0) + TITLE_WEIGHT
-    for token in _tokenize(strip_report_sections(description)):
+
+    body = strip_report_sections(description)
+    ac_rows = list(acceptance_criteria or [])
+    if ac_rows:
+        body = strip_acceptance_criteria_section(body)
+        for entry in ac_rows:
+            text = _ac_row_text(entry)
+            if text is None:
+                continue
+            for token in _tokenize(text):
+                weights[token] = weights.get(token, 0) + 1
+    for token in _tokenize(body):
         weights[token] = weights.get(token, 0) + 1
     # Deterministic ordering: descending weight, ties alphabetical. The top
     # of the list is the descriptive (and title-weighted) core of the item.
@@ -313,6 +385,33 @@ def _wl_flags_for(work_item_id: str) -> list[str]:
     (show/update) resolve the same way from the id embedded in the command.
     """
     return resolve_worklog_flags(["wl", "show", work_item_id, "--json"])
+
+
+def read_acceptance_criteria(
+    work_item_id: str,
+    runner: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Read a work item's acceptance criteria through the shared AC reader.
+
+    Delegates to :func:`shared.tree_coverage.fetch_acceptance_criteria`, which
+    reads the worklog ``acceptance_criteria`` table (``wl ac show <id>
+    --json``) and falls back to the documented prose extraction for a store
+    that has not run ``wl doctor upgrade``. find-related only needs the
+    criterion text for keyword derivation, but routing every AC read through
+    the shared reader keeps one implementation of AC parsing and lets a
+    migrated store's table rows be the source of truth.
+
+    ``runner`` is a test injection seam (the shared reader's fake subprocess
+    contract); production calls leave it ``None``.
+
+    Best-effort and read-only: any failure degrades to an empty list, so
+    related-work discovery never fails because acceptance criteria could not
+    be read, and the table is never written to.
+    """
+    try:
+        return fetch_acceptance_criteria(work_item_id, runner=runner)
+    except Exception:  # noqa: BLE001 -- AC reads are best-effort
+        return []
 
 
 def run_wl_show(work_item_id: str, worklog_flags: list[str] | None = None) -> dict[str, Any] | None:
@@ -990,8 +1089,29 @@ def _main() -> None:
         if args.verbose:
             print(f"[find-related] Title: {title}", file=sys.stderr)
 
+        # Read ACs through the shared table-first reader; its prose fallback
+        # keeps pre-migration stores working. `wl show` above remains the
+        # source for title/description keyword extraction.
+        acceptance_criteria = read_acceptance_criteria(args.work_item_id)
+
+        if args.verbose:
+            sources = sorted(
+                {
+                    row.get("source")
+                    for row in acceptance_criteria
+                    if isinstance(row, dict) and row.get("source")
+                }
+            )
+            print(
+                "[find-related] Acceptance criteria: "
+                f"{len(acceptance_criteria)} (sources: {sources})",
+                file=sys.stderr,
+            )
+
         # Derive keywords
-        keywords = extract_keywords(title, description)
+        keywords = extract_keywords(
+            title, description, acceptance_criteria=acceptance_criteria,
+        )
 
         if args.verbose:
             print(f"[find-related] Keywords: {keywords}", file=sys.stderr)

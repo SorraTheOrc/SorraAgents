@@ -276,7 +276,7 @@ check_orphaned_worktrees() {
 # ── Check 7: Stale (debris) worktrees (WL-0MWQLHDOS006CAIH) ──────────
 #
 # `check_orphaned_worktrees` above only reports trees whose BRANCH was
-# deleted. Two further classes of debris make `implement.py`'s placement
+# deleted. Three further classes of debris make `implement.py`'s placement
 # guards refuse a CLEAN epic child until an operator removes them by hand:
 #
 #   1. registered worktrees OUTSIDE the repository's worktree root
@@ -284,15 +284,21 @@ check_orphaned_worktrees() {
 #      checks that were never removed;
 #   2. worktrees whose OWNING work item is terminal (`in_review`,
 #      `completed`, `done`, `deleted`) — a finished item's session is over, so
-#      its leftover tree can never be raced.
+#      its leftover tree can never be raced;
+#   3. worktrees under the root whose directory name CARRIES a work-item id
+#      that `wl show` reports as missing (`unresolved_owner`) — the owning
+#      item exists in no worklog, so the guard stays fail-closed and the tree
+#      would otherwise be invisible debris (WL-0MWQXEMY10055KK3).
 #
 # Reporting only, never destructive: the remedy is printed for the operator to
 # run (`git worktree remove <path> && git worktree prune`). The finding is a
 # NOTICE, not a warning: this check never raises the script's exit code, so
 # every pre-existing check keeps its exit-code and warning semantics
 # (a checkout may legitimately carry a registered tree outside the root, e.g.
-# a manual experiment). FAIL-OPEN: an unresolvable owner (untagged directory
-# name, no `wl`, unknown id) reports nothing rather than guessing.
+# a manual experiment). FAIL-OPEN: only a definitive "not found" answer
+# classifies a tree as unresolved. A worklog that cannot answer at all — no
+# `wl`, a timeout, or unreadable output — and an untagged directory name
+# report nothing rather than guessing.
 
 check_debris_worktrees() {
     local json_flag=false
@@ -329,8 +335,10 @@ def report(status, **fields):
     else:
         outside = fields.get("outside_root", [])
         terminal = fields.get("terminal_owner", [])
+        unresolved = fields.get("unresolved_owner", [])
+        total = len(outside) + len(terminal) + len(unresolved)
         print(
-            f"ℹ {len(outside) + len(terminal)} stale worktree(s) that no longer "
+            f"ℹ {total} stale worktree(s) that no longer "
             "belong to a live work item:"
         )
         for entry in outside:
@@ -343,8 +351,13 @@ def report(status, **fields):
                 f"  - {entry['path']} (owning work item "
                 f"{entry['work_item']} is {entry['status']})"
             )
+        for entry in unresolved:
+            print(
+                f"  - {entry['path']} (owning work item "
+                f"{entry['work_item']} does not resolve)"
+            )
         print("  Prune them (operator decision, never automatic):")
-        for entry in outside + terminal:
+        for entry in outside + terminal + unresolved:
             print(f"    git worktree remove {entry['path']} && git worktree prune")
 
 
@@ -372,7 +385,17 @@ def registered_worktrees():
 
 
 def wl_show(item_id):
-    """Resolve a work item; any failure yields {} so nothing is guessed."""
+    """Resolve a work item and classify the outcome.
+
+    Returns ``(state, item)`` where *state* is one of:
+
+    * ``"resolved"`` — the worklog returned exactly this item;
+    * ``"missing"`` — the worklog ran and definitively reported the item as
+      not found, so the tree is reportable ``unresolved_owner`` debris;
+    * ``"unknown"`` — the lookup could not be completed (no ``wl``, a
+      timeout, or unreadable output). The caller reports nothing rather than
+      guessing (fail-open).
+    """
     cmd = ["wl", "show", item_id, "--json"]
     try:
         sys.path.insert(0, str(framework_root))
@@ -386,17 +409,23 @@ def wl_show(item_id):
             cmd, capture_output=True, text=True, timeout=30, cwd=str(repo_root)
         )
     except Exception:
-        return {}
-    if proc.returncode != 0:
-        return {}
+        return "unknown", {}
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(proc.stdout or "")
     except ValueError:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    item = data.get("workItem", data)
-    return item if isinstance(item, dict) else {}
+        data = None
+    if proc.returncode == 0:
+        if isinstance(data, dict):
+            item = data.get("workItem", data)
+            if isinstance(item, dict) and str(item.get("id", "")) == item_id:
+                return "resolved", item
+        return "unknown", {}
+    # A non-zero exit is only a definitive "missing" when the worklog says so;
+    # any other failure stays unknown and is never reported as debris.
+    if isinstance(data, dict) and data.get("success") is False:
+        if "not found" in str(data.get("error", "")).lower():
+            return "missing", {}
+    return "unknown", {}
 
 
 outside = []
@@ -414,27 +443,36 @@ for path in registered_worktrees():
 # concurrently: a checkout with a few dozen leftover trees must not turn a
 # hygiene check into a multi-second stall.
 terminal = []
+unresolved = []
 if inside:
     with ThreadPoolExecutor(max_workers=8) as pool:
         resolved = list(pool.map(lambda entry: wl_show(entry[1]), inside))
-    for (path, item_id), item in zip(inside, resolved):
-        if str(item.get("id", "")) != item_id:
-            continue
-        status = str(item.get("status", ""))
-        if status in TERMINAL:
-            terminal.append(
-                {"path": str(path), "work_item": item_id, "status": status}
-            )
+    for (path, item_id), (state, item) in zip(inside, resolved):
+        if state == "resolved":
+            status = str(item.get("status", ""))
+            if status in TERMINAL:
+                terminal.append(
+                    {"path": str(path), "work_item": item_id, "status": status}
+                )
+        elif state == "missing":
+            unresolved.append({"path": str(path), "work_item": item_id})
 
-if outside or terminal:
+if outside or terminal or unresolved:
     report(
         "notice",
         outside_root=outside,
         terminal_owner=terminal,
+        unresolved_owner=unresolved,
         remedy=REMEDY,
     )
 else:
-    report("ok", outside_root=[], terminal_owner=[], remedy=REMEDY)
+    report(
+        "ok",
+        outside_root=[],
+        terminal_owner=[],
+        unresolved_owner=[],
+        remedy=REMEDY,
+    )
 raise SystemExit(0)
 PY
     then

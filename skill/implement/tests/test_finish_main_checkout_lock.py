@@ -975,6 +975,12 @@ def test_concurrent_finishes_overlap_their_full_suite_runs(tmp_path, monkeypatch
     for the short *mutating* window; that is the invariant this item keeps.
     Every budget here is load-scaled through :func:`_scaled`, so a loaded host
     cannot turn the ordering contract red while an idle host still runs fast.
+
+    The two finishes use **distinct** work-item ids: once ``phase_finish``
+    holds the per-child lock (SA-0MX4SK5L9009YWBS), two finishes for the same
+    item are deliberately serialised and one is refused. Distinct ids keep
+    this test about the *different-items* overlap of the full-suite verdict,
+    which the per-child lock must not restrict.
     """
     #: The mutating window is short; scale it with the rest of the budgets so a
     #: loaded host cannot time out a *legitimate* short wait.
@@ -1003,8 +1009,9 @@ def test_concurrent_finishes_overlap_their_full_suite_runs(tmp_path, monkeypatch
     reports: dict[str, dict] = {}
 
     def _finish(label: str) -> None:
+        # Distinct ids: the per-child lock forbids two finishes for one item.
         reports[label] = implement.phase_finish(
-            "WL-TEST", json_output=True, no_refactor=True
+            f"WL-TEST-{label}", json_output=True, no_refactor=True
         )
 
     with _finish_harness(tmp_path, repo_root=repo), patch.object(

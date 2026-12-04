@@ -369,23 +369,53 @@ class TestCodeQualityCLIFix:
 # ---------------------------------------------------------------------------
 
 
+def _init_checkout(path: Path, branch: str) -> Path:
+    """Create a throwaway checkout on *branch* (hermetic: never the live repo).
+
+    ``_commit_changes`` refuses a commit on ``dev`` in the **main checkout**
+    (SA-0MWM8XZNI0028SRU), so a test pinned to the live repository root would
+    change behaviour with the checkout it happens to run in. A throwaway
+    repository makes the branch an explicit input of the test instead.
+    """
+    subprocess.run(["git", "init", "-q", "-b", branch, str(path)], check=True)
+    source = path / "src" / "test.py"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(path),
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-q", "-m", "init",
+        ],
+        check=True,
+    )
+    return path
+
+
 class TestCommitChanges:
     """Tests for the _commit_changes helper."""
 
-    def test_commit_changes_no_changes(self):
+    def test_commit_changes_no_changes(self, tmp_path):
         """_commit_changes should return False when no git changes exist."""
         from code_review.scripts.linter_runner import _commit_changes
+
+        root = _init_checkout(tmp_path / "repo", "main")
 
         def mock_runner(cmd, cwd=None):
             return _mock_result(returncode=0, stdout="")  # No changes
 
-        result = _commit_changes(REPO_ROOT, "ruff", runner=mock_runner)
+        result = _commit_changes(root, "ruff", runner=mock_runner)
         assert result is False
 
-    def test_commit_changes_with_changes(self):
+    def test_commit_changes_with_changes(self, tmp_path):
         """_commit_changes should return True and stage+commit when changes exist."""
         from code_review.scripts.linter_runner import _commit_changes
 
+        # A non-protected branch: the main-checkout guard allows the commit, so
+        # the staging/commit contract is exercised regardless of where the
+        # suite runs.
+        root = _init_checkout(tmp_path / "repo", "main")
         call_count = [0]
 
         def mock_runner(cmd, cwd=None):
@@ -394,10 +424,29 @@ class TestCommitChanges:
                 return _mock_result(returncode=0, stdout="M src/test.py")  # Changes exist
             return _mock_result(returncode=0, stdout="")
 
-        result = _commit_changes(REPO_ROOT, "ruff", runner=mock_runner)
+        result = _commit_changes(root, "ruff", runner=mock_runner)
         assert result is True
         # Should have called: status, add, commit
         assert call_count[0] == 3
+
+    def test_commit_changes_refused_on_main_checkout_dev(self, tmp_path):
+        """The main-checkout ``dev`` guard short-circuits before any git command.
+
+        SA-0MWM8XZNI0028SRU: committing on ``dev`` in the main checkout poisons
+        the shared ref, so the helper must refuse without staging anything.
+        """
+        from code_review.scripts.linter_runner import _commit_changes
+
+        root = _init_checkout(tmp_path / "repo", "dev")
+        calls: list[list[str]] = []
+
+        def mock_runner(cmd, cwd=None):
+            calls.append(list(cmd))
+            return _mock_result(returncode=0, stdout="M src/test.py")
+
+        result = _commit_changes(root, "ruff", runner=mock_runner)
+        assert result is False
+        assert calls == [], "the guard must refuse before staging or committing"
 
 
 # ---------------------------------------------------------------------------

@@ -37,11 +37,23 @@ const CATEGORIZED = {
   other: ['- Update dependencies (SA-3)'],
 };
 
-let savedKey;
-beforeEach(() => { savedKey = process.env.DEEPSEEK_API_KEY; });
+const LLM_ENV_KEYS = [
+  'DEEPSEEK_API_KEY', 'LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY_ENV',
+  'LLM_API_KEY', 'LLM_TIMEOUT_MS',
+];
+let savedEnv;
+beforeEach(() => {
+  savedEnv = {};
+  for (const key of LLM_ENV_KEYS) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+});
 afterEach(() => {
-  if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY;
-  else process.env.DEEPSEEK_API_KEY = savedKey;
+  for (const key of LLM_ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
 });
 
 describe('generateReleaseFocus - LLM success and failure', () => {
@@ -107,6 +119,24 @@ describe('generateReleaseFocus - LLM success and failure', () => {
 
     assert.equal(focus, 'One. Two. Three.', 'focus should be clamped to 3 sentences');
     assert.equal(RELEASE_FOCUS_MAX_SENTENCES, 3);
+  });
+
+  test('generates a non-empty focus via the local proxy author model (SA-0MX10FLAI002LEBE)', async () => {
+    process.env.LLM_BASE_URL = 'http://localhost:8000/v1';
+    process.env.LLM_MODEL = 'author';
+    // No DEEPSEEK_API_KEY: the proxy is keyless.
+    const { generateReleaseFocus } = await import(MODULE_PATH);
+
+    let requestUrl;
+    const focus = await generateReleaseFocus(CATEGORIZED, {
+      fetchFn: async (url) => {
+        requestUrl = url;
+        return { ok: true, json: async () => ({ choices: [{ message: { content: 'This release adds co-op mode and fixes a login crash.' } }] }) };
+      },
+    });
+
+    assert.equal(requestUrl, 'http://localhost:8000/v1/chat/completions');
+    assert.equal(focus, 'This release adds co-op mode and fixes a login crash.');
   });
 });
 

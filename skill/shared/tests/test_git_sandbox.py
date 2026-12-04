@@ -455,6 +455,48 @@ class TestOwnershipExclusionBoundaries:
         assert gs.fingerprint(after) == gs.fingerprint(before)
 
 
+def test_guard_reports_the_own_branch_ref_move_as_mutation_evidence(tmp_path):
+    """The guard root's own-branch move is mutagenic evidence, not silent churn.
+
+    The concurrent-finish classifier (SA-0MX4SK81O004QV5Y) needs two facts
+    from the guard: the guard root's **own** branch stays monitored (so a
+    parallel finish's commit is a mutation at all), and the rendered diff names
+    the ref with both commits, so each side can be resolved to a tree
+    (``git rev-parse <sha>^{tree}``). Both are pinned here against the real
+    snapshot/diff helpers.
+    """
+    repo, guarded = _repo_with_linked_guard_worktree(tmp_path)
+    (guarded / 'work.txt').write_text('parallel finish change\n', encoding='utf-8')
+    before = gs.snapshot_guarded_roots(guarded)
+    old_commit = gs.run_git(guarded, ['rev-parse', 'HEAD'], check=True).stdout.strip()
+
+    gs.commit_all(guarded, 'parallel finish')
+    new_commit = gs.run_git(guarded, ['rev-parse', 'HEAD'], check=True).stdout.strip()
+    after = gs.snapshot_guarded_roots(guarded)
+
+    diff = gs.diff_guarded_roots(before, after)
+    assert diff['changed'] is True, diff
+    guarded_entry = next(
+        entry for entry in diff['roots'] if entry['role'] == gs.GUARDED_ROOT_ROLE
+    )
+    moved = guarded_entry['diff']['refs']['moved']
+    assert moved['refs/heads/wl-guard'] == (old_commit, new_commit), moved
+
+    rendered = gs.describe_guarded_diff(diff)
+    assert 'moved ref' in rendered, rendered
+    assert 'refs/heads/wl-guard' in rendered, rendered
+    assert old_commit in rendered and new_commit in rendered, rendered
+
+    # Both named commits resolve to trees — the classifier's richest evidence.
+    old_tree = gs.run_git(
+        repo, ['rev-parse', f'{old_commit}^{{tree}}'], check=True
+    ).stdout.strip()
+    new_tree = gs.run_git(
+        repo, ['rev-parse', f'{new_commit}^{{tree}}'], check=True
+    ).stdout.strip()
+    assert old_tree and new_tree and old_tree != new_tree
+
+
 # ---------------------------------------------------------------------------
 # AC1 — leaked environment is neutralised
 # ---------------------------------------------------------------------------

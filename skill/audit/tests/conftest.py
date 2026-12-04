@@ -175,3 +175,33 @@ def _neutralise_execution_worktree_git():
         ),
     ):
         yield
+
+
+@pytest.fixture(scope="session")
+def schema3_fingerprint_fixture():
+    """The recorded schema-3 fingerprint payload as one shared object.
+
+    Session-scoped so every schema-3 digest test and the cross-repo parity
+    test assert against one recorded payload (title, description, ordered AC
+    rows with non-ASCII text, expected canonical JSON and sha256). The
+    fixture is a read-only data contract: no test mutates it; a test that
+    needs a perturbed payload deep-copies it first.
+    """
+    from audit.tests.wl_helpers import load_schema3_fixture
+
+    return load_schema3_fixture()
+
+
+@pytest.fixture(scope="session")
+def context_hub_availability():
+    """ContextHub's TypeScript fingerprint tooling, discovered once.
+
+    Delegates to ``audit.tests.wl_helpers.discover_context_hub``, which never
+    raises: a missing repository or tooling yields ``available is False``.
+    The cross-repo parity test (SA-0MX1UR45P0052NAN) skips only on that, so a
+    present implementation always makes the comparison run and fail loudly on
+    a digest mismatch rather than skipping.
+    """
+    from audit.tests.wl_helpers import discover_context_hub
+
+    return discover_context_hub()

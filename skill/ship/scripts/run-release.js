@@ -59,8 +59,30 @@ const SKILL_PR_POLLER_CANDIDATES = [
 // must fail the release loudly after a bounded time instead of blocking
 // indefinitely — the Code Freeze marker stays set for the whole run, so an
 // unbounded spawn means an unbounded project-wide freeze (SA-0MSDX3KTV0092B7N).
-// Overridable via SHIP_RELEASE_TIMEOUT_MS (operators/tests).
-const RELEASE_SCRIPT_TIMEOUT_MS = Number(process.env.SHIP_RELEASE_TIMEOUT_MS) || 600000;
+//
+// The default is 60 min. The canonical merge script runs the **full test suite
+// on the merged dev→main tree** before bumping/tagging/pushing; the observed
+// Step 5 runtime on this repository is ≈ 1 982 s (~33 min), so the previous
+// 600 s default guaranteed a kill on every release (SA-0MWXIXV2R008MRT3).
+// Overridable via SHIP_RELEASE_TIMEOUT_MS (operators/tests); the bound from
+// SA-0MSDX3KTV0092B7N is retained, only widened.
+const DEFAULT_RELEASE_SCRIPT_TIMEOUT_MS = 60 * 60 * 1000; // 3 600 000 ms
+export const RELEASE_SCRIPT_TIMEOUT_MS = resolveReleaseScriptTimeout();
+
+/**
+ * Resolve the release-script timeout, honouring the SHIP_RELEASE_TIMEOUT_MS
+ * override. Exported so unit tests can assert the default and the override
+ * without spawning a release.
+ *
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment to read from.
+ * @returns {number} Timeout in milliseconds.
+ */
+export function resolveReleaseScriptTimeout(env = process.env) {
+  const override = Number(env.SHIP_RELEASE_TIMEOUT_MS);
+  return Number.isFinite(override) && override > 0
+    ? override
+    : DEFAULT_RELEASE_SCRIPT_TIMEOUT_MS;
+}
 
 // ── Code Freeze marker (contract: WL-0MSBU4KMA004PKSR) ──────────────────────
 
@@ -182,6 +204,8 @@ export const WRAPPER_USAGE = [
   '  --skip-checks               Bypass the pre-merge gating checks',
   '  --refresh-audits            Pre-flight only: refresh in_review audits, then exit',
   '  --skip-audit-remediation    Skip in-gate audit remediation (audits still required)',
+  '  --finish-release <version>  Recovery: run only the verified post-release tail for',
+  '                              an already-landed release (no merge/PR/tag/bump/freeze)',
 ].join('\n');
 
 // Boolean wrapper flags mapped to their parsed property name.
@@ -197,7 +221,26 @@ const BOOLEAN_FLAGS = {
 const VALUE_FLAGS = {
   '--work-item-id': 'workItemId',
   '--bump': 'bump',
+  '--finish-release': 'finishRelease',
 };
+
+// Semver-ish shape accepted by `--finish-release`: a numeric `major.minor.patch`
+// with optional leading `v` and optional pre-release/build suffix. Deliberately
+// permissive (the recovered release may carry a pre-release tag) but strict
+// enough to reject an accidental path/flag-as-value before any side effect.
+const SEMVERISH_PATTERN = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
+/**
+ * Whether a value is a semver-ish release version accepted by
+ * `--finish-release`.
+ *
+ * @param {unknown} value - Candidate version string.
+ * @returns {boolean} True when the trimmed value matches `major.minor.patch`
+ *   with an optional leading `v` and optional suffix.
+ */
+export function isSemverishVersion(value) {
+  return typeof value === 'string' && SEMVERISH_PATTERN.test(value.trim());
+}
 
 /**
  * Strictly parse the wrapper's CLI arguments.
@@ -222,6 +265,7 @@ export function parseReleaseArgs(argv = []) {
     skipAuditRemediation: false,
     workItemId: null,
     bump: null,
+    finishRelease: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -243,6 +287,16 @@ export function parseReleaseArgs(argv = []) {
       continue;
     }
     return { action: 'error', message: `Unknown argument: ${arg}` };
+  }
+
+  // A `--finish-release` value that is not semver-ish is an argument error: the
+  // recovery path must never be entered with an invalid version, so nothing is
+  // executed (exit 13) before any git/worklog side effect.
+  if (flags.finishRelease !== null && !isSemverishVersion(flags.finishRelease)) {
+    return {
+      action: 'error',
+      message: `Invalid --finish-release version: ${flags.finishRelease}`,
+    };
   }
 
   return { action: 'run', flags };
@@ -1477,48 +1531,358 @@ export function runPostReleaseCleanup(options = {}) {
 // ── syncDevWithMain ──────────────────────────────────────────────────────────
 
 /**
+ * Strict allowlist of transport-class failure signatures for the post-release
+ * `dev` sync (SA-0MWXMTQ4Q001N0WJ, parent SA-0MWXIY8D2001DGZ0 AC3).
+ *
+ * The 2026-11-26 release (v0.2.0) landed on `main` while its single
+ * `git push origin dev` failed with "Connection to github.com closed by remote
+ * host" — a transient fault a retry would have absorbed. Classification is an
+ * allowlist because the sync sequence is NOT idempotent (`git merge`,
+ * `git push`): an unrecognised failure is never replayed (fail closed), so a
+ * merge conflict, a rejected push or a missing ref aborts on the first attempt.
+ * Mirrored by `TRANSPORT_SIGNATURES` / `DETERMINISTIC_FAILURES` in
+ * tests/unit/test-post-release-dev-sync.mjs.
+ *
+ * @type {ReadonlyArray<RegExp>}
+ */
+export const TRANSPORT_ERROR_PATTERNS = Object.freeze([
+  // Connection dropped mid-transfer.
+  /connection (?:to \S+ )?closed by remote host/i,
+  /connection reset by peer/i,
+  /remote end hung up unexpectedly/i,
+  // Git transport / HTTP layer.
+  /rpc failed/i,
+  /early eof/i,
+  // TLS / proxy.
+  /ssl_error|ssl routines|tlsv1 alert|gnutls_handshake|certificate verify failed/i,
+  /received http code \d+ from proxy|proxy after connect|connect tunnel failed/i,
+  // DNS resolution.
+  /could not resolve host|temporary failure in name resolution|name or service not known|getaddrinfo|enotfound/i,
+  // Timeouts.
+  /timeout was reached|operation timed out|timed out|curl 28/i,
+]);
+
+/** The full sync sequence; every attempt replays all of it from the fetch. */
+const SYNC_COMMANDS = Object.freeze([
+  'git fetch origin --prune',
+  'git checkout dev',
+  'git merge origin/main',
+  'git push origin dev',
+]);
+
+const DEFAULT_SYNC_ATTEMPTS = 3;
+const DEFAULT_SYNC_BACKOFF_MS = 500;
+
+/**
+ * Collect the failure text of a failed command: stderr first, then the message.
+ *
+ * @param {unknown} err - The thrown error (execSync errors carry `stderr`).
+ * @returns {string} The combined failure text (empty for a bare throw).
+ */
+function syncFailureText(err) {
+  const stderr = /** @type {{ stderr?: unknown }} */ (err)?.stderr;
+  const stderrText = typeof stderr === 'string' ? stderr : stderr?.toString?.() || '';
+  const message = /** @type {{ message?: unknown }} */ (err)?.message;
+  const messageText = typeof message === 'string' ? message : '';
+  return [stderrText, messageText]
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Decide whether a failed sync command is a transient transport fault worth
+ * retrying. Fail closed: anything outside the allowlist is not retried.
+ *
+ * @param {unknown} err - The thrown error.
+ * @returns {boolean} `true` only for a recognised transport signature.
+ */
+export function isTransportError(err) {
+  const text = syncFailureText(err);
+  if (!text) return false;
+  return TRANSPORT_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Default backoff: block without a dependency or a busy loop.
+ *
+ * @param {number} ms - Milliseconds to wait.
+ */
+function defaultSyncSleep(ms) {
+  if (!(ms > 0)) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
  * Sync the local `dev` branch with `main` after a successful release.
  *
- * Steps:
+ * Steps (replayed in full on every attempt):
  * 1. Fetch latest from origin
  * 2. Checkout `dev` (switches from the release branch back to dev)
  * 3. Merge `origin/main` into `dev` (fast-forward)
  * 4. Push `dev` to origin
+ *
+ * Transport-class failures (see `TRANSPORT_ERROR_PATTERNS`) are retried with
+ * exponential backoff — default 3 attempts, waiting `backoffMs * 2 ** (n - 1)`
+ * (500 ms, then 1000 ms) between them. Deterministic failures (merge conflict,
+ * non-fast-forward rejection, missing ref, anything unrecognised) abort on the
+ * first attempt because `git merge`/`git push` are not idempotent. Every retry
+ * restarts from the fresh `git fetch origin --prune`, so a replayed merge never
+ * compounds stale state.
  *
  * @param {object} [options] - Optional injection point (used by unit tests).
  * @param {(cmd: string) => string} [options.run] - Command runner; defaults
  *   to `execSync` with git's output streamed to stderr. Tests inject a fake
  *   runner to assert the command sequence without touching a real repository
  *   (SA-0MUY6U05F008RG86) — mirroring `verifyReleaseMerge`'s `options.run`.
- * @returns {{ success: boolean, message: string }}
+ * @param {number} [options.attempts=3] - Maximum attempts (must be >= 1).
+ * @param {number} [options.backoffMs=500] - Base backoff delay in ms.
+ * @param {(ms: number) => void} [options.sleep] - Backoff implementation;
+ *   tests inject a recorder so no test sleeps.
+ * @returns {{ success: boolean, message: string, attempts: number }} The
+ *   outcome, naming the attempt count and the last error on failure.
+ * @throws {RangeError} When `attempts` is not a positive integer or
+ *   `backoffMs` is negative.
  */
 export function syncDevWithMain(options = {}) {
   const run = options.run || ((cmd) => execSync(cmd, {
     encoding: 'utf-8',
     stdio: ['pipe', 'inherit', 'pipe'],
   }));
+  const sleep = options.sleep || defaultSyncSleep;
+  const attempts = options.attempts ?? DEFAULT_SYNC_ATTEMPTS;
+  const backoffMs = options.backoffMs ?? DEFAULT_SYNC_BACKOFF_MS;
+
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new RangeError(`syncDevWithMain: attempts must be a positive integer, got ${attempts}`);
+  }
+  if (!(backoffMs >= 0)) {
+    throw new RangeError(`syncDevWithMain: backoffMs must be >= 0, got ${backoffMs}`);
+  }
+
+  console.log('\nSyncing dev branch with main...');
+
+  let lastErrorText = '';
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      for (const command of SYNC_COMMANDS) {
+        run(command);
+      }
+
+      const message = attempt === 1
+        ? 'dev branch is now in sync with main and pushed to origin (1 attempt).'
+        : `dev branch is now in sync with main and pushed to origin after ${attempt} attempts.`;
+      console.log(message);
+      return { success: true, message, attempts: attempt };
+    } catch (err) {
+      lastErrorText = syncFailureText(err) || 'unknown error';
+
+      // Fail closed: only a recognised transport signature is replayed.
+      if (!isTransportError(err)) {
+        const errorMsg = `Failed to sync dev with main on attempt ${attempt}/${attempts}: ${lastErrorText}`;
+        console.error(errorMsg);
+        return { success: false, message: errorMsg, attempts: attempt };
+      }
+
+      if (attempt === attempts) {
+        const errorMsg = `Failed to sync dev with main after ${attempts} attempt(s); last error: ${lastErrorText}`;
+        console.error(errorMsg);
+        return { success: false, message: errorMsg, attempts: attempt };
+      }
+
+      const delay = backoffMs * (2 ** (attempt - 1));
+      console.warn(
+        `⚠ dev sync attempt ${attempt}/${attempts} hit a transport error (${lastErrorText}); retrying in ${delay} ms.`,
+      );
+      sleep(delay);
+    }
+  }
+}
+
+
+
+// ── recoverFromReleaseTimeout ────────────────────────────────────────────────
+/**
+ * Recover the repository after a release-script spawn timeout.
+ *
+ * On a timeout the merge script may have created a `release/dev-to-main-*`
+ * branch and left the main checkout on it. This function:
+ *
+ * 1. Restores the start branch (no `reset --hard` — local commits are preserved;
+ *    if the start branch has diverged, the operator is warned).
+ * 2. Identifies orphan release branches by diffing the pre-run branch list
+ *    against the current branch list (not by glob — concurrent runs must not
+ *    interfere, SA-0MWXIXV2R008MRT3).
+ * 3. Deletes each orphan that is unpushed and not backed by an open PR.
+ * 4. Returns structured data for the timeout error message.
+ *
+ * @param {string|null} startBranch - Branch that was checked out before the
+ *   merge script spawned.
+ * @param {string[]} preRunBranches - Local branch names before the merge
+ *   script ran.
+ * @returns {{ restoredBranch: string|null, restoreFailed: boolean,
+ *   deletedBranches: string[], skippedBranches: Array<{name: string, reason: string}>,
+ *   finalHead: string|null }}
+ */
+export function recoverFromReleaseTimeout(startBranch, preRunBranches) {
+  const deletedBranches = [];
+  const skippedBranches = [];
+  let restoredBranch = null;
+  let restoreFailed = false;
+
+  // --- Step 1: Restore the start branch ---
+  if (startBranch) {
+    try {
+      const result = execSync(`git rev-parse --verify ${shellQuote(startBranch)}`, {
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      if (result) {
+        execSync(`git checkout ${shellQuote(startBranch)}`, {
+          encoding: 'utf-8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        restoredBranch = startBranch;
+        // Warn if the start branch has local commits not on origin (those
+        // commits are preserved — recovery never resets).
+        try {
+          const logResult = execSync(
+            `git log --oneline ${shellQuote(`origin/${startBranch}`)}..${shellQuote(startBranch)}`,
+            { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] },
+          );
+          if (logResult.trim()) {
+            console.warn(
+              `Warning: "${startBranch}" has local commits not on origin; ` +
+              'they are preserved — re-run the release from a clean state.',
+            );
+          }
+        } catch {
+          // No origin ref (or unreachable remote) — nothing to compare.
+        }
+      }
+    } catch {
+      restoreFailed = true;
+      console.warn(
+        `Failed to restore start branch "${startBranch}"; ` +
+        'orphan cleanup will still run.',
+      );
+    }
+  }
+
+  // --- Step 2: Identify orphan branches by pre/post diff ---
+  let currentBranches = [];
   try {
-    console.log('\nSyncing dev branch with main...');
+    const branchOutput = execSync('git branch --format="%(refname:short)"', {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    currentBranches = (branchOutput || '')
+      .split(/\r?\n/)
+      .map(b => b.trim())
+      .filter(b => b.length > 0);
+  } catch {
+    currentBranches = [];
+  }
 
-    // Step 1: Fetch latest
-    run('git fetch origin --prune');
+  const preSet = new Set(preRunBranches);
+  const orphans = currentBranches.filter(b => !preSet.has(b));
 
-    // Step 2: Checkout dev
-    run('git checkout dev');
+  // --- Step 3: Delete safe orphans ---
+  for (const branch of orphans) {
+    // Only delete `release/dev-to-main-*` branches created by the merge script.
+    if (!branch.startsWith('release/dev-to-main-')) continue;
 
-    // Step 3: Merge main into dev
-    run('git merge origin/main');
+    // Check whether the branch exists on origin. `--exit-code` gives three
+    // states: 0 = found, 2 = not found, anything else = could not verify.
+    // A branch that exists on origin, or whose origin state cannot be
+    // verified, is never deleted (conservative recovery).
+    let originState = 'unknown';
+    try {
+      execSync(`git ls-remote --exit-code --heads origin ${shellQuote(branch)}`, {
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      originState = 'present';
+    } catch (err) {
+      originState = err && err.status === 2 ? 'absent' : 'unknown';
+    }
 
-    // Step 4: Push dev to origin
-    run('git push origin dev');
+    if (originState === 'present') {
+      skippedBranches.push({ name: branch, reason: 'exists on origin' });
+      continue;
+    }
+    if (originState === 'unknown') {
+      skippedBranches.push({
+        name: branch,
+        reason: 'could not verify origin state',
+      });
+      continue;
+    }
 
-    const message = 'dev branch is now in sync with main and pushed to origin.';
-    console.log(message);
-    return { success: true, message };
-  } catch (err) {
-    const errorMsg = `Failed to sync dev with main: ${err.stderr?.toString()?.trim() || err.message}`;
-    console.error(errorMsg);
-    return { success: false, message: errorMsg };
+    // Check whether the branch backs an open PR. Only a definitive "no open
+    // PR" answer permits deletion; an unavailable `gh` or a query failure
+    // leaves the branch in place.
+    let prState = 'unknown';
+    try {
+      const prOutput = execSync(
+        `gh pr list --head ${shellQuote(branch)} --state open --json url`,
+        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      const parsed = JSON.parse((prOutput || '').trim() || '[]');
+      prState = Array.isArray(parsed) && parsed.length > 0 ? 'present' : 'absent';
+    } catch {
+      prState = 'unknown';
+    }
+
+    if (prState === 'present') {
+      skippedBranches.push({ name: branch, reason: 'backs an open PR' });
+      continue;
+    }
+    if (prState === 'unknown') {
+      skippedBranches.push({
+        name: branch,
+        reason: 'could not verify open-PR state',
+      });
+      continue;
+    }
+
+    // Safe to delete — remove locally
+    try {
+      execSync(`git branch -D ${shellQuote(branch)}`, {
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      deletedBranches.push(branch);
+    } catch {
+      skippedBranches.push({
+        name: branch,
+        reason: 'failed to delete locally',
+      });
+    }
+  }
+
+  return {
+    restoredBranch,
+    restoreFailed,
+    deletedBranches,
+    skippedBranches,
+    finalHead: readCurrentBranch(),
+  };
+}
+
+/**
+ * Read the branch currently checked out, or null if HEAD is detached/unreadable.
+ *
+ * @returns {string|null}
+ */
+function readCurrentBranch() {
+  try {
+    return execSync('git rev-parse --abbrev-ref HEAD', {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim() || null;
+  } catch {
+    return null;
   }
 }
 
@@ -1697,6 +2061,82 @@ function waitForPRChecksOutcome(prNumber, timeoutSeconds) {
   }
 }
 
+// ── runFinishReleaseAction ───────────────────────────────────────────────────
+
+/**
+ * Recovery entry point: finish a partially-applied release tail.
+ *
+ * A release can land on `main` (merge + PR + tag pushed) while its post-release
+ * tail never ran — the 2026-11-26 `v0.2.0` case — leaving shipped items at
+ * `completed/in_review` and the announcement unsent. Re-running
+ * `run-release.js` cannot fix this: the released tag already exists, so the
+ * newly-created-tag gate refuses the run (exit 14, SA-0MV13B5WO008CYXA) by
+ * design. `--finish-release <version>` is the supported recovery.
+ *
+ * Provenance is proven differently on this path. Instead of the pre-run tag
+ * snapshot (which can no longer prove *this* run created the tag), the release
+ * is verified by {@link verifyReleaseMerge} — the tag exists on `origin` and
+ * its commit is an ancestor of `origin/main` — inside the shared
+ * {@link runVerifiedPostReleaseTail}. When verification succeeds the tail is
+ * told `{ tagCreatedByThisRun: true }` explicitly, so the confirmed release is
+ * announced. `sendReleaseNotification` still fails closed by default, so a
+ * pre-existing tag is never announced on the normal path
+ * (SA-0MV0QEI3Q0063KH3).
+ *
+ * Nothing forward-looking happens here: no merge, no PR, no tag creation, no
+ * version bump and no Code Freeze marker. Re-running is idempotent for the
+ * closure (the `Shipped in v<version>` marker is honoured) but the notification
+ * is at-most-once — a re-run re-announces, which is documented and accepted
+ * (no dedupe store is added; explicitly out of scope).
+ *
+ * @param {object} [flags] - Parsed wrapper flags (`{ finishRelease, dryRun }`).
+ * @param {string|null} [projectRoot] - Project root; resolved lazily (default:
+ *   `resolveProjectRoot()`) only after the version validates, so an invalid
+ *   argument never touches git.
+ * @returns {Promise<number>} Exit code: 0 on success, 11 when merge
+ *   verification fails, 13 on an invalid argument (nothing executed).
+ */
+export async function runFinishReleaseAction(flags = {}, projectRoot = null) {
+  const requested = flags.finishRelease;
+  // Tolerate a leading `v` so `v0.2.0` and `0.2.0` both verify the same tag.
+  const version = typeof requested === 'string' ? requested.trim().replace(/^v/, '') : null;
+
+  // Validation runs before any project-root resolution/git access: an invalid
+  // version exits 13 with nothing executed, so the recovery path can never be
+  // entered half-way.
+  if (!version || !isSemverishVersion(version)) {
+    process.stderr.write(`Invalid --finish-release version: ${requested}\n\n${WRAPPER_USAGE}\n`);
+    return 13;
+  }
+
+  const root = projectRoot || resolveProjectRoot();
+  const dryRun = Boolean(flags.dryRun);
+  console.log(
+    `\nFinishing release v${version} (recovery: verified post-release tail only)`
+    + (dryRun ? ' — dry-run' : '')
+    + '...',
+  );
+
+  // The shared tail owns the ordering (verify → notify → close → cleanup →
+  // sync dev last) and the gating: when verification fails it performs no
+  // notification, closure, cleanup or sync, and the caller maps it to exit 11.
+  const tail = await runVerifiedPostReleaseTail({
+    version,
+    prUrl: null,
+    projectRoot: root,
+    dryRun,
+    provenance: { tagCreatedByThisRun: true },
+  });
+
+  if (!tail.verified) {
+    console.error('\nRefusing to finish the release tail (exit code 11).');
+    return 11;
+  }
+
+  console.log(`\nRelease v${version} tail completed.`);
+  return 0;
+}
+
 // ── runRelease ───────────────────────────────────────────────────────────────
 
 /**
@@ -1742,6 +2182,16 @@ export async function runRelease(cliArgs = []) {
   // Freeze marker, so a large backlog never freezes the project.
   if (parsed.flags.refreshAudits) {
     return runRefreshAuditsAction(cliArgs);
+  }
+
+  // Partial-release recovery (SA-0MWXMTSKH0085UZZ): `--finish-release <version>`
+  // runs ONLY the verified post-release tail for a release that already landed
+  // (verify merge → notify → close items → cleanup → sync dev last) — no merge,
+  // no PR, no tag creation, no version bump and no Code Freeze marker. Like the
+  // `--refresh-audits` pre-flight, it exits BEFORE `setCodeFreezeMarker` and
+  // `runReleaseImpl`, so a recovery run never freezes the project.
+  if (parsed.flags.finishRelease) {
+    return runFinishReleaseAction(parsed.flags);
   }
 
   const projectRoot = resolveProjectRoot();
@@ -1950,29 +2400,119 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   // means the state could not be read; post-release steps then fail closed.
   const preRunTags = snapshotReleaseTags();
 
+  // Snapshot the start branch and local branch list so that, on a spawn
+  // timeout, the wrapper can restore the checkout and identify orphan
+  // release branches created by this run (SA-0MWXIXV2R008MRT3).
+  let startBranch;
+  try {
+    startBranch = execSync('git rev-parse --abbrev-ref HEAD', {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+    // A detached HEAD reports "HEAD" — there is no branch to restore.
+    if (startBranch === 'HEAD') startBranch = null;
+  } catch {
+    startBranch = null;
+  }
+  let preRunBranches = [];
+  try {
+    const branchOutput = execSync('git branch --format="%(refname:short)"', {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    preRunBranches = (branchOutput || '')
+      .split(/\r?\n/)
+      .map(b => b.trim())
+      .filter(b => b.length > 0);
+  } catch {
+    preRunBranches = [];
+  }
+
   // Wrapper-only flags (e.g. --skip-checks) must not reach the merge script,
   // which rejects unknown arguments (SA-0MSKYGAWJ0009M3P).
   const forwardedArgs = releaseScriptForwardArgs(args);
+
+  // Shared recovery report for the two abnormal terminations below: a
+  // timed-out merge script and one that died without an exit status leave the
+  // same mess behind (partial bump on an orphan `release/dev-to-main-*`
+  // branch), so both restore the start branch and account for this run's
+  // orphan branch(es) (SA-0MWXIXV2R008MRT3, MS-0MX6N0WQ6003ZWVW).
+  const reportReleaseRecovery = (headline) => {
+    const {
+      restoredBranch, restoreFailed, deletedBranches, skippedBranches, finalHead,
+    } = recoverFromReleaseTimeout(startBranch, preRunBranches);
+    const parts = [headline, 'The Code Freeze marker has been cleared.'];
+    if (restoredBranch) {
+      parts.push(`The main checkout was restored to the "${restoredBranch}" branch.`);
+    } else if (restoreFailed) {
+      parts.push(
+        `The start branch could not be restored` +
+        (startBranch ? ` ("${startBranch}")` : '') +
+        `; the checkout is now on "${finalHead || 'a detached HEAD'}" — recover it manually.`,
+      );
+    } else {
+      parts.push('The start branch could not be determined; no branch restore was attempted.');
+    }
+    if (deletedBranches.length > 0) {
+      parts.push(`Orphan branch(es) deleted: ${deletedBranches.join(', ')}.`);
+    }
+    if (skippedBranches.length > 0) {
+      const reasons = skippedBranches.map(
+        b => `"${b.name}" (${b.reason})`,
+      );
+      parts.push(
+        'Orphan branch(es) left in place (pushed, PR-backed, or unverifiable): ' +
+        `${reasons.join('; ')}.`,
+      );
+    }
+    if (finalHead && restoredBranch && finalHead !== restoredBranch) {
+      parts.push(`Post-recovery HEAD is "${finalHead}".`);
+    }
+    console.error(parts.join(' '));
+  };
+
   const child = spawnSync('bash', [selectedScript, ...forwardedArgs], {
     encoding: 'utf-8',
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: RELEASE_SCRIPT_TIMEOUT_MS,
   });
 
+  const timedOut = Boolean(child.error && child.error.code === 'ETIMEDOUT');
+  const spawnError = timedOut ? null : (child.error || null);
+  // `spawnSync` leaves `status` null when the child never produced an exit
+  // status — it was killed by a signal, or could not be spawned at all.
+  const noExitStatus = child.status === null || child.status === undefined;
+
   // Timeout: spawnSync reports a timed-out child with `error.code ===
   // 'ETIMEDOUT'` (status null, signal SIGTERM). Fail loudly — the Code Freeze
   // marker is cleared by the caller's finally on every exit path (exit code
   // 10, see SKILL.md).
-  if (child.error && child.error.code === 'ETIMEDOUT') {
-    console.error(
+  if (timedOut) {
+    reportReleaseRecovery(
       `Release script timed out after ${Math.round(RELEASE_SCRIPT_TIMEOUT_MS / 1000)}s ` +
-      'and was terminated. The Code Freeze marker has been cleared. ' +
-      'Check for partially-created branches/PRs/refs, then re-run the release.'
+      'and was terminated.',
     );
     return finish(10);
   }
 
-  const exitCode = child.status || 0;
+  // No exit status means the merge script was terminated by a signal (OOM
+  // killer, operator kill) or could not be started (`EAGAIN`/`ENOMEM` under
+  // host pressure). Coercing that into success (`child.status || 0`) reported
+  // a release that never ran, ran the post-release steps against a tree with
+  // no release, and skipped the recovery entirely — so fail closed through the
+  // same recovery and exit 1 (MS-0MX6N0WQ6003ZWVW).
+  if (noExitStatus || spawnError) {
+    reportReleaseRecovery(
+      spawnError
+        ? `Release script could not be started (${spawnError.code || spawnError.message}); ` +
+          'nothing was released.'
+        : `Release script was terminated by ${child.signal || 'a signal'} without an exit ` +
+          'status; nothing was released.',
+    );
+    return finish(1);
+  }
+
+  const exitCode = child.status;
   const stdout = child.stdout || '';
 
   // Print the release script output so the user can see progress
@@ -1993,7 +2533,7 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   }
   stepTimers['Step 5: execute release script'].stop();
 
-  // ── Step 6: Post-release - wait for PR merge and sync dev ──────────────
+  // ── Step 6: Post-release - wait for PR merge ───────────────────────────
   startStep('Step 6: wait for PR merge');
   const prUrl = parsePRUrl(stdout);
 
@@ -2008,24 +2548,14 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   }
   stepTimers['Step 6: wait for PR merge'].stop();
 
-  // ── Step 7: Sync dev with main ─────────────────────────────────────────
-  startStep('Step 7: sync dev with main');
-  const syncResult = syncDevWithMain();
-  if (!syncResult.success) {
-    console.error(`\n⚠️  ${syncResult.message}`);
-    return finish(5);
-  }
-  stepTimers['Step 7: sync dev with main'].stop();
-
-  // ── Step 8: Verify the release merge landed on main (gating) ───────────
-  // Merge-verification guard (SA-0MSJ2XMQL006CVQS): only close work items
-  // after verifying the release actually landed on main — the version tag
-  // exists on origin AND the tag commit is an ancestor of origin/main.
-  // This prevents spurious "Shipped in v<version>" closes when the close
-  // step runs without a real dev→main merge.
+  // ── Step 8: Resolve the released version and gate the post-release tail ─
+  // Merge-verification and tag-provenance gates (SA-0MSJ2XMQL006CVQS,
+  // SA-0MV0PZYMI004SUFR) run before ANY post-release step: the version must be
+  // readable, its tag must be newly created by this run, and the tag commit
+  // must be an ancestor of `origin/main`. The verify itself and the verified
+  // tail live in `runVerifiedPostReleaseTail()` below.
   //
   // Read the released version from the git tag created by the release script
-  startStep('Step 8: verify release merge');
   let version = null;
   try {
     version = execSync('git describe --tags --abbrev=0', {
@@ -2043,78 +2573,195 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       );
       version = pkg.version;
     } catch {
-      console.warn('⚠ Unable to determine released version. Skipping close work items step.');
+      version = null;
     }
   }
 
-  if (version) {
-    // Newly-created-tag gate (SA-0MV0PZYMI004SUFR): the version read from
-    // `git describe` is only trustworthy when its tag did not already exist
-    // before this run. An already-present tag means the merge script exited 0
-    // without producing a release (the 2026-10-09 spurious-close incident), so
-    // refuse every post-release step instead of closing against a stale tag.
-    if (!isNewlyCreatedTag(version, preRunTags)) {
-      const detail = preRunTags === null
-        ? 'Could not read the pre-run git tag snapshot — cannot prove a new release tag was created.'
-        : `Release tag v${version} already existed before this run — no new release tag was created.`;
-      console.error(`\n⚠️  ${detail}`);
-      console.error('Refusing to close work items (exit code 14).');
-      return finish(14);
-    }
+  if (!version) {
+    console.warn('⚠ Unable to determine released version. Skipping close work items step.');
+    return finish(0);
+  }
 
-    const mergeVerification = verifyReleaseMerge(version);
-    if (!mergeVerification.success) {
-      console.error(`\n⚠️  ${mergeVerification.message}`);
-      console.error('Refusing to close work items (exit code 11).');
-      return finish(11);
-    }
-    stepTimers['Step 8: verify release merge'].stop();
+  // Newly-created-tag gate (SA-0MV0PZYMI004SUFR): the version read from
+  // `git describe` is only trustworthy when its tag did not already exist
+  // before this run. An already-present tag means the merge script exited 0
+  // without producing a release (the 2026-10-09 spurious-close incident), so
+  // refuse every post-release step instead of closing against a stale tag.
+  if (!isNewlyCreatedTag(version, preRunTags)) {
+    const detail = preRunTags === null
+      ? 'Could not read the pre-run git tag snapshot — cannot prove a new release tag was created.'
+      : `Release tag v${version} already existed before this run — no new release tag was created.`;
+    console.error(`\n⚠️  ${detail}`);
+    console.error('Refusing to close work items (exit code 14).');
+    return finish(14);
+  }
 
-    // ── Step 8.5: Post-release Discord notification (non-blocking) ────────
-    // Send release details + changelog to the configured Discord channel
-    // (SA-0MSQ6K7Z1002H14Z). Runs only after the release merge is verified
-    // (never on --dry-run or failed releases). Notification failures are
-    // logged as warnings and never change the release exit code.
-    //
-    // The pre-run tag snapshot is forwarded so the notifier can independently
-    // refuse to announce a stale tag (SA-0MV0QEI3Q0063KH3 AC5 defence in
-    // depth) — a second layer beneath the Step 8 newly-created-tag gate.
-    startStep('Step 8.5: discord notification');
-    try {
-      await sendReleaseNotification({ version, prUrl, projectRoot }, { preRunTags });
-    } catch (err) {
-      console.warn(`\n⚠ Discord notification step failed: ${err.message} (non-blocking).`);
-    }
-    stepTimers['Step 8.5: discord notification'].stop();
-
-    // ── Step 9: Close work items shipped in this release (non-blocking) ──
-    startStep('Step 9: close work items');
-    const closeResult = closeWorkItemsAfterRelease(version, { dryRun: isDryRun });
-    if (!closeResult.success
-        && (closeResult.errorCount > 0 || closeResult.unclosedCount > 0)) {
-      console.warn(`\n⚠ Non-critical: ${closeResult.message}`);
-    }
-    stepTimers['Step 9: close work items'].stop();
-
-    // ── Step 10: Post-release branch cleanup (non-blocking) ─────────────
-    // Automatically prune merged local branches and stale remote branches
-    // after a successful release. Failures are logged as warnings and never
-    // change the release exit code (AC3).
-    startStep('Step 10: post-release cleanup');
-    try {
-      const cleanupResult = runPostReleaseCleanup({ dryRun: isDryRun });
-      if (!cleanupResult.success) {
-        console.warn(`\n⚠ Post-release cleanup failed: ${cleanupResult.message}`);
-      }
-    } catch (err) {
-      console.warn(`\n⚠ Post-release cleanup threw an error: ${err.message}`);
-    }
-    stepTimers['Step 10: post-release cleanup'].stop();
-  } else {
-    stepTimers['Step 8: verify release merge'].stop();
+  // ── Verified post-release tail ─────────────────────────────────────────
+  // Extracted (SA-0MWXMTNIV006TJH5) so the normal release path and the
+  // `--finish-release` recovery entry point share ONE implementation
+  // verbatim. Order: verify release merge (gating) → Discord notification →
+  // close work items → branch cleanup → sync dev with main LAST, so a
+  // network-dependent `git push origin dev` can never suppress the verified
+  // tail (the 2026-11-26 v0.2.0 incident).
+  const tail = await runVerifiedPostReleaseTail({
+    version,
+    prUrl,
+    projectRoot,
+    dryRun: isDryRun,
+    provenance: { preRunTags },
+    startStep,
+  });
+  if (!tail.verified) {
+    console.error('Refusing to close work items (exit code 11).');
+    return finish(11);
   }
 
   return finish(0);
+}
+
+// ── runVerifiedPostReleaseTail ───────────────────────────────────────────────
+
+/**
+ * Run the verified post-release tail shared by the normal release path and the
+ * `--finish-release <version>` recovery entry point (SA-0MWXMTNIV006TJH5).
+ *
+ * Order (and why):
+ * 1. `verifyReleaseMerge` — gating: nothing is announced or closed unless the
+ *    release provably landed on `main` (tag on origin, ancestor of
+ *    `origin/main`). A failure returns `verified: false` and performs NO
+ *    notification, closure, cleanup or sync; the caller maps it to exit 11.
+ * 2. Discord notification — non-blocking (failures only warn).
+ * 3. Close work items — non-blocking.
+ * 4. Branch cleanup — non-blocking.
+ * 5. Sync `dev` with `main` — **last** and **non-fatal**: the release has
+ *    already landed, so a transport failure on `git push origin dev` must
+ *    never discard the notification or the closures. It logs a loud `⚠️`
+ *    warning naming the exact recovery command (`git push origin dev`) and
+ *    leaves the exit code untouched. Exit code 5 is no longer emitted here
+ *    (reserved — see skill/ship/SKILL.md).
+ *
+ * @param {object} opts - Tail options.
+ * @param {string} opts.version - Released version (without a leading `v`).
+ * @param {string|null} [opts.prUrl] - Release PR URL forwarded to the
+ *   notifier (`null` on the recovery path).
+ * @param {string} [opts.projectRoot] - Project root for the notifier.
+ * @param {boolean} [opts.dryRun] - Dry-run: no close/cleanup mutations.
+ * @param {object} [opts.provenance] - Provenance forwarded to
+ *   `sendReleaseNotification`: `{ preRunTags }` on the normal path,
+ *   `{ tagCreatedByThisRun: true }` on the recovery path.
+ * @param {(name: string) => object|null} [opts.startStep] - Optional timing
+ *   hook: the caller's step timer is registered for each tail step so the
+ *   dev-sync outcome appears in its timing/summary report.
+ * @returns {Promise<{
+ *   version: string,
+ *   verified: boolean,
+ *   verification: { success: boolean, message: string },
+ *   notified: boolean,
+ *   close: object|null,
+ *   cleanup: object|null,
+ *   sync: { success: boolean, message: string }|null,
+ * }>} The tail outcome. `sync` is `null` whenever the tail did not run.
+ */
+export async function runVerifiedPostReleaseTail({
+  version,
+  prUrl = null,
+  projectRoot = resolveProjectRoot(),
+  dryRun = false,
+  provenance = {},
+  startStep = null,
+}) {
+  // `startStep` is optional so the recovery entry point can call this helper
+  // without the wrapper's timing instrumentation.
+  const beginStep = (name) => (typeof startStep === 'function' ? startStep(name) : null);
+  const endStep = (timer) => {
+    if (timer) timer.stop();
+  };
+
+  // ── Verify the release merge (gating) ──────────────────────────────────
+  const verifyTimer = beginStep('Step 8: verify release merge');
+  const mergeVerification = verifyReleaseMerge(version);
+  endStep(verifyTimer);
+  if (!mergeVerification.success) {
+    console.error(`\n⚠️  ${mergeVerification.message}`);
+    return {
+      version,
+      verified: false,
+      verification: mergeVerification,
+      notified: false,
+      close: null,
+      cleanup: null,
+      sync: null,
+    };
+  }
+
+  // ── Discord notification (non-blocking) ────────────────────────────────
+  // The provenance object is forwarded so the notifier can independently
+  // refuse to announce a stale tag on the normal path (SA-0MV0QEI3Q0063KH3
+  // AC5 defence in depth beneath the newly-created-tag gate) while the
+  // recovery path supplies explicit `{ tagCreatedByThisRun: true }`.
+  let notified = false;
+  const notifyTimer = beginStep('Step 8.5: discord notification');
+  try {
+    const notifyResult = await sendReleaseNotification(
+      { version, prUrl, projectRoot },
+      provenance,
+    );
+    notified = Boolean(notifyResult && notifyResult.notified);
+  } catch (err) {
+    console.warn(`\n⚠ Discord notification step failed: ${err.message} (non-blocking).`);
+  }
+  endStep(notifyTimer);
+
+  // ── Close work items shipped in this release (non-blocking) ────────────
+  const closeTimer = beginStep('Step 9: close work items');
+  const close = closeWorkItemsAfterRelease(version, { dryRun });
+  if (!close.success && (close.errorCount > 0 || close.unclosedCount > 0)) {
+    console.warn(`\n⚠ Non-critical: ${close.message}`);
+  }
+  endStep(closeTimer);
+
+  // ── Post-release branch cleanup (non-blocking) ─────────────────────────
+  // Prune merged local branches and stale remote branches after a successful
+  // release. Failures are logged as warnings and never change the exit code.
+  let cleanup = null;
+  const cleanupTimer = beginStep('Step 10: post-release cleanup');
+  try {
+    cleanup = runPostReleaseCleanup({ dryRun });
+    if (!cleanup.success) {
+      console.warn(`\n⚠ Post-release cleanup failed: ${cleanup.message}`);
+    }
+  } catch (err) {
+    console.warn(`\n⚠ Post-release cleanup threw an error: ${err.message}`);
+  }
+  endStep(cleanupTimer);
+
+  // ── Sync dev with main (LAST, non-fatal) ───────────────────────────────
+  // The release has landed; this is the only network-dependent step of the
+  // tail and it must never suppress the verified work above. Transport-class
+  // failures are retried with exponential backoff inside `syncDevWithMain()`
+  // (SA-0MWXMTQ4Q001N0WJ); a failure that survives them warns loudly, names
+  // the exact recovery command and leaves the exit code alone (exit code 5 is
+  // reserved and no longer emitted). The attempt count is surfaced here so the
+  // release log and its timing report say how much retrying happened.
+  const syncTimer = beginStep('Step 11: sync dev with main');
+  const sync = syncDevWithMain();
+  if (!sync.success) {
+    console.warn(`\n⚠️  ${sync.message}`);
+    console.warn('The release itself landed; recover the dev sync with: git push origin dev');
+  } else if (sync.attempts > 1) {
+    console.log(`  dev sync needed ${sync.attempts} attempts (transport errors retried).`);
+  }
+  endStep(syncTimer);
+
+  return {
+    version,
+    verified: true,
+    verification: mergeVerification,
+    notified,
+    close,
+    cleanup,
+    sync,
+  };
 }
 
 // ── CLI Entry Point ──────────────────────────────────────────────────────────
