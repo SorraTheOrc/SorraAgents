@@ -12194,11 +12194,14 @@ def _run_group_from_changed_files(
             group_commands as _group_cmds,
         )
         from run_tests import (
-            select_group_from_changed_files as _select_group,
+            select_single_group_from_changed_files as _select_group,
         )
     except ImportError:
         return None
 
+    # Transitional single-group pick: the union-aware multi-group runner lands
+    # in SA-0MWGB41O9003B3ZH, which switches this call site to
+    # select_group_from_changed_files and runs every matched group.
     changed = _rt.compute_changed_files(Path(cwd), base_ref=base_ref or "origin/dev")
     if not changed:
         return None

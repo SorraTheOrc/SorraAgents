@@ -1283,7 +1283,10 @@ def changed_scope_selection(
     # them is unioned in from the file-level selection rather than dropped
     # (SA-0MWA7OD8O001945I). A group-only match keeps the historical result
     # byte for byte.
-    group_name = select_group_from_changed_files(changed, root)
+    # Single-group pick via the transitional shim: this call site becomes
+    # union-aware in SA-0MWGB25NR009X9G0, which replaces this with the
+    # frozenset selector and iterates every matched group.
+    group_name = select_single_group_from_changed_files(changed, root)
     if group_name is not None:
         group_cmds = group_commands(group_name, root)
         if group_cmds:
@@ -1833,25 +1836,55 @@ def _paths_match_spec(changed_file: str, paths_spec: list[str]) -> bool:
     return False
 
 
+def _matching_group_coverage(
+    changed_files: set[str], project_root: Path
+) -> dict[str, int] | None:
+    """Count, per declared group, how many changed files its ``paths`` cover.
+
+    ``full`` is never counted — it is the fallback, not a selectable group.
+
+    Returns:
+        ``{group_name: matched_file_count}`` for groups matching at least one
+        changed file, or ``None`` when the project declares no groups.
+    """
+    groups = _read_groups(project_root)
+    if groups is None:
+        return None
+
+    coverage: dict[str, int] = {}
+    for changed_file in changed_files:
+        for group_name, spec in groups.items():
+            if group_name == "full":
+                continue
+            if _paths_match_spec(changed_file, spec["paths"]):
+                coverage[group_name] = coverage.get(group_name, 0) + 1
+    return coverage
+
+
 def select_group_from_changed_files(
     changed_files: set[str] | None = None,
     project_root: Path | None = None,
-) -> str | None:
-    """Select the most relevant group from changed files.
+) -> frozenset[str] | None:
+    """Select **every** group whose paths match a changed file.
 
     Maps touched paths to groups via the ``paths`` spec in each group's
-    definition.  The group that covers the **most changed files** wins.
-    When multiple groups tie on changed-file count, the one with the
-    fewest commands (most specific) breaks the tie.  When no group matches,
-    returns ``None`` so the caller falls back to ``full``.
+    definition and returns the union: a group is included when its ``paths``
+    match at least one changed file, regardless of how many other groups also
+    match. ``full`` is intentionally excluded — it is the fallback, never a
+    selection target.
+
+    The frozenset is built from **sorted** group names so consumers that
+    iterate ``sorted(result)`` get a deterministic command order rather than
+    hash-seed dependent set iteration (SA-0MVEJIHIG003WTH9).
 
     Args:
         changed_files: Changed file set (default: computed from repo).
         project_root: Project root.
 
     Returns:
-        The selected group name (e.g. ``"audit"``), or ``None`` for the
-        ``full`` fallback.
+        The matching group names (e.g. ``frozenset({"audit", "test"})``),
+        or ``None`` when no group matches — the caller then falls back to
+        ``full``.
     """
     root = Path(project_root or REPO_ROOT).resolve()
     if changed_files is None:
@@ -1859,32 +1892,48 @@ def select_group_from_changed_files(
     if not changed_files:
         return None
 
-    groups = _read_groups(root)
-    if groups is None:
+    coverage = _matching_group_coverage(changed_files, root)
+    if not coverage:
         return None
 
-    # Count how many changed files match each group's paths spec.
-    file_count: dict[str, int] = {}
-    # Also track command count for tie-breaking.
-    cmd_count: dict[str, int] = {}
-    for group_name, spec in groups.items():
-        if group_name == "full":
-            continue
-        cmd_count[group_name] = len(spec["commands"])
+    # Build from sorted names so the representation never depends on
+    # set/hash iteration order.
+    return frozenset(sorted(coverage))
 
-    for changed_file in changed_files:
-        for group_name, spec in groups.items():
-            if group_name == "full":
-                continue
-            if _paths_match_spec(changed_file, spec["paths"]):
-                file_count[group_name] = file_count.get(group_name, 0) + 1
 
-    if not file_count:
+def select_single_group_from_changed_files(
+    changed_files: set[str] | None = None,
+    project_root: Path | None = None,
+) -> str | None:
+    """Transitional single-group pick for callers not yet union-aware.
+
+    Reproduces the historical selector exactly (the group covering the most
+    changed files wins; fewest commands breaks ties) so callers that still
+    expect one group name keep their current behaviour. Superseded by
+    :func:`select_group_from_changed_files` — the union-aware call sites land
+    in SA-0MWGB25NR009X9G0 and SA-0MWGB41O9003B3ZH, after which this shim is
+    removed.
+
+    Returns:
+        The single selected group name, or ``None`` for the ``full`` fallback.
+    """
+    root = Path(project_root or REPO_ROOT).resolve()
+    if changed_files is None:
+        changed_files = compute_changed_files(root)
+    if not changed_files:
         return None
 
+    coverage = _matching_group_coverage(changed_files, root)
+    if not coverage:
+        return None
+
+    groups = _read_groups(root) or {}
     # Prefer the group covering the most changed files; command count
     # (fewest) breaks ties.
-    return min(file_count, key=lambda g: (-file_count[g], cmd_count.get(g, 0)))
+    return min(
+        coverage,
+        key=lambda g: (-coverage[g], len(groups.get(g, {}).get("commands", []))),
+    )
 
 
 def group_scope_commands(

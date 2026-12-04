@@ -205,7 +205,13 @@ class TestCLIGroups:
 
 
 class TestChangedFileToGroup:
-    """Test path → group mapping via changed files."""
+    """Test path → group mapping via changed files.
+
+    The selector returns the **union** of every group whose ``paths`` spec
+    matches at least one changed file as a ``frozenset[str]`` (built from
+    sorted names so consumer iteration is deterministic), or ``None`` when
+    nothing matches (the ``full`` fallback).
+    """
 
     def test_no_changed_files_returns_none(self, tmp_path: Path) -> None:
         groups = {
@@ -218,7 +224,10 @@ class TestChangedFileToGroup:
         result = select_group_from_changed_files(set(), repo)
         assert result is None
 
-    def test_matching_path_selects_group(self, tmp_path: Path) -> None:
+    def test_single_matching_path_returns_singleton_frozenset(
+        self, tmp_path: Path
+    ) -> None:
+        """AC2: one matching group yields a one-element frozenset."""
         groups = {
             "audit": {
                 "commands": ["pytest skill/audit/tests/"],
@@ -232,7 +241,7 @@ class TestChangedFileToGroup:
         repo = _make_project(tmp_path, groups=groups)
         changed = {"skill/audit/scripts/audit_runner.py"}
         result = select_group_from_changed_files(changed, repo)
-        assert result == "audit"
+        assert result == frozenset({"audit"})
 
     def test_non_matching_path_returns_none(self, tmp_path: Path) -> None:
         groups = {
@@ -247,7 +256,7 @@ class TestChangedFileToGroup:
         assert result is None
 
     def test_full_group_not_selected_by_changed_files(self, tmp_path: Path) -> None:
-        """The 'full' group is excluded from selection — it is the fallback."""
+        """AC4: the 'full' group is excluded from selection — it is the fallback."""
         groups = {
             "full": {
                 "commands": ["pytest -q -r a --disable-warnings"],
@@ -260,9 +269,33 @@ class TestChangedFileToGroup:
         # full is intentionally excluded from selection; None means fallback
         assert result is None
 
-    def test_most_specific_group_wins(self, tmp_path: Path) -> None:
-        """When multiple groups match the same number of changed files,
-        the one with fewest commands (most specific) breaks the tie."""
+    def test_full_group_excluded_when_other_groups_match(
+        self, tmp_path: Path
+    ) -> None:
+        """AC4: 'full' never joins the union even when its paths match."""
+        groups = {
+            "audit": {
+                "commands": ["pytest skill/audit/tests/"],
+                "paths": ["skill/audit/**"],
+            },
+            "full": {
+                "commands": ["pytest -q -r a --disable-warnings"],
+                "paths": ["**"],
+            },
+        }
+        repo = _make_project(tmp_path, groups=groups)
+        result = select_group_from_changed_files(
+            {"skill/audit/scripts/audit_runner.py", "docs/guide.md"}, repo
+        )
+        assert result == frozenset({"audit"})
+
+    def test_every_matching_group_is_returned(self, tmp_path: Path) -> None:
+        """AC1: every group matching any changed file joins the union.
+
+        A nested group (``all_skills``) and the specific group (``audit``)
+        both match the same changed file; both are returned. Previously the
+        selector picked a single winner via ``min()``.
+        """
         groups = {
             "audit": {
                 "commands": ["pytest skill/audit/tests/"],
@@ -278,10 +311,56 @@ class TestChangedFileToGroup:
         }
         repo = _make_project(tmp_path, groups=groups)
         changed = {"skill/audit/scripts/audit_runner.py"}
-        # Both "audit" (1 command) and "all_skills" (2 commands) match
-        # exactly 1 changed file. Tie broken by command count: audit wins.
         result = select_group_from_changed_files(changed, repo)
-        assert result == "audit"
+        assert result == frozenset({"audit", "all_skills"})
+
+    def test_cross_skill_change_set_returns_all_affected_groups(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1: implement + test + audit changes yield all three groups."""
+        groups = {
+            "audit": {
+                "commands": ["pytest skill/audit/tests/"],
+                "paths": ["skill/audit/**"],
+            },
+            "test": {
+                "commands": ["pytest skill/test/tests/"],
+                "paths": ["skill/test/**"],
+            },
+            "implement": {
+                "commands": ["pytest skill/implement/tests/"],
+                "paths": ["skill/implement/**"],
+            },
+            "full": {
+                "commands": ["pytest -q -r a --disable-warnings"],
+                "paths": ["**"],
+            },
+        }
+        repo = _make_project(tmp_path, groups=groups)
+        changed = {
+            "skill/implement/scripts/implement.py",
+            "skill/test/scripts/run_tests.py",
+            "skill/audit/scripts/audit_runner.py",
+        }
+        result = select_group_from_changed_files(changed, repo)
+        assert result == frozenset({"implement", "test", "audit"})
+
+    def test_canonical_repo_config_resolves_cross_skill_change(
+        self,
+    ) -> None:
+        """AC1 against this repository's own ``.pi/test-config.json``.
+
+        The canonical multi-group change set (implement + test + audit) maps
+        to exactly those groups, proving the repository's declared groups
+        stay consistent with the union selector.
+        """
+        changed = {
+            "skill/implement/scripts/implement.py",
+            "skill/test/scripts/run_tests.py",
+            "skill/audit/scripts/audit_runner.py",
+        }
+        result = select_group_from_changed_files(changed, run_tests.REPO_ROOT)
+        assert result == frozenset({"implement", "test", "audit"})
 
     def test_exact_file_match(self, tmp_path: Path) -> None:
         """An exact file path in paths spec matches that file."""
@@ -294,22 +373,15 @@ class TestChangedFileToGroup:
         repo = _make_project(tmp_path, groups=groups)
         changed = {"skill/test_cache.py"}
         result = select_group_from_changed_files(changed, repo)
-        assert result == "test_cache"
+        assert result == frozenset({"test_cache"})
 
-    def test_larger_relevant_group_wins_over_smaller_unrelated(
+    def test_overlapping_groups_are_unioned_not_arbitrarily_picked(
         self, tmp_path: Path,
     ) -> None:
-        """A file shared between a small unrelated group and a larger
-        relevant group: changes to multiple paths in the larger group
-        cause it to be selected over the smaller one (smallest-group-wins
-        bug fix).
+        """A file shared by two groups returns **both**, never one pick.
 
-        Scenario from the bug report: a scene file (MainStreetScene.ts)
-        appears in both ``overlay-dialogs`` (2 commands) and
-        ``webgl-clipping`` (1 command). When changes touch multiple
-        overlay-dialog-related files, the overlay-dialogs group should
-        win despite having more commands, because it covers more changed
-        files.
+        Reproduces the bug report: ``MainStreetScene.ts`` appears in both
+        ``overlay_dialogs`` and ``webgl_clipping``; both suites must run.
         """
         groups = {
             "overlay_dialogs": {
@@ -334,16 +406,47 @@ class TestChangedFileToGroup:
             },
         }
         repo = _make_project(tmp_path, groups=groups)
-        # Multiple changes in the overlay-dialogs group vs one in
-        # webgl-clipping (the shared file only).
         changed = {
             "src/scenes/MainStreetScene.ts",
             "src/scenes/overlay/dialog.ts",
             "tests/overlay/dialogs.test.ts",
         }
         result = select_group_from_changed_files(changed, repo)
-        # overlay_dialogs covers 3 changed files; webgl_clipping covers 1.
-        assert result == "overlay_dialogs"
+        assert result == frozenset({"overlay_dialogs", "webgl_clipping"})
+
+    def test_result_is_independent_of_changed_file_iteration_order(
+        self, tmp_path: Path
+    ) -> None:
+        """Determinism: the union never depends on changed-file order.
+
+        Hash-seed dependent selection is forbidden; every permutation of the
+        changed-file set yields the identical frozenset and sorted iteration
+        order.
+        """
+        groups = {
+            "audit": {
+                "commands": ["pytest skill/audit/tests/"],
+                "paths": ["skill/audit/**"],
+            },
+            "test": {
+                "commands": ["pytest skill/test/tests/"],
+                "paths": ["skill/test/**"],
+            },
+        }
+        repo = _make_project(tmp_path, groups=groups)
+        permutations = [
+            {"skill/audit/a.py", "skill/test/b.py"},
+            {"skill/test/b.py", "skill/audit/a.py"},
+            {"skill/test/b.py", "skill/test/c.py", "skill/audit/a.py"},
+        ]
+        results = [
+            select_group_from_changed_files(changed, repo)
+            for changed in permutations
+        ]
+        assert results == [frozenset({"audit", "test"})] * len(permutations)
+        # Consumers iterate sorted() for deterministic command order.
+        for result in results:
+            assert sorted(result or ()) == ["audit", "test"]
 
 
 class TestPathsMatchSpec:
