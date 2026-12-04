@@ -3381,7 +3381,15 @@ def run_suite(
     consumer never infers what happened:
 
     * ``configured_timeout`` — the per-command timeout that was applied
-      (seconds).
+      (seconds). ``timeoutPerCommand`` is deliberately per command: a
+      changed-scope selection can union several groups' commands and they
+      run sequentially, so the worst-case budget is ``configured_timeout ×
+      command_count``. The report states both rather than a single
+      cumulative cap, which would truncate a legitimate multi-group run
+      (SA-0MWGB3MMZ006HX3D).
+    * ``command_count`` — how many commands this suite executed (or would
+      have executed); ``total_timeout_seconds`` — the per-command timeout
+      multiplied by that count, i.e. the multi-group worst case.
     * ``elapsed_seconds`` — wall time of the command executions only, queue
       wait excluded; ``None`` (never ``0``) when nothing executed (a fully
       cache-served suite, or a slot wait that expired before spawning).
@@ -3552,6 +3560,13 @@ def run_suite(
                 sorted(changed_files) if resolvable_scope == "changed" else []
             ),
             "configured_timeout": timeout,
+            # Per-command timeout stays per command; the report also states
+            # how many commands the suite runs and the resulting sequential
+            # worst case, so a multi-group changed-scope union (N groups, N
+            # commands) is never mistaken for a single-command budget
+            # (SA-0MWGB3MMZ006HX3D).
+            "command_count": len(commands),
+            "total_timeout_seconds": timeout * len(commands),
             "elapsed_seconds": _measured_seconds(elapsed_samples),
             "slot_wait_seconds": sum(slot_waits),
             "slot_lane": slot_lane,
@@ -3839,6 +3854,14 @@ def _render_suite_facts(result: dict[str, Any]) -> str:
         parts.append(f"signal={signal_number}")
     if result.get("configured_timeout") is not None:
         parts.append(f"configured_timeout={result['configured_timeout']}s")
+    command_count = result.get("command_count")
+    if command_count and command_count > 1 and result.get("total_timeout_seconds"):
+        # Per-command timeout × command count: the sequential worst case for
+        # a multi-group changed-scope selection (SA-0MWGB3MMZ006HX3D).
+        parts.append(
+            f"commands={command_count} "
+            f"total_timeout={result['total_timeout_seconds']}s"
+        )
     if result.get("command"):
         parts.append(f"command={result['command']}")
     return ", ".join(parts)

@@ -899,6 +899,47 @@ class TestChangedScopeGroups:
         assert "skill/implement/tests/" in joined, captured
         assert "tests/test_implement_drive.py" in joined, captured
 
+    def test_multi_group_run_report_states_command_count_and_total_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        """AC6: the run report states the N-command per-command timeout total.
+
+        ``timeoutPerCommand`` stays per command, so a three-group selection
+        runs three commands sequentially with a 3 × timeout worst-case
+        budget. The report states both the command count and that total so
+        an operator never mistakes ``configured_timeout`` for a wall-clock
+        cap on the whole multi-group run (SA-0MWGB3MMZ006HX3D).
+        """
+        repo = _make_multi_group_repo(tmp_path)
+        for name in ("audit", "implement", "test"):
+            (repo / "skill" / name / "scripts" / f"{name}.py").write_text(
+                "x = 2\n"
+            )
+
+        captured: list[str] = []
+
+        def fake_run(cmd_list, **kwargs):
+            captured.append(" ".join(cmd_list))
+            return SimpleNamespace(returncode=0, stdout="passed", stderr="")
+
+        with mock.patch.object(run_tests, "_run_cmd", side_effect=fake_run), \
+             mock.patch.object(run_tests, "_test_concurrency_slot"):
+            result = run_suite(
+                "all",
+                cwd=repo,
+                timeout=90,
+                scope="changed",
+                base_ref="dev",
+                use_cache=False,
+                force=True,
+            )
+
+        assert result["scope"] == "changed"
+        assert result["configured_timeout"] == 90
+        assert len(captured) == 3, captured
+        assert result["command_count"] == 3, result
+        assert result["total_timeout_seconds"] == 270, result
+
     def test_all_matched_groups_contribute_their_commands(self, tmp_path: Path) -> None:
         """AC1: a cross-skill change set runs every matched group's suite.
 
