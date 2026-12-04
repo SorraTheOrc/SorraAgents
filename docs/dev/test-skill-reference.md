@@ -909,7 +909,10 @@ runner's auto-execution path, and its read-only cache classification):
 1. **`.pi/test-config.json` extension file** (repo root) — overrides
    convention detection entirely: `{"suiteCommands": ["..."], "timeoutPerCommand": 600}`.
    Use it for bespoke suites (e.g. a monorepo package command) that
-   conventions would miss. `timeoutPerCommand` overrides the audit runner's
+   conventions would miss. The same file accepts an optional
+   `vitestCommandTemplate` used only by changed-scope vitest selection (see
+   *Changed-file → test selection*); it never affects the full suite.
+   `timeoutPerCommand` overrides the audit runner's
    default per-command timeout (600s, `AUDIT_TEST_SKILL_RUN_TIMEOUT` code
    constant — not an env var). A pinned `suiteCommands` list is returned
    **verbatim** — the hidden skill-test command is never appended to it; when
@@ -1321,6 +1324,29 @@ unless a `groups` entry matches the path.
 Selected test files are passed explicitly (`pytest tests/test_foo.py ...`,
 `node --test ...`, or `vitest run tests/unit/foo.test.ts`), so a scoped run
 is deterministic and cache-keyed distinctly from the full suite.
+
+**Repo-declared vitest runner (`vitestCommandTemplate`, MS-0MX94D6YF0090Z3A).**
+When a source-only change selects vitest files but no `groups` `paths` match,
+the file-level fallback otherwise emits a bare `node_modules/.bin/vitest run
+<files>`, which bypasses a repo's own retry / wall-clock-bound runner. A repo
+can declare that wrapper in `.pi/test-config.json`:
+
+```json
+{ "vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}" }
+```
+
+A valid template is a non-blank string containing `{args}`. It is used for the
+convention-mapped vitest selection: `{args}` is replaced by the shell-quoted,
+sorted file list, and a mixed selection is split by the repo-wide
+`*.browser.test.ts` convention into one templated command per bucket —
+`{args}` = `--project browser <browser files>` / `--project unit <unit files>`
+— so browser tests go through the retry runner with its stage-specific bound.
+The template must **not** embed `--project` (the skill injects it); a template
+that does receives a duplicate flag, so authors must omit it. Absent,
+non-string, blank or `{args}`-less values are ignored and the historical
+single `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`)
+command is emitted byte-identically. `suiteCommands`, `timeoutPerCommand` and
+`groups` are unchanged and independent of this key.
 
 **Deleted / non-existent paths (LP-0MTZYRTNF0092JKW).** A deleted or
 renamed-away test file still appears in `git diff` even though it is absent

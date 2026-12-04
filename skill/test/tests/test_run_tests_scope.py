@@ -10,6 +10,8 @@ Tests cover:
 - TypeScript/vitest .test.ts / .spec.ts convention mapping
 - Named test groups honoured by the changed-file selector
 - Specific (not generic) fallback reasons
+- Repo-declared ``vitestCommandTemplate`` runner (byte-identical default,
+  ``--project`` unit/browser split)
 - CLI flag parsing
 """
 
@@ -653,6 +655,108 @@ class TestTypeScriptChangedScope:
 
         assert selection.commands is None
         assert selection.reason == CHANGED_SCOPE_NO_TOOLING
+
+
+# ---------------------------------------------------------------------------
+# Repo-declared vitest runner for changed-scope commands (MS-0MX94D6YF0090Z3A)
+# ---------------------------------------------------------------------------
+
+_TEMPLATE = "npx tsx core/scripts/vitest-run-with-retry.ts {args}"
+
+
+class TestVitestCommandTemplate:
+    """A repo can declare its own vitest runner for changed-scope commands."""
+
+    def test_no_template_default_is_byte_identical(self, tmp_path: Path) -> None:
+        """Without a template the command is exactly today's default."""
+        repo = _make_vitest_repo(tmp_path)
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/unit/utils.test.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/unit/utils.test.ts"]
+
+    def test_template_substitutes_sorted_file_list(self, tmp_path: Path) -> None:
+        """A declared template is used; {args} = --project <p> <sorted files>."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/cli/foo.test.ts", "tests/unit/utils.test.ts"},
+        )
+
+        # Both are unit-project files, so one templated command, sorted.
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project unit tests/cli/foo.test.ts tests/unit/utils.test.ts"
+            )
+        ]
+
+    def test_template_splits_unit_and_browser(self, tmp_path: Path) -> None:
+        """A mixed selection emits one templated command per project bucket."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+        (repo / "tests" / "cli" / "foo.browser.test.ts").write_text(
+            "import { test } from 'vitest';\n"
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/cli/foo.browser.test.ts",
+                "tests/unit/utils.test.ts",
+            },
+        )
+
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project browser tests/cli/foo.browser.test.ts"
+            ),
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project unit tests/unit/utils.test.ts"
+            ),
+        ]
+
+    def test_template_browser_only_emits_one_command(self, tmp_path: Path) -> None:
+        """A browser-only selection emits no empty unit bucket command."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+        (repo / "tests" / "cli" / "foo.browser.test.ts").write_text(
+            "import { test } from 'vitest';\n"
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/cli/foo.browser.test.ts"},
+        )
+
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project browser tests/cli/foo.browser.test.ts"
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        "value",
+        [42, None, "", "   ", "npx tsx runner.ts"],  # non-string, blank, no {args}
+    )
+    def test_invalid_template_falls_back_to_default(
+        self, tmp_path: Path, value: object
+    ) -> None:
+        """Non-string, blank or {args}-less templates use the default command."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": value})
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/unit/utils.test.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/unit/utils.test.ts"]
 
 
 # ---------------------------------------------------------------------------

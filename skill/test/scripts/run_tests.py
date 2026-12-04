@@ -1192,6 +1192,45 @@ def repo_uses_vitest(project_root: Path | None = None) -> bool:
     return False
 
 
+#: Placeholder in a repo-declared ``vitestCommandTemplate`` replaced by the
+#: shell-quoted, sorted file list (prefixed with the per-bucket project flag).
+VITEST_ARGS_PLACEHOLDER = "{args}"
+
+#: The repo-wide classifier for the vitest browser stage: ``*.browser.test.ts``
+#: (mirrors ``vite.config.ts`` project routing and the retry runner). A
+#: declared template splits the selection into browser and unit buckets on
+#: this suffix so each templated command carries the ``--project`` the retry
+#: runner needs for its stage-specific bound (MS-0MX94D6YF0090Z3A).
+BROWSER_TEST_SUFFIX = ".browser.test.ts"
+
+
+def _is_browser_test_file(path: str) -> bool:
+    """True when *path* follows the repo-wide ``*.browser.test.ts`` convention."""
+    return path.endswith(BROWSER_TEST_SUFFIX)
+
+
+def _vitest_command_template(root: Path) -> str | None:
+    """Return the repo-declared ``vitestCommandTemplate``, or ``None``.
+
+    Read from ``.pi/test-config.json``. The value is used only when it is a
+    non-blank string containing the ``{args}`` placeholder; a non-string,
+    blank or ``{args}``-less value falls back to the default command rather
+    than erroring, so existing repos stay byte-identical. The template must
+    not embed ``--project``: the skill injects it per bucket (see the test
+    skill's SKILL.md and reference docs).
+    """
+    config = _read_test_config(Path(root).resolve())
+    if not config:
+        return None
+    template = config.get("vitestCommandTemplate")
+    if not isinstance(template, str):
+        return None
+    template = template.strip()
+    if not template or VITEST_ARGS_PLACEHOLDER not in template:
+        return None
+    return template
+
+
 def _vitest_test_command(root: Path, files: list[str]) -> str | None:
     """Build a ``vitest run <files>`` command, or None when vitest is absent."""
     if not files or not repo_uses_vitest(root):
@@ -1205,6 +1244,43 @@ def _vitest_test_command(root: Path, files: list[str]) -> str | None:
         executable = "npx --no-install vitest"
     file_args = " ".join(shlex.quote(f) for f in files)
     return f"{executable} run {file_args}"
+
+
+def _vitest_test_commands(root: Path, files: list[str]) -> list[str]:
+    """Build the vitest command(s) for *files*; empty when vitest is absent.
+
+    No ``vitestCommandTemplate`` → exactly one legacy command, byte-identical
+    to the historical ``node_modules/.bin/vitest run <files>`` (or
+    ``npx --no-install vitest run <files>``) form.
+
+    A declared template → one templated command per ``--project`` bucket,
+    split by the ``*.browser.test.ts`` convention: browser files run under
+    ``--project browser`` and everything else under ``--project unit``, with
+    ``{args}`` replaced by ``--project <project> <sorted files>``. This lets
+    a source-only change route every selected browser test through the
+    repo's retry / wall-clock-bound runner instead of a bare ``vitest``
+    invocation (MS-0MX94D6YF0090Z3A).
+    """
+    if not files or not repo_uses_vitest(root):
+        return []
+    template = _vitest_command_template(root)
+    if template is None:
+        default_cmd = _vitest_test_command(root, files)
+        return [default_cmd] if default_cmd is not None else []
+    ordered = sorted(files)
+    browser = [f for f in ordered if _is_browser_test_file(f)]
+    unit = [f for f in ordered if not _is_browser_test_file(f)]
+    commands: list[str] = []
+    for project, bucket in (("browser", browser), ("unit", unit)):
+        if not bucket:
+            continue
+        file_args = " ".join(shlex.quote(f) for f in bucket)
+        commands.append(
+            template.replace(
+                VITEST_ARGS_PLACEHOLDER, f"--project {project} {file_args}"
+            )
+        )
+    return commands
 
 
 def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
@@ -1245,9 +1321,7 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
         for f in selected
         if f.endswith((".ts", ".tsx", ".js")) and not f.endswith(".mjs")
     )
-    vitest_cmd = _vitest_test_command(root, js_ts_files)
-    if vitest_cmd is not None:
-        commands.append(vitest_cmd)
+    commands.extend(_vitest_test_commands(root, js_ts_files))
 
     return commands
 

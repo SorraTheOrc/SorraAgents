@@ -41,7 +41,11 @@ For a node/vitest repository, the changed-scope gate resolves its commands in
    - The emitted command is `node_modules/.bin/vitest run <files>` (or
      `npx --no-install vitest`) with the selected files passed explicitly, so
      a scoped run is deterministic and cache-keyed distinctly from the full
-     suite. SA-0MVL7YOMJ006UMDO.
+     suite. SA-0MVL7YOMJ006UMDO. When the repo declares a
+     `vitestCommandTemplate` in `.pi/test-config.json`, that wrapper is used
+     instead, split by the `*.browser.test.ts` convention into
+     `--project browser` / `--project unit` commands
+     (MS-0MX94D6YF0090Z3A); the no-template form stays byte-identical.
 3. **Full-suite fallback** — when no subset can be selected (no group match,
    no convention-matched test file, no runnable tooling, or a
    documentation/config-only change set), the full suite runs and the reason

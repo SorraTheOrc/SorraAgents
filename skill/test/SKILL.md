@@ -221,6 +221,8 @@ the change is preferred, then file-level mapping. When no subset can be
 selected the fallback names the **specific** reason (no changed files, no
 changed source/test files, no matching group, no convention-matched tests, or
 no runnable tooling for the selection) instead of a generic list.
+
+**Repo-declared vitest runner (`vitestCommandTemplate`, MS-0MX94D6YF0090Z3A).** A repo can declare the wrapper used for changed-scope vitest commands in `.pi/test-config.json`: `{"vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}"}`. When the key is a non-blank string containing `{args}`, the selector substitutes the shell-quoted, sorted file list for `{args}` and splits a mixed selection by the repo-wide `*.browser.test.ts` convention into one command per bucket — `{args}` becomes `--project browser <browser files>` or `--project unit <unit files>` — so every selected browser test goes through the repo's retry / wall-clock-bound runner and receives its stage-specific bound. The template must **not** embed `--project` (the skill injects it). Absent, non-string, blank or `{args}`-less values are ignored and the historical `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`) command is emitted byte-identically, so existing repos are unaffected.
 **Deleted/non-existent paths are never selected (LP-0MTZYRTNF0092JKW):**
 `map_changed_to_tests()` excludes any changed path absent from the worktree
 (a deleted or renamed-away test file still appears in `git diff`), and
