@@ -571,12 +571,6 @@ def _terminal_update(updates: list) -> list[str]:
     return cmd
 
 
-# The sibling fix that restores the tracked-work-items block on a refused
-# remediation (SA-0MX36X40C0006637 AC5). These cases are red-first: a strict
-# xfail names the blocking fix item so the tree stays green until it lands, and
-# the fix must remove the markers (precedent: ``test_finish_child_lock.py``).
-REFUSAL_FIX_ITEM = "SA-0MX36XCJE0088IGL"
-
 #: The actionable refusal ``main_checkout_dev_commit_refusal`` returns when the
 #: audit runs from the ``dev`` main checkout. Patched in, never read from the
 #: ambient checkout, so the cases are deterministic in a worktree too (AC5).
@@ -585,17 +579,6 @@ REFUSAL_MESSAGE = (
     "(/home/rgardler/projects/SorraAgents): the main checkout's dev must "
     "only fast-forward from an already-pushed tip"
 )
-
-
-def _xfail_refused_tracking():
-    """Strict xfail for the refused-remediation-tracking contract."""
-    return pytest.mark.xfail(
-        strict=True,
-        reason=(
-            f"blocked on {REFUSAL_FIX_ITEM} "
-            "(refused remediation must still track CFP chores)"
-        ),
-    )
 
 
 def _cfp_create_commands(commands: list[list[str]]) -> list[list[str]]:
@@ -634,7 +617,6 @@ class TestPassingAuditFlagGatingEndToEnd:
         cmd = _terminal_update(updates)
         assert cmd[cmd.index("--needs-producer-review") + 1] == "yes"
 
-    @_xfail_refused_tracking()
     def test_refused_remediation_tracked_cfp_writes_no_producer_flag(self):
         """AC2: a refused remediation still tracks an already-tracked CFP.
 
@@ -662,7 +644,6 @@ class TestPassingAuditFlagGatingEndToEnd:
         # The existing chore is reused — the refusal must not mint a new one.
         assert _cfp_create_commands(commands) == []
 
-    @_xfail_refused_tracking()
     def test_refused_remediation_untracked_cfp_creates_one_chore_and_flags_once(
         self,
     ):

@@ -100,12 +100,6 @@ def _git_runner():
     return runner
 
 
-#: The sibling fix that restores the tracked-work-items block on a refused
-#: remediation (SA-0MX36X40C0006637 AC5). These cases are red-first: a strict
-#: xfail names the blocking fix item so the tree stays green until it lands, and
-#: the fix must remove the markers.
-REFUSAL_FIX_ITEM = "SA-0MX36XCJE0088IGL"
-
 #: The actionable refusal ``main_checkout_dev_commit_refusal`` returns when the
 #: audit runs from the ``dev`` main checkout. Patched in explicitly so the
 #: cases never depend on the ambient checkout (AC5).
@@ -114,17 +108,6 @@ REFUSAL_MESSAGE = (
     "(/home/rgardler/projects/SorraAgents): the main checkout's dev must "
     "only fast-forward from an already-pushed tip"
 )
-
-
-def _xfail_refused_tracking():
-    """Strict xfail for the refused-remediation-tracking contract."""
-    return pytest.mark.xfail(
-        strict=True,
-        reason=(
-            f"blocked on {REFUSAL_FIX_ITEM} "
-            "(refused remediation must still track CFP chores)"
-        ),
-    )
 
 
 def _cfp_chore_item(chore_id: str, key: str, *, status: str = "open") -> dict:
@@ -691,7 +674,6 @@ class TestRemediationLoop:
         assert results["iterations"] == 0
         assert not (tmp_path / "ruff.toml").exists()
 
-    @_xfail_refused_tracking()
     def test_refusal_skips_config_edit_and_commit_but_keeps_chore_tracking(
         self, tmp_path, capsys,
     ):
@@ -741,7 +723,6 @@ class TestRemediationLoop:
         assert results["chores_reused"] == [{"id": "CHORE-9", "key": key}]
         assert results["chores_created"] == 0
 
-    @_xfail_refused_tracking()
     def test_refusal_flags_producer_once_for_untracked_cfp(self, tmp_path):
         """AC3 at loop level: a refused remediation of an untracked medium/low
         CFP still creates exactly one tracking chore (no duplicate)."""

@@ -15548,6 +15548,14 @@ def _run_remediation_loop(
 
     *waivers* are producer-accepted false positives; waived findings never
     get a tracking chore and never block (SA-0MVZNECSD005XB42 AC3).
+
+    A refusal from ``main_checkout_dev_commit_refusal`` (audit launched from
+    the main checkout's ``dev``) skips ONLY the config-edit/commit path. The
+    bookkeeping below — the tracked-work-items block, the fail-safe demotion
+    and the fingerprint — never touches the working tree, so it still runs:
+    skipping it left every candidate false positive untracked and made a
+    passing audit re-arm ``needsProducerReview`` (SA-0MX36XCJE0088IGL,
+    regression of SA-0MVZNECSD005XB42 AC2).
     """
     max_iterations = _default_max_remediation_iterations()
     results: dict = {
@@ -15573,25 +15581,30 @@ def _run_remediation_loop(
     # ``_commit_config_remediation``'s own guard, applied *before* the working
     # tree is touched so the refusal leaves no residue.
     remediation_refusal = main_checkout_dev_commit_refusal(project_root)
+    # A refusal skips ONLY the config-edit/commit path (SA-0MX36XCJE0088IGL):
+    # returning here discarded the tracked-work-items block too, leaving every
+    # candidate false positive untracked so a passing audit re-armed
+    # --needs-producer-review.
+    remediation_allowed = not remediation_refusal
     if remediation_refusal:
         print(
             f"audit remediation skipped: {remediation_refusal}",
             file=sys.stderr,
         )
         results["remediation_refused"] = remediation_refusal
-        return results
-    try:
-        from code_review.scripts.code_quality import run_code_quality
-        from code_review.scripts.linter_runner import (
-            apply_ruff_remediation,
-            locate_ruff_config,
-        )
-    except ImportError:
-        # Remediation tooling unavailable — nothing to remediate.
-        return results
+    else:
+        try:
+            from code_review.scripts.code_quality import run_code_quality
+            from code_review.scripts.linter_runner import (
+                apply_ruff_remediation,
+                locate_ruff_config,
+            )
+        except ImportError:
+            # Remediation tooling unavailable — nothing to remediate.
+            return results
 
     iteration = 0
-    while iteration < max_iterations:
+    while remediation_allowed and iteration < max_iterations:
         targets = [
             e for e in results["fp_screen_results"] if e.get("remediable")
         ]
