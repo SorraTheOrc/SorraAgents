@@ -1266,16 +1266,33 @@ evidence.
 > [node-vitest-selection-order.md](node-vitest-selection-order.md)
 > (SA-0MW0LNT970057DM9).
 
-1. **Named test groups** — the smallest group in `.pi/test-config.json`
-   whose `paths` match a changed file wins and its `commands` run
-   (SA-0MUJKF2HP001BR51). `suiteCommands` no longer disables selection: it
+1. **Named test groups — the union of every match.**
+   `select_group_from_changed_files()` returns a `frozenset` of **every**
+   group in `.pi/test-config.json` whose `paths` match at least one changed
+   file (`None` when no group matches), so a cross-skill change set runs all
+   affected suites instead of one arbitrary pick (SA-0MUJKF2HP001BR51,
+   SA-0MVEJIHIG003WTH9). `full` is never a selection target: it is the
+   fallback scope, not a group a change set "wins". `ChangedScopeSelection.group`
+   carries that same `frozenset` back to the caller, and a multi-match reason
+   reads `matched groups 'audit', 'implement', 'test'` (singular
+   `matched group 'audit'` when one matched).
+   The set is built from **sorted** group names and every consumer iterates
+   `sorted(group)`, so the command order never depends on hash-seed set
+   iteration. Matched groups contribute their `commands` in that sorted
+   order, and `_union_commands()` de-duplicates the concatenation, so a group
+   matching several changed files contributes its command exactly once
+   (SA-0MWGB25NR009X9G0). `suiteCommands` no longer disables selection: it
    defines the full suite only, never the changed-scope subset
-   (SA-0MVL7YOMJ006UMDO). A group's commands only cover its own `paths`, so
-   any changed file **outside** them is unioned in from step 2: the emitted
-   command list is the group commands (declared order) followed by the
-   file-level commands (sorted), de-duplicated. A group-only match still
-   emits exactly the group commands, and when a changed source/test file
-   outside the group resolves to no runnable command the selection fails
+   (SA-0MVL7YOMJ006UMDO).
+   A group's commands only cover its own `paths`, so any changed file
+   **outside the union of every matched group's `paths`** is checked by
+   `_changed_outside_group_paths(changed, matched_groups, root)` — it accepts
+   a single group name or the iterable of every match — and unioned in from
+   step 2: the emitted command list is the group commands (sorted group
+   order) followed by the file-level commands (sorted), de-duplicated. A
+   group-only match still emits exactly the group commands, byte-for-byte
+   the historical single-group result, and when a changed source/test file
+   outside the union resolves to no runnable command the selection fails
    closed to the full suite instead of silently dropping it
    (SA-0MWA7OD8O001945I).
 2. **Convention mapping** — a changed file maps to its own tests:
@@ -1334,6 +1351,15 @@ generic list (SA-0MVL7YOMJ006UMDO):
 A scoped run never silently skips testing. `changed_scope_selection()`
 returns the reason alongside the commands (`None` commands = fallback);
 `changed_scope_commands()` is the thin commands-only wrapper.
+
+The multi-group surface in one place:
+
+| Symbol | Contract |
+|---|---|
+| `select_group_from_changed_files(changed_files, project_root)` | `frozenset[str] \| None` — **every** matching group (built from sorted names), or `None` when nothing matches (→ full fallback). |
+| `ChangedScopeSelection.group` | `frozenset[str] \| None` — the same set, so a caller sees all matches rather than one pick. |
+| `_changed_outside_group_paths(changed, group_names, project_root)` | Changed paths outside the **union** of the matched groups' `paths`; accepts one name or an iterable of every match. |
+| `_union_commands(*command_lists)` | Concatenation in argument order (sorted group commands first), de-duplicated. |
 
 **The fallback honours pinned suite commands
 (OSL-0MVNWYRQB0095WXQ).** When the fallback fires, the full-scope command set

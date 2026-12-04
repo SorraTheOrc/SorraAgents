@@ -952,7 +952,9 @@ until the terminal write):
    The changed-scope gate's node/vitest selection order (group → convention
    mapping → full fallback) and its real-gate proof are documented in
    [node-vitest-selection-order.md](node-vitest-selection-order.md)
-   (SA-0MW0LNT970057DM9).
+   (SA-0MW0LNT970057DM9); the union of every matched group that the gate runs
+   is documented in
+   [Changed-scope group union in the finish gate](#changed-scope-group-union-in-the-finish-gate-sa-0mvejihig003wth9).
 2. local `dev` fast-forward and post-push ancestry assertion (pre-existing)
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
@@ -1639,6 +1641,52 @@ configured runner):
   `PI_SEMAPHORE_DIR` so it never queues behind the finish gate's own slot
   (SA-0MUY6U05F008RG86 — see
   [test-skill-reference.md](test-skill-reference.md#06-nested-run-isolation-sa-0muy6u05f008rg86)).
+
+#### Changed-scope group union in the finish gate (SA-0MVEJIHIG003WTH9)
+
+The finish gate does not pick one group. `_run_group_from_changed_files()`
+asks the test skill's `changed_scope_selection()` for the change set and runs
+the **union of every matched group**: the selector collects each matched
+group's `commands` in sorted group-name order, unions in a file-level command
+for any changed file outside the union of those groups' `paths`, and
+de-duplicates the result with `_union_commands()`. The gate labels the run
+`tooling="group:<name>"` for a single match and `tooling="group:<a>,<b>,…"`
+(sorted) for several, so a finished run's verdict names exactly which suites
+ran. A cross-skill change set (e.g. `skill/implement/**` plus
+`skill/test/**`) therefore validates both suites locally instead of one
+arbitrary pick; the previous single-group behaviour silently skipped the
+other, so the push gate was the first place the omission surfaced.
+
+The group union runs **before** the file-level changed-file → test-file
+selector (`_run_changed_scope_selection`), because a group is a coarser but
+still targeted scope. `None` from the group path (no groups declared, no
+match, or the selector fails closed) falls through to the file-level
+selector and finally the full suite, so a scoped gate never silently runs
+nothing.
+
+**Convergence with `run_tests.py --scope changed` (single source of truth).**
+`_run_group_from_changed_files()` re-derives nothing: it calls the runner's
+own `changed_scope_selection` (imported as `_changed_scope_selection`, the
+same function object `run_tests.py --scope changed` uses, which in turn
+derives its group set from `select_group_from_changed_files`). The finish
+gate and the CLI therefore emit the **same command set for the same change
+set** by construction, so a developer's scoped run and the gate's verdict can
+never disagree (SA-0MWGB41O9003B3ZH, parent AC3). The union lives in one
+place; a change to it is a change to both entry points. A partial or older
+test-skill install that predates the union-aware selector has no `group`
+field on the selection, so `getattr(selection, "group", None)` degrades to
+the file-level path instead of raising mid-gate.
+
+**Per-command timeout for an N-group run.** `timeoutPerCommand` is
+deliberately *per command*, not a cumulative cap: a union of N groups runs N
+command sets sequentially, so the gate's worst-case budget is
+`N × timeoutPerCommand`. `run_tests.py` states both facts in its suite result
+(`command_count` and `total_timeout_seconds`, rendered as
+`commands=N total_timeout=…s` when `N > 1`), while the gate's fact fields
+keep `configured_timeout` per command. A cumulative cap is never enforced
+because it would truncate a legitimate multi-group run
+(SA-0MWGB3MMZ006HX3D); an operator who sees a timeout raises
+`timeoutPerCommand` with headroom over the green multi-group elapsed time.
 
 #### Gate-failure diagnostics (WL-0MVGUT787000LNDG)
 
