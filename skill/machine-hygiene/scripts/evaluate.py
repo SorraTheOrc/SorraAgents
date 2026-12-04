@@ -71,14 +71,16 @@ def run_workflow(
     actions = _pa.propose_remediations_from_metrics(before, pressures)
 
     # Step 4 — approval gate.
+    findings_rendered = False
     if auto_approve:
         approved = list(actions)
     else:
         output_fn(_tables.render_approval_gate(
             before, pressures, actions, ascii_only=ascii_only
         ))
+        findings_rendered = True
         approved = _tables.prompt_for_approval(
-            actions, input_fn=input_fn, output_fn=output_fn
+            actions, input_fn=input_fn, output_fn=output_fn, show_actions=False
         )
     approved_ids = {id(a) for a in approved}
     declined = [a for a in actions if id(a) not in approved_ids]
@@ -103,26 +105,43 @@ def run_workflow(
         "after": after,
         "before_table": before_table,
         "after_table": after_table,
+        # True when the approval gate already printed the before table,
+        # pressure analysis and proposed-actions table (interactive runs), so
+        # ``render_human()`` does not print them a second time.
+        "findings_rendered": findings_rendered,
     }
 
 
-def render_human(result: dict[str, Any]) -> str:
-    """Render the workflow result as human-readable text."""
-    parts = [result["before_table"], "", "## Pressure analysis", ""]
-    if result["pressures"]:
-        for pressure in result["pressures"]:
-            parts.append(
-                f"- **{pressure['metric']}** ({pressure['status']}): "
-                f"{pressure.get('summary', '')}"
-            )
-    else:
-        parts.append("No actionable pressure detected.")
+def render_human(
+    result: dict[str, Any], include_findings: bool | None = None
+) -> str:
+    """Render the workflow result as human-readable text.
 
-    parts.extend(["", _tables.render_proposed_actions(result["actions"])])
+    ``include_findings`` controls the before table, the pressure analysis and
+    the proposed-actions table. It defaults to
+    ``not result["findings_rendered"]``: an interactive run whose approval gate
+    already printed the findings does not repeat them, while the ``--yes`` path
+    (no gate) still prints them exactly once.
+    """
+    if include_findings is None:
+        include_findings = not result.get("findings_rendered", False)
+
+    sections: list[str] = []
+    if include_findings:
+        findings = [result["before_table"], "", "## Pressure analysis", ""]
+        if result["pressures"]:
+            for pressure in result["pressures"]:
+                findings.append(
+                    f"- **{pressure['metric']}** ({pressure['status']}): "
+                    f"{pressure.get('summary', '')}"
+                )
+        else:
+            findings.append("No actionable pressure detected.")
+        findings.extend(["", _tables.render_proposed_actions(result["actions"])])
+        sections.append("\n".join(findings))
 
     outcome = result["outcome"]
-    parts.extend([
-        "",
+    sections.append("\n".join([
         "## Outcome",
         "",
         f"- Approved: {outcome['approved_count']}",
@@ -133,8 +152,8 @@ def render_human(result: dict[str, Any]) -> str:
         f"- Failed: {len(outcome['failed'])}",
         "",
         result["after_table"],
-    ])
-    return "\n".join(parts)
+    ]))
+    return "\n\n".join(sections)
 
 
 def _build_parser() -> argparse.ArgumentParser:

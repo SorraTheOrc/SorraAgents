@@ -59,6 +59,10 @@ from skill.shared.tests import fake_herdr_cli as fake
 # Helpers
 # ---------------------------------------------------------------------------
 
+#: Sentinel: an omitted ``model`` must not be forwarded to the spawner (so the
+#: "caller omits the pair" backward-compatibility case stays observable).
+_UNSET = object()
+
 
 class _FakeCompleted:
     """Minimal ``subprocess.CompletedProcess`` stand-in."""
@@ -81,11 +85,15 @@ def _spawn(
     pi_bin: str | None = "/usr/local/bin/pi",
     proc: _FakeCompleted | None = None,
     raises: Exception | None = None,
+    model: object = _UNSET,
 ):
     """Invoke ``_default_session_spawner`` with external boundaries patched.
 
     Returns a ``(result, captured)`` tuple where *captured* exposes the
-    ``subprocess.run`` command and keyword arguments for assertion.
+    ``subprocess.run`` command and keyword arguments for assertion. A
+    non-sentinel *model* is forwarded as the resolved ``provider/model`` pair
+    the F4 slice adds to the spawner signature
+    (SA-0MWOVCDJ50076081).
     """
     captured: dict = {}
 
@@ -95,6 +103,10 @@ def _spawn(
         if raises is not None:
             raise raises
         return proc or _FakeCompleted()
+
+    spawn_kwargs: dict = {}
+    if model is not _UNSET:
+        spawn_kwargs["model"] = model
 
     with (
         patch(
@@ -112,6 +124,7 @@ def _spawn(
             timeout=3600,
             env={"PATH": "/usr/local/bin"},
             verbose=verbose,
+            **spawn_kwargs,
         )
 
     return result, captured
@@ -1361,3 +1374,388 @@ class TestDriveHoldsChildLockForSessionLifetime:
         )
         assert impl_mod._child_lock_global is None
         _assert_lock_free(LOCK_CHILD, store)
+
+
+# ---------------------------------------------------------------------------
+# 6. Spawn-argv model pinning for both transports (F2, SA-0MWOVC3OJ005K2NI)
+# ---------------------------------------------------------------------------
+#
+# This is the F2 *test-first* slice for the epic "drive cannot spawn headless
+# child sessions — `pi -p` fails model resolution" (parent SA-0MWOUI3Q0006TTSY).
+# F3 (SA-0MWOVCA0Z006RPIP) resolves a concrete `provider/model` pair before the
+# child loop; F4 (SA-0MWOVCDJ50076081) threads that pair into both spawners and
+# appends `--provider <p> --model <m>` to the child argv.
+#
+# These cases landed as **strict xfail tracer bullets** (red against the
+# pre-F4 spawners, neither of which accepted a `model` argument or emitted the
+# flags). F4 has landed the shared `_provider_model_argv` helper, the `model`
+# parameter on both spawners and the `_select_session_spawner` forwarding, so
+# the strict markers are removed here and the cases are live regression tests.
+#
+# Contract pinned here (single source of truth for F4):
+#
+#   ``_default_session_spawner(..., model: str | None = None)`` appends
+#   ``["--provider", provider, "--model", model_id]`` to the headless ``pi -p``
+#   command **before** ``--approve``/``--no-extensions``:
+#
+#       [pi_bin, "-p", "/skill:implement <child>",
+#        "--provider", provider, "--model", model_id,
+#        "--approve", "--no-extensions"]
+#
+#   ``_pane_session_spawner(..., model: str | None = None)`` appends the same
+#   pair inside the ``herdr agent start … -- <args>`` argument list, again
+#   **before** ``--approve``/``--no-extensions``:
+#
+#       ["agent", "start", <agent>, "--kind", "pi", "--pane", <id>,
+#        "--timeout", <ms>, "--",
+#        "--provider", provider, "--model", model_id,
+#        "--approve", "--no-extensions"]
+#
+#   ``model`` is the resolved single ``"provider/model"`` string (F3's verdict
+#   shape). The spawner splits it at the **first** ``/`` so a model id that
+#   itself contains a slash (``MunitoAI/deepseek-ai/deepseek-v4-flash``) keeps
+#   its full model half; only the provider/model boundary splits.
+#
+#   ``model=None`` (or omitted) keeps today's command byte-for-byte unchanged
+#   for direct/manual callers. The pair is authority in **argv only** — it never
+#   travels through the environment, so ``PANE_CHILD_ENV_KEYS`` is unchanged and
+#   no credential or model material is added to the pane environment.
+#
+# Post-F4 observation (recorded on SA-0MWOVC3OJ005K2NI): every case failed
+# with ``TypeError: … got an unexpected keyword argument 'model'`` before F4.
+# The live (non-xfail) cases pin the unchanged behaviour that F4 must preserve:
+# omitting the pair, and the pane env allow-list.
+
+#: The concrete pair F3 hands to a spawner for the historical "affected
+#: machine" configuration. Its provider contains a space and its model id does
+#: not — the two facts that make a naive ``split()``/``rsplit("/")`` wrong.
+_F2_MODEL = "Local Proxy/code"
+_F2_PROVIDER = "Local Proxy"
+_F2_MODEL_ID = "code"
+
+#: A concrete pair whose **model id itself contains a slash** — the case that
+#: pins "split at the first slash, not the last".
+_F2_SLASHED_MODEL = "MunitoAI/deepseek-ai/deepseek-v4-flash"
+_F2_SLASHED_PROVIDER = "MunitoAI"
+_F2_SLASHED_MODEL_ID = "deepseek-ai/deepseek-v4-flash"
+
+
+def _pane_spawn(*, model: object = _UNSET):
+    """Invoke ``_pane_session_spawner`` against a recording fake herdr CLI.
+
+    Returns ``(result, runner)`` so the caller can assert the exact herdr argv.
+    A non-sentinel *model* is forwarded as the resolved pair.
+    """
+    env = impl_mod._child_session_env(_pane_env(), worktree_path=PANE_WORKTREE)
+    client, runner = _pane_client(_pane_script(), env=env)
+    spawn_kwargs: dict = {}
+    if model is not _UNSET:
+        spawn_kwargs["model"] = model
+    result = impl_mod._pane_session_spawner(
+        PANE_CHILD, PANE_WORKTREE, 3600, env, client=client, **spawn_kwargs,
+    )
+    return result, runner
+
+
+class TestHeadlessSpawnerArgvModelPinning:
+    """The headless ``pi -p`` argv names the resolved pair explicitly (AC1)."""
+
+    def test_resolved_pair_adds_explicit_provider_and_model_flags(self):
+        """A resolvable pair yields an exact argv naming provider and model."""
+        result, captured = _spawn(child_id="SA-CHILD", model=_F2_MODEL)
+
+        assert result["success"] is True
+        assert captured["cmd"] == [
+            "/usr/local/bin/pi",
+            "-p",
+            "/skill:implement SA-CHILD",
+            "--provider",
+            _F2_PROVIDER,
+            "--model",
+            _F2_MODEL_ID,
+            "--approve",
+            "--no-extensions",
+        ]
+
+    def test_model_id_containing_a_slash_is_not_truncated(self):
+        """The provider/model split happens at the first ``/`` only.
+
+        A model id such as ``deepseek-ai/deepseek-v4-flash`` must reach the
+        child argv intact; a ``rsplit("/")`` would corrupt it into
+        ``provider="MunitoAI/deepseek-ai"``/``model="deepseek-v4-flash"``.
+        """
+        _result, captured = _spawn(
+            child_id="SA-CHILD", model=_F2_SLASHED_MODEL,
+        )
+
+        cmd = captured["cmd"]
+        assert cmd[3:7] == [
+            "--provider", _F2_SLASHED_PROVIDER,
+            "--model", _F2_SLASHED_MODEL_ID,
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "provider", "model_id"),
+        [
+            (_F2_MODEL, _F2_PROVIDER, _F2_MODEL_ID),
+            (
+                _F2_SLASHED_MODEL,
+                _F2_SLASHED_PROVIDER,
+                _F2_SLASHED_MODEL_ID,
+            ),
+            ("deepseek/deepseek-flash", "deepseek", "deepseek-flash"),
+        ],
+    )
+    def test_child_argv_carries_a_concrete_pair_without_wildcards(
+        self, model, provider, model_id,
+    ):
+        """AC4: a resolved pair is always concrete — no ``*``/``?`` is forwarded.
+
+        A wildcard can only ever be resolved (F3) to a concrete catalogue
+        entry before it reaches a spawner; this pins that the argv never
+        carries the literal pattern.
+        """
+        _result, captured = _spawn(child_id="SA-CHILD", model=model)
+
+        cmd = captured["cmd"]
+        assert provider in cmd
+        assert model_id in cmd
+        assert not any("*" in arg or "?" in arg for arg in cmd), (
+            f"a glob/wildcard reached the child argv: {cmd}"
+        )
+
+    def test_omitting_the_pair_keeps_the_current_command_unchanged(self):
+        """F4 AC2: a direct/manual caller that omits the pair is unchanged.
+
+        Live (not xfail) deliberately: this behaviour holds today and must keep
+        holding after F4 adds the optional argument.
+        """
+        _result, captured = _spawn(child_id="SA-CHILD")
+
+        assert captured["cmd"] == _expected_cmd("SA-CHILD")
+
+
+class TestPaneSpawnerArgvModelPinning:
+    """The pane ``herdr agent start`` argv names the same resolved pair (AC2)."""
+
+    def test_agent_start_argv_carries_provider_and_model_before_isolation(self):
+        """The pair sits inside ``herdr agent start … -- <args>``, pre-isolation."""
+        result, runner = _pane_spawn(model=_F2_MODEL)
+
+        assert result["success"] is True
+        start_argv = runner.arguments()[1]
+        assert start_argv == [
+            "agent", "start", PANE_AGENT_NAME, "--kind", "pi",
+            "--pane", "w1:p9", "--timeout", "300000",
+            "--",
+            "--provider", _F2_PROVIDER, "--model", _F2_MODEL_ID,
+            "--approve", "--no-extensions",
+        ]
+
+    def test_pane_argv_carries_a_concrete_pair_without_wildcards(self):
+        """AC4 parity: the pane transport forwards no literal wildcard either."""
+        _result, runner = _pane_spawn(model=_F2_SLASHED_MODEL)
+
+        start_argv = runner.arguments()[1]
+        assert _F2_SLASHED_PROVIDER in start_argv
+        assert _F2_SLASHED_MODEL_ID in start_argv
+        assert not any("*" in arg or "?" in arg for arg in start_argv), (
+            f"a glob/wildcard reached the pane child argv: {start_argv}"
+        )
+
+    def test_model_authority_is_argv_and_never_the_pane_environment(self):
+        """AC3: the pair is never smuggled through ``pane split --env``.
+
+        The pane environment stays a strict allow-list: only
+        ``PANE_CHILD_ENV_KEYS`` are forwarded, so neither the resolved model
+        pair nor credential material can ride along with it.
+        """
+        env = _pane_env(
+            DEEPSEEK_API_KEY="sk-secret",
+            PI_SESSION_ID="parent",
+            PI_SESSION_FILE="/sessions/parent.jsonl",
+        )
+        child_env = impl_mod._child_session_env(env, worktree_path=PANE_WORKTREE)
+        client, runner = _pane_client(_pane_script(), env=child_env)
+
+        impl_mod._pane_session_spawner(
+            PANE_CHILD, PANE_WORKTREE, 3600, child_env,
+            client=client, model=_F2_MODEL,
+        )
+
+        split_argv = runner.arguments()[0]
+        env_pairs = [
+            split_argv[index + 1]
+            for index, token in enumerate(split_argv)
+            if token == "--env"
+        ]
+        # Unchanged allow-list: recursion guard + worktree marker only.
+        assert env_pairs == [
+            "IMPLEMENT_DRIVE_ACTIVE=1",
+            f"IMPLEMENT_WORKTREE_PATH={PANE_WORKTREE}",
+        ]
+        for pair in env_pairs:
+            key, _, value = pair.partition("=")
+            assert key in impl_mod.PANE_CHILD_ENV_KEYS, pair
+            # No model/provider/credential material is added to the pane env.
+            assert _F2_PROVIDER not in value, pair
+            assert _F2_MODEL not in value, pair
+            assert "sk-secret" not in value, pair
+
+    def test_pane_child_env_keys_are_unchanged(self):
+        """AC3: the allow-list itself is unchanged (live regression guard).
+
+        Holds today and must keep holding: F4 adds the pair to argv only.
+        """
+        assert impl_mod.PANE_CHILD_ENV_KEYS == (
+            impl_mod.DRIVE_RECURSION_ENV,
+            impl_mod.WORKTREE_ENV,
+            impl_mod.ENV_LOCK_TOKEN,
+        )
+
+
+class TestUnresolvedModelIsRefused:
+    """AC3: a non-concrete pair refuses rather than spawning without flags.
+
+    F3's pre-flight keeps this unreachable in a production drive; the spawner
+    asserts it as a fail-safe so a direct caller can never silently fall back
+    to ambient model resolution.
+    """
+
+    @pytest.mark.parametrize(
+        "bad_model", ["MunitoAI/*", "Local Proxy", "", "Local Proxy/"],
+    )
+    def test_headless_spawner_refuses_without_spawning(self, bad_model):
+        result, captured = _spawn(child_id="SA-CHILD", model=bad_model)
+
+        assert result["success"] is False
+        # The process boundary was never reached: no flags-less spawn.
+        assert "cmd" not in captured
+        assert "Refusing to spawn" in result["reason"]
+        assert impl_mod.DRIVE_PROVIDER_ENV in result["reason"]
+
+    def test_headless_refusal_names_the_glob(self):
+        result, _captured = _spawn(child_id="SA-CHILD", model="MunitoAI/*")
+
+        assert "MunitoAI/*" in result["reason"]
+
+    def test_pane_spawner_refuses_before_splitting_a_pane(self):
+        result, runner = _pane_spawn(model="MunitoAI/*")
+
+        assert result["success"] is False
+        assert "Refusing to spawn" in result["reason"]
+        # No pane was split, no agent started, nothing prompted.
+        assert runner.arguments() == []
+
+
+class TestSelectSessionSpawnerForwardsTheResolvedPair:
+    """AC2: the selected spawner carries the pair for **both** transports."""
+
+    def test_headless_selection_binds_the_pair(self):
+        spawner = impl_mod._select_session_spawner(False, model=_F2_MODEL)
+
+        assert isinstance(spawner, functools.partial)
+        assert spawner.func is impl_mod._default_session_spawner
+        assert spawner.keywords["model"] == _F2_MODEL
+
+    def test_headless_selection_without_a_pair_is_the_plain_spawner(self):
+        assert impl_mod._select_session_spawner(False) is (
+            impl_mod._default_session_spawner
+        )
+
+    def test_injected_headless_spawner_receives_the_pair(self):
+        calls: list[dict] = []
+
+        def _recording(*_args, **kwargs):
+            calls.append(kwargs)
+            return {"success": True, "returncode": 0, "reason": ""}
+
+        spawner = impl_mod._select_session_spawner(
+            False, default=_recording, model=_F2_MODEL,
+        )
+        spawner("SA-CHILD", "/tmp/wt", 60, {})
+
+        assert calls == [{"model": _F2_MODEL}]
+
+    def test_pane_selection_binds_the_pair_with_focus_and_client(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            impl_mod, "_resolve_herdr_bin_path", lambda _env: FAKE_HERDR_BIN,
+        )
+
+        spawner = impl_mod._select_session_spawner(
+            True, env={"HERDR_ENV": "1"}, model=_F2_MODEL,
+        )
+
+        assert isinstance(spawner, functools.partial)
+        assert spawner.func is impl_mod._pane_session_spawner
+        assert spawner.keywords["model"] == _F2_MODEL
+        assert spawner.keywords["focus"] is False
+
+    def test_herdr_unavailable_fallback_still_binds_the_pair(
+        self, monkeypatch,
+    ):
+        """AC2: the fail-open headless fallback keeps the resolved pair."""
+        monkeypatch.setattr(
+            impl_mod, "_resolve_herdr_bin_path", lambda _env: None,
+        )
+
+        spawner = impl_mod._select_session_spawner(
+            True, env={"HERDR_ENV": "1"}, model=_F2_MODEL,
+        )
+
+        assert isinstance(spawner, functools.partial)
+        assert spawner.func is impl_mod._default_session_spawner
+        assert spawner.keywords["model"] == _F2_MODEL
+
+
+class TestPhaseDrivePinsTheResolvedPair:
+    """AC2/AC6: ``phase_drive`` supplies the resolved pair to both spawners."""
+
+    def test_pane_drive_names_the_resolved_pair_in_agent_start(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv("HERDR_BIN_PATH", FAKE_HERDR_BIN)
+        client, runner = _pane_client(_pane_script())
+        parent_reports = [
+            {"success": True, "next_child": PANE_CHILD,
+             "worktree_path": PANE_WORKTREE},
+            {"success": True, "parent_advanced": True, "message": "advanced",
+             "children_processed": []},
+        ]
+        resolution = {
+            "resolved": _F2_MODEL,
+            "source": "settings",
+            "pattern": _F2_MODEL,
+            "error": "",
+            "available_providers": ("Local Proxy",),
+        }
+
+        with (
+            patch.object(impl_mod, "wl_show", return_value={"id": "SA-PARENT"}),
+            patch.object(impl_mod, "wl_show_children", return_value=[
+                {"id": PANE_CHILD, "status": "open", "stage": "intake_complete"},
+            ]),
+            patch.object(impl_mod, "_discover_worktree", return_value=""),
+            patch.object(impl_mod, "wl_add_comment", return_value=True),
+        ):
+            report = impl_mod.phase_drive(
+                "SA-PARENT",
+                parent_runner=lambda *a, **k: parent_reports.pop(0),
+                pane_sessions=True,
+                pane_client=client,
+                resolve_drive_model=lambda _env, _wt: dict(resolution),
+            )
+
+        assert report["success"] is True
+        start_argv = runner.arguments()[1]
+        assert start_argv[
+            start_argv.index("--provider"):
+        ] == [
+            "--provider", _F2_PROVIDER,
+            "--model", _F2_MODEL_ID,
+            "--approve", "--no-extensions",
+        ]
+        assert report["children_driven"][0]["resolved_model"] == _F2_MODEL

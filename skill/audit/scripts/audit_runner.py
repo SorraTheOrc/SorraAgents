@@ -133,6 +133,9 @@ from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 try:
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
+    from shared.main_checkout_guard import (
+        main_checkout_dev_commit_refusal,
+    )
     from shared.process_semaphore import (
         DEFAULT_MAX_WORKERS,
         ENV_MAX_WORKERS,
@@ -155,6 +158,7 @@ try:
         resolve_worklog_flags as shared_resolve_worklog_flags,
     )
     from shared.timing import Timer as SharedTimer
+    from shared.tree_coverage import fetch_acceptance_criteria
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 from test.scripts.run_tests import (
@@ -167,6 +171,7 @@ from test.scripts.run_tests import (
 )
 from test_cache import (
     DEFAULT_TTL_SECONDS,
+    FINGERPRINT_KIND_TREE,
     mirror_cache_entries,
     query_cached,
     run_cached,
@@ -1542,28 +1547,54 @@ with a fingerprint are gated on content match instead (see
 ``_check_audit_freshness``).
 """
 
-AUDIT_CONTENT_FINGERPRINT_PREFIX = "Audit content fingerprint (v2): "
-"""Prefix of the versioned content-fingerprint metadata line in audit reports.
+AUDIT_CONTENT_FINGERPRINT_PREFIXES = {
+    2: "Audit content fingerprint (v2): ",
+    3: "Audit content fingerprint (v3): ",
+}
+"""Report-marker prefix for each accepted content-fingerprint schema.
 
 The content fingerprint is computed from the work item's OWN data only — a
-sha256 over the canonical ``{"schema": 2, "title_hash", "description_hash"}``
-payload, with **zero git invocations** (SA-0MVIDI8E00063OOP, superseding the
-per-touched-path formula of SA-0MSPZDALB000S18P). The description already
-contains the acceptance criteria and the Key Files section, so those are
-covered by ``description_hash``; comments and repository state never
+sha256 over the canonical payload (schema 2: ``{"schema": 2, "title_hash",
+"description_hash"}``; schema 3 additionally carries the ordered
+``acceptance_criteria`` rows ``{id, position, text, status}``), with **zero
+ git invocations** (SA-0MVIDI8E00063OOP, superseding the per-touched-path
+formula of SA-0MSPZDALB000S18P). The description already contains the
+acceptance criteria and the Key Files section, so those are covered by
+``description_hash`` in both schemas; comments and repository state never
 contribute. The line is embedded in the persisted report so a re-audit of an
 unchanged item can skip the pipeline in seconds instead of re-running it
 (SA-0MSKB6US1009CNHT).
 
-The ``v2`` version marker lets ``_extract_content_fingerprint`` distinguish
-this formula from the unversioned legacy lines written by earlier formulas,
-whose fingerprints cannot be recomputed. Legacy lines are ignored (→ ``None``)
-so those reports fall through to the existing time-gate floor instead of
-triggering a silent mass re-audit wave.
+The ``(v<schema>)`` version marker lets ``_extract_content_fingerprint``
+distinguish the declared formula from the unversioned legacy lines written by
+earlier formulas, whose fingerprints cannot be recomputed. Legacy lines are
+ignored (→ ``None``) so those reports fall through to the existing time-gate
+floor instead of triggering a silent mass re-audit wave.
+
+During the schema-2 → schema-3 transition (SA-0MX1TWA02003XA6F) both
+schemas are accepted: a stored audit declaring either is validated with that
+schema's formula, and ContextHub's ``python3 -c`` probe consumes the
+JSON-serialisable forms (``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` and
+this dict) so neither repository's release order can wedge the other's gates.
 """
 
-_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 2
-"""Schema version embedded in the fingerprint payload (item-data-only)."""
+#: Accepted content-fingerprint schemas (SA-0MX1TWA02003XA6F): a stored
+#: audit declaring either schema is validated with that schema's formula; any
+#: other declaration is rejected. ``sorted(...)`` is the JSON-serialisable
+#: form the ``python3 -c`` probe prints.
+_AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})
+
+#: Newest accepted schema — the default a fresh audit declares (kept as a
+#: single resolvable attribute so ContextHub's ``python3 -c`` probe keeps
+#: resolving it unchanged).
+_AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3
+
+#: Prefix of the marker a fresh audit report declares today. Tracks the
+#: newest accepted schema so the emitted ``(v<schema>)`` line always matches
+#: the digest formula the runner computed at persist time.
+AUDIT_CONTENT_FINGERPRINT_PREFIX = AUDIT_CONTENT_FINGERPRINT_PREFIXES[
+    _AUDIT_CONTENT_FINGERPRINT_SCHEMA
+]
 
 #: Marker prefix used to separate commit headers from file names in
 #: ``git log --name-only`` output (SA-0MSPZDALB000S18P).
@@ -2620,17 +2651,24 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     Two-stage freshness gate:
 
     1. **Content-based gate (primary, SA-0MSKB6US1009CNHT):** when the
-       stored audit report carries a **v2** content fingerprint (a sha256
-       over the item's own ``{schema: 2, title_hash, description_hash}``
-       payload, computed with zero git calls, SA-0MVIDI8E00063OOP), the
-       audit is fresh iff the fingerprint is unchanged. This makes re-audits
-       of unchanged items return the existing report in seconds instead of
+       stored audit report carries a **versioned content fingerprint** — a
+       sha256 over the item's own payload, schema 2 ``{schema: 2,
+       title_hash, description_hash}`` or schema 3 ``{schema: 3,
+       title_hash, description_hash, acceptance_criteria}``, computed with
+       zero git calls (SA-0MVIDI8E00063OOP) — the audit is fresh iff the
+       fingerprint is unchanged. The gate re-derives the fingerprint with
+       the STORED audit's declared schema, so a ``(v2)`` report is
+       validated with the schema-2 formula and a ``(v3)`` report with the
+       schema-3 formula (never a mismatched comparison); a declaration
+       outside the accepted set is rejected. This makes re-audits of
+       unchanged items return the existing report in seconds instead of
        re-running the pipeline, even when ``updatedAt`` moved for
        non-content reasons (e.g. a comment was added). Only a change to this
-       item's own title or description (which contains the ACs and Key Files)
+       item's own title, description (which contains the ACs and Key Files)
+       or — under schema 3 — its ordered acceptance-criteria rows
        invalidates freshness; repository state, touched-file edits, comments
-       and lifecycle fields never do.
-    2. **Time gate (floor):** when the stored report carries no v2
+       and lifecycle fields never do (SA-0MX1TWA02003XA6F).
+    2. **Time gate (floor):** when the stored report carries no versioned
        fingerprint (legacy audits persisted by earlier formulas, whose
        unversioned ``Audit content fingerprint:`` line is deliberately
        ignored, or manual reports), the 60s time gate is retained as the
@@ -2680,15 +2718,24 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
         return None
 
     # ── Content-based freshness gate (SA-0MSKB6US1009CNHT) ─────────────
-    # When the stored audit carries a v2 content fingerprint, freshness is
-    # decided by item-data match: re-auditing an item whose title and
-    # description are unchanged returns the existing report in seconds
+    # When the stored audit carries a versioned content fingerprint (v2 or
+    # v3), freshness is decided by item-data match: re-auditing an item
+    # whose own data is unchanged returns the existing report in seconds
     # instead of re-running the pipeline (SA-0MVIDI8E00063OOP: only the
-    # item's own data participates — no git calls, no comments).
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is not None:
+    # item's own data participates — no git calls, no comments). The digest
+    # is re-derived with the stored audit's DECLARED schema so the formula
+    # always matches the one that produced the stored value
+    # (SA-0MX1TWA02003XA6F); an out-of-set declaration is never accepted.
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        stored_schema, stored_fingerprint = declared
+        if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+            # Out-of-set declaration (e.g. v1/v4): rejected — stale so the
+            # pipeline re-runs rather than trusting an unknown formula.
+            return None
         current_fingerprint = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            schema=stored_schema,
         )
         if current_fingerprint is None:
             # Fingerprint cannot be computed now (e.g. wl show failed) —
@@ -2752,7 +2799,7 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
 # ---------------------------------------------------------------------------
 # ``needsProducerReview`` is a bare boolean, so it cannot answer "was this
 # reviewed?". Option B+ infers the answer from existing, content-scoped
-# state: a *passing* stored audit whose v2 content fingerprint equals the
+# state: a *passing* stored audit whose versioned content fingerprint equals the
 # item's current fingerprint, combined with a currently-cleared flag, can
 # only mean a producer cleared the review after that audit of identical
 # content. The runner then PRESERVES the flag (writes nothing) instead of
@@ -2792,18 +2839,23 @@ def _summarise_prior_audit(audit: object) -> dict | None:
     """Normalise a ``wl audit-show`` audit object for the review predicate.
 
     Returns ``{"readyToClose": bool, "fingerprint": str | None,
-    "auditedAt": str | None}`` (no ``currentFingerprint`` yet — the caller
-    attaches it once the pre-audit work item is known), or ``None`` when no
-    audit record exists. The fingerprint is the stored report's v2 content
-    fingerprint; a legacy/manual fingerprint-less report yields ``None`` so
-    the predicate fails safe and flags (Constraint: fail-safe direction).
+    "fingerprint_schema": int | None, "auditedAt": str | None}`` (no
+    ``currentFingerprint`` yet — the caller attaches it once the pre-audit
+    work item is known), or ``None`` when no audit record exists. The
+    fingerprint is the stored report's declared versioned content
+    fingerprint with its schema, so the caller can re-derive the CURRENT
+    digest with the same formula (SA-0MX1TWA02003XA6F); a
+    legacy/manual fingerprint-less report yields ``None`` so the predicate
+    fails safe and flags (Constraint: fail-safe direction).
     """
     if not isinstance(audit, dict):
         return None
     raw_output = audit.get("rawOutput") or audit.get("summary") or ""
+    declared = _extract_content_fingerprint(raw_output)
     return {
         "readyToClose": _audit_record_passed(audit.get("readyToClose")),
-        "fingerprint": _extract_content_fingerprint(raw_output),
+        "fingerprint": declared[1] if declared is not None else None,
+        "fingerprint_schema": declared[0] if declared is not None else None,
         "auditedAt": audit.get("auditedAt"),
     }
 
@@ -2851,9 +2903,10 @@ def _producer_review_preserved(wi: dict | None,
                                     review required (AC4)
     ==============================  ===================================
 
-    ``prior_audit`` carries the stored ``fingerprint`` and the
-    pre-audit ``currentFingerprint`` (both v2, item-data-only sha256 over
-    title + description), so the decision is content-scoped: a comment, a
+    ``prior_audit`` carries the stored ``fingerprint`` and its declared
+    schema plus the pre-audit ``currentFingerprint`` (both re-derived under
+    the stored schema, item-data-only sha256 over title + description +
+    schema-3 AC rows), so the decision is content-scoped: a comment, a
     lifecycle flip or an unrelated commit never invalidates a review.
     """
     if not isinstance(wi, dict) or not isinstance(prior_audit, dict):
@@ -2991,17 +3044,30 @@ def _resolve_producer_review_decision(ctx: _AuditContext,
       (SA-0MVZNECSD005XB42 AC2)
     - ``Yes`` on an audit-generated candidate-false-positive tracker chore →
       ``untouched`` (AC4)
-    - ship-triggered run (``--ship-triggered``) + top-level ``Yes`` or
-      ``No`` → ``untouched`` with reason "ship-triggered audit - flag
-      untouched" — the release's own verification re-audit never arms the
-      producer queue (SA-0MW92TODX00064XQ AC1/AC2/AC3); only ship-automated
-      invocations set the marker
+    - ship-triggered run (``--ship-triggered``) + top-level ``Yes`` of
+      **unchanged work** (reviewed unchanged, or never reviewed so there is
+      no prior review baseline) → ``untouched`` with reason "ship-triggered
+      audit - flag untouched": the release's own verification re-audit never
+      arms the producer queue (SA-0MW92TODX00064XQ AC1/AC2/AC3); only
+      ship-automated invocations set the marker
+    - ship-triggered ``Yes`` whose content changed since the last review →
+      falls through to the passing branch (preserved / candidate-false-
+      positive carve-outs intact) and normally ``required`` — the marker
+      never swallows the change signal (SA-0MWJ8WGQD0073MG1 AC3)
+    - ship-triggered ``No`` → falls through to the failing branch, so the
+      ordered carve-outs still apply (cascade-demotion-suppressed →
+      ``untouched``, child → ``untouched``, otherwise ``required``) — the
+      marker never swallows the failure signal (SA-0MWJ8WGQD0073MG1 AC2)
     - ``No`` + independent (not cascade-demotion-suppressed) + top-level →
       ``required`` regardless of ``merge_gate_blocker`` (AC3)
     - ``No`` + cascade-demotion-suppressed → ``untouched`` (producer Q2)
     - any verdict + child item → ``untouched`` (AC6, SA-0MSSVKYEW008PJ9H)
     - infrastructure failure / unparseable verdict / tainted ``No`` →
       ``untouched`` (producer Q3: neither set nor cleared)
+
+    The flag is therefore set **only when the audit failed for any reason,
+    or the audited content/code changed since the last producer review**
+    (SA-0MWJ8WGQD0073MG1 AC1/AC3).
 
     Resolved once before persistence (so the persisted report records the
     decision) and reused by ``_apply_terminal_lifecycle`` so the flag write
@@ -3011,6 +3077,13 @@ def _resolve_producer_review_decision(ctx: _AuditContext,
     fingerprint = (prior or {}).get("fingerprint")
     wi = ctx.wi
     top_level = not wi or not wi.get("parentId")
+    # Code/content-change signal, computed ONCE before the ship-triggered
+    # marker boundary is consulted: a prior review is stale unless a passing
+    # prior audit saw the same versioned content fingerprint with the flag already
+    # cleared (the existing preserved-review predicate, no new fingerprint
+    # logic). No prior audit → not stale: there is no review baseline to
+    # invalidate (SA-0MWJ8WGQD0073MG1 AC3).
+    review_stale = bool(prior) and not _producer_review_preserved(wi, prior)
 
     if verdict is None or ctx.script_failure is not None:
         return {
@@ -3031,14 +3104,18 @@ def _resolve_producer_review_decision(ctx: _AuditContext,
             "fingerprint": fingerprint,
         }
 
-    # Ship-triggered run (SA-0MW92TODX00064XQ AC1/AC2/AC3): a release-gate
-    # verification re-audit is NOT an independent review, so a top-level
-    # 'Yes' or 'No' leaves the producer-review flag untouched (neither set
-    # nor cleared). Only ship-automated invocations set the marker; every
-    # other lifecycle behaviour (the 'Yes' advance / 'No' demotion, the
-    # persisted report) is unchanged. Children remain covered by the child
-    # rule below.
-    if ctx.ship_triggered and top_level and verdict in ("yes", "no"):
+    # Ship-triggered marker boundary (SA-0MW92TODX00064XQ AC1/AC2/AC3,
+    # narrowed by SA-0MWJ8WGQD0073MG1 AC1/AC2/AC3): a release-gate
+    # verification re-audit is NOT an independent review, so it leaves the
+    # producer-review flag untouched ONLY when it is a passing top-level run
+    # over unchanged work (reviewed unchanged, or never reviewed). A failing
+    # 'No' and a 'Yes' whose content changed since the last review fall
+    # through to the branches below, so the marker never swallows the
+    # failure or change signal; the runner still never clears the flag —
+    # suppression is a non-write. Children remain covered by the child rule
+    # below.
+    if (ctx.ship_triggered and top_level and verdict == "yes"
+            and not review_stale):
         return {
             "action": PRODUCER_REVIEW_UNTOUCHED,
             "reason": "ship-triggered audit - flag untouched",
@@ -3145,23 +3222,52 @@ def _append_producer_review_metadata(report: str,
     return report.rstrip("\n") + "\n\n" + line + "\n"
 
 
-def _extract_content_fingerprint(report_text: str) -> str | None:
-    """Extract the v2 content fingerprint from a persisted audit report.
+#: Regex matching a versioned content-fingerprint metadata line
+#: (``Audit content fingerprint (v<schema>): <sha256-hex>``). Unversioned
+#: legacy lines (``Audit content fingerprint: <hex>``) do not match and are
+#: deliberately ignored — their fingerprints cannot be recomputed.
+_FINGERPRINT_LINE_RE = re.compile(
+    r"^Audit content fingerprint \(v(\d+)\): (\S+)\s*$"
+)
+
+
+def _content_fingerprint_prefix(schema: int) -> str:
+    """Report-marker prefix for a declared fingerprint *schema*.
+
+    Returns the ``Audit content fingerprint (v<schema>): `` line prefix for a
+    schema in the accepted set; a value outside the set raises ``ValueError``
+    rather than silently matching the wrong formula (SA-0MX1TWA02003XA6F).
+    """
+    try:
+        return AUDIT_CONTENT_FINGERPRINT_PREFIXES[int(schema)]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            f"unsupported fingerprint schema {schema!r}; expected one of "
+            f"{sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)}"
+        ) from None
+
+
+def _extract_content_fingerprint(report_text: str) -> tuple[int, str] | None:
+    """Extract a declared content fingerprint from a persisted audit report.
 
     The fingerprint is stored as a versioned metadata line in the report:
-    ``Audit content fingerprint (v2): <sha256-hex>`` (the item-data-only
-    formula, SA-0MVIDI8E00063OOP). Returns the fingerprint value only for
-    ``v2`` lines. Unversioned legacy lines (``Audit content fingerprint:
-    <hex>``) written by earlier formulas are **not** returned: their
-    fingerprints cannot be recomputed, so ``None`` lets the caller fall
-    through to the time-gate floor instead of triggering a mass re-audit.
+    ``Audit content fingerprint (v<schema>): <sha256-hex>`` for each accepted
+    schema (2 = item-data-only formula, 3 = criterion-aware,
+    SA-0MX1TWA02003XA6F). Returns ``(declared_schema, digest)`` for ANY
+    versioned line found — including a declaration outside the accepted set,
+    which the caller rejects rather than trusting — and ``None`` when the
+    report carries no versioned line. Unversioned legacy lines
+    (``Audit content fingerprint: <hex>``) written by earlier formulas are
+    **not** returned: their fingerprints cannot be recomputed, so ``None``
+    lets the caller fall through to the time-gate floor instead of triggering
+    a mass re-audit.
     """
     if not report_text:
         return None
     for line in report_text.splitlines():
-        if line.startswith(AUDIT_CONTENT_FINGERPRINT_PREFIX):
-            value = line[len(AUDIT_CONTENT_FINGERPRINT_PREFIX):].strip()
-            return value or None
+        match = _FINGERPRINT_LINE_RE.match(line.strip())
+        if match:
+            return int(match.group(1)), match.group(2)
     return None
 
 
@@ -3190,11 +3296,19 @@ def cmd_check_freshness(issue_id: str,
         data = _run_wl(runner, ["wl", "audit-show", issue_id, "--json"],
                        worklog_dir=worklog_dir)
         audit = data.get("audit") if isinstance(data, dict) else None
+        declared = None
         if isinstance(audit, dict):
             audited_at = audit.get("auditedAt")
-            has_fingerprint = _extract_content_fingerprint(
+            declared = _extract_content_fingerprint(
                 audit.get("rawOutput") or ""
-            ) is not None
+            )
+        # An out-of-set declaration is not a fingerprint the probe can trust
+        # (it cannot be recomputed with a known formula): ``hasFingerprint``
+        # stays False and the reason names the rejection.
+        has_fingerprint = (
+            declared is not None
+            and declared[0] in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS
+        )
         fresh_report = _check_audit_freshness(runner, issue_id,
                                               worklog_dir=worklog_dir)
         fresh = fresh_report is not None
@@ -3205,6 +3319,8 @@ def cmd_check_freshness(issue_id: str,
             reason = "no stored audit"
         elif has_fingerprint:
             reason = "content changed"
+        elif declared is not None:
+            reason = "declared fingerprint schema unsupported"
         else:
             reason = "stale (legacy audit, time gate)"
     except RuntimeError as exc:
@@ -3363,34 +3479,58 @@ def _resolve_touched_files(runner: Runner, issue_id: str,
 def _compute_content_fingerprint(runner: Runner, issue_id: str,
                                  worklog_dir: str | None = None,
                                  work_item: dict | None = None,
+                                 schema: int | None = None,
+                                 acceptance_criteria: list[dict] | None = None,
                                  ) -> str | None:
     """Compute the content fingerprint from the work item's OWN data only.
 
-    The fingerprint is a sha256 hex digest of the canonical JSON payload::
+    The fingerprint is a sha256 hex digest of the canonical JSON payload,
+    serialised with ``sort_keys=True`` (exactly the keys below):
 
-        {"schema": 2, "title_hash": <sha256(title)>,
-         "description_hash": <sha256(description)>}
+    * schema 2: ``{"schema": 2, "title_hash": <sha256(title)>,
+      "description_hash": <sha256(description)>}`` — the legacy
+      item-data-only payload, reproduced byte for byte for stored ``(v2)``
+      audits.
+    * schema 3 (default): the schema-2 payload plus the ordered
+      ``acceptance_criteria`` rows ``{"id", "position", "text", "status"}``
+      (SA-0MX1TWA02003XA6F), so a re-worded, re-ordered or re-statused
+      criterion invalidates a stored audit exactly as a description edit
+      does.
 
-    serialised with ``sort_keys=True`` (**exactly** these three keys). The
-    description contains the acceptance criteria AND the Key Files section, so
-    both are already covered by ``description_hash``; no comment-derived
-    input and no repository state are hashed. The computation performs
-    **zero git invocations** — it never calls the touched-file resolvers or
-    any ``git`` subprocess — so only a change to this work item's own
-    title/description invalidates a stored
-    audit (SA-0MVIDI8E00063OOP). Unrelated commits, working-tree changes,
+    The description contains the Key Files section, so it is covered by
+    ``description_hash`` in both schemas; no comment-derived input and no
+    repository state are hashed. The computation performs **zero git
+    invocations** — it never calls the touched-file resolvers or any ``git``
+    subprocess — so only a change to this work item's own title/description
+    (and, under schema 3, AC rows) invalidates a stored audit
+    (SA-0MVIDI8E00063OOP). Unrelated commits, working-tree changes,
     touched-file edits, comments and lifecycle-field changes never do.
+
+    *schema* selects the formula; ``None`` (the default) uses the newest
+    accepted schema. A value outside the accepted set returns ``None`` (fail
+    open) — the caller must never accept an unknown formula.
 
     *work_item* may be passed in to avoid a redundant ``wl show`` when the
     caller already fetched the item (SA-0MSL1Z7E9005TLBA); when omitted it is
-    fetched via ``wl show <id> --json``. A missing/garbage title or
+    fetched via ``wl show <id> --json``. *acceptance_criteria* mirrors it for
+    the schema-3 rows: a caller that already read the AC table passes the
+    rows to avoid a second subprocess; when omitted, the rows are read
+    read-only through ``shared.tree_coverage.fetch_acceptance_criteria``
+    (table first, prose fallback — prose rows hash with ``id``/``status``
+    ``None``; no rows hash as the empty list; either is deterministic). Any
+    AC-read failure fails open to ``None``. A missing/garbage title or
     description still yields a deterministic hash (empty string for missing,
     canonical JSON for non-string values).
 
     Returns the sha256 hex digest, or ``None`` (fail open → the caller re-runs
     the full audit pipeline) ONLY when the work item cannot be fetched
-    (``wl show`` failure) or the payload cannot be built.
+    (``wl show`` failure), the AC rows cannot be read, the schema is
+    out-of-set, or the payload cannot be built.
     """
+    if schema is None:
+        schema = _AUDIT_CONTENT_FINGERPRINT_SCHEMA
+    if schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+        return None
     if work_item is None:
         if not issue_id:
             return None
@@ -3407,15 +3547,50 @@ def _compute_content_fingerprint(runner: Runner, issue_id: str,
     try:
         title = _fingerprint_text(work_item.get("title"))
         description = _fingerprint_text(work_item.get("description"))
-        payload = json.dumps({
-            "schema": _AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+        payload = {
+            "schema": schema,
             "title_hash": hashlib.sha256(title.encode("utf-8")).hexdigest(),
             "description_hash": hashlib.sha256(
                 description.encode("utf-8")).hexdigest(),
-        }, sort_keys=True)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        }
+        if schema == 3:
+            payload["acceptance_criteria"] = _fingerprint_ac_rows(
+                runner, issue_id, worklog_dir=worklog_dir,
+                acceptance_criteria=acceptance_criteria,
+            )
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
     except Exception:  # noqa: BLE001 -- payload build failure → fail open
         return None
+
+
+def _fingerprint_ac_rows(runner: Runner, issue_id: str, *,
+                         worklog_dir: str | None = None,
+                         acceptance_criteria: list[dict] | None = None
+                         ) -> list[dict]:
+    """Ordered ``{id, position, text, status}`` rows for the schema-3 payload.
+
+    Uses the caller's prefetched rows when given (mirroring ``work_item=``,
+    SA-0MX1TWA02003XA6F); otherwise reads them read-only through
+    ``shared.tree_coverage.fetch_acceptance_criteria`` (table first, prose
+    fallback — never a write command). Any read failure raises; the caller
+    catches it and fails open to ``None`` so a criterion-blind digest is
+    never produced.
+    """
+    if acceptance_criteria is None:
+        acceptance_criteria = fetch_acceptance_criteria(
+            issue_id, runner=runner, worklog_dir=worklog_dir,
+        )
+    return [
+        {
+            "id": row.get("id"),
+            "position": row.get("position"),
+            "text": _fingerprint_text(row.get("text")),
+            "status": row.get("status"),
+        }
+        for row in acceptance_criteria
+    ]
 
 
 def _fingerprint_text(value: object) -> str:
@@ -4854,32 +5029,109 @@ def _evaluate_red_suite(
     }
 
 
+def _resolve_audited_tree(cwd: str) -> str | None:
+    """Resolve the tree SHA of the audited HEAD in *cwd*.
+
+    Mirrors ``implement.py``'s ``_resolve_commit_tree``: runs
+    ``git rev-parse HEAD^{tree}`` against the audited project root and
+    returns the tree SHA or ``None`` (fail-soft — a missing HEAD,
+    detached state, corrupt object, or git-subprocess failure all return
+    ``None`` rather than raising into the caller).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{tree}"],
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
 def _cached_red_failures(
     project_root: str | Path, commands: Sequence[str] | None = None,
 ) -> list[dict]:
     """Parse structured failures from RED cached full-suite entries (AC4).
 
     Reads the per-repo test cache READ-ONLY (``query_cached``) for each
-    full-suite command and parses the stored stdout/stderr of any non-zero
-    entry. Returns ``[]`` when no cached entry is red or none yields a
-    parseable failure record — the caller then executes the suite as on a
-    cache miss.
+    full-suite command, tree-first (the dev-push gate binds its verdict to
+    the pushed commit's tree SHA, ``git rev-parse HEAD^{tree}``), falling
+    back to the historical loose worktree query for legacy entries. Returns
+    ``[]`` when no cached entry is red or none yields a parseable failure
+    record — the caller then executes the suite as on a cache miss.
+
+    Each returned failure record carries machine-readable provenance
+    (``fingerprint_kind`` and, when tree-keyed, ``tree``) so a reused
+    gate verdict is distinguishable from a loose-key entry.
     """
     root = Path(project_root).resolve()
+    cwd_str = str(root)
     if commands is None:
         commands = full_suite_commands(root)
+
+    # Resolve the audited HEAD's tree once; a tree miss degrades to the
+    # historical loose-worktree query (fail-soft, never raises).
+    tree_sha = _resolve_audited_tree(cwd_str)
+
     failures: list[dict] = []
     for command in commands:
-        try:
-            entry = query_cached(command, cwd=str(root), ttl=AUDIT_CACHE_TTL_SECONDS)
-        except Exception:  # noqa: BLE001, S112 -- a cache error is treated as a miss
-            continue
+        entry = None
+        provenance: dict[str, str] = {}
+
+        # Tree-first: the dev-push gate binds its verdict to the pushed
+        # commit's tree SHA, so consult that key before the legacy
+        # loose-worktree key.  A hit (green or red) is authoritative; only a
+        # genuine tree miss falls back to the loose query.
+        if tree_sha is not None:
+            try:
+                entry = query_cached(
+                    command,
+                    cwd=cwd_str,
+                    ttl=AUDIT_CACHE_TTL_SECONDS,
+                    fingerprint=tree_sha,
+                    fingerprint_kind=FINGERPRINT_KIND_TREE,
+                )
+            except Exception:  # noqa: BLE001 -- cache error is a miss
+                entry = None
+            if entry is not None:
+                provenance = {
+                    "fingerprint_kind": FINGERPRINT_KIND_TREE,
+                    "tree": tree_sha,
+                }
+
+        # Legacy loose-worktree fallback — byte-for-byte today's query.
+        # A tree-keyed entry for a *different* tree cannot leak through here:
+        # the cache key matches the exact fingerprint, so a red verdict for
+        # another tree is never attributed to the audited HEAD.
+        if entry is None:
+            try:
+                entry = query_cached(
+                    command, cwd=cwd_str, ttl=AUDIT_CACHE_TTL_SECONDS,
+                )
+            except Exception:  # noqa: BLE001, S112 -- cache error is a miss
+                continue
+            if entry is not None:
+                provenance = {"fingerprint_kind": "worktree"}
+
         if not entry or int(entry.get("exit_code", 0)) == 0:
+            continue
+        # Changed-scope (partial) runs are never full-suite evidence — the
+        # same rule the green-evidence classifier applies
+        # (SA-0MT6CEO700058ZEN). A tree-keyed/loose entry that slips past the
+        # classifier gate must not become red diagnostics here either.
+        if entry.get("scope", "full") != "full":
             continue
         output = f"{entry.get('stdout', '')}\n{entry.get('stderr', '')}"
         for failure in parse_failures(command, output):
             failure["suite_command"] = command
+            failure.update(provenance)
             failures.append(failure)
+
     return failures
 
 
@@ -7577,6 +7829,349 @@ def _extract_acs(description: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Acceptance-criteria table reconciliation (SA-0MWY747SX001YBR6)
+# ---------------------------------------------------------------------------
+#
+# The worklog ``acceptance_criteria`` table uses the status vocabulary
+# ``met``, ``unmet``, ``partial`` or ``modified`` (see
+# ``skill/shared/tree_coverage.py``). The audit's own per-criterion verdict
+# vocabulary is ``met``, ``unmet``, ``partial`` or ``adjusted``. The two line
+# up one-for-one except ``modified`` <-> ``adjusted``: both mean "implemented
+# with acceptable variance from the original wording". A ``modified`` table
+# row is therefore reported under the audit's ``adjusted`` verdict, carrying
+# its preserved original wording (``original_text``) and the reason for the
+# change (``justification``).
+#
+# Per-criterion status is ADVISORY (ContextHub decision Q3): it never changes
+# a criterion's audit verdict and never gates closure. It only informs the
+# report so a ``met`` criterion is visibly not a gap and a ``modified`` one
+# shows what changed and why.
+
+#: Source marker for criteria read from the worklog ``acceptance_criteria``
+#: table, mirrored from ``shared.tree_coverage`` so a report can name the path
+#: that supplied its criteria.
+AC_TABLE_SOURCE = "table"
+
+#: Source marker for criteria parsed from the description's prose section —
+#: the documented fallback for a store that has not run ``wl doctor upgrade``.
+AC_PROSE_SOURCE = "prose"
+
+#: Table AC status -> audit verdict. ``modified`` is the one non-identity
+#: mapping: it becomes ``adjusted`` (acceptable variance). The mapping is
+#: deliberately small so an unknown status can never silently become ``met``.
+AC_STATUS_TO_VERDICT: dict[str, str] = {
+    "met": VERDICT_MET,
+    "unmet": VERDICT_UNMET,
+    "partial": VERDICT_PARTIAL,
+    "modified": VERDICT_ADJUSTED,
+}
+
+
+def _table_status_to_verdict(status: str | None) -> str | None:
+    """Map an AC-table ``status`` onto the audit verdict vocabulary.
+
+    ``modified`` maps to ``adjusted``; every other known status maps to
+    itself. An absent or unknown status returns ``None`` so an un-migrated
+    (prose) criterion stays anonymous rather than being guessed at.
+    """
+    if not isinstance(status, str):
+        return None
+    return AC_STATUS_TO_VERDICT.get(status.strip().lower())
+
+
+def _acs_from_rows(rows: list[dict]) -> list[str]:
+    """Return the criterion texts from structured AC rows, in order."""
+    return [
+        row["text"]
+        for row in rows
+        if isinstance(row.get("text"), str)
+    ]
+
+
+def _prefetch_ac_rows(
+    work_item_id: str,
+    runner: Runner | None = None,
+    worklog_dir: str | None = None,
+) -> list[dict] | None:
+    """The audit's ONE raw AC-row read (SA-0MX1UQUII001SXTX AC2).
+
+    Reads the ordered rows exactly the way :func:`_compute_content_fingerprint`
+    re-derives them (``shared.tree_coverage.fetch_acceptance_criteria`` with
+    its default prose fallback), so the hashed payload hashes the same rows a
+    later freshness gate reads byte for byte. The raw rows carry ``id`` and
+    ``position`` (the digest hashes them); the audit's own normalisation
+    (``_read_acs_rows``) consumes the same list without a second fetch.
+
+    Fail-open: an unreadable table raises inside the reader, so this returns
+    ``None`` — the caller must fail open to a ``None`` fingerprint (the
+    pipeline re-runs) rather than hash a partial/unknown row set. A readable
+    empty set returns ``[]``.
+    """
+    if not work_item_id:
+        return None
+    try:
+        return fetch_acceptance_criteria(
+            work_item_id, runner=runner, worklog_dir=worklog_dir,
+        )
+    except Exception:  # noqa: BLE001 -- fail open: never a partial digest
+        return None
+
+
+def _read_acs_rows(
+    work_item_id: str,
+    description: str,
+    runner: Runner | None = None,
+    worklog_dir: str | None = None,
+    raw_rows: list[dict] | None = None,
+) -> list[dict]:
+    """Read a work item's acceptance criteria table-first, prose fallback.
+
+    Delegates to :func:`shared.tree_coverage.fetch_acceptance_criteria` so a
+    migrated store is read from the ``acceptance_criteria`` table
+    (``wl ac show <id> --json``) and a store that has not run
+    ``wl doctor upgrade`` falls back to the description's ``## Acceptance
+    Criteria`` prose. Every returned row carries ``text``, ``status``,
+    ``original_text``, ``justification`` and ``source`` (``table`` or
+    ``prose``).
+
+    *raw_rows* (SA-0MX1UQUII001SXTX) is the prefetched raw row list from
+    :func:`_prefetch_ac_rows` (id/position-preserving): when given, the
+    normalisation below runs over it instead of issuing a second
+    ``wl ac show``. ``None`` (no prefetch — e.g. the child-verdict call
+    sites) keeps the historical self-fetch.
+
+    When the shared reader yields nothing at all, the audit's own description
+    parser supplies the historical ``"No acceptance criteria defined."``
+    sentinel so the zero-AC warning path is unchanged. Read-only: the table is
+    never written to.
+    """
+    rows: list[dict] = []
+    if work_item_id:
+        if raw_rows is not None:
+            rows = raw_rows
+        else:
+            try:
+                rows = fetch_acceptance_criteria(
+                    work_item_id,
+                    runner=runner,
+                    worklog_dir=worklog_dir,
+                    prose_fallback=False,
+                )
+            except Exception:  # noqa: BLE001 -- AC reads must never abort the audit
+                rows = []
+    normalised: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        # Only table-backed rows replace the description prose. The shared
+        # reader's own prose fallback is deliberately discarded here so the
+        # audit keeps its historical `_extract_acs` parsing for an un-migrated
+        # store (byte-identical prompts and verdicts) — the reader is the
+        # table path only for the audit (SA-0MWY747SX001YBR6).
+        if row.get("source") != AC_TABLE_SOURCE:
+            continue
+        text = row.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        normalised.append({
+            "text": text,
+            "status": row.get("status"),
+            "original_text": row.get("original_text"),
+            "justification": row.get("justification"),
+            "source": AC_TABLE_SOURCE,
+        })
+    if normalised:
+        return normalised
+    return [
+        {
+            "text": text,
+            "status": None,
+            "original_text": None,
+            "justification": None,
+            "source": AC_PROSE_SOURCE,
+        }
+        for text in _extract_acs(description or "")
+    ]
+
+
+def _ac_table_metadata(row: dict | None) -> dict:
+    """Return the advisory table metadata for one criterion row.
+
+    The metadata is advisory: it is recorded on the AC result for the report
+    and never used to change a verdict or gate closure.
+    """
+    if not isinstance(row, dict):
+        return {}
+    status = row.get("status")
+    if not status:
+        # A prose (or status-less) row carries no advisory table metadata, so
+        # the verdict result keeps its historical shape.
+        return {}
+    return {
+        "table_status": status,
+        "table_verdict": _table_status_to_verdict(status),
+        "original_text": row.get("original_text"),
+        "justification": row.get("justification"),
+        "ac_source": row.get("source"),
+    }
+
+
+def _attach_ac_table_metadata(
+    ac_results: list[dict],
+    ac_rows: list[dict] | None,
+) -> list[dict]:
+    """Attach advisory AC-table metadata to each verdict result.
+
+    Results are matched to rows by criterion text, falling back to position
+    when the wording is unavailable. Existing metadata is preserved
+    (idempotent), so the helper can run both when results are built and again
+    before the report is assembled after a bounded re-ask. A criterion with no
+    table row keeps its historical shape: no advisory keys are added.
+    """
+    if not ac_rows:
+        return ac_results
+    by_text = {
+        row.get("text"): row
+        for row in ac_rows
+        if isinstance(row.get("text"), str)
+    }
+    for index, result in enumerate(ac_results):
+        if not isinstance(result, dict):
+            continue
+        row = by_text.get(result.get("text"))
+        if row is None and index < len(ac_rows):
+            row = ac_rows[index]
+        metadata = _ac_table_metadata(row)
+        for key, value in metadata.items():
+            result.setdefault(key, value)
+    return ac_results
+
+
+def _advisory_gap_criteria(ac_results: list[dict]) -> list[dict]:
+    """Return criteria whose TABLE status is a genuine gap.
+
+    A ``met`` criterion is never a gap, and a ``modified`` criterion is
+    acceptable variance (the audit's ``adjusted`` verdict) — neither is
+    returned. Only ``unmet`` and ``partial`` table statuses are advisory gaps.
+    This classification is informative only: it never gates closure.
+    """
+    gaps: list[dict] = []
+    for result in ac_results:
+        if not isinstance(result, dict):
+            continue
+        if result.get("table_status") in ("unmet", "partial"):
+            gaps.append(result)
+    return gaps
+
+
+def _modified_ac_criteria(ac_results: list[dict]) -> list[dict]:
+    """Collect the criteria whose TABLE status is ``modified``.
+
+    Each entry carries the audit's ``adjusted`` verdict mapping, the current
+    wording, the preserved ``original_text`` and the modification
+    ``justification`` so the deviation is visible in the report. This is the
+    same shape the plan/intake coverage review surfaces, keeping the two
+    skills' reports consistent.
+    """
+    modified: list[dict] = []
+    for result in ac_results:
+        if not isinstance(result, dict):
+            continue
+        if result.get("table_status") != "modified":
+            continue
+        modified.append({
+            "text": result.get("text"),
+            "verdict": result.get("verdict"),
+            "table_verdict": result.get("table_verdict") or VERDICT_ADJUSTED,
+            "original_text": result.get("original_text"),
+            "justification": result.get("justification"),
+        })
+    return modified
+
+
+def _has_table_status(ac_results: list[dict]) -> bool:
+    """Return True when any criterion carries an AC-table status."""
+    return any(
+        isinstance(result, dict) and result.get("table_status")
+        for result in ac_results
+    )
+
+
+def _modified_criteria_note(
+    ac_results: list[dict],
+    heading: str = "### Modified criteria (advisory)",
+) -> list[str]:
+    """Render the advisory ``modified`` criteria section.
+
+    Returns an empty list when no criterion has a ``modified`` table status,
+    so an un-migrated/prose report is byte-identical to the historical one.
+    Each entry names the mapped ``adjusted`` verdict, the current wording, the
+    preserved original wording and the justification.
+    """
+    modified = _modified_ac_criteria(ac_results)
+    if not modified:
+        return []
+    lines = [
+        "",
+        heading,
+        "",
+        "These criteria were re-worded from their original form (table status "
+        "`modified`, reported as the audit's `adjusted` verdict — acceptable "
+        "variance). The original wording and the reason are shown verbatim. "
+        "This is advisory only: AC status never gates closure.",
+        "",
+    ]
+    for entry in modified:
+        lines.append(f"- **{entry.get('text', '')}**")
+        if entry.get("original_text"):
+            lines.append(f"  - Original: {entry['original_text']}")
+        if entry.get("justification"):
+            lines.append(f"  - Justification: {entry['justification']}")
+    return lines
+
+
+def _ac_table_reconciliation_payload(
+    ac_results: list[dict],
+    child_results: list[dict] | None = None,
+) -> dict:
+    """Build the machine-readable advisory AC-table reconciliation payload.
+
+    Mirrors the report's advisory sections for ``--json`` consumers: the
+    ``modified`` criteria (each with ``original_text`` and ``justification``,
+    mapped to the ``adjusted`` verdict) and the criteria whose table status is
+    a genuine gap (``unmet``/``partial``) — a ``met`` criterion is never a gap.
+    ``advisory: true`` marks the block as informational: it never drives
+    ``ready_to_close``.
+    """
+    modified = _modified_ac_criteria(ac_results)
+    gaps = [
+        {"text": r.get("text"), "table_status": r.get("table_status")}
+        for r in _advisory_gap_criteria(ac_results)
+    ]
+    for child in child_results or []:
+        child_id = child.get("id") if isinstance(child, dict) else None
+        child_acs = child.get("ac_results", []) if isinstance(child, dict) else []
+        for entry in _modified_ac_criteria(child_acs):
+            modified.append({**entry, "child_id": child_id})
+        for gap in _advisory_gap_criteria(child_acs):
+            gaps.append({
+                "text": gap.get("text"),
+                "table_status": gap.get("table_status"),
+                "child_id": child_id,
+            })
+    return {
+        "advisory": True,
+        "modified_criteria": modified,
+        "gap_criteria": gaps,
+        "note": (
+            "AC status is advisory in this phase (ContextHub decision Q3): "
+            "a `modified` status maps to the audit's `adjusted` verdict and "
+            "never gates closure; a `met` criterion is never a gap."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Phase 2 file-scope manifest (SA-0MSAIXI1E005SZPV)
 # ---------------------------------------------------------------------------
 
@@ -8430,9 +9025,11 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
       evidence because a herdr entry never satisfies a full-suite AC (AC2).
 
     *content_fingerprint* is the content fingerprint (a sha256 over the work
-      item's own title + description payload, zero git calls, see
+      item's own title + description + — for the current schema — its ordered
+      AC rows, zero git calls, see
       ``_compute_content_fingerprint``) captured at audit time. When provided,
-      a versioned ``Audit content fingerprint (v2): <hex>`` line is emitted
+      a versioned ``Audit content fingerprint (v<schema>): <hex>`` line is
+      emitted (the marker tracks the newest accepted schema)
       near the header so the persisted report carries the freshness gate data
       (SA-0MSKB6US1009CNHT, SA-0MVIDI8E00063OOP). The line is parsed back by
       ``_extract_content_fingerprint``.
@@ -8819,8 +9416,16 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     lines.append("")
     lines.append("## Acceptance Criteria Status")
     lines.append("")
-    lines.append("| # | Criterion | Verdict | Evidence |")
-    lines.append("|---|-----------|---------|----------|")
+    # Advisory AC-table status (SA-0MWY747SX001YBR6): the column only appears
+    # when at least one criterion came from the acceptance-criteria table, so
+    # an un-migrated/prose report keeps its historical layout byte-for-byte.
+    show_table_status = _has_table_status(ac_results)
+    if show_table_status:
+        lines.append("| # | Criterion | Verdict | Table status | Evidence |")
+        lines.append("|---|-----------|---------|--------------|----------|")
+    else:
+        lines.append("| # | Criterion | Verdict | Evidence |")
+        lines.append("|---|-----------|---------|----------|")
 
     if ac_results and ac_results[0].get("text") == "No acceptance criteria defined.":
         lines.append("")
@@ -8828,9 +9433,21 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     else:
         for i, r in enumerate(ac_results, 1):
             evidence = r.get("evidence", "") or ""
-            lines.append(
-                f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
-            )
+            if show_table_status:
+                table_status = r.get("table_status") or "—"
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {table_status} | {evidence} |"
+                )
+            else:
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
+                )
+
+    # Advisory ``modified`` criteria (SA-0MWY747SX001YBR6): a re-worded row is
+    # surfaced with its preserved original wording and justification under the
+    # audit's ``adjusted`` verdict. Advisory only — never a closure gate; the
+    # section is omitted entirely when no criterion is ``modified``.
+    lines.extend(_modified_criteria_note(ac_results))
 
     # Merge gate evidence (SA-0MT456M27001LRTL): the Phase 1 gate's
     # integration check command + result, recorded in the persisted report
@@ -9114,10 +9731,12 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     *model_source* is the source of the model (``"local"`` or ``"remote"``).
     *content_fingerprint* is the content fingerprint (a sha256 over the child's
       own title + description payload, zero git calls, see
-      ``_compute_content_fingerprint``) captured at audit time. When provided,
-      a versioned ``Audit content fingerprint (v2): <hex>`` line is emitted
-      near the header so the persisted child report stays content-gate-able on
-      future parent runs (LP-0MSQ32MF200675AR, SA-0MVIDI8E00063OOP).
+      ``_compute_content_fingerprint`` — schema 3 also covers the ordered AC
+      rows) captured at audit time. When provided, a versioned
+      ``Audit content fingerprint (v<schema>): <hex>`` line is emitted near
+      the header using the newest accepted prefix (currently ``(v3)``), so the
+      persisted child report stays content-gate-able on future parent runs
+      (LP-0MSQ32MF200675AR, SA-0MVIDI8E00063OOP, SA-0MX1TWA02003XA6F).
 
     Ready-to-close logic:
       - All acceptance criteria must be ``met`` or ``adjusted``.
@@ -9153,9 +9772,17 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
         "",
         "## Acceptance Criteria Status",
         "",
-        "| # | Criterion | Verdict | Evidence |",
-        "|---|-----------|---------|----------|",
     ])
+
+    # Advisory AC-table status (SA-0MWY747SX001YBR6): the column only appears
+    # when the child's criteria came from the acceptance-criteria table.
+    show_table_status = _has_table_status(ac_results)
+    if show_table_status:
+        lines.append("| # | Criterion | Verdict | Table status | Evidence |")
+        lines.append("|---|-----------|---------|--------------|----------|")
+    else:
+        lines.append("| # | Criterion | Verdict | Evidence |")
+        lines.append("|---|-----------|---------|----------|")
 
     if not ac_results:
         lines.append("")
@@ -9163,11 +9790,19 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     else:
         for i, r in enumerate(ac_results, 1):
             evidence = r.get("evidence", "") or ""
-            lines.append(
-                f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
-            )
+            if show_table_status:
+                table_status = r.get("table_status") or "—"
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {table_status} | {evidence} |"
+                )
+            else:
+                lines.append(
+                    f"| {i} | {r['text']} | {r['verdict']} | {evidence} |"
+                )
 
-    # Variance Decisions section for child report
+    # Advisory ``modified`` criteria, shown with original text + justification.
+    lines.extend(_modified_criteria_note(ac_results))
+
     variance_criteria = [
         {"index": i + 1, "text": r["text"], "evidence": r.get("evidence", "") or ""}
         for i, r in enumerate(ac_results)
@@ -9213,18 +9848,26 @@ def _persist_child_audit(
     parent-persisted child audits stay content-gate-able on future runs
     (LP-0MSQ32MF200675AR).
 
-    **Lifecycle neutrality (SA-0MVI35BIU002MTZQ AC1/AC2).** A child audit
-    persisted by a parent run is a read-only side effect of the parent: it
-    must never change the child's lifecycle. ``wl audit-set
-    --ready-to-close no`` unconditionally reverts a ``completed``/
-    ``in_review`` item to ``open``/``plan_complete`` (a deliberate primitive
-    for independently re-audited items, WL-0MSKHYI5U0069FVV), so after
-    persisting we restore the captured pre-persist (status, stage) when the
-    readback shows the primitive changed it. *runner* (the parent's
-    injectable runner) is used for the readback/restore; when omitted (unit
-    tests / callers without one) no restore is attempted. The restore also
-    un-blocks any dependent the transient reversion cascaded to ``blocked``
-    (the worklog dependency engine reconciles on the child's update).
+    **Lifecycle neutrality (SA-0MVI35BIU002MTZQ AC1/AC2,
+    WL-0MX58L8GA003HXM6).** A child audit persisted by a parent run is a
+    read-only side effect of the parent: it must never change the child's
+    lifecycle. Two layers enforce that:
+
+    1. ``persist_audit(..., preserve_lifecycle=True)`` writes the verdict with
+       ``--preserve-lifecycle``, so ``wl`` never demotes the child — no
+       demotion means no restore, which removes the race that used to leave a
+       delivered child parked at ``open``/``plan_complete``
+       (SA-0MX613YUO004C5ZL).
+    2. The captured pre-persist (status, stage) is still restored when the
+       readback shows the lifecycle moved — the safety net for a child demoted
+       by a legacy ``wl`` build (or by an injected ``persist_audit`` that
+       predates the keyword). A restore that cannot be confirmed is persisted
+       as a comment on the child naming the prior lifecycle, never
+       stderr-only. *runner* (the parent's injectable runner) is used for the
+       readback/restore; when omitted (unit tests / callers without one) no
+       restore is attempted. The restore also un-blocks any dependent the
+       transient reversion cascaded to ``blocked`` (the worklog dependency
+       engine reconciles on the child's update).
 
     Returns (rc, report_text).
     rc == 0 on success; rc == PERSIST_CONTENT_INVALID (4) when only the
@@ -9245,7 +9888,7 @@ def _persist_child_audit(
         content_fingerprint=content_fingerprint,
     )
 
-    rc = persist_audit(child_id, report, worklog_dir=worklog_dir)
+    rc = _persist_child_report(child_id, report, worklog_dir)
     if runner is not None:
         # Undo the `audit-set` reversion side effect immediately so the
         # demotion window is as short as possible (dependents blocked by the
@@ -9258,6 +9901,73 @@ def _persist_child_audit(
             runner=runner, worklog_dir=worklog_dir,
         )
     return rc, report
+
+
+def _persist_child_report(child_id: str, report: str, worklog_dir: str | None) -> int:
+    """Persist a cascade child audit with lifecycle preservation.
+
+    A child verdict persisted by its parent's audit is a read-only side effect:
+    it is written with ``preserve_lifecycle=True`` so ``wl`` never demotes the
+    child in the first place (WL-0MX58L8GA003HXM6, SA-0MX613YUO004C5ZL AC2).
+    No demotion means no restore, which removes the race that left delivered
+    children parked at ``open``/``plan_complete``.
+
+    Injected/stubbed ``persist_audit`` callables that predate the
+    ``preserve_lifecycle`` keyword still work: a ``TypeError`` naming that
+    keyword falls back to the legacy call, and the captured-pre-audit restore
+    below remains the safety net (including for a legacy ``wl`` build, where
+    ``persist_audit`` itself degrades to the legacy write).
+    """
+    try:
+        return persist_audit(
+            child_id, report, worklog_dir=worklog_dir, preserve_lifecycle=True,
+        )
+    except TypeError as exc:
+        if "preserve_lifecycle" not in str(exc):
+            raise
+        print(
+            "Warning: persist_audit does not accept preserve_lifecycle; "
+            "falling back to the legacy demote-then-restore child persist.",
+            file=sys.stderr,
+        )
+        return persist_audit(child_id, report, worklog_dir=worklog_dir)
+
+
+def _record_child_lifecycle_failure(
+    child_id: str,
+    pre_status: str,
+    pre_stage: str,
+    reason: str,
+    runner: Runner,
+    worklog_dir: str | None = None,
+) -> None:
+    """Persist a comment naming the prior lifecycle when a restore fails.
+
+    A restore failure used to be stderr-only while the audit still exited 0,
+    so a demoted delivered child could go unnoticed until the parent epic
+    audit failed (WL-0MX58L8GA003HXM6 AC1). The comment is the durable record;
+    the stderr warning stays as the operator's immediate signal.
+    """
+    comment = (
+        "Audit lifecycle restore FAILED: this child audit was persisted by its "
+        f"parent's audit and the child was demoted. The restore to "
+        f"{pre_status}/{pre_stage} could not be confirmed ({reason}). "
+        f"Recovery: if the delivered work is already merged, run "
+        f"`wl update {child_id} --status {pre_status} --stage {pre_stage}`."
+    )
+    try:
+        _run_wl(
+            runner,
+            ["wl", "comment", "add", child_id,
+             "--comment", comment, "--author", "audit-runner", "--json"],
+            worklog_dir=worklog_dir,
+        )
+    except RuntimeError as exc:
+        print(
+            f"Warning: could not record the failed lifecycle restore on "
+            f"{child_id}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _restore_child_pre_audit_lifecycle(
@@ -9296,6 +10006,10 @@ def _restore_child_pre_audit_lifecycle(
             "parent-persisted audit (wl show failed); skipping restore.",
             file=sys.stderr,
         )
+        _record_child_lifecycle_failure(
+            child_id, pre_status, pre_stage, "wl show readback failed",
+            runner, worklog_dir,
+        )
         return False
     if actual == (safe_status, safe_stage):
         return True
@@ -9312,6 +10026,10 @@ def _restore_child_pre_audit_lifecycle(
             f"lifecycle ({safe_status}/{safe_stage}): {exc}",
             file=sys.stderr,
         )
+        _record_child_lifecycle_failure(
+            child_id, safe_status, safe_stage, f"wl update failed: {exc}",
+            runner, worklog_dir,
+        )
         return False
     after = _read_item_lifecycle_state(runner, child_id, worklog_dir)
     if after != (safe_status, safe_stage):
@@ -9320,6 +10038,10 @@ def _restore_child_pre_audit_lifecycle(
             f"({safe_status}/{safe_stage}) not confirmed (readback "
             f"{after}); manual check recommended.",
             file=sys.stderr,
+        )
+        _record_child_lifecycle_failure(
+            child_id, safe_status, safe_stage,
+            f"readback after restore was {after}", runner, worklog_dir,
         )
         return False
     print(
@@ -9609,14 +10331,11 @@ def _demote_met_to_partial(results: list[dict]) -> list[dict]:
     """
     demoted: list[dict] = []
     for r in results:
+        item = dict(r)
         if r["verdict"] == VERDICT_MET:
-            demoted.append({
-                "text": r["text"],
-                "verdict": VERDICT_PARTIAL,
-                "evidence": "pending deep code review (Phase 1 blocked)",
-            })
-        else:
-            demoted.append(dict(r))
+            item["verdict"] = VERDICT_PARTIAL
+            item["evidence"] = "pending deep code review (Phase 1 blocked)"
+        demoted.append(item)
     return demoted
 
 
@@ -9636,9 +10355,10 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
 
     Freshness (LP-0MSQ32MF200675AR) uses the CONTENT-fingerprint gate
     FIRST — same logic as the item-level gate (_check_audit_freshness,
-    SA-0MSKB6US1009CNHT): when the stored report carries a **v2** content
-    fingerprint (a sha256 over the child's own title + description payload,
-    zero git calls — SA-0MVIDI8E00063OOP), the audit is fresh iff the
+    SA-0MSKB6US1009CNHT): when the stored report carries a **versioned**
+    content fingerprint (a sha256 over the child's own title + description
+    payload, schema 2, or + its ordered AC rows, schema 3, zero git calls —
+    SA-0MVIDI8E00063OOP / SA-0MX1TWA02003XA6F), the audit is fresh iff the
     fingerprint is unchanged, so a child whose updatedAt moved for
     non-content reasons (comments, status bumps), or whose repo files
     changed, is reused instead of re-audited. The legacy TIME gate
@@ -9685,14 +10405,22 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
 
     # ── Content-fingerprint gate (primary, LP-0MSQ32MF200675AR) ─────────
     # Same freshness logic as the item-level gate: when the stored report
-    # carries a content fingerprint, freshness is decided by content match
-    # (unchanged = fresh). This is what lets a parent reuse children that
-    # were individually audited (in_review, all ACs acceptable) instead of
-    # re-running Phase 1 + Phase 2 for them — the child-audit cost driver.
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is not None:
+    # carries a versioned content fingerprint (v2 or v3), freshness is
+    # decided by content match (unchanged = fresh). The digest is re-derived
+    # with the stored audit's DECLARED schema (SA-0MX1TWA02003XA6F); an
+    # out-of-set declaration is never accepted. This is what lets a parent
+    # reuse children that were individually audited (in_review, all ACs
+    # acceptable) instead of re-running Phase 1 + Phase 2 for them — the
+    # child-audit cost driver.
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        stored_schema, stored_fingerprint = declared
+        if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+            # Out-of-set declaration → never trusted → re-audit.
+            return None, "stale", audited_at
         current_fingerprint = _compute_content_fingerprint(
             runner, child_id, worklog_dir=worklog_dir, work_item=child,
+            schema=stored_schema,
         )
         if current_fingerprint is None:
             # Fingerprint cannot be computed now (e.g. git unavailable) —
@@ -9762,8 +10490,10 @@ def _get_child_content_fresh_verdict(
     """Return ``(verdict, audited_at)`` for a CONTENT-fresh stored child audit.
 
     Strict content gate (SA-0MVZ3SMK6007431I AC1/AC2): the stored report must
-    carry a **v2 content fingerprint** that matches the child's current
-    content (title + description) AND parse a ``Ready to close:`` verdict.
+    carry a **versioned content fingerprint** (v2 or v3) that matches the
+    child's current content under the STORED schema — title + description +,
+    for schema 3, its ordered AC rows (SA-0MX1TWA02003XA6F) — AND parse a
+    ``Ready to close:`` verdict.
     Unlike :func:`_get_child_audit_verdict` this never trusts a legacy
     fingerprint-less report through the fail-open time-gate floor — such a
     report is not provably content-fresh, so callers fall back to a real
@@ -9789,11 +10519,16 @@ def _get_child_content_fresh_verdict(
     audited_at = audit.get("auditedAt")
     if not raw_output or not audited_at:
         return None, None
-    stored_fingerprint = _extract_content_fingerprint(raw_output)
-    if stored_fingerprint is None:
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is None:
         return None, None  # legacy / unversioned → not provably content-fresh
+    stored_schema, stored_fingerprint = declared
+    if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
+        # Out-of-set declaration → never accepted → not content-fresh.
+        return None, None
     current_fingerprint = _compute_content_fingerprint(
         runner, child_id, worklog_dir=worklog_dir, work_item=child,
+        schema=stored_schema,
     )
     if current_fingerprint is None or current_fingerprint != stored_fingerprint:
         return None, None
@@ -9874,8 +10609,12 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
     the same fallback chain.
     """
     child_desc = child.get("description", "")
-    child_acs = _extract_acs(child_desc)
-    fallback_met = [
+    child_id = child.get("id", "")
+    child_rows = _read_acs_rows(
+        child_id, child_desc, runner, worklog_dir,
+    )
+    child_acs = _acs_from_rows(child_rows)
+    fallback_met = _attach_ac_table_metadata([
         {
             "text": ac,
             "verdict": VERDICT_MET,
@@ -9886,10 +10625,10 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
         }
         for ac in child_acs
         if ac != "No acceptance criteria defined."
-    ]
+    ], child_rows)
 
     try:
-        data = _run_wl(runner, ["wl", "audit-show", child.get("id", ""), "--json"],
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
                        worklog_dir=worklog_dir)
     except RuntimeError:
         return fallback if fallback is not None else fallback_met
@@ -9903,7 +10642,7 @@ def _child_acs_from_own_audit(child: dict, runner: Runner,
         return fallback if fallback is not None else fallback_met
     parsed = _parse_audit_report_acs(raw_output)
     if parsed:
-        return parsed
+        return _attach_ac_table_metadata(parsed, child_rows)
     return fallback if fallback is not None else fallback_met
 
 
@@ -9946,36 +10685,35 @@ def _phase1_review_children_batched(
     Never raises: a Pi ``RuntimeError`` records a script failure and degrades
     every child to ``partial``.
     """
-    prepared: list[tuple[int, dict, list[str]]] = []
+    prepared: list[tuple[int, dict, list[str], list[dict]]] = []
+    results: dict[int, list[dict]] = {}
     for ci, child in pending_children:
-        acs = _extract_acs(child.get("description", ""))
+        rows = _read_acs_rows(
+            child.get("id", ""), child.get("description", ""), runner,
+        )
+        acs = _acs_from_rows(rows)
         if acs and acs[0] != "No acceptance criteria defined.":
-            prepared.append((ci, child, acs))
-
-    # A child with no ACs needs no model call; start from its own result.
-    results: dict[int, list[dict]] = {
-        ci: [
-            {"text": ac, "verdict": VERDICT_PARTIAL,
-             "evidence": "No acceptance criteria to screen."}
-            for ac in _extract_acs(child.get("description", ""))
-        ]
-        for ci, child in pending_children
-        if not (_extract_acs(child.get("description", ""))
-                and _extract_acs(child.get("description", ""))[0]
-                != "No acceptance criteria defined.")
-    }
+            prepared.append((ci, child, acs, rows))
+        else:
+            # A child with no ACs needs no model call; start from its own
+            # result, carrying the (usually prose) table metadata.
+            results[ci] = _attach_ac_table_metadata([
+                {"text": ac, "verdict": VERDICT_PARTIAL,
+                 "evidence": "No acceptance criteria to screen."}
+                for ac in acs
+            ], rows)
     if not prepared:
         return results
 
     entries = [
         {"child": ci, "index": j, "text": ac}
-        for ci, _child, acs in prepared
+        for ci, _child, acs, _rows in prepared
         for j, ac in enumerate(acs)
     ]
     children_block = "\n\n".join(
         f"### child={ci} — {child.get('id', '')}: {child.get('title', '')}\n"
         f"{_build_file_scope_manifest(child, [], runner=runner)}"
-        for ci, child, _acs in prepared
+        for ci, child, _acs, _rows in prepared
     )
     prompt = (
         f"[READ-ONLY AUDIT] You are performing a read-only audit. "
@@ -10070,7 +10808,7 @@ def _phase1_review_children_batched(
         ac_idx = item.get("index")
         if isinstance(child_idx, int) and isinstance(ac_idx, int):
             answers[(child_idx, ac_idx)] = item
-    for ci, child, acs in prepared:
+    for ci, child, acs, rows in prepared:
         ac_results: list[dict] = []
         for j, ac in enumerate(acs):
             item = answers.get((ci, j), {})
@@ -10099,7 +10837,7 @@ def _phase1_review_children_batched(
                     "verdict": VERDICT_PARTIAL,
                     "evidence": evidence,
                 })
-        results[ci] = ac_results
+        results[ci] = _attach_ac_table_metadata(ac_results, rows)
     return results
 
 
@@ -10147,7 +10885,8 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
     sequential Phase 1 child path).
     """
     child_desc = child.get("description", "")
-    child_acs = _extract_acs(child_desc)
+    child_rows = _read_acs_rows(child.get("id", ""), child_desc, runner)
+    child_acs = _acs_from_rows(child_rows)
     child_ac_results: list[dict] = []
     if child_acs and child_acs[0] != "No acceptance criteria defined.":
         child_ac_list = json.dumps([
@@ -10207,7 +10946,7 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                 }
                 for ac in child_acs
             ]
-            return ci, child_ac_results
+            return ci, _attach_ac_table_metadata(child_ac_results, child_rows)
         screen_model = phase1_model
         try:
             result, batch, raw_text = _call_phase1_screen(
@@ -10340,7 +11079,7 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     "verdict": "partial",
                     "evidence": evidence,
                 })
-    return ci, child_ac_results
+    return ci, _attach_ac_table_metadata(child_ac_results, child_rows)
 
 
 def _parent_has_gaps(ac_results: list[dict]) -> bool:
@@ -10717,6 +11456,15 @@ def _build_issue_json(
         "provider_error_count": provider_error_count,
         "summary": summary,
         "acceptance_criteria": ac_results,
+        # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): a
+        # `modified` table status maps onto the audit's `adjusted` verdict and
+        # is surfaced with its original wording + justification; `met` is not
+        # a gap. Advisory only — ``ready_to_close`` below is computed from the
+        # audit verdicts and never from this block (AC status never gates
+        # closure in this phase).
+        "ac_table_reconciliation": _ac_table_reconciliation_payload(
+            ac_results, child_results,
+        ),
         "children": child_results,
         # Child-assessment reason diagnostics (SA-0MVAWFYZE0040SQ3 AC3):
         # mapping of child id → reason code, and a compact list of
@@ -10940,7 +11688,7 @@ def _deep_analyze_child(
             for i in range(len(updated_child_acs)):
                 prev_evidence = _evidence_text(updated_child_acs[i].get("evidence"))
                 updated_child_acs[i] = {
-                    "text": updated_child_acs[i]["text"],
+                    **dict(updated_child_acs[i]),
                     "verdict": VERDICT_PARTIAL,
                     "evidence": ((f"{prev_evidence} " if prev_evidence else "") + diag),
                 }
@@ -10955,22 +11703,24 @@ def _deep_analyze_child(
                 deep_verdict = _normalize_verdict(item.get("verdict", ""))
                 deep_evidence = _evidence_text(item.get("evidence"))
                 if deep_verdict:
+                    # Preserve advisory AC-table metadata on the criterion.
+                    base = dict(updated_child_acs[i])
                     initial = updated_child_acs[i]["verdict"]
                     if initial == VERDICT_MET and deep_verdict == VERDICT_MET:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": VERDICT_MET,
                             "evidence": deep_evidence or updated_child_acs[i].get("evidence", ""),
                         }
                     elif initial == VERDICT_MET and deep_verdict != VERDICT_MET:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": deep_verdict,
                             "evidence": f"Phase 1: {updated_child_acs[i].get('evidence', '')}; Phase 2 deep analysis: {deep_evidence}",
                         }
                     else:
                         updated_child_acs[i] = {
-                            "text": updated_child_acs[i]["text"],
+                            **base,
                             "verdict": deep_verdict,
                             "evidence": deep_evidence or updated_child_acs[i].get("evidence", ""),
                         }
@@ -10998,16 +11748,19 @@ def _apply_deep_verdicts(
         deep_evidence = _evidence_text(item.get("evidence"))
         if not deep_verdict:
             continue
+        # Preserve any advisory metadata (e.g. AC-table status) already on the
+        # criterion (SA-0MWY747SX001YBR6): only the verdict and evidence change.
+        base = dict(updated[i])
         initial = updated[i]["verdict"]
         if initial == VERDICT_MET and deep_verdict == VERDICT_MET:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": VERDICT_MET,
                 "evidence": deep_evidence or updated[i].get("evidence", ""),
             }
         elif initial == VERDICT_MET and deep_verdict != VERDICT_MET:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": deep_verdict,
                 "evidence": (
                     f"Phase 1: {updated[i].get('evidence', '')}; "
@@ -11016,7 +11769,7 @@ def _apply_deep_verdicts(
             }
         else:
             updated[i] = {
-                "text": updated[i]["text"],
+                **base,
                 "verdict": deep_verdict,
                 "evidence": deep_evidence or updated[i].get("evidence", ""),
             }
@@ -11793,9 +12546,12 @@ class _AuditContext:
     # Ship-automation marker (SA-0MW92TODX00064XQ): when True this run is a
     # release-gate verification re-audit, NOT an independent review, so
     # ``_resolve_producer_review_decision`` resolves ``untouched`` for a
-    # top-level 'Yes' or 'No' verdict and the ``--needs-producer-review``
-    # flag is never written (the write is suppressed, never cleared). Set
-    # from the ``--ship-triggered`` CLI flag by the ``issue`` command;
+    # passing top-level 'Yes' of unchanged work only. A failing 'No' and a
+    # 'Yes' whose audited content changed since the last producer review
+    # fall through to the independent-audit branches (SA-0MWJ8WGQD0073MG1
+    # AC1/AC2/AC3), so the marker never swallows either signal. The
+    # ``--needs-producer-review`` flag is only ever written, never cleared.
+    # Set from the ``--ship-triggered`` CLI flag by the ``issue`` command;
     # only ship-automated invocations set it.
     ship_triggered: bool = False
     # Audit test-failure mode (SA-0MW0JJ36Z000AF57). ``strict`` is resolved once
@@ -11913,7 +12669,8 @@ class _AuditContext:
     (SA-0MVR9B1UH002BUST, Option B+).
 
     Normalised by ``_summarise_prior_audit`` to ``{readyToClose,
-    fingerprint, auditedAt, currentFingerprint}``; ``None`` when there is no
+    fingerprint, fingerprint_schema, auditedAt, currentFingerprint}``;
+    ``None`` when there is no
     prior audit or it could not be read (the review predicate then fails
     safe and flags the item).
     """
@@ -11934,6 +12691,19 @@ class _AuditContext:
     phase binds them explicitly for the merge gate's evidence resolution
     (SA-0MTQAF62U0085BEV)."""
     acs: list = field(default_factory=list)
+    ac_rows: list = field(default_factory=list)
+    """Structured acceptance-criteria rows (``text``, ``status``,
+    ``original_text``, ``justification``, ``source``) read table-first via
+    ``_read_acs_rows`` (SA-0MWY747SX001YBR6). ``acs`` stays the ordered list
+    of criterion texts used by prompts; ``ac_rows`` supplies the advisory
+    per-criterion status that the report reconciles."""
+    raw_ac_rows: list = field(default_factory=list)
+    """The audit's ONE prefetched raw AC-row read (id/position-preserving,
+    exactly what ``shared.tree_coverage.fetch_acceptance_criteria`` returns),
+    threaded via ``acceptance_criteria=`` into every schema-3 fingerprint
+    computation so one audit performs one ``wl ac show`` per row requirement
+    instead of one per fingerprint call site (SA-0MX1UQUII001SXTX). Empty on
+    a prefetch failure — the fingerprint then fails open to ``None``."""
     content_fingerprint: str | None = None
     cq_findings: list = field(default_factory=list)
     cq_fixes_applied: int = 0
@@ -12346,6 +13116,10 @@ def _integrate_into_dev(ctx: _AuditContext,
             evidence.append("submodules initialised in integration worktree")
         else:
             evidence.append("submodule initialisation skipped/failed (best-effort)")
+        # Same submodule dependency links as the execution worktree, so the
+        # merge-gate suite cannot fail for the same materialisation reason
+        # (RISE-0MX5MG7A7007FILH).
+        evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
 
         # Build + test (build → test → commit order per AGENTS.md).
         # node_modules is shared via symlink (implement-skill convention,
@@ -12529,6 +13303,88 @@ def _ensure_worktree_submodules(worktree_path: Path) -> bool:
     return proc.returncode == 0
 
 
+_SUBMODULE_PATH_RE = re.compile(r"^\s*path\s*=\s*(?P<value>.+?)\s*$")
+
+
+def _declared_submodule_paths(worktree_path: Path) -> list[str]:
+    """Repository-relative submodule paths declared by ``.gitmodules``.
+
+    ``git worktree add`` leaves every tracked gitlink empty, so the paths are
+    read from the checkout's own ``.gitmodules`` — the file git itself uses.
+    A missing/unreadable file, or an entry that is absolute or escapes the
+    repository, is ignored: the caller is best-effort and never raises.
+    """
+    try:
+        text = (worktree_path / ".gitmodules").read_text(
+            encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return []
+    paths: list[str] = []
+    for line in text.splitlines():
+        match = _SUBMODULE_PATH_RE.match(line)
+        if not match:
+            continue
+        value = match.group("value").strip().strip('"')
+        if not value or Path(value).is_absolute() or ".." in Path(value).parts:
+            continue
+        paths.append(value)
+    return paths
+
+
+def _link_submodule_node_modules(worktree_path: Path, host_root: Path) -> list[str]:
+    """Link each checked-out submodule's ``node_modules`` from *host_root*.
+
+    RISE-0MX5MG7A7007FILH: mirrors ``implement.py start``, which materialises
+    the main checkout's *nested* dependency trees inside a linked worktree
+    (``core/node_modules`` for tce-the-rising's ``core`` submodule). Without
+    it, a checkout-relative rot-check — the expected-dirty declaration test
+    asserting every ``ignoreDirtyPaths`` entry exists in *this* checkout —
+    fails deterministically in an audit worktree even though the tree is
+    green in a bootstrapped implement worktree. Triage then files a spurious
+    ``test-failure`` child that blocks the audited item's closure.
+
+    Ordered **after** :func:`_ensure_worktree_submodules`: a ``node_modules``
+    symlink created inside a still-empty gitlink blocks
+    ``git submodule update --init`` (SA-0MVTOR53E003IIEQ).
+
+    A link is created only when **all** of these hold:
+
+    - the host checkout materialises ``<host_root>/<path>/node_modules``;
+    - the submodule is actually checked out in the worktree (its ``.git``
+      entry exists) — never fabricate a directory the branch does not have;
+    - the worktree has no entry at ``<worktree>/<path>/node_modules`` (never
+      overwrite; a dangling symlink counts as an entry).
+
+    Best-effort and fail-open: returns human-readable evidence lines and
+    never raises, so the bootstrap can never abort an audit.
+    """
+    evidence: list[str] = []
+    for rel_path in _declared_submodule_paths(worktree_path):
+        submodule_dir = worktree_path / rel_path
+        host_modules = host_root / rel_path / "node_modules"
+        target = submodule_dir / "node_modules"
+        if not (submodule_dir / ".git").exists():
+            continue
+        if not host_modules.exists():
+            continue
+        if os.path.lexists(target):
+            continue
+        try:
+            target.symlink_to(host_modules, target_is_directory=True)
+        except OSError as exc:
+            evidence.append(
+                f"submodule node_modules symlink failed for {rel_path}: {exc} "
+                "(best-effort)"
+            )
+            continue
+        evidence.append(
+            "submodule node_modules symlinked into worktree: "
+            f"{rel_path}/node_modules"
+        )
+    return evidence
+
+
 def _execution_worktree_host(code_root: str | Path | None,
                              owning_root: Path) -> Path:
     """Root that hosts the F3 execution worktree.
@@ -12611,6 +13467,12 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
             evidence.append("submodules initialised in execution worktree")
         else:
             evidence.append("submodule initialisation skipped/failed (best-effort)")
+        # Submodule dependency links (``core/node_modules``) BEFORE the root
+        # node_modules symlink and after submodule init (ordering hazard
+        # SA-0MVTOR53E003IIEQ): mirrors ``implement.py start`` so a
+        # checkout-relative rot-check sees the same materialised paths it
+        # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
+        evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
         # Reuse the merge-gate node_modules symlink convention
         # (SA-0MSGS763C006SM1B): never npm-install inside a worktree.
         if (host_root / "node_modules").exists() \
@@ -13744,8 +14606,14 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # fetched ``wi`` — zero extra ``wl`` calls.
     if prior_audit is not None:
         prior_audit = dict(prior_audit)
+        # Re-derive with the STORED audit's declared schema so both digests
+        # use the same formula (SA-0MX1TWA02003XA6F): a schema-2 review is
+        # compared against the schema-2 formula and a schema-3 review
+        # against the criterion-aware formula, never across schemas. ``None``
+        # (no stored fingerprint / out-of-set declaration) → default schema.
         prior_audit["currentFingerprint"] = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=wi,
+            schema=prior_audit.get("fingerprint_schema"),
         )
     ctx.prior_audit = prior_audit
     ctx.ac_fallback_used = ac_fallback_used
@@ -14496,7 +15364,20 @@ def _commit_config_remediation(runner: Runner, config_path: Path,
     the message references the work item — F2 AC3). Returns the short
     commit sha, or None when the commit failed (nothing to commit, git
     error).
+
+    Refuses — returning ``None`` without staging or committing — when the
+    commit would land on ``dev`` in the **main checkout**: that poisons the
+    shared ref and blocks every worktree start (SA-0MWM8XZNI0028SRU). A
+    deliberate operator hot-fix can opt in with
+    ``ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1``.
     """
+    refusal = main_checkout_dev_commit_refusal(project_root)
+    if refusal:
+        print(
+            f"audit remediation commit skipped: {refusal}",
+            file=sys.stderr,
+        )
+        return None
     try:
         rel = config_path.relative_to(project_root)
     except ValueError:
@@ -14630,6 +15511,7 @@ def _run_remediation_loop(
     worklog_dir: str | None,
     work_item: dict,
     content_fingerprint: str | None,
+    acceptance_criteria: list[dict] | None = None,
     waivers: Sequence[dict] | None = None,
 ) -> dict:
     """Confident-false-positive config remediation loop (F2 scope).
@@ -14657,8 +15539,23 @@ def _run_remediation_loop(
         "waived_findings": [{"key", "finding", "justification"}],
         "chore_failures": [{"commit_sha"|"finding", "error"}]}``
 
+    *acceptance_criteria* (SA-0MX1UQUII001SXTX) is the prefetched raw
+    AC-row list shared by every schema-3 fingerprint computation in the
+    audit; the re-hash after each remediation commit reuses it (zero extra
+    ``wl ac show`` reads) unless it was unavailable, in which case the
+    computation's own fetch runs (and fails open to ``None`` exactly like
+    the Phase 1 capture).
+
     *waivers* are producer-accepted false positives; waived findings never
     get a tracking chore and never block (SA-0MVZNECSD005XB42 AC3).
+
+    A refusal from ``main_checkout_dev_commit_refusal`` (audit launched from
+    the main checkout's ``dev``) skips ONLY the config-edit/commit path. The
+    bookkeeping below — the tracked-work-items block, the fail-safe demotion
+    and the fingerprint — never touches the working tree, so it still runs:
+    skipping it left every candidate false positive untracked and made a
+    passing audit re-arm ``needsProducerReview`` (SA-0MX36XCJE0088IGL,
+    regression of SA-0MVZNECSD005XB42 AC2).
     """
     max_iterations = _default_max_remediation_iterations()
     results: dict = {
@@ -14677,18 +15574,37 @@ def _run_remediation_loop(
         "fp_screen_results": fp_screen_results,
     }
     _apply_audit_waivers(results["fp_screen_results"], waivers)
-    try:
-        from code_review.scripts.code_quality import run_code_quality
-        from code_review.scripts.linter_runner import (
-            apply_ruff_remediation,
-            locate_ruff_config,
+    # Never apply a remediation we cannot commit: a per-file-ignores edit left
+    # uncommitted in the main checkout's ``dev`` would dirty the shared
+    # checkout and block every worktree start / finish gate
+    # (SA-0MWM8XZNI0028SRU). This is the same policy as
+    # ``_commit_config_remediation``'s own guard, applied *before* the working
+    # tree is touched so the refusal leaves no residue.
+    remediation_refusal = main_checkout_dev_commit_refusal(project_root)
+    # A refusal skips ONLY the config-edit/commit path (SA-0MX36XCJE0088IGL):
+    # returning here discarded the tracked-work-items block too, leaving every
+    # candidate false positive untracked so a passing audit re-armed
+    # --needs-producer-review.
+    remediation_allowed = not remediation_refusal
+    if remediation_refusal:
+        print(
+            f"audit remediation skipped: {remediation_refusal}",
+            file=sys.stderr,
         )
-    except ImportError:
-        # Remediation tooling unavailable — nothing to remediate.
-        return results
+        results["remediation_refused"] = remediation_refusal
+    else:
+        try:
+            from code_review.scripts.code_quality import run_code_quality
+            from code_review.scripts.linter_runner import (
+                apply_ruff_remediation,
+                locate_ruff_config,
+            )
+        except ImportError:
+            # Remediation tooling unavailable — nothing to remediate.
+            return results
 
     iteration = 0
-    while iteration < max_iterations:
+    while remediation_allowed and iteration < max_iterations:
         targets = [
             e for e in results["fp_screen_results"] if e.get("remediable")
         ]
@@ -14735,6 +15651,7 @@ def _run_remediation_loop(
             })
         new_fp = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            acceptance_criteria=acceptance_criteria,
         )
         results["commits"].append({
             "sha": sha,
@@ -14988,16 +15905,33 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
 
     # Capture the content fingerprint at audit time (SA-0MSKB6US1009CNHT,
     # SA-0MVIDI8E00063OOP): a sha256 over the item's own title + description
-    # payload (zero git calls — unrelated commits / working-tree changes /
-    # touched-file edits never invalidate). The fingerprint is embedded in
-    # the persisted report as a versioned ``Audit content fingerprint (v2):``
-    # line so a re-audit of an unchanged item skips the pipeline
-    # (content-based freshness gate).
+    # (+ schema-3 AC rows) payload (zero git calls — unrelated commits /
+    # working-tree changes / touched-file edits never invalidate). The
+    # fingerprint is embedded in the persisted report as a versioned
+    # ``Audit content fingerprint (v<schema>):`` line (marker tracks the
+    # newest accepted schema) so a re-audit of an unchanged item skips the
+    # pipeline (content-based freshness gate).
     # Fail-open: if the fingerprint cannot be computed (wl show failure),
     # the audit proceeds and simply stores no fingerprint.
-    content_fingerprint = _compute_content_fingerprint(
-        runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
-    )
+    # ONE row read per audit (SA-0MX1UQUII001SXTX AC2): prefetch the raw
+    # acceptance-criteria rows ONCE (id/position-preserving) and thread them
+    # through every schema-3 fingerprint computation and the advisory/verdict
+    # normalisation via ``acceptance_criteria=`` / ``raw_rows=`` — never one
+    # ``wl ac show`` spawn per fingerprint call site. The schema-3 digest
+    # hashes each criterion's ``status``, so the row list is later re-read
+    # FRESH at the persist paths (after any AC-status reconciliation writes,
+    # :func:`_phase_report`); this Phase 1 capture is the pre-write value.
+    # Fail-open (AC3): an unreadable row set yields None → the fingerprint is
+    # None (pipeline re-runs) — never a digest over a partial set.
+    raw_ac_rows = _prefetch_ac_rows(issue_id, runner, worklog_dir)
+    ctx.raw_ac_rows = raw_ac_rows or []
+    if raw_ac_rows is None:
+        content_fingerprint = None
+    else:
+        content_fingerprint = _compute_content_fingerprint(
+            runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+            acceptance_criteria=raw_ac_rows,
+        )
 
     # ------------------------------------------------------------------
     # Code quality check (before AC verification)
@@ -15042,7 +15976,10 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     except Exception as exc:  # noqa: BLE001 -- code_quality module not available, skip gracefully
         cq_skipped_reason = str(exc)
 
-    acs = _extract_acs(description)
+    ac_rows = _read_acs_rows(
+        issue_id, description, runner, worklog_dir, raw_rows=raw_ac_rows,
+    )
+    acs = _acs_from_rows(ac_rows)
 
     # ------------------------------------------------------------------
     # Accepted false positives (SA-0MVZNECSD005XB42 AC3): a producer who
@@ -15117,6 +16054,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
         worklog_dir=worklog_dir,
         work_item=work_item,
         content_fingerprint=content_fingerprint,
+        acceptance_criteria=ctx.raw_ac_rows,
         waivers=ctx.audit_waivers,
     )
     cq_findings = remediation_results.get("cq_findings", cq_findings)
@@ -15137,6 +16075,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     ctx.fp_screen_results = fp_screen_results
     ctx.remediation_results = remediation_results
     ctx.acs = acs
+    ctx.ac_rows = ac_rows
     return None
 
 
@@ -15767,6 +16706,11 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
         }]
 
 
+    # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): record each
+    # criterion's table status (``modified`` -> ``adjusted``) and, for a
+    # ``modified`` row, its original wording and justification. Purely
+    # informative — verdicts and the closure decision are unchanged.
+    ac_results = _attach_ac_table_metadata(ac_results, ctx.ac_rows)
     ctx.ac_results = ac_results
     ctx.ac_fallback_used = ac_fallback_used
 
@@ -16808,8 +17752,8 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
                     # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching v2 fingerprint) and carries
-                    # real, non-pending verdicts. This is the loop-breaking
+                    # content-fresh (matching content fingerprint, either
+                    # accepted schema) and carries real, non-pending verdicts. This is the loop-breaking
                     # guard: a serviced child's authoritative audit must
                     # survive a parent re-run that merely re-emitted its
                     # screens. A genuine (non-pending) re-audit result still
@@ -16967,6 +17911,13 @@ def _phase_report(ctx: _AuditContext) -> int:
         )
 
         def _assemble_report() -> str:
+            # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): re-attach
+            # the parent's per-criterion table metadata from the rows read at
+            # fetch time so Phase 2 (which rebuilds verdict dicts) and the
+            # bounded re-ask cannot drop a ``modified`` row's original wording
+            # or justification. Child criteria are attached when their verdicts
+            # are built, and Phase 2 preserves those keys.
+            _attach_ac_table_metadata(ac_results, ctx.ac_rows)
             assembled = _assemble_issue_report(
                 work_item, ac_results, child_results,
                 code_quality_findings=cq_findings,
@@ -16997,6 +17948,24 @@ def _phase_report(ctx: _AuditContext) -> int:
                 )
                 assembled = notice.wrap(assembled)
             return assembled
+
+        # Recompute the content fingerprint immediately before it is
+        # persisted — AFTER any AC-status reconciliation writes
+        # (SA-0MX1UQUII001SXTX AC1): schema 3 hashes each criterion's
+        # ``status``, so persisting the Phase 1 capture (which predates an
+        # audit's own AC-status writes) would leave the freshly persisted
+        # digest stale forever — every re-audit would re-read the table,
+        # never match, and loop. This fresh read (the audit's ONE persist-
+        # time row read; the run's other fingerprint call sites share the
+        # Phase 1 prefetched rows) serves the report line, the producer-
+        # review metadata and the dry-run freshness refresh. Fail-open: an
+        # unreadable row set yields None → no fingerprint line is stored
+        # (the content gate stays silent; the pipeline re-runs) — never a
+        # mismatched digest.
+        content_fingerprint = _compute_content_fingerprint(
+            runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
+        )
+        ctx.content_fingerprint = content_fingerprint
 
         report = _assemble_report()
 
@@ -17889,19 +18858,24 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
             cas_guard_expected = True
         elif ctx.audit_verdict == "yes":
             # Advance to the review queue. Keep a terminal 'done' stage.
-            # Restored flag semantics (WL-0MVAMS4RO000H3B0 F6 / Q2=C): a
-            # top-level item is flagged `--needs-producer-review yes` so the
-            # release gate blocks it until the producer explicitly reviews
-            # it — EXCEPT when the producer already reviewed this exact
-            # content (AC1: a prior passing audit with an unchanged v2
-            # content fingerprint), in which case the stored `false` is
-            # preserved and nothing is written. Child items are covered by
-            # their parent's review, so they are NOT flagged — the flag
-            # would flood the producer queue with redundant approvals
-            # (SA-0MSSVKYEW008PJ9H). In both cases the audit agent's own
-            # assignee claim is CLEARED (status-neutral claim,
-            # WL-0MV85WCJJ0087VMP / WL-0MV7W77AY005MGBL fix). Flags are
-            # inserted before the trailing --json (file convention:
+            # Restored flag semantics (WL-0MVAMS4RO000H3B0 F6 / Q2=C): the
+            # flag is written ONLY when the audit failed for any reason or
+            # the audited content/code changed since the last producer
+            # review (SA-0MWJ8WGQD0073MG1 AC1/AC3). A top-level item is
+            # therefore flagged `--needs-producer-review yes` so the release
+            # gate blocks it until the producer explicitly reviews it —
+            # EXCEPT when the producer already reviewed this exact content
+            # (AC1: a prior passing audit with an unchanged v2 content
+            # fingerprint), or when this run is a ship-triggered
+            # verification of unchanged/never-reviewed work (the marker
+            # boundary — a change signal falls through and still flags). In
+            # those cases the stored `false` is preserved and nothing is
+            # written. Child items are covered by their parent's review, so
+            # they are NOT flagged — the flag would flood the producer queue
+            # with redundant approvals (SA-0MSSVKYEW008PJ9H). In all cases
+            # the audit agent's own assignee claim is CLEARED (status-neutral
+            # claim, WL-0MV85WCJJ0087VMP / WL-0MV7W77AY005MGBL fix). Flags
+            # are inserted before the trailing --json (file convention:
             # --json last).
             # This is the sole authorisation for the descendant cascade
             # below — a passing verdict, not status/stage (AC3).
@@ -17974,13 +18948,15 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                 ]
                 expected_status, expected_stage = "open", "plan_complete"
                 cas_guard_expected = True
-                # Independent failing audit flags the producer queue
+                # A failing audit flags the producer queue
                 # (SA-0MVR9B1UH002BUST AC3): every independent top-level
                 # 'No' — merge-gate-blocked or ordinary — surfaces the item,
-                # never clears an existing review. The cascade-suppressed
-                # 'No' (handled above) and child items stay untouched
-                # (producer Q2 / AC6). The decision drives the write so the
-                # persisted report and the flag never disagree.
+                # never clears an existing review, and a ship-triggered 'No'
+                # flags exactly the same way (the marker never swallows the
+                # failure signal, SA-0MWJ8WGQD0073MG1 AC2). The
+                # cascade-suppressed 'No' (handled above) and child items
+                # stay untouched (producer Q2 / AC6). The decision drives the
+                # write so the persisted report and the flag never disagree.
                 if producer_review["action"] == PRODUCER_REVIEW_REQUIRED:
                     restore_cmd = [
                         "wl", "update", ctx.issue_id,
@@ -18150,6 +19126,11 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                 file=sys.stderr,
             )
             return 1
+        # The refreshed fingerprint is the persist-time recomputed value
+        # (set by ``_phase_report`` immediately before persistence — after
+        # any AC-status reconciliation writes, SA-0MX1UQUII001SXTX AC1), so
+        # the digest stored by ``wl audit-set`` matches the table a later
+        # freshness check re-reads, never the Phase 1 capture.
         fresh_rc = persist_audit_freshness(
             ctx.issue_id,
             runner=ctx.runner,

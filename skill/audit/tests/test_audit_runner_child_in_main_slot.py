@@ -1078,16 +1078,20 @@ def _e2e_runner(children: list[dict], *, child_audit_raw: dict | None = None,
 
 
 def _stored_parent_report() -> str:
-    """A v2-fingerprinted parent report whose child screens are outstanding.
+    """A versioned-fingerprinted parent report whose child screens are
+    outstanding.
 
     Shaped like a real persisted in-main-slot report: ``Ready to close: No``
     with the ``Child screens pending`` gate header. The fingerprint is
-    computed from :data:`_E2E_TITLE` / :data:`_E2E_DESC` — the item the
-    freshness gate reads — so the report is FRESH by content and only the
+    computed with the same runner surface the freshness gate uses
+    (``_e2e_runner`` serves ``wl show TEST-1``), so persist-side and
+    re-derive-side hash the same schema-3 prose AC rows and the report is
+    FRESH by content — only the
     pending-screens signal can legitimately force the pipeline to re-run.
     """
+    fp_runner, _ = _e2e_runner([])
     fingerprint = audit_runner._compute_content_fingerprint(
-        None, "TEST-1",
+        fp_runner, "TEST-1",
         work_item={"title": _E2E_TITLE, "description": _E2E_DESC},
     )
     assert fingerprint is not None
@@ -1220,8 +1224,11 @@ class TestCheckpointResumeReResolvesPendingChildren:
         return signal
 
     def _fingerprint(self) -> str:
+        # Compute with the resume runner so the schema-3 prose AC rows match
+        # the gate's re-derivation (the runner serves the same child show).
+        fp_runner = _resume_child_runner(None)
         fingerprint = audit_runner._compute_content_fingerprint(
-            None, "CHILD-1",
+            fp_runner, "CHILD-1",
             work_item={
                 "title": _RESUME_CHILD_TITLE,
                 "description": _RESUME_CHILD_DESC,
@@ -1246,8 +1253,11 @@ class TestCheckpointResumeReResolvesPendingChildren:
     def test_resume_reuses_serviced_child_audit_and_clears_pending(
         self, tmp_path,
     ):
+        # Compute with the resume runner so the schema-3 prose AC rows match
+        # the gate's re-derivation (same child show surface).
+        fp_runner = _resume_child_runner(None)
         fingerprint = audit_runner._compute_content_fingerprint(
-            None, "CHILD-1",
+            fp_runner, "CHILD-1",
             work_item={
                 "title": _RESUME_CHILD_TITLE,
                 "description": _RESUME_CHILD_DESC,
@@ -1478,8 +1488,11 @@ class TestResumeCycleEndToEnd:
         return _phase1_child(1, stage="in_review")
 
     def _child_fingerprint(self) -> str:
+        # The gate re-derives CHILD-1 through the phase1 surface (no
+        # description → no prose rows); mirror that with a MagicMock runner
+        # so persist-side and re-derive-side both hash the empty-row digest.
         fingerprint = audit_runner._compute_content_fingerprint(
-            None, "CHILD-1", work_item=self._child(),
+            mock.MagicMock(), "CHILD-1", work_item=self._child(),
         )
         assert fingerprint is not None
         return fingerprint

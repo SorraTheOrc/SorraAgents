@@ -411,14 +411,19 @@ class TestImplementPyStartIntegration:
 # the three ``/tmp/wl-*`` scratch trees and the leftover tree of the already
 # ``deleted`` item that refused a clean epic child were invisible here.
 #
-# Contract: `scripts/hygiene_check.sh` reports, in text *and* `--json`,
+# Contract (extended by WL-0MWQXEMY10055KK3): `scripts/hygiene_check.sh`
+# reports, in text *and* `--json`,
 #   (a) registered worktrees outside the repository's worktree root
-#       (``.worklog/worktrees/``), and
-#   (b) worktrees whose owning work item is terminal,
+#       (``.worklog/worktrees/``),
+#   (b) worktrees whose owning work item is terminal, and
+#   (c) under-root worktrees whose directory name carries a work-item id that
+#       ``wl show`` reports as missing (``unresolved_owner``),
 # and prints the prune remedy ``git worktree remove <path> && git worktree
-# prune``. Reporting is read-only (nothing is ever pruned) and fail-open (an
-# unresolvable owner or a missing ``wl`` reports nothing rather than guessing).
-# Existing checks, their JSON entries and the exit-code contract are unchanged.
+# prune``. Reporting is read-only (nothing is ever pruned). Only a definitive
+# "not found" answer classifies a tree as ``unresolved_owner``; a worklog that
+# cannot answer (no ``wl``, timeout, unreadable output) reports nothing rather
+# than guessing (fail-open). Existing checks, their JSON entries and the
+# exit-code contract are unchanged.
 
 
 def _seed_hygiene_repo(root: Path) -> Path:
@@ -607,10 +612,17 @@ class TestDebrisWorktreeReports:
         debris = _json_checks(result.stdout)["debris_worktrees"][0]
         assert debris["status"] == "ok"
 
-    def test_an_unresolvable_owner_is_never_guessed(self, tmp_path: Path) -> None:
-        """Fail-open: no ``wl`` answer means no terminal claim."""
+    def test_an_unresolvable_owner_is_reported_never_guessed_as_terminal(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1: a tagged tree whose item is missing is reported, not guessed.
+
+        The owner is absent from the worklog, so it must not be classified as
+        *terminal* (that would be a guess); it is reported in its own
+        ``unresolved_owner`` class instead.
+        """
         repo = _seed_hygiene_repo(tmp_path / "repo")
-        _add_hygiene_worktree(
+        orphan = _add_hygiene_worktree(
             repo,
             repo / ".worklog" / "worktrees" / "wl-SA-UNKNOWN00001-slug",
             "wl-SA-UNKNOWN00001-slug",
@@ -620,8 +632,88 @@ class TestDebrisWorktreeReports:
         result = _run_hygiene(repo, "--json", bin_dir=bin_dir)
 
         debris = _json_checks(result.stdout)["debris_worktrees"][0]
-        assert debris["status"] == "ok"
+        assert debris["status"] == "notice"
         assert debris["terminal_owner"] == []
+        assert [entry["path"] for entry in debris["unresolved_owner"]] == [
+            str(orphan)
+        ]
+        assert debris["unresolved_owner"][0]["work_item"] == "SA-UNKNOWN00001"
+        assert "git worktree remove" in debris["remedy"]
+
+    def test_text_report_names_the_unresolved_owner_class_and_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1: the operator can see the class and the prune remedy in text."""
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        orphan = _add_hygiene_worktree(
+            repo,
+            repo / ".worklog" / "worktrees" / "wl-SA-UNKNOWN00001-slug",
+            "wl-SA-UNKNOWN00001-slug",
+        )
+
+        result = _run_hygiene(repo, bin_dir=_fake_wl(tmp_path / "bin", {}))
+
+        assert str(orphan) in result.stdout
+        assert "SA-UNKNOWN00001" in result.stdout
+        assert "does not resolve" in result.stdout
+        assert "git worktree remove" in result.stdout
+        assert "git worktree prune" in result.stdout
+        # Reporting only: the tree is never pruned automatically.
+        assert orphan.exists()
+
+    def test_an_untagged_tree_is_not_reported_as_unresolved(
+        self, tmp_path: Path
+    ) -> None:
+        """A tree with no work-item id in its name has no owner to report.
+
+        Its ownership is unresolvable but there is no id to name, so it stays
+        out of the report (the pre-existing fail-open behaviour).
+        """
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        _add_hygiene_worktree(
+            repo,
+            repo / ".worklog" / "worktrees" / "wl-scratch-no-id",
+            "wl-scratch-no-id",
+        )
+
+        result = _run_hygiene(repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {}))
+
+        debris = _json_checks(result.stdout)["debris_worktrees"][0]
+        assert debris["status"] == "ok"
+        assert debris["unresolved_owner"] == []
+
+    def test_a_broken_wl_is_not_mistaken_for_a_missing_owner(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail-open: an unreadable worklog guess reports nothing.
+
+        Only a definitive "not found" answer is reported. A ``wl`` that fails
+        with unparseable output cannot prove the item does not exist, so the
+        tree stays unreported rather than being mislabelled as debris.
+        """
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        _add_hygiene_worktree(
+            repo,
+            repo / ".worklog" / "worktrees" / "wl-SA-UNKNOWN00001-slug",
+            "wl-SA-UNKNOWN00001-slug",
+        )
+        broken = tmp_path / "broken-bin"
+        broken.mkdir()
+        script = broken / "wl"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stderr.write('store unreadable\\n')\n"
+            "raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+        result = _run_hygiene(repo, "--json", bin_dir=broken)
+
+        debris = _json_checks(result.stdout)["debris_worktrees"][0]
+        assert debris["status"] == "ok"
+        assert debris["unresolved_owner"] == []
 
     def test_debris_is_reported_without_changing_the_exit_code(
         self, tmp_path: Path
@@ -643,6 +735,11 @@ class TestDebrisWorktreeReports:
             debris_repo,
             tmp_path / "scratch" / "wl-SA-OUTSIDE00001",
             "wl-SA-OUTSIDE00001",
+        )
+        _add_hygiene_worktree(
+            debris_repo,
+            debris_repo / ".worklog" / "worktrees" / "wl-SA-UNKNOWN00001-slug",
+            "wl-SA-UNKNOWN00001-slug",
         )
         debris = _run_hygiene(
             debris_repo, bin_dir=_fake_wl(tmp_path / "bin-debris", {})

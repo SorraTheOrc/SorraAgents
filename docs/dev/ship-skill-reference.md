@@ -26,8 +26,9 @@ All scripts below are internal implementation details — they are not exposed a
 
 | Script | Purpose |
 |--------|---------|
-| `./skill/ship/scripts/run-release.js` | Release wrapper (includes gating, post-release dev sync) |
+| `./skill/ship/scripts/run-release.js` | Release wrapper (includes gating and the verified post-release tail: verify → notify → close → cleanup → dev sync last, non-fatal) |
 | `./skill/ship/scripts/release/merge-dev-to-main.sh` | Canonical release merge script |
+| `./skill/ship/scripts/release/assert-build.mjs` | Fatal build/type-check gate on the merged dev→main tree (`readBuildScript`, `assertBuild`) — blocks the release on a build failure, independent of the non-fatal derived-file regeneration (SA-0MWKQ5TXL005CLX5) |
 | `./skill/ship/scripts/release/changelog-merge.js` | CHANGELOG.md dev→main merge helper and post-merge release-section guard (`extractReleaseSection`, `insertReleaseSection`, `mergeReleaseSection`, `guardReleaseSection`; SA-0MVXY0VPC002B0MO) |
 | `./skill/ship/scripts/release/bump-preflight.js` | Version-bump preflight (read-only): gathers `stage: in_review` release candidates, enriches each with `## Impact`/user story, type, priority and a description excerpt, and renders the review packet with the `patch`/`minor`/`major` outcomes computed by `bump-version.js` (`gatherReleaseCandidates`, `enrichCandidate`, `renderReviewPacket`, `runBumpPreflight`; SA-0MWFVQWGN006G4KA) |
 | `./skill/ship/scripts/release/bump-decision.js` | Pure version-bump decision rules for the evaluation step (`shouldAskProducer`, `buildJustification`, `resolveApproval`, `normaliseProducerDecision`) — no subprocess, no filesystem access, no mutation (SA-0MWFVQX4W0080O86) |
@@ -64,24 +65,29 @@ removed manually by deleting `.worklog/code-freeze.json`.
 
 | Code | Meaning |
 |------|---------|
-| 1 | General error |
+| 0 | Success — a normal release completed, or (for `--finish-release <version>`) the verified post-release tail completed with no merge/PR/tag/bump/freeze |
+| 1 | General error — including a **release script that terminated without an exit status**: killed by a signal (OOM killer, operator kill) or a spawn that never started (`EAGAIN`/`ENOMEM` under host pressure). The wrapper fails closed — the same recovery as the timeout path (restore the start branch, delete/name this run's orphan `release/dev-to-main-*` branch), naming the signal or spawn error — instead of coercing `spawnSync`'s `status: null` into success and running the post-release steps against a tree with no release (`MS-0MX6N0WQ6003ZWVW`) |
 | 2 | Missing release script |
 | 3 | Unmerged branches found |
 | 4 | PR merge failed |
-| 5 | Dev sync failed |
+| 5 | Reserved — **no longer emitted**: a `dev`-sync failure at the end of the verified post-release tail is non-fatal (the release already landed); the wrapper warns and prints the recovery command (`git push origin dev`) |
 | 6 | Audit gate failure — top-level `in_review` item(s) lack a passing audit after conservative auto-remediation (missing/transient audits are re-run automatically via `audit_runner.py`; genuine "not ready to close" verdicts block immediately) |
 | 7 | Critical-items gate failure (critical items not in terminal state) |
 | 8 | Worklog-ref gate failure (worklog refs present) |
 | 9 | Producer-review gate failure — top-level `in_review` item(s) flagged for producer review (`needsProducerReview != false`) |
-| 10 | Release script timed out (killed after `SHIP_RELEASE_TIMEOUT_MS`, default 600s) |
-| 11 | Release merge verification failed (close-work-items step refused — no verified dev→main merge) |
+| 10 | Release script timed out and was terminated (`SHIP_RELEASE_TIMEOUT_MS`, default 3 600 s = 60 min; the merge script's full-suite step takes ≈ 1 982 s). The wrapper restores the start branch and deletes this run's orphan `release/dev-to-main-*` branch when it is unpushed and PR-free, reporting exactly what it restored and deleted (or refused, with the reason) |
+| 11 | Release merge verification failed (close-work-items step refused — no verified dev→main merge). Also the `--finish-release <version>` failure exit |
 | 12 | Final-validation gate failure — top-level or **uncovered child** `in_review` item(s) have missing/stale/failing audits or a producer-review flag after conservative auto-remediation (children covered by a passing `in_review` parent audit, or excluded because the parent is deleted/non-`in_review`, never block) |
-| 13 | Invalid argument — an unrecognised flag or a missing value; wrapper usage printed and nothing executed |
+| 13 | Invalid argument — an unrecognised flag, a missing value, or an invalid/missing `--finish-release <version>`; wrapper usage printed and nothing executed |
 | 14 | No newly-created release tag — the released tag already existed before this run (or the pre-run tag snapshot could not be read); all post-release steps refused |
 
 **Missing-script fail-fast (SA-0MUIVIJFT0009ZNV):** `run-release.js` resolves the canonical release script **before** the gating checks. When no script exists it exits 2 immediately and runs no git or live-`wl` gate commands — keeping the missing-script safety path cheap, deterministic, and free of worklog side effects.
 
-**Argument fail-fast (SA-0MV0PZYMI004SUFR):** `parseReleaseArgs(argv)` validates the wrapper's CLI arguments before the Code Freeze marker, project-root resolution and every gate. `--help`/`-h` print `WRAPPER_USAGE` and exit 0; an unknown flag or a missing value exits 13 with usage. Documented wrapper flags (`--dry-run`, `--force`, `--work-item-id`, `--bump`, `--skip-checks`, `--refresh-audits`, `--skip-audit-remediation`) keep working, and an unknown flag can never be forwarded to `merge-dev-to-main.sh`.
+**Argument fail-fast (SA-0MV0PZYMI004SUFR):** `parseReleaseArgs(argv)` validates the wrapper's CLI arguments before the Code Freeze marker, project-root resolution and every gate. `--help`/`-h` print `WRAPPER_USAGE` and exit 0; an unknown flag, a missing value, or an invalid `--finish-release` version exits 13 with usage. Documented wrapper flags (`--dry-run`, `--force`, `--work-item-id`, `--bump`, `--skip-checks`, `--refresh-audits`, `--skip-audit-remediation`, `--finish-release`) keep working, and an unknown flag can never be forwarded to `merge-dev-to-main.sh`.
+
+**Abnormal-termination fail-closed (MS-0MX6N0WQ6003ZWVW):** a `spawnSync` result with `status: null` means the merge script never produced an exit status — it was killed by a signal (OOM killer, operator kill) or could not be started at all (`EAGAIN`/`ENOMEM` under host pressure). The wrapper used to coerce that into success (`child.status || 0`), so an unrun release printed its timing report, ran the post-release steps (`⚠ Unable to determine released version. Skipping close work items step.`) and exited 0 — leaving the checkout on the orphan `release/dev-to-main-*` branch with a partial bump and none of the timeout recovery. It now distinguishes the two abnormal cases: `ETIMEDOUT` keeps the timeout path (recovery + exit 10), and any other missing status runs the same recovery and exits 1 after naming the signal or spawn error. `tests/unit/test-run-release-timeout-recovery.mjs` pins this deterministically with a release script that kills itself (`kill -9 $$`); the timeout subtests of the same file retry **once** when a run ended through that abnormal path, because their 2 s `SHIP_RELEASE_TIMEOUT_MS` budget is real wall-clock behaviour and a saturated host can fail the spawn before the timeout fires.
+
+**Partial-release recovery (`--finish-release <version>`, SA-0MWXMTSKH0085UZZ):** a release that landed on `main` but whose tail never ran cannot be finished by re-running the normal flow — the released tag already exists, so the newly-created-tag gate refuses it (exit 14). `runFinishReleaseAction(flags)` is the supported recovery: it runs **only** the verified post-release tail via `runVerifiedPostReleaseTail()` (verify merge → notify → close items → cleanup → sync `dev` last), with no merge, no PR, no tag creation, no version bump and no Code Freeze marker, and it exits **before** `setCodeFreezeMarker`/`runReleaseImpl` (mirroring the `--refresh-audits` pre-flight). Provenance comes from `verifyReleaseMerge()` (the tag exists on `origin` and is an ancestor of `origin/main`) instead of the pre-run tag snapshot, and the verified tail is passed explicit `{ tagCreatedByThisRun: true }`; the notification remains fail-closed by default, so the confirmed release is announced exactly once per run (a re-run re-announces — documented, accepted, no dedupe store). Closure is idempotent via the `Shipped in v<version>` marker. Exit codes: 0 success, 11 merge verification failed, 13 invalid/unknown argument (nothing executed).
 
 **Newly-created-tag gate (SA-0MV0PZYMI004SUFR):** `snapshotReleaseTags()` records `git tag --list` immediately before the merge script runs. At the verification step the released version is accepted only when `v<version>` was absent from that snapshot (`isNewlyCreatedTag(version, preRunTags)`); otherwise the wrapper exits 14 without running any post-release step. A `null` snapshot (unreadable git tags) fails closed. This is strictly additive to `verifyReleaseMerge` — both gates must pass before work items are closed.
 
@@ -255,8 +261,9 @@ node ./skill/ship/scripts/run-release.js
 ```
 
 **Step 0 is agent-run and precedes every script step**: the version bump
-evaluation (below) settles the bump before any git mutation. Steps 0.1–11 are
-executed by `run-release.js` / `merge-dev-to-main.sh`.
+evaluation (below) settles the bump before any git mutation. Steps 0.1–12 are
+executed by `run-release.js` / `merge-dev-to-main.sh`, with steps 8–12 forming
+the shared `runVerifiedPostReleaseTail()` helper.
 
 0. **Version bump evaluation (agent-run, in-session)** — the agent runs the read-only preflight (`release/bump-preflight.js`), judges the release from the shipped items' content, and chooses exactly one bump: `patch` proceeds automatically; `minor`/`major` require the producer's approval **in the PI session** before any merge, tag, PR or worklog close (a headless run that cannot ask stops with producer review instead of self-approving). An explicit `--bump` is an operator override. See [Version bump evaluation](#version-bump-evaluation-sa-0mw978one008wmib).
 0.1. **Locate the release script (fail-fast, SA-0MUIVIJFT0009ZNV)** — resolves the canonical release script (skill-level or repository-level) **before** the gating checks and exits 2 immediately if absent; no git or live-`wl` gate commands run.
@@ -271,15 +278,16 @@ executed by `run-release.js` / `merge-dev-to-main.sh`.
 
    The wait is **completion-aware** (SA-0MVDP9B83004UD5E): the wrapper launches the background poller [`wait_for_pr_checks.py`](../../skill/ship/scripts/release/wait_for_pr_checks.py) (which polls `gh pr view --json statusCheckRollup` and writes a terminal outcome marker), then waits on it with the shared helper [`wait_for_job.py`](../../skill/shared/wait_for_job.py) — returning the moment the poller completes, with a heartbeat, rather than after a fixed `sleep 10` poll loop. See [background-job etiquette](../../skill/shared/background-job-etiquette.md). When the background-job tooling is absent (a pre-SA-0MVCX570P003VLBK install) the wrapper falls back to a single bounded `gh` query — never a fixed-sleep loop.
 7. **Audit logging** — records merge hash, PR URL in worklog.
-8. **Sync dev with main** — `syncDevWithMain()`: fetch, checkout dev, merge origin/main, push.
-   > Release ops run from **main checkout**, not worktrees.
-9. **Verify the release merge (gating)** — `verifyReleaseMerge(version)` (SA-0MSJ2XMQL006CVQS): the close step only runs after the release actually landed on main. Both conditions must hold:
+8. **Verify the release merge (gating)** — `verifyReleaseMerge(version)` (SA-0MSJ2XMQL006CVQS): the close step only runs after the release actually landed on main. Both conditions must hold:
    - the released version tag `v<version>` exists on origin (`git ls-remote`), and
    - the tag commit is an ancestor of `origin/main` (`git merge-base --is-ancestor`).
    If verification fails, the release aborts with **exit code 11** and **no work items are closed** — a spurious "Shipped" record cannot be created without a real dev→main merge.
    **Newly-created-tag gate (SA-0MV0PZYMI004SUFR):** before this step, `snapshotReleaseTags()` captures the pre-run tag list; `isNewlyCreatedTag(version, preRunTags)` requires `v<version>` to be absent from it. A stale tag (or an unreadable snapshot) aborts with **exit code 14** and runs no post-release step, so an old reachable tag read by `git describe` can never trigger a close.
-10. **Discord release notification (non-blocking)** — `sendReleaseNotification({version, prUrl, projectRoot})` (SA-0MSQ6K7Z1002H14Z): posts release details + changelog to a configured Discord channel. Runs only after Step 9 (merge verification) succeeds — never on `--dry-run` or failed releases. See [Discord release notification](#discord-release-notification) below.
-11. **Close work items (non-blocking)** — `closeWorkItemsAfterRelease(version)`: closes `in_review`/`completed` items with `needsProducerReview === false`. A child with `needsProducerReview = true` whose nearest `in_review` ancestor is audit-ready (`readyToClose === true`) is **overridden**: the flag is cleared (`wl update <child> --needs-producer-review false`), an explanatory comment naming the authorising parent is recorded, and the child is closed (SA-0MUJLWPB10038Z8Q AC1). The override is authorised **only** by the parent's passing audit — never by status alone (AC3). Items with `needsProducerReview = null`/`undefined`, or `true`-but-uncovered, are skipped and logged as "Skipped (needs producer review)". Candidates whose `--force` close would sweep descendants **outside** the candidate set are **refused** and reported (SA-0MU2OY1N9000XL2H AC9/AC10). Under `--dry-run` no override/close mutation is performed (AC4). Logs warnings on individual close failures. **Close verification (SA-0MUXA5ZNZ0019QY5):** every attempted close is re-read through the injectable `getCloseStateFn` boundary (default `getItemLifecycle`); an item is counted as closed only when the persisted lifecycle is `status: completed` **and** `stage: done`. A close that exits 0 but does not persist — the concurrent-`wl sync` lost-update race (WL-0MUXA5RI2009EUTJ) — is retried exactly once and re-verified; if still not terminal (or the read throws/returns `null` — fail-safe) the item is listed in `unclosedCount`/`unclosedItems`, `success` is `false`, and the summary never claims blanket success. The step remains non-blocking.
+9. **Discord release notification (non-blocking)** — `sendReleaseNotification({version, prUrl, projectRoot})` (SA-0MSQ6K7Z1002H14Z): posts release details + changelog to a configured Discord channel. Runs only after Step 8 (merge verification) succeeds — never on `--dry-run` or failed releases. See [Discord release notification](#discord-release-notification) below.
+10. **Close work items (non-blocking)** — `closeWorkItemsAfterRelease(version)`: closes `in_review`/`completed` items with `needsProducerReview === false`. A child with `needsProducerReview = true` whose nearest `in_review` ancestor is audit-ready (`readyToClose === true`) is **overridden**: the flag is cleared (`wl update <child> --needs-producer-review false`), an explanatory comment naming the authorising parent is recorded, and the child is closed (SA-0MUJLWPB10038Z8Q AC1). The override is authorised **only** by the parent's passing audit — never by status alone (AC3). Items with `needsProducerReview = null`/`undefined`, or `true`-but-uncovered, are skipped and logged as "Skipped (needs producer review)". Candidates whose `--force` close would sweep descendants **outside** the candidate set are **refused** and reported (SA-0MU2OY1N9000XL2H AC9/AC10). Under `--dry-run` no override/close mutation is performed (AC4). Logs warnings on individual close failures. **Close verification (SA-0MUXA5ZNZ0019QY5):** every attempted close is re-read through the injectable `getCloseStateFn` boundary (default `getItemLifecycle`); an item is counted as closed only when the persisted lifecycle is `status: completed` **and** `stage: done`. A close that exits 0 but does not persist — the concurrent-`wl sync` lost-update race (WL-0MUXA5RI2009EUTJ) — is retried exactly once and re-verified; if still not terminal (or the read throws/returns `null` — fail-safe) the item is listed in `unclosedCount`/`unclosedItems`, `success` is `false`, and the summary never claims blanket success. The step remains non-blocking.
+11. **Post-release branch cleanup (non-blocking)** — `runPostReleaseCleanup()` prunes merged local branches and stale remote branches; failures are logged as warnings and never change the release exit code.
+12. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch, checkout `dev`, merge `origin/main`, push. Runs **after** the verified tail so the only network-dependent step can never suppress the notification, closure or cleanup: a failure logs a loud `⚠️` warning naming the error and the exact recovery command `git push origin dev`, and leaves the exit code at 0. Exit code 5 is **reserved** and no longer emitted by a full release. **Transport retry (SA-0MWXMTQ4Q001N0WJ, parent SA-0MWXIY8D2001DGZ0 AC3):** transport-class failures (connection reset / closed by remote host, `RPC failed`, early EOF, TLS/proxy, DNS resolution, timeouts) are retried with exponential backoff — default 3 attempts, 500 ms then 1 000 ms, with `attempts`/`backoffMs`/`sleep` injectable for tests — and every retry replays the whole fetch → checkout → merge → push sequence from a fresh `git fetch origin --prune`. The classifier is a strict allowlist (`TRANSPORT_ERROR_PATTERNS`, `isTransportError()`) because `git merge`/`git push` are not idempotent: deterministic failures (merge conflict, non-fast-forward `[rejected]`, missing ref) and anything unrecognised abort on the first attempt. The returned `{ success, message, attempts }` names the attempt count and the last error, and the tail logs how many attempts a successful sync needed.
+    > Release ops run from **main checkout**, not worktrees.
 
 ### Version bump evaluation (SA-0MW978ONE008WMIB)
 
@@ -426,6 +434,41 @@ derived-file regeneration only runs when `package.json` declares a
 `scripts.build`; both behave exactly as before for Python-only repos (the
 derived-file step is a non-fatal no-op).
 
+### Build / type-check gate (SA-0MWKQ5TXL005CLX5)
+
+`release/assert-build.mjs` is the release's **fatal** build assertion. It is
+invoked by `merge-dev-to-main.sh` after the derived-file regeneration step and
+before the tag, alongside the full-suite gate:
+
+- It reads `package.json` `scripts.build` and runs `npm run build` on the
+  merged tree. **A build failure exits non-zero and blocks the release** before
+  tagging/PR/promotion; the compiler output is streamed into the release log.
+- **No `scripts.build` → documented no-op** (exit 0), so repos without a build
+  are unaffected.
+- **Independent of regeneration.** `regenerate-version.js` runs the same build
+  **non-fatally** to commit regenerated derived files; that non-fatal contract
+  governs *committing* only. A build *failure* is always fatal here, so the
+  release can never rely on the regeneration step to catch it.
+- **Why it exists.** The full-suite gate runs tests, and every test runner
+  (vitest, `node --test`, pytest) transpiles/interprets without type-checking.
+  The v1.0.30 incident shipped a merge that dropped an export while leaving
+  its consumers (9 `TS2305`/`TS2724` errors) because the suite was green and
+  the build step was non-fatal.
+- **`SHIP_BUILD_SKIP=1`** bypasses it, mirroring `SHIP_TEST_SKIP`: explicit,
+  documented and logged loudly by the script; not recommended. A missing
+  `assert-build.mjs` sibling fails the release **closed** (like the
+  full-suite gate's missing `run_tests.py`).
+- **Project-side configuration error.** The gate is only as strong as the build
+  script. A `build`/`typecheck` command must cover the whole source tree,
+  package subtrees included: a root `tsc` whose `include` is `["src/**/*"]`
+  does **not** cover `packages/*`, and is called out as a project-side
+  configuration error rather than silently accepted.
+
+Tests: `tests/test_release_build_gate.py` (end-to-end: red build blocks before
+any tag, green proceeds through the tag, no-build no-op, bypass, dry-run,
+missing-helper fail-closed) and `tests/node/test-assert-build.mjs` (pure
+decision boundary and CLI exit codes).
+
 ### Child producer-review override (close step)
 
 `closeWorkItemsAfterRelease(version, options)` accepts these injectable
@@ -478,7 +521,7 @@ The first file that defines `discord.webhook_url` wins. Neither set → the step
 
 `projectDescription` is an optional top-level scalar read with the **same three-layer precedence as `projectName`** (project private → project → global). When set it is used verbatim as the leading pitch paragraph of the embed description.
 
-When `projectDescription` is unset the pitch is generated from the leading prose of the project `README.md` (the block before the first `##` heading, capped at ~1000 characters) via the shared DeepSeek LLM caller (`skill/ship/scripts/llm.js`), summarised into 2–3 sentences. When generation is unavailable — no `DEEPSEEK_API_KEY`, LLM/network error, or missing/unreadable README — the pitch paragraph is **omitted** and the notification still sends. The generated pitch is never persisted to `config.yaml` (no tracked-file mutation during a release).
+When `projectDescription` is unset the pitch is generated from the leading prose of the project `README.md` (the block before the first `##` heading, capped at ~1000 characters) via the shared, provider-configurable LLM caller (`skill/ship/scripts/llm.js`), summarised into 2–3 sentences. By default the caller uses the DeepSeek API (`DEEPSEEK_API_KEY`); setting `LLM_BASE_URL`/`LLM_MODEL` retargets it at the local proxy's `author` model (see [LLM caller configuration](#llm-caller-configuration-sa-0mx10flai002lebe)). When generation is unavailable — no configured key for the default DeepSeek provider, LLM/network error, or missing/unreadable README — the pitch paragraph is **omitted** and the notification still sends. The generated pitch is never persisted to `config.yaml` (no tracked-file mutation during a release).
 
 **Call-to-action** (key: `cta`, SA-0MUWCIFU2006K39K):
 
@@ -526,6 +569,57 @@ status/stage pair for a release-ready item — the worklog rejects
 `open`/`in_review`). Legitimate close comments (real versions such as v0.1.11)
 are never touched. Re-running after a successful sweep is a no-op.
 
+### LLM caller configuration (SA-0MX10FLAI002LEBE)
+
+Release-time text generation — the Discord **project pitch**
+(`generatePitch()` in `discord-notify.js`) and the **release focus**
+(`generateReleaseFocus()` in `release/generate-changelog.js`) — both call the
+shared, provider-configurable chat-completions client in
+`skill/ship/scripts/llm.js`. The same client also backs the player-friendly
+description and classifier helpers in `generate-changelog.js`.
+
+The provider is resolved on three axes with the precedence **explicit opts >
+environment > DeepSeek default**:
+
+| Axis | Environment variable | Explicit opt | Default |
+|------|----------------------|--------------|---------|
+| Base URL | `LLM_BASE_URL` | `opts.baseUrl` | `https://api.deepseek.com/chat/completions` |
+| Model | `LLM_MODEL` | `opts.model` | `deepseek-chat` |
+| API-key env var name | `LLM_API_KEY_ENV` | `opts.apiKeyEnv` | `DEEPSEEK_API_KEY` (default provider) / `LLM_API_KEY` (custom endpoint) |
+| Request timeout (ms) | `LLM_TIMEOUT_MS` | `opts.timeoutMs` | `30000` |
+
+With nothing configured the caller behaves exactly as before: it uses the
+DeepSeek API and `DEEPSEEK_API_KEY`, and returns `null` (pitch/focus omitted)
+when that key is absent.
+
+**Local proxy (`author` model).** Point the caller at the OpenAI-compatible
+local proxy and select its `author` model; the proxy is keyless, so no API key
+is required:
+
+```bash
+LLM_BASE_URL=http://localhost:8000/v1 LLM_MODEL=author \
+  /skill:ship release
+```
+
+The LAN address used elsewhere in this repo
+(`http://192.168.0.199:8000/v1`) is an equally valid `LLM_BASE_URL`. The base
+URL is normalised so a `/v1` suffix is joined with `/chat/completions` without
+duplicating the segment — `http://localhost:8000/v1` →
+`http://localhost:8000/v1/chat/completions`.
+
+**Key handling.** A custom (proxy) endpoint is treated as keyless-capable: the
+caller only sends `Authorization: Bearer …` when a key is actually resolved for
+the selected provider, so a stale `DEEPSEEK_API_KEY` in the environment is never
+forwarded to the proxy. To authenticate a custom endpoint set `LLM_API_KEY` (or
+name a different key env var with `LLM_API_KEY_ENV`). For the default DeepSeek
+provider the key env var stays `DEEPSEEK_API_KEY` and a missing key still yields
+`null` without a network call.
+
+**Graceful degradation is unchanged.** Any HTTP error, network rejection,
+timeout, or malformed response still returns `null`; the release always
+completes and simply omits the pitch/focus paragraph. No new runtime
+dependencies are introduced (Node.js 18+ built-in `fetch`/`AbortSignal`).
+
 ## Fallback: Human Release Manager
 ### Cached test verification at release time
 
@@ -557,6 +651,19 @@ python3 ../test/scripts/run_tests.py --force --json
 
 Cached results are valid for the same git state within the 2-hour TTL; a
 changed tree, expired TTL, or corrupt entry always triggers a fresh run.
+
+**Resuming after a hang abort (SA-0MWEURY420040OMD).** The release gate's
+full-suite step (`merge-dev-to-main.sh`, `--scope full --strict-git-env`)
+runs through the cached runner. A unit-stage hang or abort (exit **124**, a
+signal kill, or a non-zero exit with no parsable test result) does **not**
+destroy the green entry for the merged tree: the green verdict is preserved
+and the abort recorded alongside it. Re-running the release gate against the
+unchanged tree (same git state, within the TTL) **resumes green** — it serves
+the preserved green entry instead of re-executing `npm --silent test` — while
+the `green_preserved_after_abort` notice names the earlier abort so it is
+never silently accepted. A red verdict, a changed tree, or an expired TTL
+still executes and stores freshly, so a real failure is never masked. Use
+`--force` to force a fresh execution regardless of the preserved entry.
 This optional release test gate is wired via SA-0MSBXQZCG0078SEW.
 
 See [`docs/dev/release-tests.md`](release-tests.md) for local test commands.

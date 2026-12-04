@@ -344,6 +344,12 @@ Then output a summary of what each stage checked/found.
 
    Direct children tagged `test-failure` (auto-created by the triage skill) are excluded from the parent-vs-child AC comparison — they are incident fixes, not a decomposition. They stay visible in `result["review"]["excluded_children"]`, and a parent whose only children are triage items therefore reaches `proceed`. Tag-less feature children stay gated exactly as before; a closed child is exempt only when it is also tagged `test-failure`. See [plan-skill-reference.md](../../docs/dev/plan-skill-reference.md#ac-coverage-review-triage-generated-children-are-excluded) (AH-0MVWNR4XF007FX5T).
 
+   The review reads both sides through `fetch_acceptance_criteria` (table first, prose
+   fallback). When both sides are table-backed, criteria are matched by row identity rather
+   than fuzzy similarity — a child restating a parent criterion's `id` covers it whatever the
+   wording — and a parent row whose status is `met` is never reported as an uncovered gap.
+   Status stays advisory: it can only remove a gap, never gate closure.
+
 7. Update work items (agent)
 
    - **Guard (SA-0MTFTFUIH000UWM9):** before any mutation in this step, assert `StatusLifecycle.require_claimed(<work-item-id>)` — fails closed if the item is `open` (the 2026-08-30 gap left AH-0MTFPDKDU006QUDC `open` while creating 3 children). On in-session approval resume, `StatusLifecycle.ensure_claimed(<work-item-id>)` first.
@@ -370,8 +376,20 @@ Then output a summary of what each stage checked/found.
 - Preserve author intent; when uncertain, create an Open Question entry rather than assuming.
 - Keep changes minimal and conservative. Respect `.gitignore`.
 - **Worklog validation**: `feature` or `task` work items must include a `## Acceptance Criteria` section.
-- **AC list formats** (AC coverage review): the shared
-  `../shared/tree_coverage.py::extract_acceptance_criteria` function recognises these list
+- **Acceptance criteria source**: read criteria from the worklog
+  `acceptance_criteria` table with `wl ac show <work-item-id> --json`. Each criterion is an
+  addressable row (`id`, `text`, `position`, `status`, plus `original_text`/`justification`
+  for a `modified` row) — cite criteria by their stable `id` and per-criterion status, not as
+  a prose checklist. **Fallback:** a store that has not run `wl doctor upgrade` has no `wl ac`;
+  when the command fails or returns no rows, the shared reader
+  `../shared/tree_coverage.py::fetch_acceptance_criteria` reads the `## Acceptance Criteria`
+  prose instead, marking fallback rows `source="prose"` rather than `source="table"`.
+  **AC status is advisory** (ContextHub decision Q3; the table is delivered by
+  `WL-0MWXBHODR002ZLJG`): no skill gates closure on AC status yet — back-filled `unmet` rows
+  are a progress hint, not the completion test. See
+  [plan-skill-reference.md](../../docs/dev/plan-skill-reference.md#acceptance-criteria-source-the-ac-table).
+- **AC list formats** (prose fallback / AC coverage review): when criteria come from prose,
+  the shared `../shared/tree_coverage.py::extract_acceptance_criteria` function recognises these list
   markers inside an `## Acceptance Criteria` section: `- ` (dash bullet), `+ ` (plus bullet),
   `1. ` (period-numbered) and `1) ` (paren-numbered). (`*` star bullets are **not**
   recognised.) Bullets and numbers may interleave (collected in document order); a marker

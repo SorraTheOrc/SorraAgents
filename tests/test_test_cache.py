@@ -20,6 +20,8 @@ import test_cache
 from shared import git_sandbox as gs
 from shared.git_sandbox import fixture_git_env
 from test_cache import (
+    ABORT_EXIT_CODE,
+    ABORT_SIDECAR_FILENAME,
     DEFAULT_TTL_SECONDS,
     FAILED_RUN_TTL_SECONDS,
     FINGERPRINT_KIND_TREE,
@@ -30,6 +32,7 @@ from test_cache import (
     compute_change_set_state,
     compute_git_state,
     compute_tree_state,
+    is_abort_result,
     lookup,
     normalize_test_command,
     query_cached,
@@ -772,6 +775,230 @@ def test_failed_run_ttl_constant_is_short() -> None:
     """The failed-run TTL must be strictly shorter than the default TTL."""
     assert FAILED_RUN_TTL_SECONDS > 0
     assert FAILED_RUN_TTL_SECONDS < DEFAULT_TTL_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# Build-artefact failure invalidation (WL-0MWRZZ98Y007RKZ4)
+#
+# Build output is gitignored, so a rebuild never changes the git-state cache
+# key. A cached FAILURE whose cause was a stale/missing build therefore used to
+# be replayed for the whole failed-run TTL even after `npm run build:shared`.
+# These tests pin the invalidation contract with controlled mtimes (never
+# wall-clock timing): a hit before the artefact write, a miss after it.
+# ---------------------------------------------------------------------------
+
+
+def _materialise_shared_build(repo: Path) -> Path:
+    """Create a resolvable ``@worklog/shared`` build the cache can see.
+
+    Mirrors a real checkout: ``packages/shared/dist`` holds the artefact the
+    package ``exports`` map resolves, and ``node_modules/@worklog/shared`` is a
+    symlink to the package (the link farm the runner loads). The returned path
+    is the artefact whose mtime a rebuild would refresh.
+    """
+    shared = repo / "packages" / "shared"
+    dist = shared / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    artefact = dist / "worklog-paths.js"
+    artefact.write_text("module.exports = {};\n")
+    (shared / "package.json").write_text('{"name": "@worklog/shared"}\n')
+    worklog_dir = repo / "node_modules" / "@worklog"
+    worklog_dir.mkdir(parents=True, exist_ok=True)
+    link = worklog_dir / "shared"
+    if not link.exists():
+        os.symlink("../../packages/shared", link)
+    return artefact
+
+
+@pytest.fixture
+def artefact_repo(git_repo: Path) -> Path:
+    """A git repo with a gitignored, resolvable shared build.
+
+    ``packages/``, ``node_modules/`` and ``dist/`` are gitignored so writing
+    build output leaves the git-state fingerprint unchanged — exactly the
+    condition under which the old cache replayed a stale red.
+    """
+    (git_repo / ".gitignore").write_text("node_modules/\ndist/\npackages/\n")
+    git(git_repo, "add", ".gitignore")
+    git(git_repo, "commit", "-q", "-m", "ignore build output")
+    _materialise_shared_build(git_repo)
+    return git_repo
+
+
+def _set_mtime(path: Path, epoch: float) -> None:
+    """Pin *path*'s mtime explicitly so the test never depends on the clock."""
+    os.utime(path, (epoch, epoch))
+
+
+def test_newest_build_artefact_mtime_resolves_shared_dist(
+    artefact_repo: Path,
+) -> None:
+    """The helper resolves the shared build the run loads (bounded artefact set)."""
+    from test_cache import newest_build_artefact_mtime
+
+    artefact = _materialise_shared_build(artefact_repo)
+    _set_mtime(artefact, 1_000_000.0)
+    assert newest_build_artefact_mtime(artefact_repo) == 1_000_000.0
+
+
+def test_newest_build_artefact_mtime_is_none_without_a_build(
+    git_repo: Path,
+) -> None:
+    """No resolvable build => None (fail-closed, no invalidation, no loop)."""
+    from test_cache import newest_build_artefact_mtime
+
+    assert newest_build_artefact_mtime(git_repo) is None
+
+
+def test_cached_pass_survives_a_build_artefact_write(artefact_repo: Path) -> None:
+    """AC1: a cached pass is still served after a build-style artefact write."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert first["cached"] is False
+    assert calls == ["npm --silent test"]
+
+    # A build-style write newer than the green verdict must NOT invalidate it.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    second = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert second["cached"] is True
+    assert calls == ["npm --silent test"]  # the pass was not re-executed
+
+
+def test_cached_failure_invalidated_by_newer_build_artefact(
+    artefact_repo: Path,
+) -> None:
+    """AC2/AC3: replay before the rebuild, re-execute after it (red-first)."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert first["cached"] is False
+    assert first["exit_code"] == 1
+
+    # Same git state, no rebuild: the failure is replayed (cache hit).
+    replayed = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
+
+    # A build-style artefact write newer than the verdict: the failure must be
+    # re-executed, not replayed, and the refreshed verdict stored.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    rerun = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert rerun["cached"] is False
+    assert rerun["exit_code"] == 0
+    assert len(calls) == 2
+
+    # The refreshed green entry now serves (the invalidation is not sticky).
+    served = run_cached(
+        "npm test", cwd=str(artefact_repo), runner=make_runner(calls)
+    )
+    assert served["cached"] is True
+    assert len(calls) == 2
+
+
+def test_query_cached_misses_a_failure_after_a_build_write(
+    artefact_repo: Path,
+) -> None:
+    """Read-only consumers (audit) also stop seeing the rebuilt-over red."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert query_cached("npm test", cwd=str(artefact_repo)) is not None
+
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] + 60
+    )
+    assert query_cached("npm test", cwd=str(artefact_repo)) is None
+
+
+def test_root_dist_write_invalidates_cached_failure(git_repo: Path) -> None:
+    """AC2: the root ``dist/`` is part of the bounded artefact set too."""
+    (git_repo / ".gitignore").write_text("dist/\n")
+    (git_repo / "package.json").write_text(
+        '{"name": "root", '
+        '"dependencies": {"@worklog/shared": "file:packages/shared"}}\n'
+    )
+    git(git_repo, "add", ".gitignore", "package.json")
+    git(git_repo, "commit", "-q", "-m", "declare a local shared dependency")
+    root_dist = git_repo / "dist"
+    root_dist.mkdir()
+    artefact = root_dist / "index.js"
+    artefact.write_text("// built\n")
+
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert first["cached"] is False
+    replayed = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert replayed["cached"] is True
+
+    _set_mtime(artefact, first["completed_at"] + 60)
+    rerun = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls)
+    )
+    assert rerun["cached"] is False
+    assert len(calls) == 2
+
+
+def test_cached_failure_replayed_when_no_build_artefact_resolves(
+    git_repo: Path,
+) -> None:
+    """AC4: a never-built checkout keeps today's replay (no re-run loop)."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert first["cached"] is False
+    replayed = run_cached(
+        "npm test", cwd=str(git_repo), runner=make_runner(calls, exit_code=1)
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
+
+
+def test_older_build_artefact_does_not_invalidate_cached_failure(
+    artefact_repo: Path,
+) -> None:
+    """An artefact older than the verdict (no rebuild) keeps the failure cached."""
+    calls: list[str] = []
+    first = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    # Explicitly *older* than the verdict: nothing was rebuilt since.
+    _set_mtime(
+        _materialise_shared_build(artefact_repo), first["completed_at"] - 60
+    )
+    replayed = run_cached(
+        "npm test",
+        cwd=str(artefact_repo),
+        runner=make_runner(calls, exit_code=1),
+    )
+    assert replayed["cached"] is True
+    assert len(calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1810,3 +2037,267 @@ def test_change_set_tracking_can_be_disabled(change_set_repo: Path) -> None:
         cwd=str(repo),
         fingerprint_kind=test_cache.FINGERPRINT_KIND_CHANGE_SET,
     ) is None, "no change-set entry may be written when tracking is off"
+
+
+# ---------------------------------------------------------------------------
+# Hang/abort preservation of green entries (SA-0MWEURY420040OMD)
+# ---------------------------------------------------------------------------
+
+
+def _sidecar_path(git_repo: Path, command: str, git_state: str) -> Path:
+    """Resolve the abort side-car path for a command + state."""
+    return (
+        cache_dir(git_repo)
+        / _key_for(command, git_state)
+        / ABORT_SIDECAR_FILENAME
+    )
+
+
+def test_is_abort_result_classifies_hangs_signals_and_unparsed_exits() -> None:
+    """The abort classifier distinguishes hangs/infra from real red runs."""
+    # Exit 124 (bounded-runner hang) and signal kills are always aborts.
+    assert is_abort_result(ABORT_EXIT_CODE) is True
+    assert is_abort_result(ABORT_EXIT_CODE, "some partial output") is True
+    assert is_abort_result(-9) is True
+    # A green run is never an abort.
+    assert is_abort_result(0) is False
+    # A non-zero run WITH a parsable verdict is a genuine red run.
+    assert is_abort_result(1, "FAILED tests/test_a.py::test_a - assert 1 == 2") is False
+    assert is_abort_result(1, "5 failed, 3 passed in 1.2s") is False
+    assert is_abort_result(1, "Test Files  1 failed (1)\nTests  2 failed (2)") is False
+    assert is_abort_result(1, "# tests 3\n# pass 2\n# fail 1") is False
+    assert is_abort_result(1, "not ok 1 - broken") is False
+    # The retry runner's verdict is a parsable outcome even with no failing
+    # test (e.g. a coverage threshold), so it is red, never an abort.
+    assert (
+        is_abort_result(
+            1,
+            '[vitest-runner] attempts=1 status=1 outcome=coverage-failed args="x"',
+        )
+        is False
+    )
+    # A hang verdict is an abort even when reported with a non-124 status.
+    assert (
+        is_abort_result(
+            1, '[vitest-runner] attempts=1 status=1 outcome=hang args="x"'
+        )
+        is True
+    )
+    # A non-zero run with no parsable result is an infra abort.
+    assert is_abort_result(1, "ENOSPC: no space left on device") is True
+    assert is_abort_result(2, "") is True
+
+
+def test_abort_does_not_overwrite_a_green_entry(git_repo: Path) -> None:
+    """A hang/abort must preserve the green entry for the same tree."""
+    state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout=SUCCESS_OUTPUT,
+        stderr="",
+        exit_code=0,
+    )
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="[hang-timeout] aborted\n",
+        stderr="",
+        exit_code=ABORT_EXIT_CODE,
+        abort=True,
+    )
+
+    entry = lookup("pytest", state, cwd=str(git_repo))
+    assert entry is not None
+    # The green verdict survives.
+    assert entry["exit_code"] == 0
+    assert entry["stdout"] == SUCCESS_OUTPUT
+    # And the abort is recorded alongside it, not silently discarded.
+    assert _sidecar_path(git_repo, "pytest", state).is_file()
+    assert entry["abort_observed"] is True
+    assert entry["abort_exit_code"] == ABORT_EXIT_CODE
+    assert entry["abort_completed_at"] is not None
+    assert entry["abort_notice"]
+
+
+def test_lookup_surfaces_the_abort_on_the_preserved_green(git_repo: Path) -> None:
+    """The served green carries the abort observation and a notice."""
+    calls: list[str] = []
+    runner = make_runner(calls)
+    first = run_cached("pytest", cwd=str(git_repo), runner=runner)
+    assert first["abort_observed"] is False
+    assert first["abort_notice"] == ""
+
+    # A later run aborts on the same state; the green must be preserved.
+    abort = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        force=True,
+        runner=make_runner([], "", exit_code=ABORT_EXIT_CODE),
+        abort_classifier=lambda code, out, err: is_abort_result(code, out, err),
+    )
+    assert abort["green_preserved"] is True
+
+    resumed = run_cached("pytest", cwd=str(git_repo), runner=make_runner([]))
+    assert resumed["cached"] is True
+    assert resumed["exit_code"] == 0
+    assert resumed["abort_observed"] is True
+    assert resumed["abort_exit_code"] == ABORT_EXIT_CODE
+
+
+def test_a_red_verdict_still_overwrites_a_green_entry(git_repo: Path) -> None:
+    """A genuine (non-abort) red verdict must replace the green entry."""
+    state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout=SUCCESS_OUTPUT,
+        stderr="",
+        exit_code=0,
+    )
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="1 failed in 0.2s\n",
+        stderr="",
+        exit_code=1,
+        abort=False,
+    )
+    entry = lookup("pytest", state, cwd=str(git_repo))
+    assert entry is not None
+    assert entry["exit_code"] == 1
+    assert entry["abort_observed"] is False
+    assert not _sidecar_path(git_repo, "pytest", state).exists()
+
+
+def test_abort_with_no_prior_green_is_stored_normally(git_repo: Path) -> None:
+    """With no green to preserve, the abort itself becomes the current entry."""
+    calls: list[str] = []
+    result = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        runner=make_runner(calls, "no output\n", exit_code=ABORT_EXIT_CODE),
+        abort_classifier=lambda code, out, err: is_abort_result(code, out, err),
+    )
+    assert result["abort_result"] is True
+    assert result["green_preserved"] is False
+    entry = lookup("pytest", result["git_state"], cwd=str(git_repo))
+    assert entry is not None
+    assert entry["exit_code"] == ABORT_EXIT_CODE
+    assert entry["abort_observed"] is False
+
+
+def test_expired_green_is_not_preserved_by_an_abort(git_repo: Path) -> None:
+    """An abort must not resurrect a green entry that is past its TTL."""
+    state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout=SUCCESS_OUTPUT,
+        stderr="",
+        exit_code=0,
+        completed_at=time.time() - DEFAULT_TTL_SECONDS - 60,
+    )
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="[hang-timeout] aborted\n",
+        stderr="",
+        exit_code=ABORT_EXIT_CODE,
+        abort=True,
+    )
+    entry = lookup("pytest", state, cwd=str(git_repo))
+    assert entry is not None
+    assert entry["exit_code"] == ABORT_EXIT_CODE  # the abort was written
+    assert entry["abort_observed"] is False
+
+
+def test_abort_under_a_different_git_state_leaves_the_green_untouched(
+    git_repo: Path,
+) -> None:
+    """An abort keyed on another state never touches this state's green."""
+    green_state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        green_state,
+        cwd=str(git_repo),
+        stdout=SUCCESS_OUTPUT,
+        stderr="",
+        exit_code=0,
+    )
+    # A different state (different key) records its abort normally.
+    store(
+        "pytest",
+        "different-state",
+        cwd=str(git_repo),
+        stdout="[hang-timeout] aborted\n",
+        stderr="",
+        exit_code=ABORT_EXIT_CODE,
+        abort=True,
+    )
+    green = lookup("pytest", green_state, cwd=str(git_repo))
+    assert green is not None
+    assert green["exit_code"] == 0
+    assert green["abort_observed"] is False
+
+
+def test_a_fresh_green_store_clears_a_stale_abort_sidecar(git_repo: Path) -> None:
+    """A later green run supersedes the earlier abort observation."""
+    state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout=SUCCESS_OUTPUT,
+        stderr="",
+        exit_code=0,
+    )
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="[hang-timeout]\n",
+        stderr="",
+        exit_code=ABORT_EXIT_CODE,
+        abort=True,
+    )
+    assert _sidecar_path(git_repo, "pytest", state).is_file()
+
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="fresh green run\n",
+        stderr="",
+        exit_code=0,
+    )
+    assert not _sidecar_path(git_repo, "pytest", state).exists()
+    entry = lookup("pytest", state, cwd=str(git_repo))
+    assert entry is not None
+    assert entry["stdout"] == "fresh green run\n"
+    assert entry["abort_observed"] is False
+
+
+def test_run_cached_without_an_abort_classifier_never_preserves(
+    git_repo: Path,
+) -> None:
+    """Pre-existing callers are byte-for-byte unchanged: no preservation."""
+    calls: list[str] = []
+    run_cached("pytest", cwd=str(git_repo), runner=make_runner(calls))
+    result = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        force=True,
+        runner=make_runner(calls, "no output\n", exit_code=ABORT_EXIT_CODE),
+    )
+    assert result["abort_result"] is False
+    assert result["green_preserved"] is False
+    entry = lookup("pytest", result["git_state"], cwd=str(git_repo))
+    assert entry is not None
+    assert entry["exit_code"] == ABORT_EXIT_CODE

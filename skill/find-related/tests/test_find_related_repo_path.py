@@ -130,6 +130,7 @@ class TestMainRepoPathWiring:
         with (
             mock.patch("shared.status_lifecycle.SIBLING_SCAN_ROOT", projects),
             mock.patch.object(mod, "StatusLifecycle"),
+            mock.patch.object(mod, "read_acceptance_criteria", return_value=[]),
             mock.patch.object(
                 mod, "run_wl_show",
                 return_value={"id": work_item_id, "title": "T", "description": ""},
@@ -233,6 +234,7 @@ class TestUpdateDescriptionReplacesAllSections:
         with (
             mock.patch("shared.status_lifecycle.SIBLING_SCAN_ROOT", projects),
             mock.patch.object(mod, "StatusLifecycle"),
+            mock.patch.object(mod, "read_acceptance_criteria", return_value=[]),
             mock.patch.object(mod, "run_wl_show", side_effect=fake_show),
             mock.patch.object(mod, "is_semantic_available", return_value=False),
             mock.patch.object(mod, "search_and_dedup", return_value=[]),

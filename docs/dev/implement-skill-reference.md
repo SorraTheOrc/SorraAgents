@@ -98,8 +98,12 @@ The ``implement.py drive`` child spawner (``_default_session_spawner``) builds
 its command as:
 
 ```
-pi -p "/skill:implement <child-id>" --approve --no-extensions [--verbose]
+pi -p "/skill:implement <child-id>" [--provider <provider> --model <model>] --approve --no-extensions [--verbose]
 ```
+
+The `[--provider <provider> --model <model>]` fragment carries the model
+`drive` resolved before spawning (see *Drive model resolution and fast fail*);
+it is absent only for a direct/manual caller that supplied no pair.
 
 ``--no-extensions`` is **load-bearing**, not cosmetic. Without it, a driven
 child's captured stderr can be flooded with repeated Pi-internal errors:
@@ -192,7 +196,8 @@ child retries or degrades — the session simply dies.
 The mechanism, end to end:
 
 1. ``_default_session_spawner`` runs
-   ``pi -p "/skill:implement <child-id>" --approve --no-extensions``.
+   ``pi -p "/skill:implement <child-id>" [--provider <provider> --model
+   <model>] --approve --no-extensions``.
 2. ``--no-extensions`` disables extension discovery, so the recovery
    extension is not loaded.
 3. Pi's ``mapStopReason`` (``openai-completions``) maps
@@ -237,12 +242,135 @@ pinned by a deterministic harness (``TestDriveRetriesProviderStreamFailure`` in
 | One transient reply, 7-child epic | 1 hard-stopped spawn → operator re-runs ``implement.py drive`` (measured: 25+ manual re-runs over ~5.3 h; one child needed 20 consecutive failed spawns) | 1 extra bounded re-spawn in the same worktree; the epic proceeds in the same ``drive`` invocation |
 | Persistent provider failure | n/a (hard-stop on the first reply) | consumes ``--infra-retry-limit`` (default 5) with backoff, then hard-stops naming the proxy/model — still bounded |
 | Genuine defect (traceback/red gate) | 1 spawn, hard-stop | 1 spawn, hard-stop (unchanged — fail-safe floor) |
+| Unresolvable child-session model (`MunitoAI/*` matching no servable model) | 5 identical spawns, whole infra budget spent | 0 spawns: refused before the child loop, no infra retry consumed |
+
+**A model that cannot resolve is never retried** (SA-0MWOVCA0Z006RPIP). The
+classification above still labels a `No models match pattern` spawn failure
+`infrastructure`, but since the pre-spawn resolution landed `phase_drive`
+never reaches that classifier for this defect: the pattern is validated
+against `pi --list-models` first and an unresolvable one stops the chain
+**before** the retry loop is entered. Contrast a transient
+``Provider finish_reason: error`` (still retryable, and still charged to the
+bounded infra budget): that reply may clear on a second attempt, whereas an
+unservable `enabledModels` pattern resolves only when the configuration
+changes. See *Model resolution fails fast* for the operator's two fixes.
 
 The harness is deterministic: an injected spawner fails ``k`` times with
 ``Provider finish_reason: error`` then succeeds, and the test asserts
 ``k + 1`` spawns in the same worktree with ``k`` ``infra-retry`` entries. A
 genuine defect in the same harness costs exactly one spawn and never touches
 the infra budget.
+
+## Drive model resolution and fast fail (SA-0MWOVCA0Z006RPIP)
+
+A driven child used to resolve its own model from the ambient Pi
+configuration. When that configuration offers no servable model — the
+recorded case is the `MunitoAI/*` glob in `enabledModels` while
+`MUNITOAI_API_KEY` is absent — Pi warns `No models match pattern
+"MunitoAI/*"`, selects the literal model `*` and exits `1` with a
+`404 model_not_found`. `classify_spawn_failure` correctly labels that
+`infrastructure`, so `phase_drive` retried it on the infra budget: five
+identical spawns and minutes of wall clock for a pattern that can never
+resolve.
+
+Since this change `phase_drive` resolves the child-session model **once,
+before the child loop** (before any lock or spawn work), validates it against
+the available-model catalogue and refuses to spawn when it cannot resolve it.
+The refusal is immediate: no session is spawned, `infra_retries` stays
+empty and `sessions_spawned` is `0`.
+
+### Resolution precedence
+
+The resolution order is (`_drive_model_candidates`):
+
+1. `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` — an **explicit
+   pin**. Both must be supplied **together** (a half-set pair is an
+   actionable error naming the unset variable) and, when fully set, the pin
+   is **terminal**: it is the only candidate attempted. It is either honoured
+   (matches exactly one concrete catalogue model) or refused; it never falls
+   through to `PI_PROVIDER`/`PI_MODEL` or the settings default. A typo or an
+   unservable pattern therefore surfaces immediately instead of silently
+   running the children on a different model.
+2. Only when no explicit pin is set: the driver's own
+   `PI_PROVIDER`/`PI_MODEL` — a **fallback source**, not a pin. An ambient
+   half-set pair is skipped (it is inherited context, not a deliberate
+   override) and an unresolvable ambient pattern still falls through.
+3. Only when no explicit pin is set: Pi settings
+   `defaultProvider`/`defaultModel` — also a fallback source. The project
+   `.pi/settings.json` in the directory `drive` runs in wins over the global
+   Pi config (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`).
+4. Fail closed. There is no fallback to "whatever Pi picks".
+
+### The exactly-one-concrete-match rule
+
+The catalogue is the single `pi --list-models` call per invocation
+(`_resolve_drive_model`), parsed by the pure
+`_parse_model_catalogue` (stdout only: the `No models match pattern`
+warning goes to stderr and is never a catalogue row; the header, blank lines
+and malformed rows are dropped; a provider whose display name contains a
+space, `Local Proxy`, survives whole).
+
+A candidate resolves only when it maps to **exactly one** concrete catalogue
+entry (`fnmatch`, `_resolve_child_session_model`). A glob such as
+`MunitoAI/*` that matches two models, or a pattern that matches none, is
+unresolvable — a literal wildcard is never forwarded to `pi`. The resolved
+value is always the concrete `provider/model` pair.
+
+A catalogue that cannot be fetched or parsed (non-zero exit, the
+`MODEL_CATALOGUE_TIMEOUT` bound, missing executable) fails closed rather
+than spawning on an unvalidated model. A **missing** Pi executable is the one
+exception: pre-validation is skipped and the spawner keeps its pre-existing
+manual-instruction failure, so the operator sees the `No Pi executable`
+remedy they already know.
+
+### The refusal
+
+`report["message"]` names the unresolvable pattern, the precedence source it
+came from and every available provider, plus the remedy (set
+`IMPLEMENT_DRIVE_PROVIDER`/`IMPLEMENT_DRIVE_MODEL` to a concrete pair, or fix
+the Pi settings default); the settings-side fix can be to remove an
+unservable `enabledModels` pattern (SA-0MWL5AL4B004X0FN). `--json` carries
+the whole attempt under
+`model_resolution` (`resolved`, `source`, `pattern`, `error`,
+`available_providers`, and `skipped` when pre-validation deferred to the
+spawner), and `children_driven` stays empty — no child is recorded as
+spawned.
+
+### Spawner argv
+
+The resolved pair is passed explicitly on **both** transports, never left to
+the child to re-resolve from ambient configuration:
+
+```bash
+# headless (default)
+pi -p "/skill:implement <child>" --provider <provider> --model <model> --approve --no-extensions
+
+# pane (opt-in, Herdr)
+herdr agent start drive-<child> --kind pi --pane <id> -- --provider <provider> --model <model> --approve --no-extensions
+```
+
+`_provider_model_argv` is the single authority for that fragment, so the two
+shapes cannot drift in position or spelling. A glob is **never** forwarded
+literally: `MunitoAI/*` (or any other ambiguous/unmatched pattern) is refused
+before a spawner runs, and the forwarded value is always the catalogue's
+concrete model id. A model id that itself contains a slash survives whole —
+only the provider/model boundary splits — and a provider whose display name
+contains a space (`Local Proxy`) is passed intact. The pair is authority in
+argv only; it never rides the child environment, so `PANE_CHILD_ENV_KEYS`
+stays unchanged.
+
+### Scope boundaries
+
+- `classify_spawn_failure`, `SPAWN_INFRA_REASONS` and the infra-retry
+  budget keep their current semantics: the fail-fast path stops the chain
+  *before* the retry loop is ever entered, so a spawn that fails for an
+  unrelated reason still follows today's classification and retry rules.
+- The resolved pair is authority in **argv only** when a spawner consumes it;
+  it never travels through the child environment, so `PANE_CHILD_ENV_KEYS`
+  is unchanged (no credential or model material in a pane's `--env`).
+- A run whose transport is injected (`spawn_session`/`pane_client`) owns
+  its own model and is not pre-validated; that seam exists so the drive test
+  harnesses never shell out to `pi` or read the host's Pi configuration.
 
 ## Why drive reconciles terminal children after a session timeout (SA-0MVHXWLPG007OQVN)
 
@@ -463,6 +591,64 @@ Regression coverage:
 `TestDriveRecordsSpawnFailureEvidence`) — real git fixture repositories, both
 `phase_parent` call sites, and the end-to-end drive→parent hand-off.
 
+### Ambient-dirt baselines (SA-0MWL0XX88000E38K)
+
+The spawn-failure exemption above covers a child whose **session died**. It
+does not cover the *other* false positive: a **never-spawned** child whose
+worktree is simply empty while the repository already holds unrelated
+in-flight work (a dirty main checkout and/or dirty sibling worktrees). The
+guard has no notion of time on its own, so it attributed that ambient dirt to
+the child and `parent`/`drive` refused the common case at the start of a
+child.
+
+The placement guard is therefore **baseline-aware**. `_snapshot_foreign_surfaces`
+captures, for every foreign surface (the main checkout plus each registered
+sibling worktree), the dirty paths, their porcelain status and the surface
+HEAD. `_foreign_surface_offenders_since` compares a fresh snapshot against
+the baseline and reports only paths/commits that are **new or changed since**
+the baseline. `_child_main_checkout_violation` takes an optional `baseline`:
+with one it reports only those post-baseline offenders, and with none it runs
+the legacy full scan unchanged (no existing caller regresses).
+
+- **`phase_start`** records the baseline (`record_session_baseline`) in
+  `<worktree>/.worklog/session-baseline.json` once the worktree exists and
+  before any session runs. Under `.worklog/`, it is never work
+  (`_classify_child_worktree` stays `CHILD_CLEAN`; `_has_worktree_changes`
+  stays false) and disappears with the worktree.
+- **`phase_drive`** refreshes the baseline immediately **before** each
+  spawned session, so everything that session writes is attributable on the
+  next `phase_parent` pass.
+- **`phase_parent`** supplies the persisted baseline to both
+  `_child_main_checkout_violation` call sites (the `skip-in-progress` path and
+  the `implement` path) via `_resolve_child_baseline`. When no record exists
+  yet (a never-spawned child) it records an **ambient** baseline first, so
+  pre-existing dirt is never attributed to that child.
+- **Fail-safe fallback.** A record that exists but is corrupt, unreadable or
+  names another child is never trusted: `_resolve_child_baseline` returns
+  `None` and the legacy full scan applies. The genuine post-baseline write
+  still fails closed, naming the offending paths, the offending sibling
+  root(s) and the child's own worktree.
+- **Pre-existing dirt is labelled, not hidden (RISE-0MWOIAXAG008HMK3 AC3).**
+  When an offending surface was already dirty at the baseline, both violation
+  builders — `_format_baseline_violation` (used by
+  `_child_main_checkout_violation`) and the sibling branch of
+  `_worktree_placement_violation` — add a labelled pre-dates clause
+  (`PRE_EXISTING_DIRT_CLAUSE`) naming those paths and stating that they
+  pre-date the session and are not attributable to the child. The finish-time
+  guard gains the same clause by receiving the worktree's persisted session
+  baseline (`read_session_baseline(worktree_path, work_item_id)`) from
+  `phase_finish`; its detection is unchanged, so a dirty live sibling holding
+  cwd still fails closed. Pre-existing paths are excluded from the offender
+  listing, so no path is named twice, and a violation with no pre-existing
+  dirt carries no pre-dates clause.
+
+Regression coverage:
+`skill/implement/tests/test_drive_sibling_worktree_stray.py`
+(`TestForeignSurfaceSnapshotPrimitive`, `TestSessionBaselineRecord`,
+`TestNeverSpawnedChildIgnoresAmbientDirt`, `TestDriveSpawnsDespiteAmbientDirt`,
+`TestBaselineAwareGenuineStray`, `TestViolationMessageNamesPreExistingDirt`,
+`TestWorktreePlacementViolationPreDates`).
+
 ### The test suite is driven-session independent (SA-0MWJHN2I8005E7BK)
 
 The regression tests above call `phase_drive` directly: they play the parent
@@ -517,9 +703,16 @@ order, and is applied at both `_child_main_checkout_violation` and
    `_worktree_owner_is_terminal`, which answers live / terminal / unresolved. A
    `completed`/`in_review`/`done`/`deleted` owner has no live session to race,
    so its dirt predates the run — wherever the tree lives.
-3. **Everything else is evidence.** A dirty, in-scope sibling of a
-   **non-terminal** item still fails the run closed with the unchanged
-   message naming the sibling and its paths.
+3. **Concurrently held ⇒ never evidence.** A sibling whose owning item holds
+   a **live `child-<id>.lock` from a different session** is being written by
+   that concurrent session, not by the child under check
+   (`_sibling_lock_is_different_live_session`, MS-0MX65PZJN008S1BM). This is
+   the lock-based exemption that lets two `implement.py drive` runs share one
+   checkout — see [Concurrent drives in one
+   checkout](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm).
+4. **Everything else is evidence.** A dirty, in-scope sibling of a
+   **non-terminal** item with no such lock still fails the run closed with the
+   unchanged message naming the sibling and its paths.
 
 Unresolved ownership is **fail-closed**: an untagged directory name
 (`wl-test-ff`), an unavailable `wl`, or a lookup that returns another item
@@ -531,7 +724,9 @@ programmatically — the tree stays the operator's decision.
 **Bounded cost.** The filter runs only for a sibling that is already known to
 be dirty, and the worklog lookup only for an in-scope dirty sibling: the
 child's own worktree carrying work, or a registry with no dirty trees, still
-costs no `wl` subprocess.
+costs no `wl` subprocess. The child-lock probe (a `stat`, an `open` and a
+non-blocking `flock`) likewise runs only for a dirty, in-scope, non-terminal
+sibling.
 
 ### The prune remedy (`scripts/hygiene_check.sh`)
 
@@ -557,6 +752,57 @@ Regression coverage:
 `TestDebrisSkipIsReported`) and `tests/test_implement_stash_hygiene.py`
 (`TestDebrisWorktreeReports`). Documentation of record:
 [worktree isolation](worktree-isolation.md#the-placement-guard).
+
+## Concurrent drives in one checkout (MS-0MX65PZJN008S1BM)
+
+Two `implement.py drive` runs may legitimately share one checkout. Each drive
+spawns a child session that writes in **its own** worktree, so while drive B's
+child is mid-write in `wl-B2-…`, drive A's guard sees that sibling's dirty set
+*genuinely grow* since A's child's baseline. The terminal-owner filter above
+does not help — B2's item is `in-progress` and its session is very much alive
+— so before this change drive A aborted its own child with a false-positive
+placement violation naming B2's paths (observed 2026-12-02 between
+`MS-0MX5VC4C10071IW9` and `MS-0MX54S4JV005J92H`; the only workaround was
+per-child `start`/`finish` by hand).
+
+### The lock-based exemption
+
+A sibling whose owning item already holds a **live child lock** is, by the
+same evidence the child lock relies on, being worked by a session. When that
+holder's `session_id` (`_probe_child_lock` returns the live holder metadata)
+differs from the current session (`_current_session_id`, the same value
+`_new_child_lock` records), the sibling's dirt is that concurrent session's
+work and `_is_live_foreign_surface` returns `False`. One exemption covers both
+placement guards because `_child_main_checkout_violation` and
+`_worktree_placement_violation` both route through `_is_live_foreign_surface`.
+
+Attribution stays fail-closed everywhere else:
+
+- **No lock** — nothing proves another session is writing, so the dirt is
+  still attributable (the genuine stray write of SA-0MW5FIJNQ002Z24I).
+- **Stale lock** — `_probe_child_lock` reclaims a dead holder as `None`, so a
+  leftover lock file never exempts a surface.
+- **Unreadable/unknown metadata** — reported as an `unknown` holder, so it is
+  not treated as a different live session.
+- **Same session** — a lock held by *this very* session is this session's own
+  re-entrant holder chain, not a concurrent race, so it stays reportable.
+
+**Accepted risk.** While the sibling's owner holds a live lock, a genuine
+stray write by our child *into that live sibling* is no longer attributed.
+This is accepted: the concurrent-write race is far more common than a child
+deliberately writing into a sibling another session is actively editing, and a
+write into a sibling with no live lock still fails closed.
+
+**Bounded cost.** The probe runs only for a dirty, in-scope, non-terminal
+sibling, after the worklog lookup, and costs a `stat`, an `open` and a
+non-blocking `flock` — never a `wl` subprocess.
+
+Regression coverage:
+`skill/implement/tests/test_drive_sibling_worktree_stray.py`
+(`TestConcurrentSessionLockExemption`): different-session live lock ⇒ not
+attributable at both guards; no lock / stale lock / same-session lock ⇒ still
+attributable; the exemption is logged. Cross-reference:
+[worktree isolation — concurrent drives](worktree-isolation.md#concurrent-drives-in-one-checkout).
 
 ## Assignee release when a kill cannot run an exit hook (SA-0MVVF75ZA007XNKB)
 
@@ -706,7 +952,9 @@ until the terminal write):
    The changed-scope gate's node/vitest selection order (group → convention
    mapping → full fallback) and its real-gate proof are documented in
    [node-vitest-selection-order.md](node-vitest-selection-order.md)
-   (SA-0MW0LNT970057DM9).
+   (SA-0MW0LNT970057DM9); the union of every matched group that the gate runs
+   is documented in
+   [Changed-scope group union in the finish gate](#changed-scope-group-union-in-the-finish-gate-sa-0mvejihig003wth9).
 2. local `dev` fast-forward and post-push ancestry assertion (pre-existing)
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
@@ -1008,7 +1256,10 @@ Once a `finishing_failed` parent report is seen, `phase_drive` **first
 classifies** the failure with `classify_finish_failure` (see the
 classification vocabulary below) before any retry accounting, then applies
 the following tiers in order. Every tier is bounded and records its outcome
-in `children_driven`:
+in `children_driven`. (Before the child loop — and therefore before any tier
+runs — `phase_drive` also resolves and pre-validates the child-session model;
+an unresolvable model stops the chain up front: see *Drive model resolution
+and fast fail*.)
 
 1. **Infrastructure retries — `--infra-retry-limit N`** (default `5`). A
    failure classified `infrastructure` — a transient refusal that
@@ -1140,6 +1391,34 @@ Marking the invariant complete: because the gate runs first, a successful
 drive path pins this with `_reset_for_retry_violation` and fails the chain
 closed if a result ever reports commits ahead or a preserved tip.
 
+### Model resolution fails fast
+
+`phase_drive` resolves and pre-validates the child-session model **once,
+before the child loop** — before any lock or spawn work (see *Drive model
+resolution and fast fail*). An unresolvable model is a **permanent**
+configuration defect, not a transient refusal: the pattern will not start
+resolving on a retry. The refusal therefore returns before tier 1 is ever
+reached, so it **never consumes the infrastructure-retry budget**
+(`infra_retries` stays empty), spawns no session (`sessions_spawned: 0`) and
+records no `children_driven` entry. Contrast a still-retryable
+`Provider finish_reason: error`: that is a transient reply that may clear, so
+it is charged to the same bounded budget (tier 1 above) until it does.
+
+**Recovering from the refusal.** Set a concrete model, in one of two ways:
+
+- set `IMPLEMENT_DRIVE_PROVIDER` **and** `IMPLEMENT_DRIVE_MODEL` (both
+  together) to a concrete `provider/model` pair from the `Available
+  providers:` list the refusal prints, then re-run
+  `implement.py drive <parent>`; or
+- remove the unservable pattern from `enabledModels` in the Pi settings the
+  drive reads (the config-side fix is SA-0MWL5AL4B004X0FN), so the settings
+  default resolves to exactly one catalogue entry, then re-run.
+
+**Retrying the same command is futile.** The pattern has not changed, so the
+next `drive` invocation refuses again in the same way, without spawning
+anything — no number of retries makes an unservable `enabledModels` glob
+resolve.
+
 ### Per-child outcomes (`children_driven`)
 
 The `result` field distinguishes the three tiers (plus the pre-existing
@@ -1157,6 +1436,12 @@ values):
 
 Additional report fields:
 
+- `model_resolution` — the drive's single pre-spawn model-resolution verdict
+  (`{resolved, source, pattern, error, available_providers}`), recorded before
+  the child loop; `resolved: null` with an `error` is the fast-fail refusal and
+  `skipped` marks a deferral to the spawner (no Pi executable). Each
+  `children_driven` entry also carries the invocation's `resolved_model`
+  (SA-0MWOVCA0Z006RPIP);
 - `finish_failure` — the classified failing-`finish` payload
   (`{kind, step, reason, message, steps}`) carried on the **failing parent
   report** (`finishing_failed`); drive reads it from there and never parses
@@ -1217,6 +1502,7 @@ sentinel is preserved: a failure (parsed report or not) still returns
 | `ancestry_assertion` + `ancestry_failed` | `infrastructure` |
 | `tests` + `tests_failed` | `gate` |
 | `build` + `build_failed` | `gate` |
+| `push` + `post_rebase_build_failed` / `stale_shared_build` | `gate` |
 | `build_churn` + any reason | `gate` |
 | `full_suite_prelock` + any reason | `gate` |
 | `worktree_placement` + any reason | `gate` |
@@ -1265,6 +1551,13 @@ pytest -q tests/test_implement_drive_recovery.py tests/test_implement_drive.py
 the bounded finish attempts, terminal reconciliation and the reset-for-retry
 path (including a real in-repo git worktree fixture proving only the child's
 worktree is reset).
+
+The documentation contract is pinned separately by
+`tests/test_implement_docs_drive_recovery.py` and
+`skill/implement/tests/test_pane_drive_docs.py`: the documented report fields,
+the model override variables, the resolution precedence and both spawner argv
+shapes are compared with the shipped code, so a rename or a stale sentence
+fails the suite.
 
 ### Reinstall after landing
 
@@ -1348,6 +1641,52 @@ configured runner):
   `PI_SEMAPHORE_DIR` so it never queues behind the finish gate's own slot
   (SA-0MUY6U05F008RG86 — see
   [test-skill-reference.md](test-skill-reference.md#06-nested-run-isolation-sa-0muy6u05f008rg86)).
+
+#### Changed-scope group union in the finish gate (SA-0MVEJIHIG003WTH9)
+
+The finish gate does not pick one group. `_run_group_from_changed_files()`
+asks the test skill's `changed_scope_selection()` for the change set and runs
+the **union of every matched group**: the selector collects each matched
+group's `commands` in sorted group-name order, unions in a file-level command
+for any changed file outside the union of those groups' `paths`, and
+de-duplicates the result with `_union_commands()`. The gate labels the run
+`tooling="group:<name>"` for a single match and `tooling="group:<a>,<b>,…"`
+(sorted) for several, so a finished run's verdict names exactly which suites
+ran. A cross-skill change set (e.g. `skill/implement/**` plus
+`skill/test/**`) therefore validates both suites locally instead of one
+arbitrary pick; the previous single-group behaviour silently skipped the
+other, so the push gate was the first place the omission surfaced.
+
+The group union runs **before** the file-level changed-file → test-file
+selector (`_run_changed_scope_selection`), because a group is a coarser but
+still targeted scope. `None` from the group path (no groups declared, no
+match, or the selector fails closed) falls through to the file-level
+selector and finally the full suite, so a scoped gate never silently runs
+nothing.
+
+**Convergence with `run_tests.py --scope changed` (single source of truth).**
+`_run_group_from_changed_files()` re-derives nothing: it calls the runner's
+own `changed_scope_selection` (imported as `_changed_scope_selection`, the
+same function object `run_tests.py --scope changed` uses, which in turn
+derives its group set from `select_group_from_changed_files`). The finish
+gate and the CLI therefore emit the **same command set for the same change
+set** by construction, so a developer's scoped run and the gate's verdict can
+never disagree (SA-0MWGB41O9003B3ZH, parent AC3). The union lives in one
+place; a change to it is a change to both entry points. A partial or older
+test-skill install that predates the union-aware selector has no `group`
+field on the selection, so `getattr(selection, "group", None)` degrades to
+the file-level path instead of raising mid-gate.
+
+**Per-command timeout for an N-group run.** `timeoutPerCommand` is
+deliberately *per command*, not a cumulative cap: a union of N groups runs N
+command sets sequentially, so the gate's worst-case budget is
+`N × timeoutPerCommand`. `run_tests.py` states both facts in its suite result
+(`command_count` and `total_timeout_seconds`, rendered as
+`commands=N total_timeout=…s` when `N > 1`), while the gate's fact fields
+keep `configured_timeout` per command. A cumulative cap is never enforced
+because it would truncate a legitimate multi-group run
+(SA-0MWGB3MMZ006HX3D); an operator who sees a timeout raises
+`timeoutPerCommand` with headroom over the green multi-group elapsed time.
 
 #### Gate-failure diagnostics (WL-0MVGUT787000LNDG)
 
@@ -1448,6 +1787,16 @@ meaningful together, and both are pinned by regression tests.
    fingerprint and the completion comment all name the tree SHA of that
    staged index (`git write-tree`), never the loose working-tree state. A
    result can therefore not be attributed to a tree whose suite never ran.
+
+> **The finish gate runs tests, not type-checks.** Every test runner in the
+> framework (vitest, `node --test`, pytest) transpiles or interprets without
+> type-checking, so a green changed-scope verdict says nothing about whether
+> the tree compiles. Type-checking is asserted at the **release gate**:
+> `merge-dev-to-main.sh` runs the repository's build (`scripts.build`) fatally
+> on the merged tree (SA-0MWKQ5TXL005CLX5). Adding a type-check assertion to
+> the `finish` gate itself is a separate work item — until then, a change that
+> touches typed code should run the repo's own `build`/`typecheck` locally
+> before finishing.
 
 #### Gate semantics: the tested tree is the would-be-commit tree (SA-0MVQHVGFR006W8LG)
 
@@ -1929,6 +2278,30 @@ by `phase_drive`; the leaf was not):
   race; SA-0MWFJS9OL001ZTTC), so a rebase round costs seconds rather than a
   second ~5-18 min suite inside the lock. See
   [A lost push race does not re-run the full suite](#a-lost-push-race-does-not-re-run-the-full-suite-sa-0mwfjs9ol001zttc).
+- **A retry push never gates an unbuilt tree (SA-0MWMRHW01009Q22Q).** The
+  rebase that recovers a lost race pulls in `dev` commits whose source changes
+  are absent from the gitignored build output (`packages/shared/dist`), so
+  `_recover_non_fast_forward_push` **rebuilds** the rebased worktree (via the
+  same `run_build` entry point as Step 2, with its build-originated churn
+  excluded) **before** the retry push reaches the full-suite gate. A build
+  failure fails **closed**: no push, an actionable comment naming the build
+  failure and the worktree, and the item reset to `open`. A built-tree
+  **freshness guard** generalises this to any tree-changing path before a push
+  (amend, `git pull`, a rebase outside the recovery helper): the finish run
+  records `HEAD^{tree}` after the build and rebuilds when it no longer matches,
+  so the gate never measures the wrong tree. Costs one build per rebase round
+  and **none** on the uncontended path. A gate failure whose symptom is a stale
+  shared build (`TypeError: <export> is not a function`, a runtime error the
+  load-flake retry deliberately does not match) is reported as a
+  **build/resolution diagnosis** naming `packages/shared/dist` (push reason
+  `stale_shared_build`), never as a failure of the pushed change set — and it
+  still blocks, so a genuine red is never hidden. The same classification
+  applies on a non-fast-forward **retry** push: the recovery rebase runs in the
+  push loop's `try` body (not inside its `except` handler), so a gate refusal
+  on the retried tree flows through the ordinary gate handler and keeps its
+  real reason — a genuine red stays `test_failure`, a stale build stays
+  `stale_shared_build` — instead of being misreported as another
+  `non_fast_forward`.
 - **Load-flake gate failures are labelled, not misread as code failures
   (AC7).** When a gate refusal's stderr names suite *load* errors (`Cannot
   find package …`, `Cannot find module …`, `MODULE_NOT_FOUND` — a missing
@@ -2502,6 +2875,7 @@ that asserts observable behaviour (no source greps).
 | `write_state` / `remove_state` | `<worktree>/.implement_state.json` | the own worktree | confined | `test_finish_write_surface_confinement.py::test_state_file_surface_stays_inside_the_worktree` |
 | `_remove_worktree` | `git worktree remove` plus a manual `shutil.rmtree` fallback | `repo_root` / the named worktree | **not confined — fixed here**: the fallback ran unconditionally and deleted any directory outside the repo that lacked `.git/`; a new gate refuses every target git does not register as a worktree of `repo_root` (and fails closed when the registry is unreadable) | `test_finish_write_surface_confinement.py::test_remove_worktree_refuses_a_directory_outside_the_repository`, `test_finish_write_surface_confinement.py::test_remove_worktree_refuses_when_ownership_cannot_be_proven`, `test_finish_write_surface_confinement.py::test_remove_worktree_removes_only_the_registered_worktree` |
 | `acquire_main_checkout_lock` | `<repo_root>/.worklog/locks/main-checkout.lock` | `repo_root` | confined | `skill/implement/tests/test_finish_main_checkout_lock.py` |
+| `phase_finish` per-child lock (`_new_child_lock` / `WorkItemLock`) | `<worklog>/locks/child-<id>.lock` — owner metadata written through the locked descriptor | the worklog store | confined — never inside a worktree; test-isolated through `IMPLEMENT_CHILD_LOCK_DIR` | `skill/implement/tests/test_finish_child_lock.py` |
 | `would_be_commit_index` / `_remove_gate_index` | a temporary index inside the checkout's git directory | `repo_root/.git` | confined | `skill/implement/tests/test_finish_gate_temp_index.py` |
 | `wl_add_comment` (the guard's fail-loud comment) | the worklog store, through the `wl` CLI | n/a (store, not a checkout) | confined — no checkout file is touched | `test_finish_write_surface_confinement.py::test_wl_add_comment_writes_the_worklog_store_not_the_checkout` |
 | `StatusLifecycle` / `_safety_reset_if_in_progress` | the worklog store | n/a (store, not a checkout) | confined — no checkout file is touched | `tests/test_assignee_release_all_skills.py` |
@@ -2642,7 +3016,8 @@ verdict for the would-be-commit tree *before* it takes the lock
 executing the suite. The lock covers only the mutations: commit →
 fast-forward → push → ancestry assertion. A **red** pre-lock verdict aborts
 before the lock — nothing is committed or pushed and the item is released to
-`open`. The guarantee is unchanged in both directions: the hook still binds
+`open` (unless it is a tree-identical own-branch move: see below). The
+guarantee is unchanged in both directions: the hook still binds
 its verdict to the pushed commit's tree (a different tree is a cache miss and
 the suite really runs), and a green pre-lock verdict is served *only* if the
 step-3d assertion proves the commit produces that same tree. Two escapes
@@ -2663,6 +3038,25 @@ is what survives a lost push race — see
   (`check_main_checkout_lock`) and any **tracked-file deletions** in the main
   checkout (`check_tracked_deletions`) in both human and `--json` output,
   reusing its existing git-status dirty-checkout detection.
+- **A tree-identical own-branch ref move is a parallel finish, not
+  infrastructure (SA-0MX4SK81O004QV5Y).** A guarded root's own checked-out
+  branch is deliberately monitored, so a duplicate `finish` racing this run's
+  pre-lock suite surfaces as a `moved ref refs/heads/wl-…` live-repo mutation,
+  which `_gate_failure_kind` would otherwise classify `reason:
+  infrastructure`. When that move is the **sole** mutation, it is this
+  checkout's **own** branch, and the moved-to commit's tree equals the
+  would-be-commit tree the verdict is bound to, the verdict is reclassified
+  `verdict: "concurrent_finish"`: `finish` continues into the ordinary
+  commit path instead of aborting to `open`. The entry records the `ref`, both
+  commits and both trees, and (when the caller knows the item id)
+  `attributable` — whether the moved commit's message names the item. If the
+  parallel run's commit already landed on `origin/<parent>`, the run converges
+  as `already_pushed` rather than refusing for a no-commit race. Every other
+  shape — a **different** tree, working-tree churn, or a main-checkout
+  mutation — keeps the red abort, and a different-tree move has both trees
+  named in its detail so the mismatch is diagnosable without re-running git.
+  The reclassified path never claims "nothing was committed or pushed": the
+  parallel run may well have published the tested content.
 
 The flock pattern mirrors `skill/shared/process_semaphore.py` (kernel-released
 locks, holder metadata for messages only). Regression pins:
@@ -2712,6 +3106,85 @@ not run, the skip reason (`refresh skipped: lock_held`), so a deliberate
 remote-tracking base ref; `--track` still records
 `branch.<new>.merge = refs/heads/<parent>`, so `finish`'s push-to-`dev` path is
 unchanged.
+
+### Unpushed-commit attribution (`start`)
+
+A graft-safe `origin` fork still leaves foreign commits on the local branch,
+and the operator must eventually reconcile them. So that this is **one step**
+instead of a manual log trawl, an origin-fork start whose local branch is
+**ahead** of (or **diverged** from) the published tip scans the commit
+**subjects** of `origin/<parent>..<parent>` for work-item ids
+(`_unpushed_dev_commits`, via `WORK_ITEM_ID_RE`) and records them in
+`report["steps"]["worktree_base"]["unpushed_commits"]`:
+
+```jsonc
+[{"sha": "…", "short_sha": "…", "subject": "fix: … (SA-0M…)",
+  "work_items": ["SA-0M…"]}]
+```
+
+The start/resume worklog comment then carries an `Unpushed dev commits: N … —
+owning work items: …; reconcile with scripts/reconcile-unpushed-dev.sh`
+line. The scan is best-effort: an unreadable log leaves the field absent and
+never fails the start, and a commit whose subject names no work-item id is
+reported as `no work-item id in the subject` rather than dropped. The refused
+branch (retained as a defensive path) names the same owners.
+
+## Main-checkout dev-commit guard (SA-0MWM8XZNI0028SRU)
+
+The published-tip invariant above assumes the main checkout's `dev` is only
+advanced by a **fast-forward** from an already-pushed tip. A commit made
+directly on `dev` in the main checkout — by an ad-hoc agent session or a skill
+helper — poisons the shared ref: `implement.py start` then refuses every new
+worktree until the foreign commits are reconciled. Three cooperating guards
+close that path, sharing one policy and one operator override:
+
+1. **The skill commit helpers refuse.** `audit`'s
+   `_commit_config_remediation` (and its `_run_remediation_loop` caller, which
+   returns before touching the tree) and `code-review`/`code_review`'s
+   `_commit_changes` call
+   `skill/shared/main_checkout_guard.py::main_checkout_dev_commit_refusal`.
+   They create **no commit** when the target is the main checkout on `dev`.
+2. **`.githooks/pre-commit` refuses at commit time.** A zero-width window —
+   the commit is never created — for any `git commit` (including an ad-hoc
+   agent commit the helpers never saw). Installed/refreshed idempotently by
+   `scripts/install_pi.sh` beside the pre-push hook; carry the
+   `# worklog:pre-commit-hook:vN` marker.
+3. **`scripts/reconcile-unpushed-dev.sh` makes recovery one step.**
+
+Both the Python guard and the hook detect the **main checkout** with
+`git rev-parse --git-dir` = `--git-common-dir` (a linked worktree has a
+distinct git-dir) and the current branch with `git symbolic-ref --short HEAD`
+(a detached `HEAD` is never `dev`). They fail **open** on an unresolved state
+and allow an **unborn** branch, so a fresh project's initial commit is never
+blocked. The policy never fires on legitimate operations: `finish` commits in
+a linked worktree, its post-push fast-forward is not a commit, and `wl sync`
+commits in a detached temporary worktree on `refs/worklog/data`.
+
+**Operator override.** A deliberate hot-fix on `dev` in the main checkout
+remains possible via `ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1` (read by both halves)
+or the git-native `git commit --no-verify`.
+
+### Recovering from unpushed `dev` commits
+
+```bash
+# Show origin/dev..dev with the owning work item(s) parsed from the subjects.
+scripts/reconcile-unpushed-dev.sh --list
+scripts/reconcile-unpushed-dev.sh --list --json   # machine-readable
+
+# Publish the commits (the default, non-destructive action).
+scripts/reconcile-unpushed-dev.sh --push --yes
+
+# Or discard them — destructive; the helper requires `--yes` (or an
+# interactive 'reset' confirmation) and refuses on a non-interactive stdin.
+scripts/reconcile-unpushed-dev.sh --reset --yes
+```
+
+With no action flag the helper is interactive (push is the default choice);
+with a non-interactive stdin it is **list-only** so a piped run never mutates
+the ref. `git fetch origin dev` grounds the comparison on a current tip; a
+failed fetch falls back to the last-known `origin/dev`, matching the offline
+contract of `_resolve_start_base`. The helper never force-pushes and only
+ever operates on `dev`.
 
 The parent-branch refresh (`_sync_parent_branch`) reports the same `ahead` /
 `behind` counts (via `git rev-list --left-right --count`) on every safe-skip
@@ -2925,6 +3398,23 @@ Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `test_rebased_push_with_a_content_change_still_executes`,
 `test_post_push_verification_accepts_a_change_set_served_push`).
 
+**The change-set reuse only hides the *cost*, never the *build staleness***
+(SA-0MWMRHW01009Q22Q). When the change-set fingerprint **also** differs — the
+concurrently landed commit edited the same hub file the item did, so the
+patch's pre-image ids differ — the key misses and the suite really re-runs.
+Run against an unbuilt rebased tree, that suite can false-red with
+`TypeError: <new export> is not a function` (the source export exists, the
+gitignored `packages/shared/dist` does not). The recovery therefore rebuilds
+the rebased worktree before the retry push (see
+[the push-robustness list](#bounded-leaf-push-loop-already-landed-short-circuit-and-push-outcomes-sa-0mw22semv00230o5-ac2ac3ac4ac5ac6ac7)),
+and a built-tree freshness guard rebuilds whenever `HEAD^{tree}` moved since
+the last build. The invariant is **never report a source-level failure for a
+tree you did not build**: with the rebuild, a *miss* is measured on a built
+tree, so the verdict is trustworthy without re-running the suite on every
+rebase (which would undo this reuse's 5–18 min saving). A stale-dist symptom
+that survives the rebuild is diagnosed as a build/resolution problem naming
+`packages/shared/dist`, never attributed to the pushed change set.
+
 The post-push fast-forward of the main checkout's local parent branch is
 **main-checkout hygiene only** (it keeps the next worktree's base up to date),
 never the gate subject, and may be skipped safely while the push and the
@@ -3072,13 +3562,14 @@ when the shared build output (`packages/shared/dist`) is missing — see the
 
 `implement.py start` serialises the critical section of one work item — the
 work-item claim plus worktree creation/resume — with a **per-work-item
-exclusive lock**. It exists because two concurrent `implement.py drive`
+exclusive lock**. `implement.py finish` takes the same lock for its own
+critical section (see [Finish holds the per-child lock](#finish-holds-the-per-child-lock-sa-0mx4sk5l9009ywbs)). It exists because two concurrent `implement.py drive`
 invocations could previously spawn two child sessions for the same child in the
 same worktree: both wrote the same files, untracked work was replaced, and one
 session's `finish` removed the worktree under the other
 (SA-0MVOABYW00004978). The primitive lives in
-`skill/shared/work_item_lock.py`; `phase_start` is the single choke point, so
-`drive`, `parent` and a manual `start` all share it.
+`skill/shared/work_item_lock.py`; `phase_start` and `phase_finish` are the
+choke points, so `drive`, `parent` and a manual `start`/`finish` all share it.
 
 ### Lock path and owner metadata
 
@@ -3156,6 +3647,67 @@ equality:
   `start`/`finish` for the same child id) are therefore never falsely blocked.
 - A process with a different or absent token is a different owner, even if it
   happens to share the pid.
+
+### Finish holds the per-child lock (SA-0MX4SK5L9009YWBS)
+
+`phase_finish` acquires the **same** per-work-item lock (it is not a second
+lock) after the worktree, placement and main-checkout snapshot resolution and
+holds it for Steps 1-15 — the refactor, the build, the changed-scope gate, the
+pre-lock full-suite verdict (`resolve_prelock_full_suite_verdict`), the
+main-checkout lock, the commit, the push, the worktree removal and the
+terminal write. It releases it on success, on every classified abort, on an
+unexpected exception and on `SIGINT`/`SIGTERM`. This closes the 2026-11-20
+incident (`RISE-0MWJHQYEI008ERIB`): a duplicate `finish` could previously
+commit `30934b6` and launch an orphaned push while the first finish was still
+resolving its pre-lock full-suite verdict, and the running finish then aborted
+as `reason: infrastructure` although the commit existed.
+
+- **Refusal is fail-closed and writes nothing.** A contender that does not
+  acquire the lock returns `success: false`, `action: "skipped-held"`,
+  `held_by` (the holder's `agent`/`pid`/`session_id`/`started_at`/`token`),
+  `lock_path` and an actionable `message` naming the holder and the remedy.
+  It runs no build, gate, pre-lock verdict, commit, push or comment, and it
+  leaves the item in its prior state. The refusal fires **before** Step 1, so
+  it also precedes the expensive pre-lock full-suite verdict.
+- **Re-entrancy is token-based.** A driven child session and `parent`'s
+  `_run_finish` subprocess inherit `IMPLEMENT_CHILD_LOCK_TOKEN`; their
+  `finish` re-enters the holder chain's lock (`reentrant: true`) and is never
+  refused. A different live owner is still refused.
+- **Dead-pid reclamation is surfaced.** A lock whose recorded pid is dead is
+  reclaimed at acquisition and reported in `steps.child_lock.reclaimed`
+  (`agent`/`pid`/`session_id`/`started_at`; never the ownership `token`), with
+  the reclamation logged and recorded in `warnings`/`reclaimed_from`.
+- **Signal accuracy.** The phase records its progress (item, worktree,
+  branch, empty commit) at entry, so a `SIGINT`/`SIGTERM` before the commit
+  names a *finish* interruption — never the misleading
+  `Start phase interrupted before the worktree was created…` comment the
+  child lock alone would trigger for a finish.
+
+`report["steps"]["child_lock"]` is emitted on every finish path (including a
+refusal or an unexpected exception):
+
+| Field | Meaning |
+|---|---|
+| `acquired` | `true` when this run owns the critical section (a real `flock` **or** a token re-entrant no-op), `false` on a refusal |
+| `holder` | The owner metadata on success, the blocking holder's metadata on a refusal (the same shape as `held_by`) |
+| `reentrant` | `true` when acquisition was a token-based re-entrant no-op |
+| `reclaimed` | The reclaimed dead holder's `agent`/`pid`/`session_id`/`started_at`, or `null` |
+| `path` | The lock file, `<worklog>/locks/child-<id>.lock` |
+| `waited_seconds` | The measured non-blocking acquisition time (acquisition never waits; a live holder is refused, not waited out) |
+
+**Lock ordering invariant: per-child lock first, main-checkout lock second —
+never the reverse.** `phase_finish` acquires the per-child lock before Step 3c
+acquires the main-checkout lock, and no code path may hold the main-checkout
+lock while acquiring the per-child lock, so the two finish locks cannot
+deadlock.
+
+**Failure classification.** The refusal is recorded as the structured
+`steps.child_lock` entry, so `classify_finish_failure` resolves
+`(child_lock, lock_held)` to kind **`unknown`** — deliberately **never**
+`infrastructure`. A duplicate finish is contention between live sessions, not
+a host fault, and must never be retried on the drive infra budget that exists
+for transient refusals. The regression pin is
+`skill/implement/tests/test_finish_child_lock.py`.
 
 ### Driven sessions: the driver holds the child's lock (SA-0MW7LMUUQ00701KJ)
 
@@ -3405,9 +3957,12 @@ production selector.
 1. `pane split --current --direction right --cwd <worktree> --env K=V … --no-focus`
    — a sibling pane in the caller's tab (never `tab create` / `workspace
    create`).
-2. `agent start drive-<child-id> --kind pi --pane <id> -- --approve
-   --no-extensions` — the same extensions-disabled child session shape as the
-   headless path; `agent_not_ready` is retried within a 30 s readiness budget.
+2. `agent start drive-<child-id> --kind pi --pane <id> -- --provider
+   <provider> --model <model> --approve --no-extensions` — the same
+   extensions-disabled child session shape as the headless path, carrying the
+   same pre-resolved model pair in the same argv position
+   (`_provider_model_argv`); `agent_not_ready` is retried within a 30 s
+   readiness budget.
 3. `agent prompt <name> "/skill:implement <child>" --wait --until done --until
    blocked --timeout <child budget>` — the interactive turn that runs the leaf
    workflow. Completion is still decided by the next `phase_parent` stage
@@ -4220,10 +4775,22 @@ default for every caller that does not opt in):
 | `--focus` / `--no-focus` | Whether each new child pane takes focus (**default `--no-focus`**: driving an epic never moves the operator's focus). |
 | `IMPLEMENT_DRIVE_ACTIVE=1` | Set by the driver on the child session (recursion guard; it also defers that child's worktree removal to the driver). |
 | `IMPLEMENT_WORKTREE_PATH` | Set on the child session to its own worktree root, so the child can verify where it writes. |
+| `IMPLEMENT_DRIVE_PROVIDER` + `IMPLEMENT_DRIVE_MODEL` | Pin the child-session model to a concrete, available `provider/model` pair. Both variables must be set **together**: a half-set pair is a hard error naming the unset variable, never a fall-through to a lower source. A fully-set pair is **terminal** — honoured or refused, never silently swapped for an ambient/settings model. The pair is validated against `pi --list-models` once per run, before the first spawn; an unresolvable value refuses the chain (naming the pattern and the available providers) without consuming the infra-retry budget. |
+
+Model-resolution precedence (the explicit `IMPLEMENT_DRIVE_*` pin is
+terminal — honoured or refused, never silently swapped; the remaining
+sources are fallbacks used only when no pin is set):
+`IMPLEMENT_DRIVE_PROVIDER`/`IMPLEMENT_DRIVE_MODEL` → the driver's own
+`PI_PROVIDER`/`PI_MODEL` (an ambient half-set pair is skipped) → Pi settings
+`defaultProvider`/`defaultModel` (the project `.pi/settings.json`, else the
+global Pi config) → fail closed. The resolved pair is then passed explicitly
+on both transports (`--provider <provider> --model <model>`); see *Drive model
+resolution and fast fail* and *Model resolution fails fast*.
 
 `phase_drive()` loops over `phase_parent` reports and, for every startable
-child, spawns a **fresh Pi session** (`pi -p "/skill:implement <child>"`) in
-that child's own worktree, waits for it to exit, then continues. A single
+child, spawns a **fresh Pi session** (`pi -p "/skill:implement <child>"
+--provider <provider> --model <model>`) in that child's own worktree, waits
+for it to exit, then continues. A single
 `drive` call therefore completes every child and advances the parent, while
 each child keeps its own clean context window and its own worktree. Options:
 `--json` (machine-readable per-child report), `--max-child-sessions N`
@@ -4243,7 +4810,8 @@ session is marked `IMPLEMENT_DRIVE_ACTIVE=1` and refuses to re-enter `drive`.
 `IMPLEMENT_DRIVE_PANE_SESSIONS=1`) **and** Herdr detected (`HERDR_ENV=1` plus a
 resolvable herdr binary), each child is instead driven as an interactive Pi TUI
 agent in a sibling pane of the calling tab: `herdr pane split --current --cwd
-<child worktree>` → `herdr agent start … -- --approve --no-extensions` →
+<child worktree>` → `herdr agent start … -- --provider <provider> --model
+<model> --approve --no-extensions` →
 `herdr agent prompt … "/skill:implement <child>" --wait`. The child pane gets
 `IMPLEMENT_DRIVE_ACTIVE=1` and `IMPLEMENT_WORKTREE_PATH` but never the driving
 session's `PI_SESSION_ID` / `PI_SESSION_FILE`. Focus never moves unless
@@ -4393,7 +4961,8 @@ real non-terminal or blocked work remains. Full contract:
 [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md#drive-failure-recovery-bounded-finish-attempts-reconciliation-and-reset).
 
 > **Child sessions run extensions-disabled.** The spawner builds
-> `pi -p "/skill:implement <child>" --approve --no-extensions` so a globally
+> `pi -p "/skill:implement <child>" [--provider <provider> --model <model>]
+> --approve --no-extensions` so a globally
 > installed `turn_end` extension cannot trip Pi core's
 > `_dispatchTurnEndBoundary` and flood the child's captured stderr
 > (SA-0MUY9PYBD009Y7J5). Rationale, root cause and scope limits:
@@ -4472,13 +5041,20 @@ resolved against the main checkout root, not `cwd`.)
 (SA-0MVTUFL0U0000NV2).** A `blocked` child is re-validated on every run
 instead of being treated as startable or honoured forever.
 
-- **`Blocked by` parsing rule (narrow).** Only one explicit `Blocked by …`
-  line is read — case-insensitive, tolerating the bold/labelled form
-  (`**Blocked by (SorraAgents):** `SA-…``) and a plain `Blocked by:` — and only
-  work-item ids on that line are collected. An `Unblock condition:` line or a
-  `Related work` list is never parsed. Malformed or empty input yields "no
-  blocker", never an exception: the verdict then stays fail-closed
+- **`Blocked by` parsing rule (narrow).** Every explicit `Blocked by …` line
+  is read — case-insensitive, tolerating the bold/labelled form
+  (`**Blocked by (SorraAgents):** `SA-…``) and a plain `Blocked by:` — and
+  work-item ids from all matching lines are collected in first-seen order with
+  duplicates collapsed. An `Unblock condition:` line or a `Related work` list
+  is never parsed. Malformed or empty input yields "no blocker", never an
+  exception: the verdict then stays fail-closed
   (`unvalidated`).
+- **Parent-id exclusion.** When a `blocked` child's prose ``Blocked by`` line
+  names the work item driving the parent (``parent_id``) or the child's own
+  recorded ``parentId``, that id is **not** treated as a blocker — the child
+  is startable once all *other* real blockers are terminal. The excluded id
+  never reaches ``blocking_ids``, ``blocker_details``, ``external_blockers``,
+  ``unresolved_blockers`` or ``stale_block_ids`` (SA-0MX0S170T00012IY).
 - **Per-child fields** (`report["children"]` and the `children_processed`
   verdicts): `action: "skip-blocked"`, `blocking_ids` (the ids that hold it),
   `stale_block_ids`, `unvalidated`, `blocker_details`
@@ -4621,7 +5197,12 @@ Guards (deterministic, in `phase_parent`):
     defaults to startable).
 
   Classification precedence is exactly `skip-terminal` → `skipped-held` →
-  `skip-in-progress` → `skip-blocked` → `implement`. A child whose blocker is
+  `skip-in-progress` → `skip-not-before` → `skip-blocked` → `implement`. A
+  future `startOn` (run-not-before) is a scheduling hold: the child is
+  reported in `not_before_children` with the instant, never started and never
+  a `failed_child`, so a measurement window is not opened before its evidence
+  exists (LP-0MWZO40DI00701SY; absent or unparseable `startOn` fails open). A
+  child whose blocker is
   a same-project item outside the epic is unchanged: reported `blocked` with
   its `blocked_by` payload.
 - **No premature parent advance** — if any non-terminal child remains
@@ -4643,12 +5224,20 @@ Guards (deterministic, in `phase_parent`):
   (`_is_live_foreign_surface`, WL-0MWQLHDOS006CAIH): stale debris — a tree
   outside the repository's worktree root, or one whose owning work item is
   terminal — is never evidence (see
-  [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)).
+  [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)),
+  and neither is a sibling whose owning item holds a live child lock from a
+  different session (a concurrent drive; MS-0MX65PZJN008S1BM — see
+  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)).
   A child whose last session died before producing any work is exempt: the
   driver's recorded spawn-failure evidence
   (`<worktree>/.worklog/spawn-failure.json`) makes the foreign dirt
   pre-existing and unrelated, so the child is reported startable again and
-  the next `drive` re-spawns it (SA-0MWGZ8NWP009QD8G).
+  the next `drive` re-spawns it (SA-0MWGZ8NWP009QD8G). Pre-existing ambient
+  dirt is exempt too: a session baseline
+  (`<worktree>/.worklog/session-baseline.json`) recorded before the child's
+  session compares every foreign surface, so only a post-baseline write
+  fails closed (a never-spawned child gets an ambient baseline; see
+  [ambient-dirt baselines](#ambient-dirt-baselines-sa-0mwl0xx88000e38k)).
 - A parent with no children or all-terminal children behaves as today.
 
 Worktree isolation per child is preserved: every child is implemented in
@@ -4960,6 +5549,16 @@ runs reported success.
 
 ### When `finish` refuses
 
+**Per-child lock held by a duplicate finish.** Nothing changed: a contender
+for the same item that cannot take the per-child lock returns
+`action: "skipped-held"` with the holder and the remedy, and runs no build,
+gate, pre-lock verdict, commit or push (see
+[Finish holds the per-child lock](#finish-holds-the-per-child-lock-sa-0mx4sk5l9009ywbs)).
+Read the holder from `report["held_by"]`, `report["lock_path"]` or
+`<worklog>/locks/child-<id>.lock`; a dead holder's pid is reclaimed
+automatically (and surfaced in `steps.child_lock.reclaimed`). Re-run `finish`
+once the live holder finishes — never start a second writer.
+
 **Lock refused.** Nothing changed: the checkout, the work item and the branch
 are untouched (no status write, no comment). Read the holder from the refusal
 message, `report["steps"]["main_checkout_lock"]`, or
@@ -5217,8 +5816,39 @@ anything. Every test must assert observable behaviour via the public API.
 
 ### Relocated: Step 4 — Understand the work item
 
-The item is already claimed from Step 1. Fetch `wl show <work-item-id> --json`;
-pay attention to `description`, `acceptance criteria`, `comments`. Restate
+The item is already claimed from Step 1. **Acceptance criteria are read from
+the worklog `acceptance_criteria` table**, not parsed out of the description
+prose:
+
+```bash
+wl ac show <work-item-id> --json
+```
+
+Each criterion arrives as an addressable row — `id`, `text`, `position`,
+`status` (`met`/`unmet`/`partial`/`modified`), plus `originalText` and
+`modificationJustification` for a `modified` row — so cite criteria by their
+stable `id` and restate their per-criterion status. On a migrated store the
+table, not the `## Acceptance Criteria` section, is the source of truth for
+criteria.
+
+**Fallback for un-migrated stores.** A store that has not run
+`wl doctor upgrade` has no `ac` command, and an item may have no rows even
+after migration. When `wl ac show` fails (unknown subcommand, non-zero exit,
+non-JSON output, `{"success": false}`) or returns an empty table, fall back to
+`wl show <work-item-id> --json` and read the `## Acceptance Criteria` prose
+section. The shared reader
+`skill/shared/tree_coverage.py::fetch_acceptance_criteria` implements exactly
+this order, marking table rows `source="table"` and fallback rows
+`source="prose"`, so no skill re-implements the fallback.
+
+**AC status is advisory in this phase** (ContextHub decision Q3). The back-fill
+leaves 15,172 criteria `unmet`, so **no skill gates closure on AC status**: it
+is a progress hint, and the completion test remains the criteria themselves. A
+`modified` row carries its pre-change wording in `originalText` and the reason
+in `modificationJustification`.
+
+`wl show <work-item-id> --json` is still fetched for `description`, `status`,
+`stage` and `comments` — the AC table carries criteria only. Restate
 ACs/status; surface blockers/dependencies/missing requirements; inspect linked
 PRDs/plans/docs; confirm expected tests/validation.
 

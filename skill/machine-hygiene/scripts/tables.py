@@ -305,15 +305,22 @@ def prompt_for_approval(
     actions: Sequence[dict[str, Any]],
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    show_actions: bool = True,
 ) -> list[dict[str, Any]]:
     """Prompt the operator and return the approved subset of actions.
+
+    ``show_actions`` renders the numbered proposed-actions table before the
+    prompt. Pass ``False`` when the caller already rendered the table (the
+    orchestrator's approval gate does), so the operator sees it exactly once
+    and numbered rows stay unambiguous.
 
     Returns ``[]`` when there is nothing to approve, when the operator
     declines, or on EOF/malformed input — the gate never approves by default.
     """
     if not actions:
         return []
-    output_fn(render_proposed_actions(actions))
+    if show_actions:
+        output_fn(render_proposed_actions(actions))
     output_fn(
         "Approve which actions? Enter 'all', 'none', or a comma-separated "
         "list of numbers:"

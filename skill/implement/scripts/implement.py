@@ -66,6 +66,13 @@ Environment:
                             The wait reports the holder and proceeds as soon as
                             the holder releases.
   IMPLEMENT_DRIVE_PI_BIN    Pi executable used to spawn child sessions (default: pi)
+  IMPLEMENT_DRIVE_PROVIDER  Explicit child-session provider for `drive`; must be
+                            set together with IMPLEMENT_DRIVE_MODEL. Resolved
+                            once per run, validated against `pi --list-models`
+                            and used instead of the ambient Pi configuration
+  IMPLEMENT_DRIVE_MODEL     Explicit child-session model for IMPLEMENT_DRIVE_PROVIDER
+  PI_CODING_AGENT_DIR       Pi config directory (default ~/.pi/agent); the
+                            global settings source for model resolution
   IMPLEMENT_DRIVE_CHILD_TIMEOUT  Per-child session timeout in seconds
   IMPLEMENT_DRIVE_PANE_SESSIONS  Opt in to the pane-driven transport (same as
                             --pane-sessions); needs HERDR_ENV=1 + herdr binary
@@ -82,6 +89,7 @@ import argparse
 import configparser
 import contextlib
 import errno
+import fnmatch
 import functools
 import json
 import logging
@@ -424,6 +432,15 @@ DEFAULT_MAX_CHILD_SESSIONS = 1
 #: the finish-attempt bound (``--finish-attempt-limit``) and never spawns a
 #: session (LP-0MVWEP292000ODBS).
 DEFAULT_INFRA_RETRY_LIMIT = 5
+#: Explicit child-session model override for ``drive``. Both variables must be
+#: supplied **together** — a half-set pair is an actionable error, never a
+#: silent fall-through to the ambient configuration (SA-0MWOVCA0Z006RPIP).
+DRIVE_PROVIDER_ENV = "IMPLEMENT_DRIVE_PROVIDER"
+DRIVE_MODEL_ENV = "IMPLEMENT_DRIVE_MODEL"
+#: Upper bound (seconds) on the single ``pi --list-models`` catalogue fetch
+#: ``drive`` performs per invocation. A catalogue that cannot be fetched inside
+#: this bound fails closed: no child session is spawned on an unvalidated model.
+MODEL_CATALOGUE_TIMEOUT = 30
 #: Default per-child session timeout (seconds) used by ``phase_drive``.
 #: A child runs the whole implement workflow (changed-scope tests, full-suite
 #: gate, and the pre-push hook) so this is much larger than the per-command
@@ -478,6 +495,13 @@ ACTION_SKIPPED_HELD = "skipped-held"
 #: (SA-0MVTUFL0U0000NV2 AC1). A stale block — every blocker terminal — is
 #: re-evaluated and the child becomes startable again.
 ACTION_SKIP_BLOCKED = "skip-blocked"
+#: Report action for a child whose ``startOn`` (run-not-before) instant has
+#: not been reached. ``startOn`` is the worklog claim guard's schedule — the
+#: same instant the ``[run-not-before …]`` title marker restates — so a
+#: measurement window is never opened before its own evidence can exist
+#: (LP-0MWZO40DI00701SY). Like ``skipped-held`` this is a soft wait: the
+#: child is reported, never spawned, and never counted as a failure.
+ACTION_SKIP_NOT_BEFORE = "skip-not-before"
 #: Transport labels recorded on every ``children_driven`` entry, so a
 #: ``--json`` consumer can tell a pane-driven child from a headless one
 #: (SA-0MVPHZ1CI0045QR0 AC5). ``pane_id`` is ``None`` for the headless path.
@@ -535,6 +559,14 @@ STATE_FILE_NAME = ".implement_state.json"
 #: Read by the placement guard, cleared when the next session starts
 #: (SA-0MWGZ8NWP009QD8G / AH-0MWFHLDAS008YG0P).
 SPAWN_FAILURE_FILE = ".worklog/spawn-failure.json"
+
+#: Durable **session baseline**: the foreign change surfaces (the main
+#: checkout and each registered sibling worktree) captured *before* a child's
+#: session can write, so pre-existing ambient dirt is never attributed to that
+#: child (SA-0MWL0XX88000E38K). Like :data:`SPAWN_FAILURE_FILE` it lives under
+#: ``.worklog/`` — a prefix every dirty-path helper excludes — so the record can
+#: never be mistaken for work, and it disappears with the worktree.
+SESSION_BASELINE_FILE = ".worklog/session-baseline.json"
 
 
 # ---------------------------------------------------------------------------
@@ -1332,6 +1364,20 @@ def _child_lock_dir(work_item_id: str) -> Path | None:
         return None
 
 
+def _current_session_id() -> str:
+    """Return this process's session identity for lock attribution.
+
+    Mirrors :func:`_new_child_lock`: the ambient ``PI_SESSION_ID`` when the
+    process runs inside a Pi session, otherwise a pid-derived fallback. Two
+    processes that share this value belong to the same session (or one's
+    holder chain), so they are attributed to each other.
+
+    Returns:
+        The current session's identifier string.
+    """
+    return os.environ.get("PI_SESSION_ID") or f"pid-{os.getpid()}"
+
+
 def _new_child_lock(work_item_id: str) -> WorkItemLock:
     """Build the per-work-item lock handle for *work_item_id*.
 
@@ -1348,7 +1394,7 @@ def _new_child_lock(work_item_id: str) -> WorkItemLock:
     worklog_dir = _child_lock_dir(work_item_id)
     kwargs: dict[str, Any] = {
         "agent": os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
-        "session_id": os.environ.get("PI_SESSION_ID") or f"pid-{os.getpid()}",
+        "session_id": _current_session_id(),
     }
     if worklog_dir is not None:
         kwargs["worklog_dir"] = worklog_dir
@@ -1368,6 +1414,27 @@ def _release_child_lock() -> None:
     _child_lock_global = None
     if lock is not None:
         lock.release()
+
+
+def _release_child_lock_handle(lock: WorkItemLock) -> None:
+    """Release *lock*, clearing the global only while it still names it.
+
+    The module-level :data:`_child_lock_global` is the signal handler's handle
+    and assumes the production shape: one lifecycle phase per process. Two
+    in-process ``phase_finish`` runs in different threads (the concurrent
+    test harnesses) can overwrite it, so a plain :func:`_release_child_lock`
+    would release a sibling's kernel lock and leak its own. Releasing the
+    *local* handle and clearing the global only on a match keeps each handle's
+    release its own and never drops a sibling's lock.
+
+    Args:
+        lock: The handle this phase acquired (a fresh, re-entrant or refused
+            handle).
+    """
+    global _child_lock_global
+    if _child_lock_global is lock:
+        _child_lock_global = None
+    lock.release()
 
 
 def _child_lock_token(base: dict[str, str] | None = None) -> str | None:
@@ -1972,34 +2039,35 @@ WORK_ITEM_ID_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-[A-Z0-9]{2,})\b")
 
 
 def _prose_blocker_ids(description: str) -> list[str]:
-    """Extract blocker ids from an explicit ``Blocked by …`` line only.
+    """Extract blocker ids from every explicit ``Blocked by …`` line.
 
     Tolerates the bold/labelled cross-project form
     (``**Blocked by (SorraAgents):** `SA-…```) and a plain ``Blocked by:``
-    (case-insensitive). Only the first matching line is read, and only ids on
-    that line are returned, so an ``Unblock condition:`` line or a
-    ``Related work`` list can never be mistaken for a blocker.
+    (case-insensitive). Every matching line is read and ids are collected in
+    first-seen order with duplicates collapsed, so an ``Unblock condition:``
+    line or a ``Related work`` list is never mistaken for a blocker.
 
     Args:
         description: The child's work-item description.
 
     Returns:
-        The blocker ids in first-seen order (empty when there is no explicit
-        ``Blocked by`` line).
+        The blocker ids in first-seen order with duplicates collapsed
+        (empty when there is no explicit ``Blocked by`` line).
     """
     if not isinstance(description, str) or not description.strip():
         return []
-    match = BLOCKED_BY_LINE_RE.search(description)
-    if match is None:
-        return []
     found: list[str] = []
-    for work_item_id in WORK_ITEM_ID_RE.findall(match.group(0)):
-        if work_item_id not in found:
-            found.append(work_item_id)
+    for match in BLOCKED_BY_LINE_RE.finditer(description):
+        for work_item_id in WORK_ITEM_ID_RE.findall(match.group(0)):
+            if work_item_id not in found:
+                found.append(work_item_id)
     return found
 
 
-def _prose_blockers(child: dict[str, Any]) -> list[dict[str, Any]]:
+def _prose_blockers(
+    child: dict[str, Any],
+    parent_id: str = "",
+) -> list[dict[str, Any]]:
     """Resolve the blocker ids declared in a child's ``Blocked by …`` line.
 
     Each id is resolved with :func:`wl_show`, which maps an id prefix to the
@@ -2011,15 +2079,29 @@ def _prose_blockers(child: dict[str, Any]) -> list[dict[str, Any]]:
     check it. A parser failure never raises — the caller's verdict stays
     fail-closed.
 
+    The *parent id* is excluded from the blocker list: the invoked parent's
+    own id (``parent_id``) and the child's recorded ``parentId`` are filtered
+    out **before** the ``wl_show`` resolution loop so that a circular mention
+    of the driving parent on a prose ``Blocked by`` line never holds the child
+    (SA-0MX0S170T00012IY).
+
     Args:
         child: The child work-item dict (``description`` is read).
+        parent_id: The invoked parent id. If non-empty, any prose blocker id
+            matching this value or the child's own ``parentId`` is excluded
+            from resolution.
 
     Returns:
         One payload per declared blocker, each tagged ``blocker_source:
         "prose"``; unresolved payloads also carry ``unresolved: True``.
     """
     payloads: list[dict[str, Any]] = []
+    child_parent_id = str(child.get("parentId", ""))
     for blocker_id in _prose_blocker_ids(str(child.get("description", ""))):
+        # Exclude the driving parent id — circular prose mentions must never
+        # hold the child (SA-0MX0S170T00012IY).
+        if parent_id and blocker_id in (parent_id, child_parent_id):
+            continue
         item: dict[str, Any] = {}
         try:
             item = wl_show(blocker_id)
@@ -2315,6 +2397,41 @@ def _classify_child_worktree(
     return CHILD_CLEAN
 
 
+def _start_on_holds(
+    child: dict[str, Any], now: datetime | None = None,
+) -> datetime | None:
+    """Return the child's ``startOn`` instant while it is still in the future.
+
+    ``startOn`` is the worklog run-not-before schedule (the worklog claim
+    guard, WL-0MWMGEUT10056MUI, and the ``[run-not-before …]`` title marker
+    restate the same instant). A child whose window has not closed cannot
+    produce the evidence its ACs require, so the parent/drive phases must not
+    open a session (or a worktree) for it.
+
+    Fails open: an absent or unparseable ``startOn`` returns ``None`` (no
+    hold) — a scheduling hint must never wedge the whole chain.
+
+    Args:
+        child: A child work-item dict from ``wl show --children``.
+        now: Reference instant (defaults to the current UTC time); injected
+            by tests so the boundary is deterministic.
+
+    Returns:
+        The parsed ``startOn`` when it lies ahead of *now*, else ``None``.
+    """
+    raw = str(child.get("startOn", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    reference = now or datetime.now(timezone.utc)
+    return parsed if parsed > reference else None
+
+
 def _classify_child(
     child: dict[str, Any],
     blockers: list[dict[str, Any]] | None = None,
@@ -2327,14 +2444,16 @@ def _classify_child(
       - ``"skipped-held"`` — a live holder owns the child's per-work-item
         lock (another driver/session); reported, never raced.
       - ``"skip-in-progress"`` — claimed by another agent; reported, not clobbered.
+      - ``"skip-not-before"`` — its ``startOn`` (run-not-before) instant is
+        still in the future; reported, never started (LP-0MWZO40DI00701SY).
       - ``"skip-blocked"`` — ``status: blocked`` and the block **still
         holds** after re-validation against the outbound dependency edges;
         reported with its ``blocking_ids``, never started (AC1).
       - ``"implement"`` — the standard workflow should run on this child.
 
     Precedence is deliberate and is stated once, here: ``skip-terminal`` →
-    ``skipped-held`` → ``skip-in-progress`` → ``skip-blocked`` →
-    ``implement``. A terminal child is never re-implemented (even with a
+    ``skipped-held`` → ``skip-in-progress`` → ``skip-not-before`` →
+    ``skip-blocked`` → ``implement``. A terminal child is never re-implemented (even with a
     stale lock file lying around), and a live holder outranks the
     status-based ``in-progress`` guess because it is a fact about a running
     process, not a lifecycle claim (SA-0MVQ5AXLF002PAQ3, AC3). A ``blocked``
@@ -2364,6 +2483,8 @@ def _classify_child(
         return ACTION_SKIPPED_HELD
     if status in ("in-progress", "in_progress"):
         return "skip-in-progress"
+    if _start_on_holds(child) is not None:
+        return ACTION_SKIP_NOT_BEFORE
     if status == "blocked":
         state = _blocked_child_state(child, blockers, children)
         if state["holds"]:
@@ -2483,6 +2604,8 @@ def _next_child_to_implement(
             continue  # a live holder owns it; never a second session
         if action == "skip-in-progress":
             continue  # never clobber another agent's claim
+        if action == ACTION_SKIP_NOT_BEFORE:
+            continue  # its run-not-before window is still open
         if action == ACTION_SKIP_BLOCKED:
             continue  # a still-valid blocked hold; never started (AC1)
         in_chain_blockers = [
@@ -3751,11 +3874,195 @@ def acquire_main_checkout_lock(
     )
 
 
+#: One rendered verdict-bearing entry of ``git_sandbox.describe_diff`` — the
+#: ``  moved ref      <ref>: <old> -> <new>`` / ``  added path     [<code>] …``
+#: lines. Section headers (``  in guarded checkout <path>:``) are not entries.
+_GUARDED_DIFF_ENTRY_RE = re.compile(
+    r"^\s{2,}(?:added|deleted|moved|changed) (?:ref|config|path)\b",
+    re.MULTILINE,
+)
+#: The ``  moved ref      <ref>: <old> -> <new>`` entry of a guard mutation.
+_GUARDED_DIFF_MOVED_REF_RE = re.compile(
+    r"^\s{2,}moved ref\s+(?P<ref>\S+):\s*"
+    r"(?P<old>[0-9a-f]{7,40})\s*->\s*(?P<new>[0-9a-f]{7,40})\s*$",
+    re.MULTILINE,
+)
+
+
+def _own_branch_ref(worktree_path: str) -> str:
+    """The fully-qualified ref of the branch checked out at *worktree_path*.
+
+    Returns ``""`` on a detached HEAD or any git failure, so a caller never
+    invents an own-branch identity it cannot prove.
+    """
+    result = run_cmd(
+        ["git", "symbolic-ref", "--quiet", "HEAD"],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _revision_tree(worktree_path: str, revision: str) -> str:
+    """Resolve *revision* to its tree sha with one git plumbing call.
+
+    Returns ``""`` when the revision cannot be resolved (a vanished object, a
+    detached/abbreviated sha), so a caller only compares trees it actually
+    read.
+    """
+    if not revision:
+        return ""
+    result = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}"],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _commit_message_references(
+    worktree_path: str, commit: str, work_item_id: str
+) -> bool:
+    """Whether *commit*'s message references *work_item_id*.
+
+    The attribution predicate a parallel finish's commit must satisfy: a
+    commit that does not name the item is never claimed as its work.
+    """
+    if not commit or not work_item_id:
+        return False
+    result = run_cmd(
+        ["git", "log", "-1", "--format=%B", commit],
+        cwd=worktree_path,
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    return result.returncode == 0 and work_item_id in result.stdout
+
+
+def _classify_concurrent_finish(
+    entry: dict[str, Any],
+    worktree_path: str,
+    gate_tree_sha: str,
+    test_result: dict[str, Any],
+    *,
+    work_item_id: str | None = None,
+) -> None:
+    """Reclassify a red verdict whose sole cause is a tree-identical ref move.
+
+    A guarded root's own checked-out branch is deliberately monitored
+    (SA-0MV8311B3005DNG8 AC1), so a parallel ``finish``'s commit on
+    ``refs/heads/wl-<id>-<slug>`` surfaces as a ``moved ref`` live-repo
+    mutation. The detector cannot, on its own, tell "another process committed
+    **the same content**" from "the suite corrupted the checkout"; the
+    difference is observable: a tree-identical parallel finish's new commit
+    resolves to the same tree the verdict is bound to (``gate_tree_sha``).
+
+    Mutates *entry* in place and only with evidence:
+
+    * The mutation must be the **sole** verdict-bearing difference and a move
+      of this checkout's **own** branch — a second mutation (working-tree
+      churn, a main-checkout deletion) or another ref keeps the red abort.
+    * The verdict must be red solely for ``GATE_FAILURE_INFRASTRUCTURE`` (a
+      genuine test failure, timeout or slot contention is never reclassified).
+    * Trees identical to the would-be-commit tree → ``success`` true and
+      ``verdict: "concurrent_finish"`` with the ref, both commits, both trees
+      and (when *work_item_id* is supplied) whether the moved commit's message
+      attributes it to the item.
+    * Trees differ → the red abort stays, but ``detail`` names the tested tree
+      and the moved-to commit's tree so the mismatch is diagnosable without
+      re-running git.
+
+    Args:
+        entry: The red pre-lock verdict entry (mutated in place).
+        worktree_path: The guarded root whose own branch moved.
+        gate_tree_sha: The would-be-commit tree the verdict is bound to.
+        test_result: The runner result carrying ``live_repo_mutation``.
+        work_item_id: The item id the moved commit should attribute to, when
+            the caller knows it (the finish path does; the boundary tests may
+            not). Omitted, no attribution is claimed.
+    """
+    if not gate_tree_sha or entry.get("success"):
+        return
+    if _gate_failure_kind(test_result) != GATE_FAILURE_INFRASTRUCTURE:
+        return
+    mutation = test_result.get("live_repo_mutation")
+    if not isinstance(mutation, str) or not mutation.strip():
+        return
+    if len(_GUARDED_DIFF_ENTRY_RE.findall(mutation)) != 1:
+        # A second mutation is present: only the own-branch ref move alone is
+        # a parallel finish, never a move combined with real churn.
+        return
+    moved = _GUARDED_DIFF_MOVED_REF_RE.search(mutation)
+    if not moved:
+        return
+    ref = moved.group("ref")
+    own_ref = _own_branch_ref(worktree_path)
+    if not own_ref or ref != own_ref:
+        return
+    old_commit = moved.group("old")
+    new_commit = moved.group("new")
+    old_tree = _revision_tree(worktree_path, old_commit)
+    new_tree = _revision_tree(worktree_path, new_commit)
+    if not old_tree or not new_tree:
+        return
+    evidence: dict[str, Any] = {
+        "ref": ref,
+        "old_commit": old_commit,
+        "new_commit": new_commit,
+        "old_tree": old_tree,
+        "new_tree": new_tree,
+    }
+    if work_item_id:
+        evidence["attributable"] = _commit_message_references(
+            worktree_path, new_commit, work_item_id
+        )
+    entry.update(evidence)
+    if new_tree == gate_tree_sha:
+        entry["success"] = True
+        entry["verdict"] = "concurrent_finish"
+        # The run did not fail infrastructure: the moved commit holds exactly
+        # the content the verdict tested.
+        entry.pop("reason", None)
+        entry.pop("failure_kind", None)
+        entry.pop("detail", None)
+        LOG.info(
+            "Pre-lock full-suite verdict: a tree-identical move of this "
+            "checkout's own branch %s (%s -> %s) is a parallel finish for the "
+            "tested tree %s — continuing as verdict=concurrent_finish (the "
+            "parallel run committed, and may have pushed, the tested content; "
+            "this run does not claim nothing was published).",
+            ref,
+            old_commit,
+            new_commit,
+            gate_tree_sha,
+        )
+        return
+    # Trees differ: the moved commit is not the content the verdict tested.
+    # Keep the red abort, but name both trees so the mismatch is diagnosable.
+    note = (
+        "\n\nOwn-branch ref move is NOT the tested tree: "
+        f"{ref} moved {old_commit} -> {new_commit}; the tested (would-be-commit) "
+        f"tree is {gate_tree_sha} but the moved-to commit's tree is {new_tree}. "
+        "This is not a tree-identical parallel finish, so the gate stays red."
+    )
+    entry["detail"] = (entry.get("detail") or "") + note
+
+
 def resolve_prelock_full_suite_verdict(
     worktree_path: str,
     gate_tree: dict[str, Any] | None,
     *,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
+    work_item_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the dev-push full-suite verdict **before** the finish lock.
 
@@ -3867,6 +4174,13 @@ def resolve_prelock_full_suite_verdict(
         entry["reason"] = "full_suite_red"
         entry["failure_kind"] = _gate_failure_kind(result)
         entry["detail"] = _gate_failure_detail(result)
+        _classify_concurrent_finish(
+            entry,
+            worktree_path,
+            tree,
+            result,
+            work_item_id=work_item_id,
+        )
     LOG.info(
         "Pre-lock full-suite verdict for tree %s: %s (%s, %.1fs, no lock held)",
         tree,
@@ -3882,18 +4196,36 @@ def _prelock_full_suite_failure_message(
 ) -> str:
     """Abort message for a red pre-lock full-suite verdict.
 
-    The suite ran against the would-be-commit tree *before* the lock, so
-    nothing was committed or pushed: the failure is the **dev-push gate's**
-    verdict, resolved early, rather than a finish-gate failure
+    The suite ran against the would-be-commit tree *before* the lock, so this
+    run committed nothing: the failure is the **dev-push gate's** verdict,
+    resolved early, rather than a finish-gate failure
     (SA-0MWFJS3820032YB4).
+
+    When the verdict recorded an **own-branch ref move** (a parallel finish
+    that moved the branch to a different tree), the message must not claim
+    "nothing was committed or pushed": that run may well have committed and
+    pushed, and the tree mismatch is exactly why the gate is red
+    (SA-0MX4SK81O004QV5Y AC5).
     """
     kind = verdict.get("failure_kind") or "unknown"
     detail = verdict.get("detail") or ""
+    situation = (
+        "Resolved before the finish lock was taken, so nothing was committed "
+        "or pushed and local dev was not advanced.\n"
+    )
+    if verdict.get("ref"):
+        situation = (
+            f"The guarded checkout's own branch {verdict.get('ref')} moved "
+            f"{verdict.get('old_commit')} -> {verdict.get('new_commit')} during "
+            "the run, but the moved-to commit's tree is not the "
+            "would-be-commit tree this verdict is bound to. A parallel run may "
+            "have committed (and possibly pushed) different content; this run "
+            "committed and pushed nothing.\n"
+        )
     return (
         "Dev-push full-suite verdict is RED for tree "
         f"{verdict.get('tree')} (reason: {kind}).\n"
-        "Resolved before the finish lock was taken, so nothing was committed "
-        "or pushed and local dev was not advanced.\n\n"
+        f"{situation}\n"
         f"{detail}\n\n"
         f"Nothing is attributable to {work_item_id} yet; the item is "
         "released to open.\n"
@@ -4306,6 +4638,48 @@ def _path_state_token(
     return "unhashed"
 
 
+def _head_tree_sha(cwd: str) -> str | None:
+    """The git tree SHA of ``HEAD`` (``git rev-parse HEAD^{tree}``).
+
+    The finish run records this after a build so a later check can prove the
+    tree being pushed is the tree that was built (mechanism B of
+    SA-0MWMRHW01009Q22Q AC2): a rebase, amend or ``git pull`` that changes
+    ``HEAD`` without a rebuild changes this SHA, so the freshness guard can
+    rebuild before the push instead of gating stale build output.
+
+    Args:
+        cwd: Worktree root.
+
+    Returns:
+        The tree SHA, or ``None`` when it cannot be resolved (the guard then
+        fails open — it never blocks a push it cannot reason about).
+    """
+    proc = _run_git_plumbing(cwd, ["rev-parse", "HEAD^{tree}"])
+    tree = proc.stdout.strip() if proc.returncode == 0 else ""
+    return tree or None
+
+
+def _record_built_tree(cwd: str, tree: str | None = None) -> str | None:
+    """Record the git tree the last successful build's output corresponds to.
+
+    The value rides the existing :func:`_set_finish_progress` surface (no new
+    file format) and is compared by :func:`_ensure_built_tree_current` before
+    every dev push (SA-0MWMRHW01009Q22Q AC2, mechanism B).
+
+    Args:
+        cwd: Worktree root.
+        tree: The tree the build served; ``None`` resolves ``HEAD^{tree}``
+            (the post-rebase/guard rebuild has a clean worktree at HEAD).
+
+    Returns:
+        The recorded tree SHA (or ``None`` when unresolved).
+    """
+    resolved = tree or _head_tree_sha(cwd)
+    if resolved:
+        _set_finish_progress(built_tree=resolved)
+    return resolved
+
+
 def _build_churn_baseline(cwd: str) -> dict[str, Any]:
     """Snapshot the item's own change set immediately before the build runs.
 
@@ -4606,6 +4980,204 @@ def _build_churn_refusal_message(churn: dict[str, Any]) -> str:
         "genuinely this item's, make it part of the change set *before* the "
         "build (stage or modify it yourself) so it is preserved."
     )
+
+
+def _rebuild_tree_for_push(
+    worktree_path: str,
+    work_item_id: str,
+    *,
+    reason: str,
+    rebase_round: int | None = None,
+    stale_hint: bool = False,
+) -> dict[str, Any]:
+    """Rebuild *worktree_path* immediately before a dev push.
+
+    The single rebuild entry point used by both freshness mechanisms of
+    SA-0MWMRHW01009Q22Q:
+
+    * **A — after a recovery rebase** (``reason="post_rebase"``): the rebase
+      pulled in ``dev`` commits whose source changes are absent from the
+      gitignored build output, so the retry push would gate a stale
+      ``packages/shared/dist`` and false-red.
+    * **B — the built-tree freshness guard** (``reason="freshness_guard"``):
+      any other tree-changing path (amend, ``git pull``, a rebase outside the
+      recovery helper) that leaves ``HEAD^{tree}`` different from the last
+      build.
+
+    Reuses the existing single build entry point :func:`run_build` (no parallel
+    build path: disk-backed ``TMPDIR``, 300 s timeout, no-build-script no-op)
+    and the Step 2 churn handling, so build-originated tracked churn is
+    excluded rather than attributed to the item and the push-subject guard is
+    never tripped by churn finish itself caused.
+
+    Args:
+        worktree_path: Worktree to rebuild.
+        work_item_id: Work item to comment on when the rebuild fails.
+        reason: Short reason tag recorded in the report (``post_rebase`` /
+            ``freshness_guard``).
+        rebase_round: Recovery rebase round number, when applicable.
+        stale_hint: When True, a failed rebuild's message/diagnosis names the
+            stale ``packages/shared/dist`` artefact (the freshness backstop).
+
+    Returns:
+        A report-shaped rebuild record (``reason``, ``round``, ``worktree_path``,
+        ``success``, ``exit_code``, ``skipped``, ``duration_seconds``, ``churn``,
+        ``built_tree``).
+
+    Raises:
+        PostRebaseBuildFailureError: when the build fails or its churn cannot
+            be excluded — the caller must not push (fail closed, AC5).
+    """
+    baseline = _build_churn_baseline(worktree_path)
+    started = time.monotonic()
+    result = run_build(worktree_path)
+    duration = round(time.monotonic() - started, 2)
+    entry: dict[str, Any] = {
+        "reason": reason,
+        "round": rebase_round,
+        "worktree_path": worktree_path,
+        "success": bool(result.get("success")),
+        "exit_code": result.get("exit_code"),
+        "skipped": bool(result.get("skipped")),
+        "duration_seconds": duration,
+    }
+    if not result.get("success"):
+        # A failed rebuild is a hard stop (AC5), never a retryable transport
+        # condition: retrying the same tree cannot help. Mirror the Step 2
+        # build-failure diagnosis (engine lag + both stream tails).
+        engine_lag = _engine_lag(worktree_path, baseline)
+        entry["engine_lag"] = engine_lag
+        entry["stdout_tail"] = _build_output_tail(result.get("stdout") or "")
+        entry["stderr_tail"] = _build_output_tail(result.get("stderr") or "")
+        detail = _build_failure_message(result, engine_lag)
+        if stale_hint:
+            detail = (
+                _stale_shared_build_comment(
+                    entry["stderr_tail"], worktree_path
+                )
+                + "\n\n"
+                + detail
+            )
+            entry["stale_shared_build"] = _stale_shared_build_diagnosis(
+                entry["stderr_tail"], worktree_path
+            )
+        entry["message"] = detail
+        _add_rebuild_failure_comment(
+            work_item_id, reason, rebase_round, worktree_path, detail
+        )
+        raise PostRebaseBuildFailureError(
+            f"Rebuild {reason} failed (exit code "
+            f"{result.get('exit_code')}) — the dev push was not attempted "
+            f"(an unbuilt tree is never gated).",
+            entry,
+        )
+    # Build-originated tracked churn is excluded exactly as in Step 2 so the
+    # subsequent ``_assert_push_subject`` cannot refuse the retry push for
+    # churn finish itself caused (item Risks: rebuild churn vs the
+    # push-subject guard).
+    churn = _exclude_build_originated_churn(worktree_path, baseline)
+    entry["churn"] = churn
+    if churn.get("restore_failed"):
+        detail = _build_churn_refusal_message(churn)
+        entry["success"] = False
+        entry["message"] = detail
+        _add_rebuild_failure_comment(
+            work_item_id, reason, rebase_round, worktree_path, detail
+        )
+        raise PostRebaseBuildFailureError(
+            f"Rebuild {reason} produced churn that could not be excluded — "
+            "the dev push was not attempted (fail closed).",
+            entry,
+        )
+    entry["built_tree"] = _record_built_tree(worktree_path)
+    LOG.info(
+        "Rebuilt the worktree before the dev push (reason=%s round=%s, "
+        "built_tree=%s).",
+        reason,
+        rebase_round,
+        entry["built_tree"],
+    )
+    return entry
+
+
+def _ensure_built_tree_current(
+    worktree_path: str,
+    work_item_id: str,
+    *,
+    rebase_round: int | None = None,
+) -> dict[str, Any] | None:
+    """Rebuild before a dev push when the built tree is stale (mechanism B).
+
+    Compares ``HEAD^{tree}`` with the tree recorded after the last successful
+    build. A mismatch means a tree-changing operation (amend, ``git pull``, a
+    rebase outside the recovery helper) ran since the build, so the push would
+    gate an unbuilt tree — rebuild first. When there is no recorded marker or
+    the tree SHA cannot be resolved the guard fails open (no rebuild) so it
+    never adds a build it cannot justify (AC6).
+
+    Args:
+        worktree_path: Worktree about to be pushed.
+        work_item_id: Work item to comment on when the rebuild fails.
+        rebase_round: Recovery round number, when applicable.
+
+    Returns:
+        The rebuild record when a rebuild happened, else ``None``.
+
+    Raises:
+        PostRebaseBuildFailureError: when a required rebuild fails — the
+            caller must not push.
+    """
+    expected = _finish_progress_global.get("built_tree")
+    if not expected:
+        return None
+    current = _head_tree_sha(worktree_path)
+    if current is None or current == expected:
+        return None
+    LOG.warning(
+        "Built-tree freshness guard: HEAD^{tree} %s no longer matches the "
+        "built tree %s — rebuilding before the dev push so the gate never "
+        "measures a stale build (SA-0MWMRHW01009Q22Q).",
+        current,
+        expected,
+    )
+    return _rebuild_tree_for_push(
+        worktree_path,
+        work_item_id,
+        reason="freshness_guard",
+        rebase_round=rebase_round,
+        stale_hint=True,
+    )
+
+
+def _add_rebuild_failure_comment(
+    work_item_id: str,
+    reason: str,
+    rebase_round: int | None,
+    worktree_path: str,
+    detail: str,
+) -> None:
+    """Post the fail-closed rebuild-failure comment (AC5).
+
+    Mirrors the Step 2 build-failure comment: the reason, the round, the
+    retained worktree and the build diagnosis (stderr/stdout tails, engine
+    lag, or churn refusal) so the operator can act without re-running.
+    """
+    round_line = f" (rebase round {rebase_round})" if rebase_round else ""
+    body = (
+        f"Dev push **not attempted**: the rebuild after {reason}{round_line} "
+        "failed, so the tree is unbuilt. An unbuilt tree is never gated "
+        "(fail closed).\n\n"
+        f"- Worktree: {worktree_path} (retained)\n\n"
+        f"{detail}\n\n"
+        f"Manual recovery: ``cd {worktree_path} && npm run build`` and re-run "
+        "finish once the build passes."
+    )
+    try:
+        wl_add_comment(work_item_id, body)
+    except Exception:  # noqa: BLE001 - never mask the build failure itself
+        LOG.error(
+            "Failed to post the rebuild-failure comment on %s", work_item_id
+        )
 
 
 def _engine_lag(cwd: str, baseline: dict[str, Any]) -> dict[str, Any]:
@@ -5872,8 +6444,10 @@ def _route_post_push_failure_to_triage(
 
     Fail-soft by design: a triage hiccup must never mask the verification
     refusal that is being reported. The helper is the skill's canonical
-    ``check_or_create.py``, so an existing matching critical ``test-failure``
-    item is enhanced instead of duplicated.
+    ``check_or_create.py``, so an existing matching item is enhanced instead of
+    duplicated. A ``verdict=missing`` refusal is routed as a gate/cache
+    artefact (category ``gate_artefact``); a ``verdict=red`` refusal keeps the
+    critical test-failure routing (SA-0MWOTZ17K005RH8P).
     """
     excerpt_parts: list[str] = []
     stack_trace = ""
@@ -5892,8 +6466,18 @@ def _route_post_push_failure_to_triage(
         "stdout_excerpt": "\n".join(excerpt_parts)[:3000],
         "stack_trace": stack_trace,
         "commit_hash": commit_hash,
-        "parent_work_item_id": work_item_id,
     }
+    # A ``verdict=missing`` refusal is a gate/cache artefact, not a failing
+    # test: the triage helper must file it as a ``[gate-artefact]`` item with
+    # agent-satisfiable ACs instead of a critical ``[test-failure]`` item whose
+    # "the test passes" criteria no agent can meet (SA-0MWOTZ17K005RH8P). A
+    # ``verdict=red`` refusal keeps the critical test-failure routing and blocks
+    # the reporting work item on the created/found item.
+    if verification.get("verdict") == POST_PUSH_VERDICT_MISSING:
+        payload["category"] = "gate_artefact"
+    else:
+        payload["category"] = "test_failure"
+        payload["parent_work_item_id"] = work_item_id
     # A verification that observed a moving checkout is a mixed-tree verdict:
     # forward the explicit signal so the triage helper suppresses it instead
     # of minting a phantom critical item (WL-0MVSPZ1FH000RWET AC3). The
@@ -6096,6 +6680,24 @@ PUSH_GATE_LOAD_FLAKE_PATTERNS: tuple[str, ...] = (
 #: (AC6).
 PUSH_GATE_LOAD_FLAKE_RETRY_LIMIT = 1
 
+#: Symptom of a **stale shared build** in a refused gate's output
+#: (SA-0MWMRHW01009Q22Q AC2). When a gitignored artefact such as
+#: ``packages/shared/dist`` predates the source that exports a new function,
+#: importing code loads fine (the package resolves) and then fails at call
+#: time with ``TypeError: <export> is not a function``. That is a *runtime*
+#: error, so :data:`PUSH_GATE_LOAD_FLAKE_PATTERNS` deliberately does not match
+#: it (retrying the identical unbuilt tree could not help). The symptom is
+#: classified as a build/resolution condition — never the pushed change set —
+#: so a stale-dist false red can never be attributed to the item's own work.
+STALE_SHARED_BUILD_SYMPTOMS: tuple[str, ...] = (
+    "is not a function",
+)
+
+#: The gitignored build artefact whose staleness the symptom names. Reported
+#: in the diagnosis so the operator knows exactly what to rebuild
+#: (SA-0MWMRHW01009Q22Q AC2).
+STALE_SHARED_BUILD_ARTEFACT = "packages/shared/dist"
+
 #: SSH keepalive options injected into the dev-push child environment
 #: (SA-0MVWNHLQQ002TFZR AC1/AC2). ``.githooks/pre-push`` runs the full suite
 #: *after* git has opened the SSH connection and produces no SSH traffic for
@@ -6200,6 +6802,29 @@ class PushGateFailureError(RuntimeError):
         )
 
 
+class PostRebaseBuildFailureError(RuntimeError):
+    """A rebuild that must precede a dev push failed — fail closed (AC5).
+
+    An unbuilt tree is never gated (SA-0MWMRHW01009Q22Q): when the rebuild
+    after a recovery rebase (mechanism A) or the built-tree freshness guard
+    (mechanism B) fails, the push loop stops immediately. A build failure is
+    a content/config condition, not a retryable transport one, so this never
+    consumes a rebase/transport retry round; the classified ``finish``
+    failure path resets the item to ``open`` with the comment the raiser
+    already posted.
+
+    Attributes:
+        build_entry: Report-shaped record of the failed rebuild (reason,
+            round, worktree, exit code, ``stderr``/``stdout`` tails and the
+            message), attached to ``report["steps"]["push"]["build"]`` by
+            the caller so the failure is auditable after the fact.
+    """
+
+    def __init__(self, message: str, build_entry: dict[str, Any]) -> None:
+        self.build_entry = dict(build_entry or {})
+        super().__init__(message)
+
+
 def classify_push_failure(stderr: str) -> str:
     """Classify a failed ``git push`` stderr into a stable outcome (pure).
 
@@ -6267,6 +6892,79 @@ def _is_gate_load_flake(stderr: str | None) -> bool:
     """
     lower = (stderr or "").lower()
     return any(pattern in lower for pattern in PUSH_GATE_LOAD_FLAKE_PATTERNS)
+
+
+def _is_stale_shared_build_failure(stderr: str | None) -> bool:
+    """Whether a refused gate's output shows a stale **shared build** (AC2).
+
+    ``TypeError: <export> is not a function`` is the runtime signature of a
+    gitignored artefact (``packages/shared/dist``) that predates the source
+    exporting the new function: the module loads, so the suite is *not* a
+    load flake (see :func:`_is_gate_load_flake`), and the failure is a
+    build/resolution condition rather than a failure of the pushed change set
+    (SA-0MWMRHW01009Q22Q). The gate still blocks — only the *attribution*
+    changes — so a genuine red is never hidden (AC3).
+    """
+    lower = (stderr or "").lower()
+    return "typeerror" in lower and any(
+        symptom in lower for symptom in STALE_SHARED_BUILD_SYMPTOMS
+    )
+
+
+def _stale_shared_build_diagnosis(
+    stderr_tail: str | None, worktree_path: str
+) -> dict[str, Any]:
+    """Machine-readable stale-shared-build diagnosis for the finish report.
+
+    Args:
+        stderr_tail: The refused gate's captured output tail.
+        worktree_path: Worktree whose gitignored build output is suspect.
+
+    Returns:
+        A dict naming the kind, the stale artefact path and the symptom, with
+        the observed tail kept for the operator (never fabricated).
+    """
+    dist_path = str(Path(worktree_path) / STALE_SHARED_BUILD_ARTEFACT)
+    return {
+        "kind": "stale_shared_build",
+        "artefact": STALE_SHARED_BUILD_ARTEFACT,
+        "artefact_path": dist_path,
+        "symptom": "TypeError: <export> is not a function",
+        "stderr_tail": _build_output_tail(stderr_tail or ""),
+    }
+
+
+def _stale_shared_build_comment(
+    stderr_tail: str | None, worktree_path: str
+) -> str:
+    """Actionable comment for a stale-shared-build gate failure (AC2).
+
+    Names the stale artefact and the exact remediation, and states plainly
+    that the failure is a build/resolution condition — never the pushed change
+    set — so the item is not chased as a code regression.
+    """
+    dist_path = str(Path(worktree_path) / STALE_SHARED_BUILD_ARTEFACT)
+    detail = _stale_shared_build_diagnosis(stderr_tail, worktree_path)
+    tail = detail.get("stderr_tail") or ""
+    sections = [
+        (
+            "Dev push blocked by a stale shared build, not by the pushed "
+            "change set. The gate failed with "
+            "`TypeError: <export> is not a function` — the runtime symptom "
+            "of a `packages/shared` export present in source but missing "
+            "from the gitignored build output."
+        ),
+        f"- Stale artefact: {dist_path}\n- Worktree: {worktree_path}",
+        (
+            "Remediation: rebuild the worktree (`npm run build`) so "
+            "`packages/shared/dist` matches the checked-out source, then "
+            "re-run finish. The push stays blocked until the built tree "
+            "passes — the gate is not weakened."
+        ),
+    ]
+    if tail:
+        sections.append("**gate stderr (tail)**\n```\n" + tail + "\n```")
+    return "\n\n".join(sections)
 
 
 def _is_retryable_push_transport(stderr: str) -> bool:
@@ -8549,6 +9247,76 @@ def _ahead_behind_counts(
         return None, None
 
 
+def _unpushed_dev_commits(
+    repo_root: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> list[dict[str, Any]]:
+    """List ``origin/<parent>..<parent>`` commits with their owning work items.
+
+    Each entry is ``{"sha", "short_sha", "subject", "work_items"}`` where
+    ``work_items`` are the work-item ids parsed from the commit **subject**
+    (``WORK_ITEM_ID_RE``). Naming the owning work item(s) of every unpushed
+    commit turns reconciliation into one step instead of a manual log trawl
+    (SA-0MWM8XZNI0028SRU); ``scripts/reconcile-unpushed-dev.sh`` renders the
+    same attribution in pure shell.
+
+    Best-effort: a failed ``git log`` (no such ref, not a repository) yields an
+    empty list and never fails a start.
+    """
+    result = run_cmd(
+        [
+            "git",
+            "log",
+            "--no-merges",
+            "--format=%H%x1f%s",
+            f"refs/remotes/origin/{parent_branch}..refs/heads/{parent_branch}",
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if result.returncode != 0:
+        return []
+    commits: list[dict[str, Any]] = []
+    for line in result.stdout.splitlines():
+        if "\x1f" not in line:
+            continue
+        full_sha, subject = line.split("\x1f", 1)
+        sha = full_sha.strip()
+        if not sha:
+            continue
+        commits.append(
+            {
+                "sha": sha,
+                "short_sha": sha[:12],
+                "subject": subject.strip(),
+                "work_items": WORK_ITEM_ID_RE.findall(subject),
+            }
+        )
+    return commits
+
+
+def _unpushed_dev_attribution_note(
+    commits: list[dict[str, Any]], parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> str | None:
+    """Render the work-item attribution of unpushed commits for a start comment.
+
+    Returns ``None`` when there is nothing to attribute, so a clean start's
+    comment is unchanged.
+    """
+    if not commits:
+        return None
+    owners: list[str] = []
+    for commit in commits:
+        for work_item in commit.get("work_items", []):
+            if work_item not in owners:
+                owners.append(work_item)
+    owner_text = ", ".join(owners) if owners else "no work-item id in the subject"
+    return (
+        f"- Unpushed {parent_branch} commits: {len(commits)} "
+        f"(origin/{parent_branch}..{parent_branch}) — owning work items: "
+        f"{owner_text}; reconcile with scripts/reconcile-unpushed-dev.sh"
+    )
+
+
 def _add_sync_counts(
     result: dict[str, Any], repo_root: str, parent_branch: str
 ) -> dict[str, Any]:
@@ -9131,16 +9899,31 @@ FINISH_GATE_REFUSALS: frozenset[tuple[str, str]] = frozenset({
     # consume the finish-attempt budget and never be retried as a transient
     # infrastructure refusal.
     ("full_suite_prelock", FINISH_REASON_WILDCARD),
+    # A dev-push rebuild that must precede the retry push failed
+    # (SA-0MWMRHW01009Q22Q AC5): a content/build condition, never
+    # infrastructure — it consumes the finish-attempt budget and is never
+    # retried as a transient refusal.
+    ("push", "post_rebase_build_failed"),
+    # A gate refusal whose symptom is a stale shared build
+    # (SA-0MWMRHW01009Q22Q AC2): a build/resolution condition, not a
+    # change-set failure — classified as a genuine gate failure (blocks,
+    # consumes the budget), never as infrastructure.
+    ("push", "stale_shared_build"),
 })
 
 #: Consultation order for the structured ``steps`` payload of a failing
 #: ``finish`` report. When several steps failed, the first in this order is
-#: the primary cause; the pre-lock dev-push full-suite resolution
-#: (``full_suite_prelock``, SA-0MWFJS3820032YB4) comes first because it runs
-#: before the lock, then the mandated prefix (``main_checkout_lock`` → … →
-#: ``ancestry_assertion``), then the two vocabulary steps that return before
-#: the lock step (``worktree_placement``, ``diff``).
+#: the primary cause; the per-child lock refusal (``child_lock``,
+#: SA-0MX4SK5L9009YWBS) comes first because it is decided before any step runs
+#: and classifies ``unknown`` (a live holder is contention, never a host
+#: fault — a duplicate finish must not be retried as ``infrastructure``). The
+#: pre-lock dev-push full-suite resolution (``full_suite_prelock``,
+#: SA-0MWFJS3820032YB4) then comes next because it runs before the lock, then
+#: the mandated prefix (``main_checkout_lock`` → … → ``ancestry_assertion``),
+#: then the two vocabulary steps that return before the lock step
+#: (``worktree_placement``, ``diff``).
 FINISH_STEP_PRECEDENCE: tuple[str, ...] = (
+    "child_lock",
     "full_suite_prelock",
     "main_checkout_lock",
     "main_checkout_guard",
@@ -9174,7 +9957,7 @@ def _failing_step_reason(step: str, entry: Any) -> Any | None:
         return None
     if not isinstance(entry, dict):
         return None
-    if step == "main_checkout_lock":
+    if step in ("main_checkout_lock", "child_lock"):
         return "lock_held" if entry.get("acquired") is False else None
     if step == "main_checkout_guard":
         return "fail" if entry.get("verdict") == "fail" else None
@@ -9900,6 +10683,48 @@ def _commit_is_on_origin_dev(
             target_ref,
         )
     return result
+
+
+def _concurrent_finish_convergence(
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str,
+    new_commit: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Converge a reclassified concurrent finish whose commit already landed.
+
+    A tree-identical parallel finish may have committed **and pushed** the
+    change set this run's pre-lock verdict was bound to. By the time this run
+    reaches the commit step the worktree is clean and the parallel commit can
+    be no longer *ahead* of ``origin/<parent>`` — the ordinary
+    :func:`_commit_attribution` then reports nothing to reuse and the no-commit
+    refusal would release the item to ``open`` for a race it did not cause
+    (SA-0MX4SK81O004QV5Y AC2).
+
+    Returns ``{"commit": <sha>, "already_pushed": <verdict>}`` only when the
+    moved commit both names *work_item_id* (never claim another item's work)
+    and is remote-verified as an ancestor of the pushed parent branch.
+    ``None`` otherwise, so a genuinely unattributable move still takes the
+    ordinary refusal path.
+    """
+    commit = (new_commit or "").strip()
+    if not commit:
+        return None
+    if not _commit_message_references(worktree_path, commit, work_item_id):
+        return None
+    landed = _commit_is_on_origin_dev(repo_root, commit, parent_branch)
+    if not landed.get("verified"):
+        return None
+    LOG.info(
+        "Reclassified parallel finish: commit %s attributable to %s is "
+        "already on origin/%s — converging as already_pushed instead of "
+        "refusing for a no-commit race.",
+        commit,
+        work_item_id,
+        parent_branch,
+    )
+    return {"commit": commit, "already_pushed": landed}
 
 
 def _assert_commit_on_origin_dev(
@@ -11389,10 +12214,13 @@ def _run_changed_scope_pytest(
 
     Returns ``None`` when no subset is possible so the caller falls back to
     the full suite: no dev baseline/changed files, only non-test changes, a
-    selection that resolves to non-pytest commands (this legacy channel can
-    only run pytest), or a partial skill install without the test skill's
-    selector. ``.pi/test-config.json`` ``suiteCommands`` does NOT disable
-    selection — it describes the full suite only (SA-0MVL7YOMJ006UMDO).
+    selection with no pytest command (this legacy channel can only run
+    pytest, so other toolings are dropped and the caller decides), or a
+    partial skill install without the test skill's selector. Every pytest
+    command in the union runs — a multi-group change set previously lost all
+    but the first (SA-0MWGB41O9003B3ZH). ``.pi/test-config.json``
+    ``suiteCommands`` does NOT disable selection — it describes the full
+    suite only (SA-0MVL7YOMJ006UMDO).
     npm / repo-script / override / unity toolings are not subsettable — the
     caller warns and runs full scope. The resolved-suite path uses
     :func:`_run_changed_scope_selection` instead, which runs any tooling.
@@ -11412,7 +12240,7 @@ def _run_changed_scope_pytest(
     if not pytest_cmds:
         return None
     run = _run_guarded_suite(
-        [pytest_cmds[0]],
+        pytest_cmds,
         cwd,
         scope="changed",
         base_ref=base_ref,
@@ -11602,45 +12430,48 @@ def _run_commands_direct(
 def _run_group_from_changed_files(
     cwd: str, base_ref: str | None = None, fingerprint: str | None = None
 ) -> dict[str, Any] | None:
-    """Try to select a named test group from changed files and run it.
+    """Try to select the named test group(s) matched by the changed files.
 
-    Uses the shared :func:`select_group_from_changed_files` to map touched
-    paths to the smallest sufficient group (SA-0MUJKF2HP001BR51).  When a
-    group is selected, its commands are executed through the cache.  Returns
-    None when no groups are defined or no group matches — the caller falls
-    back to the full suite.
+    Uses the shared union selector
+    (:func:`test.scripts.run_tests.changed_scope_selection`, which derives its
+    group set from :func:`select_group_from_changed_files`) so touched paths
+    map to **every** matching group rather than one arbitrary pick
+    (SA-0MUJKF2HP001BR51, SA-0MWGB41O9003B3ZH).  The selector owns the union:
+    it collects every matched group's commands in sorted group order, then
+    unions in a file-level command for any changed file outside the matched
+    groups' ``paths`` and de-duplicates the result (``_union_commands``).
+    Reusing it — instead of re-deriving the union here — is what keeps
+    implement.py's finish gate byte-identical to ``run_tests.py --scope
+    changed`` (parent AC3, SA-0MVEJIHIG003WTH9).
 
-    This runs BEFORE the existing changed-file → test-file selector because
+    All unioned commands are executed through the cache and labelled
+    ``group:<name>`` when one group matched, ``group:<a>,<b>,…`` (sorted)
+    when several did.  Returns None when the test skill is unavailable, no
+    groups are declared, no group matches, or the selector fails closed —
+    the caller then falls back to file-level changed scope and finally the
+    full suite.
+
+    This runs BEFORE the file-level changed-file → test-file selector because
     a group is a coarser but still targeted scope: an audit-skill change
     triggers the ``audit`` group (not every test in the repo).
     """
-    try:
-        import run_tests as _rt
-        from run_tests import (
-            group_commands as _group_cmds,
-        )
-        from run_tests import (
-            select_group_from_changed_files as _select_group,
-        )
-    except ImportError:
+    if _changed_scope_selection is None:
         return None
 
-    changed = _rt.compute_changed_files(Path(cwd), base_ref=base_ref or "origin/dev")
-    if not changed:
-        return None
-
-    group_name = _select_group(changed, Path(cwd))
-    if group_name is None:
-        return None
-
-    group_cmds = _group_cmds(group_name, Path(cwd))
-    if group_cmds is None:
+    selection = _changed_scope_selection(
+        Path(cwd), base_ref=base_ref or "origin/dev"
+    )
+    # ``group`` arrived with the union-aware selector; a staged/partial
+    # install of an older test skill has no such field, and that must degrade
+    # to the file-level changed-scope path rather than raising mid-gate.
+    groups = getattr(selection, "group", None)
+    if not groups or not selection.commands:
         return None
 
     return _run_commands(
-        group_cmds,
+        list(selection.commands),
         cwd,
-        tooling=f"group:{group_name}",
+        tooling=f"group:{','.join(sorted(groups))}",
         scope="changed",
         fingerprint=fingerprint,
     )
@@ -13056,6 +13887,19 @@ def _phase_start_locked(
             "reason": refresh_result.get("reason"),
         }
         report["steps"]["worktree_base"] = base_resolution
+        # Attribute any commits the local branch carries that origin does not
+        # to their owning work items (SA-0MWM8XZNI0028SRU). A start that forks
+        # from origin is graft-safe, but it must still name whose unpushed
+        # commits are pending so reconciliation is one step instead of a
+        # manual log trawl. Best-effort: an unreadable log leaves the field
+        # absent and never fails the start.
+        if (base_resolution.get("ahead") or 0) > 0 or base_resolution["method"] == "refused":
+            base_resolution["unpushed_commits"] = _unpushed_dev_commits(
+                repo_root, parent_branch
+            )
+        unpushed_note = _unpushed_dev_attribution_note(
+            base_resolution.get("unpushed_commits", []), parent_branch
+        )
         if base_resolution["method"] == "refused":
             msg = (
                 f"Cannot create a worktree for {work_item_id}: "
@@ -13071,6 +13915,7 @@ def _phase_start_locked(
                 "(it carries commits origin/dev does not have).\n"
                 f"- local dev: {base_resolution.get('local_tip')}\n"
                 f"- origin/dev: {base_resolution.get('remote_tip')}\n"
+                f"{unpushed_note + chr(10) if unpushed_note else ''}"
                 "Resolve the branch (push the local commits, or reset with "
                 "operator confirmation), then re-run start.",
             )
@@ -13108,6 +13953,8 @@ def _phase_start_locked(
             f"{worktree_base} ({base_resolution.get('reason', 'in_sync')}"
             f"{counts}{refresh_note})"
         )
+        if unpushed_note:
+            worktree_base_note = f"{worktree_base_note}\n{unpushed_note}"
         LOG.info(
             "Creating worktree at %s from base %s (verified published "
             "ref: %s)...",
@@ -13254,6 +14101,16 @@ def _phase_start_locked(
     # spawn-failure evidence describes the *previous* session, which is why
     # this child is startable again (SA-0MWGZ8NWP009QD8G).
     clear_spawn_failure(abs_wt_path)
+    # Capture where the repository stood before any session can write, so
+    # pre-existing ambient dirt is never attributed to this child
+    # (SA-0MWL0XX88000E38K). ``phase_drive`` refreshes it at each spawn
+    # boundary; ``phase_parent`` records an ambient one for legacy worktrees.
+    report["steps"]["session_baseline"] = {
+        "recorded": record_session_baseline(
+            repo_root, abs_wt_path, work_item_id, parent_branch
+        )
+        is not None
+    }
 
     report["worktree_path"] = abs_wt_path
     report["branch"] = branch
@@ -13293,6 +14150,8 @@ def _recover_non_fast_forward_push(
     evidence_out: dict[str, Any] | None = None,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     ff_retry_out: dict[str, Any] | None = None,
+    rebase_round: int = 1,
+    rebase_build_out: dict[str, Any] | None = None,
 ) -> str:
     """Recover from a non-fast-forward push by rebasing and retrying.
 
@@ -13322,6 +14181,12 @@ def _recover_non_fast_forward_push(
         ff_retry_out: Optional dict populated with the post-rebase
             fast-forward retry result, recorded by ``finish``
             (SA-0MW3H07A8004Q54C AC1).
+        rebase_round: The 1-based recovery round (for the rebuild report and
+            the fail-closed comment).
+        rebase_build_out: Optional dict populated with the post-rebase rebuild
+            record (or the failure record). ``finish`` attaches it to
+            ``report["steps"]["push"]`` so the rebuild is auditable
+            (SA-0MWMRHW01009Q22Q AC1/AC5).
 
     Returns:
         The (possibly rewritten) commit hash that was pushed.
@@ -13392,6 +14257,26 @@ def _recover_non_fast_forward_push(
         ff_retry.get("method"),
         ff_retry.get("advanced"),
     )
+
+    # 1b. Rebuild the rebased tree BEFORE the retry push reaches the full-suite
+    #     gate (SA-0MWMRHW01009Q22Q mechanism A, AC1). The rebase pulled in
+    #     ``dev`` commits whose source is not reflected in gitignored build
+    #     output (``packages/shared/dist``); without a rebuild the gate would
+    #     measure a stale artefact and false-red on a ``TypeError`` naming a
+    #     function this change set never touched. The rebuild is a hard stop on
+    #     failure (never a consumed retry round): an unbuilt tree is never
+    #     gated (AC5). It reuses :func:`_rebuild_tree_for_push` (the single
+    #     build entry point + Step 2 churn exclusion), so build churn can never
+    #     trip the push-subject guard below.
+    rebuild_entry = _rebuild_tree_for_push(
+        worktree_path,
+        work_item_id,
+        reason="post_rebase",
+        rebase_round=rebase_round,
+    )
+    if rebase_build_out is not None:
+        rebase_build_out.clear()
+        rebase_build_out.update(rebuild_entry)
 
     # 2. Retry the push from the worktree that now holds the rebased commit —
     #    never from the main checkout, which still holds the pre-rebase commit
@@ -13542,6 +14427,22 @@ def phase_finish(
     ``phase_start``. If the current directory is outside the worktree and the
     main checkout holds uncommitted changes, finish refuses (step 0).
 
+    **Per-child lock (SA-0MX4SK5L9009YWBS).** After the worktree, placement and
+    main-checkout snapshot resolution, ``finish`` acquires the per-work-item
+    lock (``_new_child_lock`` -> ``shared.work_item_lock``, the same lock
+    ``start`` and ``drive`` take) and holds it for Steps 1-15, releasing it on
+    success, on every classified abort, on an unexpected exception and on
+    SIGINT/SIGTERM. A duplicate ``finish`` for the same item is therefore
+    refused (``action: "skipped-held"``) before it can build, run the pre-lock
+    full-suite verdict, commit or push; a holder chain re-enters by its
+    ownership token. **Lock ordering invariant: per-child lock first,
+    main-checkout lock second — never the reverse.** The acquisition here
+    precedes Step 3c, and no path may hold the main-checkout lock while
+    acquiring the per-child lock, so the two ``finish`` locks cannot deadlock.
+    The lock outcome is reported in ``report["steps"]["child_lock"]``
+    (``acquired``, ``holder``, ``reentrant``, ``reclaimed``, ``path``,
+    ``waited_seconds``).
+
     Args:
         work_item_id: The work item ID.
         json_output: If True, output JSON.
@@ -13624,6 +14525,9 @@ def phase_finish(
     violation = _worktree_placement_violation(
         worktree_path,
         parent_branch=state.parent_branch if state else DEFAULT_PARENT_BRANCH,
+        baseline=read_session_baseline(
+            worktree_path, work_item_id
+        ),
     )
     if violation:
         msg = violation
@@ -13762,6 +14666,190 @@ def phase_finish(
         wl_add_comment(work_item_id, msg)
         return violations
 
+    # ── Step 0.85: Acquire the per-child lock (serialise duplicate finishes) ──
+    # ``start`` and ``drive`` already gate the item's critical section on the
+    # per-work-item flock (``shared.work_item_lock``); ``finish`` is the last
+    # lifecycle phase that did not, so a duplicate finish could commit/push
+    # while the first was still resolving Step 3b's pre-lock full-suite
+    # verdict — the 2026-11-20 incident where the running finish saw its ref
+    # move and aborted as ``reason: infrastructure`` even though the commit
+    # existed (RISE-0MWJHQYEI008ERIB). The lock is taken here, after the
+    # worktree/placement/main-checkout snapshot resolution (so the guard's
+    # mutation window is unchanged) and before Step 1, and is released on
+    # every exit path below.
+    #
+    # Lock ordering invariant: **per-child lock first, main-checkout lock
+    # second — never the reverse.** No code path may hold the main-checkout
+    # lock while acquiring the per-child lock; the acquisition here precedes
+    # Step 3c, so the two ``finish`` locks can never deadlock.
+    child_lock_started = time.monotonic()
+    try:
+        lock = _new_child_lock(work_item_id)
+        lock_result = lock.acquire()
+    except (OSError, RuntimeError) as exc:
+        msg = (
+            f"Cannot acquire the per-child lock for {work_item_id}: {exc}. "
+            "Refusing to finish (fail closed) because exclusive ownership "
+            "cannot be guaranteed."
+        )
+        LOG.error(msg)
+        report["success"] = False
+        report["message"] = msg
+        report["steps"]["child_lock"] = {
+            "acquired": False,
+            "holder": None,
+            "reentrant": False,
+            "reclaimed": None,
+            "path": "",
+            "waited_seconds": round(time.monotonic() - child_lock_started, 3),
+        }
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {msg}\n")
+        return report
+
+    child_lock_waited = round(time.monotonic() - child_lock_started, 3)
+    if not lock_result.acquired:
+        # Fail closed and actionable: report the holder and the lock path, and
+        # write nothing. The refusal fires before the refactor/build/gate, so a
+        # contender can never commit or push behind the holder's back.
+        _skipped_held_report(
+            report, work_item_id, lock_result.held_by, lock_result.path,
+        )
+        report["steps"]["child_lock"] = {
+            "acquired": False,
+            "holder": lock_result.held_by,
+            "reentrant": False,
+            "reclaimed": None,
+            "path": str(lock_result.path),
+            "waited_seconds": child_lock_waited,
+        }
+        lock.release()  # a losing handle never held the kernel lock: no-op
+        LOG.warning("%s", report["message"])
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {report['message']}\n")
+        return report
+
+    _set_child_lock(lock)
+    if lock_result.reentrant:
+        LOG.info(
+            "Re-entered the per-child lock for %s by ownership token "
+            "(holder chain); not blocked.",
+            work_item_id,
+        )
+    elif lock_result.reclaimed:
+        # Logged AND surfaced in the report (never only in the log).
+        LOG.warning(
+            "%s", _record_child_lock_reclamation(report, work_item_id, lock_result)
+        )
+    report["steps"]["child_lock"] = {
+        "acquired": True,
+        "holder": lock_result.owner,
+        "reentrant": bool(lock_result.reentrant),
+        "reclaimed": (
+            {
+                key: (lock_result.reclaimed or {}).get(key)
+                for key in RECLAIM_REPORTED_KEYS
+            }
+            if lock_result.reclaimed
+            else None
+        ),
+        "path": str(lock_result.path),
+        "waited_seconds": child_lock_waited,
+    }
+    # Record the finish context before Step 1 so a SIGINT/SIGTERM in the long
+    # pre-commit window names a *finish* interruption (with the worktree) and
+    # never the misleading "start interrupted before the worktree was created"
+    # comment the child lock alone would otherwise trigger.
+    _store_signal_globals(worktree_path, work_item_id, repo_root)
+    _set_finish_progress(
+        work_item_id=work_item_id,
+        worktree_path=worktree_path,
+        branch=branch,
+        commit="",
+    )
+
+    try:
+        return _phase_finish_locked(
+            report,
+            work_item_id,
+            json_output=json_output,
+            no_refactor=no_refactor,
+            commit_msg_override=commit_msg_override,
+            max_retry=max_retry,
+            keep_worktree=keep_worktree,
+            verification_only=verification_only,
+            worktree_path=worktree_path,
+            parent_branch=parent_branch,
+            branch=branch,
+            repo_root=repo_root,
+            main_checkout_guard=main_checkout_guard,
+            _abort_on_main_checkout_violation=_abort_on_main_checkout_violation,
+            _record_main_checkout_verify=_record_main_checkout_verify,
+        )
+    finally:
+        # Released on EVERY exit path from the critical section (success, a
+        # classified abort, an unexpected exception): the kernel also releases
+        # the flock if this process dies, and the signal handler releases it
+        # explicitly before ``os._exit``. Release this run's own handle so an
+        # in-process sibling finish can never have its lock dropped instead.
+        _release_child_lock_handle(lock)
+
+
+def _phase_finish_locked(
+    report: dict[str, Any],
+    work_item_id: str,
+    *,
+    json_output: bool,
+    no_refactor: bool,
+    commit_msg_override: str | None,
+    max_retry: int,
+    keep_worktree: bool,
+    verification_only: bool,
+    worktree_path: str,
+    parent_branch: str,
+    branch: str,
+    repo_root: str,
+    main_checkout_guard: dict[str, Any],
+    _abort_on_main_checkout_violation: Callable[[str, list[str]], None],
+    _record_main_checkout_verify: Callable[..., list[str]],
+) -> dict[str, Any]:
+    """Run finish Steps 1-15 while the per-child lock is held.
+
+    Extracted from :func:`phase_finish` at the pre-lock/post-lock boundary
+    (mirroring ``phase_start`` / ``_phase_start_locked``) so the per-child
+    lock covers the whole dangerous window: the refactor, the build, the
+    changed-scope gate, Step 3b's pre-lock full-suite verdict, the
+    main-checkout lock, the commit, the push and the terminal write. The
+    caller (:func:`phase_finish`) owns the acquire/release; every ``return``
+    and raised exception here unwinds through its ``finally``.
+
+    Args:
+        report: The finish report being assembled (mutated in place).
+        work_item_id: The work item being finished.
+        json_output: If True, emit JSON on the early-abort paths.
+        no_refactor: If True, skip the refactor step.
+        commit_msg_override: Custom commit message.
+        max_retry: Max test-fix retries.
+        keep_worktree: Defer worktree removal (``--keep-worktree``).
+        verification_only: Opt in to finalising an item with no commit.
+        worktree_path: The resolved worktree for this item.
+        parent_branch: The shared parent branch this finish syncs and
+            verifies against.
+        branch: The worktree's feature branch name.
+        repo_root: The resolved main checkout root.
+        main_checkout_guard: The Step 0.75 guard dict (mutated in place).
+        abort_on_main_checkout_violation: The Step 0.75 closure that verifies
+            the main checkout and raises on foreign churn.
+        record_main_checkout_verify: The Step 0.75 closure that records a
+            guard verify on a pre-push abort or advisory path.
+
+    Returns:
+        Dict with result information.
+    """
     # ── Step 1: Refactor step ──────────────────────────────────────
     if not no_refactor:
         LOG.info("Running refactor step...")
@@ -13991,6 +15079,15 @@ def phase_finish(
             _gate_attempt_record(test_attempts + 1, test_result)
         )
 
+    # Record the tree the build corresponds to (SA-0MWMRHW01009Q22Q AC2,
+    # mechanism B). The build ran on the working content that stages into this
+    # exact would-be-commit tree (``stage_tested_tree`` proves it below), so
+    # after the commit ``HEAD^{tree}`` equals ``gate_tree["tree"]``. The
+    # built-tree freshness guard compares against this marker before each dev
+    # push and rebuilds when a rebase/amend/`git pull` changed the tree since
+    # the build — and only then (AC6: no extra build on the uncontended path).
+    _record_built_tree(worktree_path, (gate_tree or {}).get("tree"))
+
     # Working-tree churn attributed to a concurrent session is excluded from
     # the guard's verdict but is never silent: surface the note in the finish
     # output and the JSON report so the operator can tell an excluded foreign
@@ -14066,7 +15163,8 @@ def phase_finish(
     # pushed, and the hook's own tree binding remains the authority on what
     # the pushed commit is allowed to be.
     prelock_verdict = resolve_prelock_full_suite_verdict(
-        worktree_path, gate_tree, parent_branch=parent_branch
+        worktree_path, gate_tree, parent_branch=parent_branch,
+        work_item_id=work_item_id,
     )
     report["steps"]["full_suite_prelock"] = prelock_verdict
     if prelock_verdict["attempted"] and not prelock_verdict["success"]:
@@ -14232,6 +15330,28 @@ def phase_finish(
                 )
                 attributed_prior_hash = attribution.hash
 
+            # A reclassified concurrent finish (SA-0MX4SK81O004QV5Y): the
+            # parallel run moved this checkout's own branch to the tested
+            # tree, so its commit holds the change set this run would have
+            # committed. When that commit is already published, the ordinary
+            # attribution (which requires the commit to be *ahead* of
+            # origin/<parent>) cannot see it; converge as ``already_pushed``
+            # rather than refusing the terminal write for a no-commit race
+            # this run did not cause (AC2).
+            concurrent_convergence: dict[str, Any] | None = None
+            if (
+                not commit_created
+                and not attributed_prior_hash
+                and prelock_verdict.get("verdict") == "concurrent_finish"
+            ):
+                concurrent_convergence = _concurrent_finish_convergence(
+                    repo_root,
+                    worktree_path,
+                    work_item_id,
+                    str(prelock_verdict.get("new_commit") or ""),
+                    parent_branch,
+                )
+
             if commit_created:
                 commit_hash = created_hash or git_get_commit_hash(worktree_path)
                 report["steps"]["commit"] = {
@@ -14261,6 +15381,24 @@ def phase_finish(
                     commit_hash,
                     parent_branch,
                     work_item_id,
+                )
+            elif concurrent_convergence:
+                # The parallel finish's commit already holds the tested tree
+                # and is published: converge without re-pushing (AC2).
+                commit_hash = concurrent_convergence["commit"]
+                report["steps"]["commit"] = {
+                    "success": True,
+                    "committed": True,
+                    "created": False,
+                    "hash": commit_hash,
+                    "message": commit_msg,
+                    "attributed": "concurrent_finish_already_pushed",
+                    "already_pushed": concurrent_convergence["already_pushed"],
+                }
+                LOG.info(
+                    "No new commit; the parallel finish's commit %s is "
+                    "already published — converging as already_pushed.",
+                    commit_hash,
                 )
             else:
                 # No commit attributable to this item. Never surface the
@@ -14339,7 +15477,11 @@ def phase_finish(
             # one or when a prior run of the worktree did (interrupted-push
             # recovery, AC1). Everything that names "the item's commit" keys
             # off this, never off ``commit_created`` alone.
-            has_item_commit = commit_created or bool(attributed_prior_hash)
+            has_item_commit = (
+                commit_created
+                or bool(attributed_prior_hash)
+                or concurrent_convergence is not None
+            )
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
             # here on names the committed (and, after Step 6, published) work
@@ -14465,9 +15607,93 @@ def phase_finish(
                 #   when it reproduces).
                 nff_retries = 0
                 push_attempt = 0
+                freshness_builds: list[dict[str, Any]] = []
+                # A non-fast-forward defers its rebase-and-retry to the next
+                # iteration's try body (never the ``except`` handler), so a
+                # gate refusal on the *retry* push is classified by the same
+                # ``except PushGateFailureError`` handler as any other push.
+                pending_nff: PushNonFastForwardError | None = None
                 while True:
                     push_attempt += 1
                     try:
+                        if pending_nff is not None:
+                            # AC2: recover from the deferred non-fast-forward.
+                            # Doing the recovery in the try body (not inside
+                            # ``except PushNonFastForwardError``) is
+                            # load-bearing: an exception raised in an
+                            # ``except`` clause bypasses the try's sibling
+                            # handlers, so a genuine-red (or stale-dist) gate
+                            # refusal on the retry push would otherwise be
+                            # misreported as yet another non-fast-forward
+                            # (SA-0MWMRHW01009Q22Q AC2/AC3).
+                            exc = pending_nff
+                            pending_nff = None
+                            ff_retry: dict[str, Any] = {}
+                            rebase_build: dict[str, Any] = {}
+                            commit_hash = _recover_non_fast_forward_push(
+                                worktree_path=worktree_path,
+                                repo_root=repo_root,
+                                branch=branch,
+                                commit_hash=commit_hash,
+                                exc=exc,
+                                work_item_id=work_item_id,
+                                evidence_out=push_evidence,
+                                parent_branch=parent_branch,
+                                ff_retry_out=ff_retry,
+                                rebase_round=nff_retries,
+                                rebase_build_out=rebase_build,
+                            )
+                            # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
+                            # fast-forward retry, and treat its own churn as
+                            # finish's (never as a foreign mutation).
+                            if ff_retry:
+                                local_dev_fast_forward["retry"] = ff_retry
+                                report["steps"]["local_dev_fast_forward"] = (
+                                    local_dev_fast_forward
+                                )
+                                main_checkout_guard["own_churn"] = list(
+                                    main_checkout_guard.get("own_churn") or []
+                                ) + list(ff_retry.get("own_churn") or [])
+                            # The rebase rewrote HEAD; keep the reported commit
+                            # in sync.
+                            report["steps"]["commit"]["hash"] = commit_hash
+                            report["steps"]["push"] = {
+                                "success": True,
+                                "outcome": "pushed",
+                                "recovered": "non_fast_forward",
+                                "hash": commit_hash,
+                                "gate_evidence": push_evidence,
+                            }
+                            if rebase_build:
+                                # AC1 (SA-0MWMRHW01009Q22Q): record the rebuild
+                                # the retry push was gated on, so the report
+                                # proves the tree was built between the rebase
+                                # and the retry.
+                                report["steps"]["push"]["rebase_build"] = (
+                                    rebase_build
+                                )
+                            report["steps"]["push"].update(
+                                _push_retry_trail_fields(push_evidence)
+                            )
+                            # An interruption from here on names the rebased
+                            # replacement hash, which is the commit that
+                            # actually landed.
+                            _set_finish_progress(commit=commit_hash, pushed=True)
+                            break
+                        # AC2 (mechanism B, SA-0MWMRHW01009Q22Q): never push a
+                        # tree newer than the last build. A rebase/amend/
+                        # ``git pull`` that changed ``HEAD^{tree}`` since the
+                        # build forces a rebuild here; on the uncontended
+                        # path the marker already matches, so no extra build
+                        # is paid (AC6). A failed rebuild raises
+                        # ``PostRebaseBuildFailureError`` (fail closed, AC5).
+                        freshness_build = _ensure_built_tree_current(
+                            worktree_path,
+                            work_item_id,
+                            rebase_round=nff_retries or None,
+                        )
+                        if freshness_build:
+                            freshness_builds.append(freshness_build)
                         # AC1/AC2: the dev push runs from the checkout that
                         # holds the pushed commit (the worktree), so
                         # ``.githooks/pre-push`` resolves its
@@ -14514,6 +15740,31 @@ def phase_finish(
                                     int(push_evidence.get("attempts") or 1),
                                 )
                             raise RuntimeError("git push to dev failed.")
+                    except PostRebaseBuildFailureError as build_exc:
+                        # Fail closed (AC5, SA-0MWMRHW01009Q22Q): the
+                        # freshness-guard rebuild failed, so the tree is
+                        # unbuilt — push nothing and report the build
+                        # diagnosis (the helper already posted the
+                        # actionable comment). This is a hard stop, not a
+                        # retryable transport condition, so no rebase/retry
+                        # round is consumed.
+                        report["steps"]["push"] = {
+                            "success": False,
+                            "outcome": "push_failed",
+                            "reason": "post_rebase_build_failed",
+                            "hash": commit_hash,
+                            "worktree_path": worktree_path,
+                            "rebase_round": nff_retries,
+                            "build": dict(build_exc.build_entry or {}),
+                        }
+                        report["steps"]["local_dev_restore"] = (
+                            _restore_local_dev_after_failed_push(
+                                repo_root, local_dev_fast_forward, parent_branch
+                            )
+                        )
+                        raise RuntimeError(
+                            f"git push to dev not attempted: {build_exc}"
+                        ) from build_exc
                     except PushSubjectMismatchError as exc:
                         # Fail closed (AC2): nothing was pushed. Restore local
                         # dev off the unpushed commit and preserve recovery
@@ -14651,64 +15902,13 @@ def phase_finish(
                             nff_retries,
                             DEFAULT_INFRA_RETRY_LIMIT,
                         )
-                        ff_retry: dict[str, Any] = {}
-                        try:
-                            commit_hash = _recover_non_fast_forward_push(
-                                worktree_path=worktree_path,
-                                repo_root=repo_root,
-                                branch=branch,
-                                commit_hash=commit_hash,
-                                exc=exc,
-                                work_item_id=work_item_id,
-                                evidence_out=push_evidence,
-                                parent_branch=parent_branch,
-                                ff_retry_out=ff_retry,
-                            )
-                        except PushNonFastForwardError:
-                            # AC2: dev advanced *again* during the recovery
-                            # push — bounded rebase-and-retry rather than a
-                            # hard failure (the work landed; the remote keeps
-                            # racing).
-                            LOG.warning(
-                                "Rebase-and-retry round %d/%d: dev advanced "
-                                "again during recovery; retrying within the "
-                                "bounded budget.",
-                                nff_retries,
-                                DEFAULT_INFRA_RETRY_LIMIT,
-                            )
-                            _push_retry_sleep(
-                                _drive_infra_backoff_delay(nff_retries)
-                            )
-                            continue
-                        # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
-                        # fast-forward retry, and treat its own churn as
-                        # finish's (never as a foreign mutation).
-                        if ff_retry:
-                            local_dev_fast_forward["retry"] = ff_retry
-                            report["steps"]["local_dev_fast_forward"] = (
-                                local_dev_fast_forward
-                            )
-                            main_checkout_guard["own_churn"] = list(
-                                main_checkout_guard.get("own_churn") or []
-                            ) + list(ff_retry.get("own_churn") or [])
-                        # The rebase rewrote HEAD; keep the reported commit in
-                        # sync.
-                        report["steps"]["commit"]["hash"] = commit_hash
-                        report["steps"]["push"] = {
-                            "success": True,
-                            "outcome": "pushed",
-                            "recovered": "non_fast_forward",
-                            "hash": commit_hash,
-                            "gate_evidence": push_evidence,
-                        }
-                        report["steps"]["push"].update(
-                            _push_retry_trail_fields(push_evidence)
-                        )
-                        # An interruption from here on names the rebased
-                        # replacement hash, which is the commit that actually
-                        # landed.
-                        _set_finish_progress(commit=commit_hash, pushed=True)
-                        break
+                        # Defer the recovery to the next iteration's try body
+                        # (see the ``pending_nff`` branch above), so a gate
+                        # refusal on the retry push flows through
+                        # ``except PushGateFailureError`` and is reported with
+                        # its real reason instead of as a non-fast-forward.
+                        pending_nff = exc
+                        continue
                     except (PushTransportLostError, PushTransportExhaustedError) as exc:
                         # AC3/AC5 (SA-0MWWNHLQQ002TFZR,
                         # SA-0MW22SEMV00230O5): the transport never completed
@@ -14840,6 +16040,49 @@ def phase_finish(
                             )
                             _push_retry_sleep(_drive_infra_backoff_delay(1))
                             continue
+                        # AC2 (SA-0MWMRHW01009Q22Q): a gate failure whose
+                        # symptom is a stale shared build (``TypeError: <new
+                        # export> is not a function``) is a build/resolution
+                        # condition, not a failure of the pushed change set.
+                        # Mechanism A rebuilt the tree before this push, so a
+                        # stale-dist symptom here means the gitignored artefact
+                        # still does not match source: report it as such
+                        # (never as ``test_failure``) and keep the push blocked
+                        # — the gate is not weakened, a genuine red still
+                        # blocks (AC3).
+                        if _is_stale_shared_build_failure(exc.stderr_tail):
+                            stale_diag = _stale_shared_build_diagnosis(
+                                exc.stderr_tail, worktree_path
+                            )
+                            report["steps"]["push"] = {
+                                "success": False,
+                                "outcome": "push_failed",
+                                "reason": "stale_shared_build",
+                                "hash": commit_hash,
+                                "gate_stderr_tail": exc.stderr_tail,
+                                "stale_shared_build": stale_diag,
+                            }
+                            report["steps"]["push"].update(
+                                _push_retry_trail_fields(push_evidence)
+                            )
+                            report["steps"]["local_dev_restore"] = (
+                                _restore_local_dev_after_failed_push(
+                                    repo_root,
+                                    local_dev_fast_forward,
+                                    parent_branch,
+                                )
+                            )
+                            wl_add_comment(
+                                work_item_id,
+                                _stale_shared_build_comment(
+                                    exc.stderr_tail, worktree_path
+                                ),
+                            )
+                            raise RuntimeError(
+                                "git push to dev blocked by a stale shared "
+                                f"build ({STALE_SHARED_BUILD_ARTEFACT}): "
+                                f"{exc.stderr_tail[:300]}"
+                            ) from exc
                         # AC2: the pre-push gate said *why* the push failed.
                         # Report the machine-readable reason in the finish
                         # report and post it on the work item with the
@@ -14929,6 +16172,13 @@ def phase_finish(
                         # mistaken for unpublished work.
                         _set_finish_progress(commit=commit_hash, pushed=True)
                         break
+                if freshness_builds:
+                    # AC2 (mechanism B): record any freshness-guard rebuild the
+                    # push was gated on, so the report proves no unbuilt tree
+                    # was pushed.
+                    report["steps"]["push"]["freshness_builds"] = (
+                        freshness_builds
+                    )
             LOG.info("Push to dev succeeded")
 
             # ── Step 6a: Post-push ancestry assertion (AC2) ───────────────
@@ -16087,7 +17337,10 @@ def phase_parent(
        are reported as coordination notes.
     5. Classify children: terminal → skip; a live lock holder →
        ``skipped-held`` (report the holder and stop cleanly); in_progress
-       elsewhere → skip+report; ``status: blocked`` → re-validated against
+       elsewhere → skip+report; a future ``startOn`` (run-not-before) →
+       ``skip-not-before`` (reported, never spawned — a measurement window
+       is not opened before its evidence can exist, LP-0MWZO40DI00701SY);
+       ``status: blocked`` → re-validated against
        the outbound dependency edges (``skip-blocked`` with ``blocking_ids``
        while the block holds, a ``stale_blocks`` entry and a startable child
        once every blocker is terminal, ``unvalidated_blocks`` when no edge
@@ -16295,7 +17548,9 @@ def phase_parent(
         # (SA-0MVTUFL0U0000NV2 AC3).
         child_blockers = wl_dep_blockers(cid) if cid else []
         blockers_map[cid] = child_blockers
-        prose_blockers = _prose_blockers(child) if child_status == "blocked" else []
+        prose_blockers = _prose_blockers(
+            child, parent_id=work_item_id
+        ) if child_status == "blocked" else []
         merged_blockers = list(child_blockers)
         for payload in prose_blockers:
             if not any(
@@ -16440,6 +17695,7 @@ def phase_parent(
     pending_ids: list[str] = []
     blocked_ids: list[str] = []
     no_work_ids: list[str] = []
+    not_before_ids: list[str] = []
 
     def _in_chain_blockers(child_id: str) -> list[str]:
         return [
@@ -16694,6 +17950,23 @@ def phase_parent(
                 print(f"\n\u23f3 {report['message']}\n")
             return report
 
+        if action == ACTION_SKIP_NOT_BEFORE:
+            # A future ``startOn`` is a scheduling hold: the child's window
+            # has not closed, so a session could only no-op. Report it as a
+            # soft wait and keep scanning for an independent sibling that is
+            # already runnable (LP-0MWZO40DI00701SY).
+            not_before_ids.append(cid)
+            not_before_at = _start_on_holds(child)
+            child_results.append({
+                "id": cid, "title": title,
+                "action": ACTION_SKIP_NOT_BEFORE,
+                "status": child.get("status", ""),
+                "start_on": (
+                    not_before_at.isoformat() if not_before_at else ""
+                ),
+            })
+            continue
+
         worktree_path = _discover_worktree(cid)
         has_changes = bool(
             worktree_path and _has_worktree_changes(worktree_path, parent_branch)
@@ -16722,7 +17995,12 @@ def phase_parent(
                     return report
             elif worktree_path:
                 violation = _child_main_checkout_violation(
-                    cid, worktree_path, parent_branch
+                    cid,
+                    worktree_path,
+                    parent_branch,
+                    baseline=_resolve_child_baseline(
+                        cid, worktree_path, parent_branch
+                    ),
                 )
                 if violation:
                     return _fail_placement(cid, violation)
@@ -16783,7 +18061,12 @@ def phase_parent(
 
         if worktree_path:
             violation = _child_main_checkout_violation(
-                cid, worktree_path, parent_branch
+                cid,
+                worktree_path,
+                parent_branch,
+                baseline=_resolve_child_baseline(
+                    cid, worktree_path, parent_branch
+                ),
             )
             if violation:
                 return _fail_placement(cid, violation)
@@ -16823,13 +18106,28 @@ def phase_parent(
         )
 
     # ── Step 7: Advance only when every child is terminal ──────────
-    if pending_ids or no_work_ids:
+    if pending_ids or no_work_ids or not_before_ids:
         reasons: list[str] = []
         if no_work_ids:
             reasons.append(
                 f"{len(no_work_ids)} child(ren) classified as not-finalisable "
                 f"(no attributable work)"
             )
+        if not_before_ids:
+            # Name the instant so an unattended operator knows what to wait
+            # for without re-reading the child's description (the same
+            # contract the ``skip-blocked`` reason list follows).
+            scheduled = []
+            for cid in not_before_ids:
+                child = next(
+                    (c for c in children if str(c.get("id")) == cid), {}
+                )
+                at = _start_on_holds(child)
+                scheduled.append(
+                    f"{cid} (run-not-before {at.isoformat()})" if at
+                    else f"{cid} (run-not-before)"
+                )
+            reasons.append("scheduled children: " + "; ".join(scheduled))
         if pending_ids:
             reasons.append(
                 "non-terminal children not in progress are blocked by "
@@ -16866,6 +18164,8 @@ def phase_parent(
         )
         if blocked_ids:
             report["blocked_children"] = blocked_ids
+        if not_before_ids:
+            report["not_before_children"] = not_before_ids
         if no_work_ids:
             report["not_finalisable_children"] = no_work_ids
         report["children_processed"] = child_results
@@ -17061,19 +18361,576 @@ def _tail_lines(text: str, count: int) -> str:
     return " | ".join(lines[-count:]) if lines else ""
 
 
+# ---------------------------------------------------------------------------
+# Drive child-session model resolution (SA-0MWOVCA0Z006RPIP)
+# ---------------------------------------------------------------------------
+#
+# ``drive`` no longer lets each spawned child resolve its own model from the
+# ambient Pi configuration. An unresolvable model (the unservable
+# ``MunitoAI/*`` glob on the affected machine) used to surface only *inside*
+# the spawned child: ``classify_spawn_failure`` classified the resulting
+# ``No models match pattern`` refusal ``infrastructure`` and the driver burned
+# its whole retry budget on a pattern that can never resolve. Instead the
+# driver resolves one concrete ``provider/model`` pair **before** spawning,
+# validates it against the available-model catalogue (``pi --list-models``),
+# and refuses to spawn when it cannot — in seconds, naming the pattern and the
+# providers that do work.
+#
+# The helpers below are deliberately small and pure where possible so the
+# parsing, the exactly-one-match rule and the precedence can be unit-tested
+# without a subprocess or the host's Pi configuration
+# (tests/test_implement_drive.py, ``TestParseModelCatalogue`` /
+# ``TestResolveChildSessionModel``).
+
+#: The fixed-width numeric tail every ``pi --list-models`` data row carries
+#: (``context``, ``max-out``, ``thinking``, ``images``). Stripping it leaves
+#: ``<provider>  <model>`` for the pair split; the header row never matches.
+_CATALOGUE_COLUMNS_RE = re.compile(
+    r"\s+\d+(?:\.\d+)?[KMG]?\s+\d+(?:\.\d+)?[KMG]?"
+    r"\s+(?:yes|no)\s+(?:yes|no)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_model_catalogue(text: str) -> tuple[tuple[str, str], ...]:
+    """Parse ``pi --list-models`` stdout into ordered ``(provider, model)`` pairs.
+
+    The catalogue is the human table ``provider  model  context  max-out
+    thinking  images``. Only the stdout table is parsed: the
+    ``Warning: No models match pattern …`` line Pi writes to **stderr** (and
+    that a caller may have merged in) is skipped, as are the header, blank
+    lines and malformed rows (a row without the fixed numeric/boolean column
+    tail is not catalogue data). A provider whose display name contains a
+    space (``Local Proxy``) is preserved whole because the provider/model
+    boundary is the column gap, not the first space.
+
+    Pure: no subprocess, no filesystem, no host configuration.
+
+    Args:
+        text: The captured ``pi --list-models`` stdout.
+
+    Returns:
+        Catalogue rows in first-appearance order; an empty tuple when nothing
+        parseable is found (the caller fails closed).
+    """
+    pairs: list[tuple[str, str]] = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if lowered.startswith("warning:") or lowered.startswith("error:"):
+            continue
+        columns = _CATALOGUE_COLUMNS_RE.search(line)
+        if columns is None:
+            # Header, prose, or any other line that is not a data row.
+            continue
+        row = line[: columns.start()].strip()
+        if not row:
+            continue
+        fields = [field for field in re.split(r"\s{2,}", row) if field]
+        if len(fields) >= 2:
+            provider, model = fields[0], " ".join(fields[1:])
+        else:
+            parts = row.split(None, 1)
+            if len(parts) != 2:
+                continue
+            provider, model = parts
+        provider, model = provider.strip(), model.strip()
+        if not provider or not model or provider.lower() == "provider":
+            continue
+        pairs.append((provider, model))
+    return tuple(pairs)
+
+
+def _available_providers(
+    catalogue: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    """Return the catalogue's unique providers in first-appearance order."""
+    providers: list[str] = []
+    for provider, _model in catalogue:
+        if provider not in providers:
+            providers.append(provider)
+    return tuple(providers)
+
+
+def _terminal_pin_refusal(
+    pattern: str,
+    source: object,
+    catalogue: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    """Build the terminal refusal verdict for an unresolvable explicit pin.
+
+    An explicit ``IMPLEMENT_DRIVE_PROVIDER``/``IMPLEMENT_DRIVE_MODEL`` pin is
+    terminal: it is either honoured or refused, never silently swapped for a
+    lower-precedence source (SA-0MX1CAR4Z004A349). The error names both the
+    composed pattern and every available provider so an operator can fix it
+    from the refusal alone.
+
+    Args:
+        pattern: The composed ``provider/model`` pattern that did not resolve.
+        source: The candidate's precedence source (``env:IMPLEMENT_DRIVE``).
+        catalogue: The parsed ``(provider, model)`` catalogue.
+
+    Returns:
+        ``{"resolved": None, "source", "pattern", "error"}``.
+    """
+    providers = _available_providers(catalogue)
+    listed = ", ".join(providers) if providers else "(none)"
+    return {
+        "resolved": None,
+        "source": source,
+        "pattern": pattern,
+        "error": (
+            "Cannot resolve a child-session model: the explicit pin "
+            f'"{pattern}" did not match exactly one concrete model in the '
+            f"available catalogue (available providers: {listed}). "
+            "Refusing rather than falling through to a lower-precedence "
+            "source."
+        ),
+    }
+
+
+def _resolve_child_session_model(
+    candidates: list[dict[str, Any]],
+    catalogue: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    """Resolve the first candidate that maps to exactly one concrete entry.
+
+    *candidates* is ordered by precedence; each item is
+    ``{"source", "provider", "model"}`` where ``model`` may be a glob
+    (``co*``, ``deepseek*``) and an optional ``terminal: True`` marks an
+    explicit pin (``IMPLEMENT_DRIVE_*``). A candidate resolves only when it
+    matches **exactly one** concrete catalogue model: zero matches (the
+    pattern serves nothing) and multiple matches (the pattern is ambiguous —
+    the historical ``MunitoAI/*``) are both unresolvable. A literal wildcard
+    is never forwarded to ``pi``; the winning verdict is always the concrete
+    catalogue pair.
+
+    A **terminal** candidate is honoured or refused: when it does not match
+    exactly one model the resolver returns that candidate's ``source`` and an
+    error naming the pattern and the available providers, without attempting
+    any lower-precedence candidate. A non-terminal candidate that does not
+    resolve is skipped, so an ambient/settings fallback can still win.
+
+    Args:
+        candidates: Ordered resolution candidates (highest precedence first).
+        catalogue: ``(provider, model)`` pairs from :func:`_parse_model_catalogue`.
+
+    Returns:
+        ``{"resolved": "provider/model" | None, "source", "pattern",
+        "error"}`` — ``pattern`` is the first attempted pattern and ``error``
+        is empty on success.
+    """
+    catalogue = tuple(catalogue)
+    attempted: list[str] = []
+    first_pattern = ""
+    for candidate in candidates:
+        provider = str(candidate.get("provider") or "").strip()
+        model = str(candidate.get("model") or "").strip()
+        if not provider or not model:
+            continue
+        pattern = f"{provider}/{model}"
+        if not first_pattern:
+            first_pattern = pattern
+        attempted.append(pattern)
+        matches = [
+            entry
+            for entry in catalogue
+            if entry[0] == provider and fnmatch.fnmatchcase(entry[1], model)
+        ]
+        resolved: str | None = None
+        if len(matches) == 1:
+            resolved = f"{matches[0][0]}/{matches[0][1]}"
+            if any(char in resolved for char in "*?["):
+                # Defensive: a catalogue entry that itself contains a glob is
+                # not a concrete model and must never reach a child's argv.
+                resolved = None
+        if resolved is None:
+            if candidate.get("terminal"):
+                return _terminal_pin_refusal(
+                    pattern, candidate.get("source"), catalogue,
+                )
+            continue
+        return {
+            "resolved": resolved,
+            "source": candidate.get("source"),
+            "pattern": pattern,
+            "error": "",
+        }
+
+    if not attempted:
+        detail = (
+            "no model candidate could be derived from the driver's "
+            f"environment or Pi settings ({DRIVE_PROVIDER_ENV}/"
+            f"{DRIVE_MODEL_ENV}, PI_PROVIDER/PI_MODEL, or the Pi settings "
+            "defaultProvider/defaultModel)"
+        )
+    else:
+        listed = ", ".join(f'"{pattern}"' for pattern in attempted)
+        detail = (
+            f"pattern(s) {listed} did not match exactly one concrete model "
+            "in the available catalogue"
+        )
+    return {
+        "resolved": None,
+        "source": None,
+        "pattern": first_pattern,
+        "error": f"Cannot resolve a child-session model: {detail}.",
+    }
+
+
+def _pi_settings_paths(
+    env: Mapping,
+    worktree_path: str | None,
+) -> list[Path]:
+    """Pi settings files to consult, in precedence order.
+
+    The project settings file inside *worktree_path* wins over the global Pi
+    config (``PI_CODING_AGENT_DIR`` when set, else ``~/.pi/agent``).
+    """
+    paths: list[Path] = []
+    if worktree_path:
+        paths.append(Path(worktree_path) / ".pi" / "settings.json")
+    agent_dir = str(env.get("PI_CODING_AGENT_DIR") or "").strip()
+    if agent_dir:
+        paths.append(Path(agent_dir) / "settings.json")
+    else:
+        paths.append(Path.home() / ".pi" / "agent" / "settings.json")
+    return paths
+
+
+def _settings_default_model(
+    env: Mapping,
+    worktree_path: str | None,
+) -> dict[str, str] | None:
+    """Return the first usable ``defaultProvider``/``defaultModel`` from settings.
+
+    A settings file that is missing, unreadable, not JSON or carries only half
+    of the pair is skipped so the next location is consulted; an unreadable
+    file never raises (the caller fails closed with an actionable message when
+    nothing resolves at all).
+    """
+    for path in _pi_settings_paths(env, worktree_path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        provider = str(data.get("defaultProvider") or "").strip()
+        model = str(data.get("defaultModel") or "").strip()
+        if provider and model:
+            return {"provider": provider, "model": model}
+    return None
+
+
+def _drive_model_candidates(
+    env: Mapping,
+    worktree_path: str | None,
+) -> tuple[list[dict[str, str]], str]:
+    """Build the ordered drive model candidates (resolution precedence).
+
+    Precedence: ``IMPLEMENT_DRIVE_PROVIDER`` + ``IMPLEMENT_DRIVE_MODEL`` (must
+    be supplied together) → the driver's own ``PI_PROVIDER``/``PI_MODEL`` →
+    Pi settings ``defaultProvider``/``defaultModel``. The settings location is
+    the project ``.pi/settings.json`` in *worktree_path* when present, else
+    the global Pi config.
+
+    The explicit ``IMPLEMENT_DRIVE_*`` pair is a **terminal pin**: when fully
+    set it is the only candidate returned (marked ``terminal``), so an
+    unresolvable pin can never be silently swapped for the ambient pair or
+    the settings default. The ambient ``PI_PROVIDER``/``PI_MODEL`` pair and
+    the settings default are *fallback sources*, not pins — they are
+    considered only when no explicit pin is set, and an ambient half-set or
+    unresolvable pair may still fall through to the next source because it is
+    inherited context rather than a deliberate override.
+
+    Args:
+        env: Environment mapping (the driver's environment).
+        worktree_path: Directory whose project settings take precedence.
+
+    Returns:
+        ``(candidates, error)``. ``error`` is non-empty only for a half-set
+        ``IMPLEMENT_DRIVE_*`` pair — a deliberate misconfiguration that must
+        fail closed instead of falling through to a lower precedence source.
+    """
+    candidates: list[dict[str, str]] = []
+    override_provider = str(env.get(DRIVE_PROVIDER_ENV) or "").strip()
+    override_model = str(env.get(DRIVE_MODEL_ENV) or "").strip()
+    if override_provider or override_model:
+        if not (override_provider and override_model):
+            missing = (
+                DRIVE_MODEL_ENV if override_provider else DRIVE_PROVIDER_ENV
+            )
+            return [], (
+                f"{DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} must be supplied "
+                f"together; {missing} is unset (a half-set pair cannot be "
+                "resolved)."
+            )
+        # A fully-set explicit pin is terminal: it is the sole candidate, so
+        # an unresolvable pattern refuses instead of falling through to a
+        # lower-precedence source.
+        candidates.append({
+            "source": "env:IMPLEMENT_DRIVE",
+            "provider": override_provider,
+            "model": override_model,
+            "terminal": True,
+        })
+    else:
+        driver_provider = str(env.get("PI_PROVIDER") or "").strip()
+        driver_model = str(env.get("PI_MODEL") or "").strip()
+        if driver_provider and driver_model:
+            candidates.append({
+                "source": "env:PI",
+                "provider": driver_provider,
+                "model": driver_model,
+            })
+        settings = _settings_default_model(env, worktree_path)
+        if settings:
+            candidates.append({"source": "settings", **settings})
+    return candidates, ""
+
+
+def _fetch_model_catalogue(
+    pi_bin: str,
+    env: Mapping,
+) -> tuple[str, str]:
+    """Fetch the available-model catalogue with one ``pi --list-models`` call.
+
+    Stdout only: Pi writes the ``No models match pattern`` warning to stderr
+    and a merged stream must never become a catalogue row.
+
+    Returns:
+        ``(stdout, error)``. ``error`` is non-empty when the catalogue could
+        not be fetched (non-zero exit, timeout, missing executable) — the
+        caller fails closed rather than spawning on an unvalidated model.
+    """
+    try:
+        proc = subprocess.run(
+            [pi_bin, "--list-models"],
+            capture_output=True,
+            text=True,
+            timeout=MODEL_CATALOGUE_TIMEOUT,
+            check=False,
+            env=dict(env),
+        )
+    except _SUBPROCESS_TIMEOUT_EXPIRED:
+        return "", (
+            f"`pi --list-models` timed out after {MODEL_CATALOGUE_TIMEOUT}s"
+        )
+    except OSError as exc:
+        return "", f"`pi --list-models` could not be executed: {exc}"
+    if proc.returncode != 0:
+        tail = _tail_lines(proc.stderr or proc.stdout or "", 3)
+        return "", (
+            f"`pi --list-models` exited with code {proc.returncode}"
+            + (f": {tail}" if tail else "")
+        )
+    return proc.stdout or "", ""
+
+
+def _resolve_drive_model(
+    env: Mapping | None = None,
+    worktree_path: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and pre-validate the model every driven child session uses.
+
+    Called **once** per ``drive`` invocation, before the child loop and before
+    any lock or spawn work. Precedence and the exactly-one-concrete-match rule
+    live in :func:`_drive_model_candidates` and
+    :func:`_resolve_child_session_model`; this function adds the single
+    catalogue fetch and the provider list an operator needs in the refusal.
+
+    A missing Pi executable is reported with ``skipped: "no-pi-executable"``
+    rather than as a resolution failure: the spawner already owns that failure
+    with its manual-instruction message, and the drive keeps the pre-existing
+    behaviour instead of pre-empting it with a model message.
+
+    Args:
+        env: Environment mapping (defaults to ``os.environ``).
+        worktree_path: Directory whose project Pi settings take precedence
+            (the directory ``drive`` runs in).
+
+    Returns:
+        ``{"resolved", "source", "pattern", "error",
+        "available_providers"}`` — plus ``skipped`` when pre-validation was
+        deferred to the spawner (no Pi executable).
+    """
+    env_map = dict(env if env is not None else os.environ)
+    candidates, candidate_error = _drive_model_candidates(env_map, worktree_path)
+    pattern_hint = (
+        f"{candidates[0]['provider']}/{candidates[0]['model']}"
+        if candidates
+        else ""
+    )
+    if candidate_error:
+        return {
+            "resolved": None,
+            "source": "env:IMPLEMENT_DRIVE",
+            "pattern": pattern_hint,
+            "error": candidate_error,
+            "available_providers": (),
+        }
+
+    pi_bin = _resolve_pi_bin(env_map)
+    if not pi_bin:
+        return {
+            "resolved": None,
+            "source": None,
+            "pattern": pattern_hint,
+            "error": "",
+            "available_providers": (),
+            "skipped": "no-pi-executable",
+        }
+
+    catalogue_text, fetch_error = _fetch_model_catalogue(pi_bin, env_map)
+    if fetch_error:
+        return {
+            "resolved": None,
+            "source": candidates[0]["source"] if candidates else None,
+            "pattern": pattern_hint,
+            "error": (
+                f"{fetch_error}. Refusing to spawn a child session on an "
+                "unvalidated model."
+            ),
+            "available_providers": (),
+        }
+
+    catalogue = _parse_model_catalogue(catalogue_text)
+    if not catalogue:
+        return {
+            "resolved": None,
+            "source": candidates[0]["source"] if candidates else None,
+            "pattern": pattern_hint,
+            "error": (
+                "`pi --list-models` produced no parsable catalogue rows. "
+                "Refusing to spawn a child session on an unvalidated model."
+            ),
+            "available_providers": (),
+        }
+
+    resolution = _resolve_child_session_model(candidates, catalogue)
+    resolution["available_providers"] = _available_providers(catalogue)
+    return resolution
+
+
+def _format_model_resolution_refusal(
+    work_item_id: str,
+    resolution: Mapping | None,
+) -> str:
+    """Build the actionable fast-fail message for an unresolvable model.
+
+    Names the unresolvable pattern, the precedence source it came from and
+    every provider the catalogue offers, so an operator can fix the
+    configuration without a second run (SA-0MWOVCA0Z006RPIP AC2).
+    """
+    data = resolution if isinstance(resolution, Mapping) else {}
+    pattern = str(data.get("pattern") or "").strip()
+    source = str(data.get("source") or "unknown").strip()
+    error = str(data.get("error") or "").strip()
+    providers = tuple(data.get("available_providers") or ())
+    parts = [
+        f"Refusing to drive {work_item_id}: the child-session model cannot "
+        "be resolved to one concrete available model"
+    ]
+    if pattern:
+        parts.append(f' (pattern "{pattern}", source {source})')
+    parts.append(".")
+    if error:
+        parts.append(f" {error}")
+    if providers:
+        parts.append(f" Available providers: {', '.join(providers)}.")
+    else:
+        parts.append(
+            " No model catalogue was available to validate the pattern "
+            "against."
+        )
+    parts.append(
+        f" Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to a concrete "
+        "provider/model pair from that list (or fix the Pi settings "
+        "defaultProvider/defaultModel) and re-run. No child session was "
+        "spawned and no infrastructure retry was consumed."
+    )
+    return "".join(parts)
+
+
+def _provider_model_argv(model: str | None) -> list[str]:
+    """The explicit ``--provider``/``--model`` argv fragment for a child.
+
+    The single shared authority for both drive transports: the headless
+    ``pi -p`` spawner and the Herdr pane spawner extend their child argv with
+    exactly this fragment, so the two transports cannot diverge in what they
+    pass to the child (pane/headless parity).
+
+    *model* is the resolved single ``"provider/model"`` string produced by
+    :func:`_resolve_drive_model` (or an operator's explicit pair). The split
+    happens at the **first** ``/`` so a model id that itself contains a slash
+    (``MunitoAI/deepseek-ai/deepseek-v4-flash``) keeps its full model half;
+    only the provider/model boundary splits. The provider may contain spaces
+    (``Local Proxy``) because the split never tokenises on whitespace.
+
+    ``None`` means "no resolved pair supplied" — the direct/manual caller
+    shape. The fragment is then empty, so the child argv stays byte-for-byte
+    what it was before the pair existed.
+
+    Args:
+        model: The resolved ``provider/model`` pair, or ``None`` when the
+            caller supplied no pair.
+
+    Returns:
+        ``["--provider", <provider>, "--model", <model id>]``, or ``[]`` for
+        ``None``.
+
+    Raises:
+        ValueError: *model* is not a concrete ``provider/model`` pair — it has
+            no separator, an empty half, or carries a glob. A resolved pair is
+            always concrete, so forwarding a wildcard would make the child
+            re-run the very resolution drive exists to bypass; the spawners
+            refuse rather than spawning without the flags (fail-safe).
+    """
+    if model is None:
+        return []
+    pattern = str(model).strip()
+    provider, separator, model_id = pattern.partition("/")
+    provider, model_id = provider.strip(), model_id.strip()
+    if not separator or not provider or not model_id:
+        raise ValueError(
+            f"{pattern!r} is not a concrete provider/model pair"
+        )
+    if "*" in pattern or "?" in pattern:
+        raise ValueError(
+            f"{pattern!r} is not concrete (a glob reached the spawner); "
+            "resolve it to one catalogue entry first"
+        )
+    return ["--provider", provider, "--model", model_id]
+
+
 def _default_session_spawner(
     child_id: str,
     worktree_path: str,
     timeout: int,
     env: dict[str, str],
     verbose: bool = False,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Spawn a fresh Pi session to implement *child_id*.
 
-    Runs ``pi -p "/skill:implement <child_id>" --approve --no-extensions`` as
-    a separate process with a clean context window, waits for it to exit, and
-    reports success. The child session runs the standard implement skill; its
-    ``start`` phase is idempotent so the pre-created worktree is resumed.
+    Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
+    <model>] --approve --no-extensions`` as a separate process with a clean
+    context window, waits for it to exit, and reports success. The child
+    session runs the standard implement skill; its ``start`` phase is
+    idempotent so the pre-created worktree is resumed.
+
+    *model* is the resolved ``provider/model`` pair drive pre-validated against
+    the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
+    appended to the child argv as ``--provider <provider> --model <model id>``
+    (via :func:`_provider_model_argv`) **before** ``--approve`` so the child
+    names the model explicitly instead of re-resolving an ambient default that
+    may be unresolvable. The pair rides in argv only — the child environment is
+    unchanged. Omitting it (or passing ``None``) keeps the command exactly as
+    it was for direct/manual callers; passing a non-concrete value (no
+    ``provider/model`` boundary, or a glob) is refused before the spawn.
 
     ``--no-extensions`` disables extension discovery in the child so a
     globally installed ``turn_end`` handler cannot trip Pi core's boundary
@@ -17094,6 +18951,8 @@ def _default_session_spawner(
         env: Environment for the child process (already marked with the
             recursion guard — see :func:`_child_session_env`).
         verbose: Pass ``--verbose`` to the child Pi invocation.
+        model: The resolved ``provider/model`` pair to pin the child to, or
+            ``None`` for a direct/manual caller (argv unchanged).
 
     Returns:
         ``{"success": bool, "returncode": int | None, "reason": str}``.
@@ -17132,10 +18991,24 @@ def _default_session_spawner(
     # same reason (SA-0MUEIOGT2005IR7F) — this mirrors that precedent
     # (SA-0MUY9PYBD009Y7J5). ``--no-extensions`` does not affect skills, which
     # load via ``--no-skills``, so ``/skill:implement`` still expands.
+    try:
+        model_args = _provider_model_argv(model)
+    except ValueError as exc:
+        # Fail-safe: never spawn a child without the resolved flags on a value
+        # drive could not resolve to one concrete model. F3's pre-flight makes
+        # this unreachable in a production drive; it guards a direct caller.
+        result["reason"] = (
+            f"Refusing to spawn child session for {child_id} on an unresolved "
+            f"model: {exc}. Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to "
+            "a concrete provider/model pair (or fix the Pi settings "
+            "defaultProvider/defaultModel)."
+        )
+        return result
     cmd = [
         pi_bin,
         "-p",
         f"/skill:implement {child_id}",
+        *model_args,
         "--approve",
         "--no-extensions",
     ]
@@ -17242,6 +19115,7 @@ def _select_session_spawner(
     env: Mapping | None = None,
     default: Callable[..., dict[str, Any]] | None = None,
     client: Any | None = None,
+    model: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Choose the child-session transport for this ``drive`` invocation.
 
@@ -17260,22 +19134,32 @@ def _select_session_spawner(
         default: The headless spawner to fall back to (tests may inject one).
         client: Injectable herdr session client bound into the pane spawner
             (tests); ignored by the headless path.
+        model: The resolved ``provider/model`` pair drive pre-validated. When
+            given it is bound into the returned spawner for **both**
+            transports, so the child argv carries the pair identically however
+            the session is started (SA-0MWOVCDJ50076081). ``None`` leaves the
+            spawner's ``model=None`` default in place, keeping the argv of a
+            direct/manual caller unchanged.
 
     Returns:
         A spawner callable with the ``_default_session_spawner`` signature.
     """
     base = default or _default_session_spawner
+    # Both the no-opt-in path and the Herdr-unavailable fail-open land on the
+    # same headless spawner, so the resolved pair must be bound once here: a
+    # fallback that dropped it would silently re-resolve an ambient default.
+    headless = base if model is None else functools.partial(base, model=model)
     if not _pane_sessions_opted_in(pane_sessions, env):
-        return base
+        return headless
     if not _herdr_available(env):
         LOG.info(
             "Pane-driven sessions requested but Herdr is not available "
             "(HERDR_ENV=1 and a resolvable herdr binary are required); "
             "falling back to the headless `pi -p` spawner."
         )
-        return base
+        return headless
     return functools.partial(
-        _pane_session_spawner, focus=bool(focus), client=client,
+        _pane_session_spawner, focus=bool(focus), client=client, model=model,
     )
 
 
@@ -17313,6 +19197,7 @@ def _pane_session_spawner(
     *,
     focus: bool = DEFAULT_PANE_FOCUS,
     client: Any | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Drive *child_id* as an interactive Pi TUI agent in a sibling pane.
 
@@ -17321,11 +19206,23 @@ def _pane_session_spawner(
 
     1. ``pane split --current --cwd <worktree> --env K=V… [--focus|--no-focus]``
        — a sibling pane in the caller's tab, never a new tab/workspace.
-    2. ``agent start drive-<child> --kind pi --pane <id> -- --approve
-       --no-extensions`` — the same extensions-disabled child session shape
-       as the headless path.
+    2. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
+       <provider> --model <model>] --approve --no-extensions`` — the same
+       extensions-disabled child session shape as the headless path, naming
+       the same resolved model in the same argv position.
     3. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
+
+    *model* is the resolved ``provider/model`` pair drive pre-validated against
+    the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
+    forwarded through :func:`_provider_model_argv`, so a model id containing a
+    slash survives intact and the two transports stay behaviourally identical
+    apart from transport. The pair is authority in **argv only**: it never
+    rides through ``pane split --env``, whose allow-list
+    (:data:`PANE_CHILD_ENV_KEYS`) is unchanged and carries no model or
+    credential material. Omitting it (or passing ``None``) keeps the child
+    argv exactly as it was for direct/manual callers; a non-concrete value is
+    refused before any pane is split.
 
     The child environment is the one built by :func:`_child_session_env`: the
     pane receives the recursion guard, the worktree marker and the lock token,
@@ -17355,6 +19252,8 @@ def _pane_session_spawner(
             (budget + :data:`PANE_CLIENT_TIMEOUT_SLACK`), so a multi-minute
             turn is stopped by the herdr CLI's own ``--timeout`` verdict,
             never killed by the client's 60 s default (SA-0MW7PAKSF008H8OH).
+        model: The resolved ``provider/model`` pair to pin the child to, or
+            ``None`` for a direct/manual caller (child argv unchanged).
 
     Returns:
         ``{"success", "returncode", "reason", "pane_id", "transport"}`` —
@@ -17376,6 +19275,19 @@ def _pane_session_spawner(
         env=env,
         timeout=max(int(timeout), 1) + PANE_CLIENT_TIMEOUT_SLACK,
     )
+
+    try:
+        model_args = _provider_model_argv(model)
+    except ValueError as exc:
+        # Fail-safe: refuse before splitting a pane rather than starting an
+        # agent that would silently re-resolve an unresolvable model.
+        result["reason"] = (
+            f"Refusing to spawn child session for {child_id} on an unresolved "
+            f"model: {exc}. Set {DRIVE_PROVIDER_ENV} and {DRIVE_MODEL_ENV} to "
+            "a concrete provider/model pair (or fix the Pi settings "
+            "defaultProvider/defaultModel)."
+        )
+        return result
 
     split = herdr.split_pane(worktree_path, env=_pane_child_env(env), focus=focus)
     if not split.get("success"):
@@ -17401,7 +19313,7 @@ def _pane_session_spawner(
     start = herdr.start_agent(
         agent_name,
         pane_id,
-        args=["--approve", "--no-extensions"],
+        args=[*model_args, "--approve", "--no-extensions"],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),
     )
@@ -19395,10 +21307,12 @@ def _revalidate_child_startable(
 
     Returns:
         A JSON-friendly verdict: ``id``, ``startable`` (bool), ``action``
-        (``"implement"`` / ``"skip-terminal"`` / ``"skip-blocked"``), the
-        fetched ``status`` / ``stage``, a human-readable ``reason`` when the
-        spawn is refused, and for a ``blocked`` child its ``blocking_ids``,
-        ``stale_block_ids`` and ``unvalidated`` flag.
+        (``"implement"`` / ``"skip-terminal"`` / ``"skip-not-before"`` /
+        ``"skip-blocked"``), the fetched ``status`` / ``stage``, a
+        human-readable ``reason`` when the spawn is refused, the
+        ``not_before`` instant for a future-dated child, and for a
+        ``blocked`` child its ``blocking_ids``, ``stale_block_ids`` and
+        ``unvalidated`` flag.
     """
     verdict: dict[str, Any] = {
         "id": child_id,
@@ -19442,6 +21356,19 @@ def _revalidate_child_startable(
             reason=(
                 "it is already terminal (status="
                 f"{status or 'unknown'}, stage={stage})"
+            ),
+        )
+        return verdict
+
+    not_before = _start_on_holds(child)
+    if not_before is not None:
+        verdict.update(
+            startable=False,
+            action=ACTION_SKIP_NOT_BEFORE,
+            not_before=not_before.isoformat(),
+            reason=(
+                "its run-not-before schedule has not been reached "
+                f"(startOn={not_before.isoformat()})"
             ),
         )
         return verdict
@@ -19647,6 +21574,7 @@ def phase_drive(
     commit_evidence: Callable[[str], str | None] | None = None,
     finalise_stranded: bool = False,
     finalise_child: Callable[..., dict[str, Any]] | None = None,
+    resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Phase: drive every child of a parent to a terminal state in one call.
 
@@ -19761,7 +21689,11 @@ def phase_drive(
         spawn_session: Injectable spawner (tests); defaults to the transport
             chosen by :func:`_select_session_spawner`
             (:func:`_pane_session_spawner` when Herdr is detected and the
-            operator opted in, else :func:`_default_session_spawner`).
+            operator opted in, else :func:`_default_session_spawner`). The
+            production transport is built with the resolved model bound in, so
+            both spawners pin the child to the same concrete
+            ``provider/model`` pair in argv (SA-0MWOVCDJ50076081); an injected
+            spawner owns its own model.
         pane_client: Injectable ``HerdrSessionClient`` for the pane transport
             (tests); forwarded to :func:`_pane_session_spawner`.
         parent_runner: Injectable ``parent`` runner (tests); defaults to
@@ -19776,6 +21708,15 @@ def phase_drive(
             False — detection is read-only (SA-0MVLJWTGP005XJPP).
         finalise_child: Injectable finalisation path (tests); defaults to
             :func:`_finalise_stranded_child`.
+        resolve_drive_model: Injectable child-session model resolver (tests);
+            called once as ``resolve_drive_model(env, worktree_path)`` before
+            the child loop and must return the verdict shape produced by
+            :func:`_resolve_drive_model` (``resolved``/``source``/
+            ``pattern``/``error``/``available_providers``). When omitted the
+            production resolver runs (:func:`_resolve_drive_model`) for a run
+            that owns its transport; a run whose transport is injected
+            (``spawn_session``/``pane_client``) owns its own model and is not
+            pre-validated (SA-0MWOVCA0Z006RPIP).
 
     Returns:
         Report dict with per-child results, sessions spawned, whether the
@@ -19798,7 +21739,11 @@ def phase_drive(
         **shared**: a spawn-time provider/model-resolution failure consumes
         the same per-child budget, recording ``step: "spawn"`` plus the
         extracted ``provider`` and a ``message`` naming provider and model
-        (SA-0MWLDZBTF004LJFP).
+        (SA-0MWLDZBTF004LJFP). ``model_resolution`` carries the single
+        pre-spawn resolution verdict (``resolved``, ``source``, ``pattern``,
+        ``error``, ``available_providers``) and is the durable evidence of a
+        fast-fail refusal; each ``children_driven`` entry also records the
+        invocation's ``resolved_model`` (SA-0MWOVCA0Z006RPIP).
         ``terminal_reconciled`` counts
         children recorded as done after their finish failed
         (SA-0MVLJXTYY005XQDV); ``reset_for_retry`` counts non-terminal
@@ -19850,6 +21795,7 @@ def phase_drive(
         "finish_attempt_limit": None,
         "infra_retries": {},
         "infra_retry_limit": None,
+        "model_resolution": None,
         "message": "",
     }
 
@@ -19893,6 +21839,51 @@ def phase_drive(
         _emit_phase_report(report, json_output)
         return report
 
+    # ── Resolve + pre-validate the child-session model ──────────────
+    # One resolution per invocation, before the child loop and before any
+    # lock/spawn work (SA-0MWOVCA0Z006RPIP). A model that cannot be resolved
+    # to one concrete available model is a permanent misconfiguration: refuse
+    # here, in seconds, instead of spawning a child whose own model selection
+    # fails and then burning the infrastructure-retry budget on it. A run
+    # whose transport is injected (``spawn_session``/``pane_client``) owns its
+    # own model, so the production resolver is not consulted for it — that
+    # keeps the test harnesses hermetic and is only ever a test seam.
+    resolver: Callable[..., dict[str, Any]] | None = resolve_drive_model
+    if resolver is None and spawn_session is None and pane_client is None:
+        resolver = _resolve_drive_model
+    resolved_model: str | None = None
+    if resolver is not None:
+        model_resolution = resolver(os.environ, str(Path.cwd()))
+        report["model_resolution"] = model_resolution
+        verdict = (
+            model_resolution
+            if isinstance(model_resolution, Mapping)
+            else {}
+        )
+        if verdict.get("resolved"):
+            resolved_model = str(verdict["resolved"])
+            LOG.info(
+                "Drive resolved child-session model %s (source %s).",
+                resolved_model,
+                verdict.get("source") or "unknown",
+            )
+        elif verdict.get("skipped"):
+            # No Pi executable: keep the spawner's existing manual-instruction
+            # failure rather than pre-empting it with a model message.
+            LOG.warning(
+                "Skipping drive model pre-validation (%s); the spawner owns "
+                "the failure.",
+                verdict.get("skipped"),
+            )
+        else:
+            refusal = _format_model_resolution_refusal(work_item_id, verdict)
+            report["success"] = False
+            report["sessions_spawned"] = 0
+            report["message"] = refusal
+            LOG.error(refusal)
+            _emit_phase_report(report, json_output)
+            return report
+
     if parent_runner is None:
         def runner(action, wid, no_refactor=False, verbose=False):
             # parse_on_failure surfaces the worktree-placement guard's
@@ -19909,6 +21900,11 @@ def phase_drive(
         focus=focus,
         env=os.environ,
         client=pane_client,
+        # The single resolved pair is bound into whichever transport the
+        # selector returns, so both spawners pin the child to the same model
+        # (SA-0MWOVCDJ50076081). ``None`` for an injected transport, which
+        # owns its own model.
+        model=resolved_model,
     )
     timeout = child_timeout or _resolve_child_session_timeout()
     max_child_sessions = max(1, int(max_child_sessions))
@@ -19938,6 +21934,17 @@ def phase_drive(
     # The report's own list, so entries recorded mid-loop (worktree cleanup
     # outcomes) are visible to the resolvers and to the final report.
     driven: list[dict[str, Any]] = report["children_driven"]
+
+    def record_entry(entry: dict[str, Any]) -> None:
+        """Append a per-child entry, pinning this run's resolved model.
+
+        ``resolved_model`` is the concrete ``provider/model`` pair the single
+        pre-spawn resolution produced (``None`` when the caller injected its
+        own transport), so every verdict records the model the child was
+        driven on (SA-0MWOVCA0Z006RPIP).
+        """
+        entry["resolved_model"] = resolved_model
+        driven.append(entry)
     #: Child worktrees awaiting a terminal verdict from the next
     #: ``phase_parent`` report (the success path performs no extra store
     #: fetch — SA-0MVHXWLPG007OQVN risk R1).
@@ -20058,7 +22065,7 @@ def phase_drive(
                         infra_retries.get(failed_cid, 0) + 1
                     )
                     attempt = infra_retries[failed_cid]
-                    driven.append({
+                    record_entry({
                         "id": failed_cid,
                         "result": "infra-retry",
                         "step": finish_failure.get("step"),
@@ -20151,7 +22158,7 @@ def phase_drive(
                     finish_attempts[failed_cid],
                 )
                 if reconciliation["terminal"]:
-                    driven.append({
+                    record_entry({
                         "id": failed_cid,
                         "result": "terminal-reconciled",
                         "reconciled": True,
@@ -20332,7 +22339,7 @@ def phase_drive(
                     )
                     report["failed_child"] = failed_cid
                     break
-                driven.append({
+                record_entry({
                     "id": failed_cid,
                     "result": "reset-for-retry",
                     "reset": True,
@@ -20426,6 +22433,12 @@ def phase_drive(
                 report["blocked_children"] = list(
                     parent_report["blocked_children"]
                 )
+            if parent_report.get("not_before_children"):
+                # Carry the scheduled children so the drive report names what
+                # the chain is waiting for (LP-0MWZO40DI00701SY).
+                report["not_before_children"] = list(
+                    parent_report["not_before_children"]
+                )
             if parent_report.get("children_processed"):
                 report["children_processed"] = parent_report[
                     "children_processed"
@@ -20501,6 +22514,11 @@ def phase_drive(
                     )
                 report["blocked_children"] = [child_id]
                 report["blocked_child_details"] = [detail]
+            if revalidation["action"] == ACTION_SKIP_NOT_BEFORE:
+                # A scheduled child is a separate bucket: it is not a
+                # failure and must not stop the chain
+                # (LP-0MWZO40DI00701SY).
+                report["not_before_children"] = [child_id]
             report["message"] = (
                 f"No session spawned for {child_id}: the pre-spawn "
                 f"re-validation found {revalidation['reason']}. "
@@ -20604,6 +22622,17 @@ def phase_drive(
         _set_child_lock(lock)
         try:
             env = _child_session_env(worktree_path=worktree_path)
+            # Refresh the session baseline at the spawn boundary so every
+            # write this session makes is attributable on the next parent
+            # pass, while pre-existing ambient dirt stays exempt
+            # (SA-0MWL0XX88000E38K). Guarded on the directory: a fake/missing
+            # path must never turn a spawn into a hard error.
+            if Path(worktree_path).exists():
+                repo_root = _get_repo_root(worktree_path)
+                if repo_root:
+                    record_session_baseline(
+                        repo_root, worktree_path, child_id, parent_branch
+                    )
             LOG.info(
                 "Driving child %s (session %d/%d) in %s",
                 child_id, attempts[child_id], max_child_sessions,
@@ -20627,7 +22656,7 @@ def phase_drive(
             # the pane it ran in (``None`` for the headless transport).
             **_driven_pane_fields(spawn_result),
         }
-        driven.append(entry)
+        record_entry(entry)
         pane_id = entry.get("pane_id")
 
         if (
@@ -20756,7 +22785,7 @@ def phase_drive(
                 # the same worktree, so the failed attempt must not consume a
                 # ``--max-child-sessions`` slot (AC1).
                 attempts[child_id] = max(0, attempts.get(child_id, 1) - 1)
-                driven.append({
+                record_entry({
                     "id": child_id,
                     "result": "infra-retry",
                     "step": "spawn",
@@ -21084,6 +23113,112 @@ def _placement_path_listing(paths: list[str], parent_branch: str) -> str:
     )
 
 
+#: Stable phrasing for the pre-existing-dirt clause of the baseline-aware
+#: placement violation (RISE-0MWOIAXAG008HMK3 AC3). Written once and shared
+#: by both violation builders so a red drive always uses the same wording,
+#: and only when a recorded session baseline carries the pre-existing dirt.
+PRE_EXISTING_DIRT_CLAUSE = (
+    "Already dirty before this session — present in the recorded session "
+    "baseline, so this dirt pre-dates the child's session and is NOT "
+    "attributable to the child."
+)
+
+
+def _preexisting_dirt_clause(
+    surfaces: dict[str, Any], offender: dict[str, Any], paths: list[str]
+) -> str:
+    """Render the pre-existing-dirt clause for one offending surface.
+
+    The baseline record maps each surface to the dirty paths observed before
+    the child's session could write. Paths already listed as post-baseline
+    offenders are excluded so no message names a path twice; a dirty
+    submodule's *inner* paths (from the baseline's expanded entry) are
+    labelled exactly like the offender expansion does. Returns ``""`` when
+    no pre-existing path remains, so a violation without pre-existing dirt
+    carries no pre-dates clause (AC3).
+
+    Args:
+        surfaces: The baseline's ``surfaces`` mapping (surface abs path →
+            snapshot entry with ``dirty`` paths).
+        offender: One offender dict with a ``surface`` abs-path key.
+        paths: The post-baseline offender paths for that surface.
+
+    Returns:
+        The labelled clause (with a path listing), or ``""``.
+    """
+    entry = surfaces.get(offender.get("surface")) or {}
+    if not isinstance(entry, dict):
+        return ""
+    base_dirty = set(entry.get("dirty") or [])
+    preexisting = sorted(p for p in base_dirty if p not in paths)
+    return _render_preexisting_clause(preexisting)
+
+
+def _render_preexisting_clause(preexisting: list[str]) -> str:
+    """Render the pre-dates clause for a known pre-existing path list.
+
+    Returns ``""`` for an empty list, so a violation with no pre-existing
+    dirt carries no pre-dates clause (AC3).
+    """
+    if not preexisting:
+        return ""
+    return (
+        f"\n{PRE_EXISTING_DIRT_CLAUSE}\n"
+        f"{_printable_path_listing(preexisting)}"
+    )
+
+
+def _split_offending_by_baseline(
+    baseline: dict[str, Any] | None,
+    surface: Path,
+    offending: list[str],
+) -> tuple[list[str], list[str]]:
+    """Split *offending* into ``(post_baseline, pre_existing)`` paths.
+
+    *offending* is a surface's **full** dirty set (used by the finish-time
+    guard, which does not itself compare against a baseline). When a baseline
+    is supplied, its recorded dirty paths for that surface split the set:
+    paths absent from the baseline are *post-baseline* (attributable to the
+    child), paths present are *pre-existing* (they pre-date the session).
+
+    With no baseline — or a baseline that does not cover the surface — every
+    path is treated as post-baseline, so the message is byte-identical to the
+    legacy wording and detection is never weakened.
+
+    Args:
+        baseline: The session-baseline record (or raw surface mapping), or
+            ``None``.
+        surface: The change surface the offending paths belong to.
+        offending: The surface's full dirty path list.
+
+    Returns:
+        A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
+        union is exactly *offending* (no path is dropped or duplicated).
+    """
+    surfaces = _baseline_surfaces(baseline)
+    entry = surfaces.get(str(surface.resolve())) or {}
+    if not isinstance(entry, dict):
+        return list(offending), []
+    base_dirty = set(entry.get("dirty") or [])
+    if not base_dirty:
+        return list(offending), []
+    post = sorted(p for p in offending if p not in base_dirty)
+    pre = sorted(p for p in offending if p in base_dirty)
+    return post, pre
+
+
+def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the ``surfaces`` mapping of a baseline record (or ``{}``)."""
+    if not isinstance(baseline, dict):
+        return {}
+    raw = baseline.get("surfaces")
+    if isinstance(raw, dict):
+        return raw
+    # A raw surface mapping (surface abs-path keys → entries) is also
+    # accepted, mirroring :func:`_foreign_surface_offenders_since`.
+    return baseline if all(isinstance(k, str) for k in baseline) else {}
+
+
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
 #: (created by ``implement.py start``) and ``audit-exec-<WORK-ITEM-ID>`` (the
 #: audit runner's sandbox). Both name their owning work item, so a worktree
@@ -21152,6 +23287,43 @@ def _worktree_owner_is_terminal(worktree_path: str | Path) -> bool | None:
     return _is_terminal_child(item)
 
 
+def _sibling_lock_is_different_live_session(
+    sibling_path: str | Path,
+) -> tuple[bool, str | None]:
+    """Whether a sibling's owning item is held by another live session.
+
+    A sibling worktree whose owning item has a **live** ``child-<id>.lock``
+    held by a *different* session is being written by that concurrent session,
+    so its dirt is not evidence that *this* child strayed into it
+    (MS-0MX65PZJN008S1BM). The child-lock probe is the same evidence the lock
+    primitive already relies on, so attribution stays fail-closed everywhere
+    else: no work-item id in the directory name, no lock, a stale lock
+    (reported ``None`` by the probe), unreadable/unknown holder metadata, or a
+    lock held by *this very* session all keep the surface reportable.
+
+    Args:
+        sibling_path: The registered sibling worktree under consideration.
+
+    Returns:
+        ``(True, holder_session_id)`` when a different live session holds the
+        owning item's lock, else ``(False, None)``.
+    """
+    item_id = _worktree_path_to_item_id(sibling_path)
+    if not item_id:
+        return False, None
+    holder = _probe_child_lock(item_id)
+    if not holder:
+        return False, None
+    holder_session = str(holder.get("session_id") or "")
+    # Unknown/unreadable holder metadata stays fail-closed; a lock held by the
+    # current session is this session's own re-entrant chain, not a race.
+    if not holder_session or holder_session == "unknown":
+        return False, None
+    if holder_session == _current_session_id():
+        return False, None
+    return True, holder_session
+
+
 def _is_live_foreign_surface(
     sibling: str | Path,
     worktree_path: str | Path,
@@ -21161,7 +23333,8 @@ def _is_live_foreign_surface(
 
     A dirty sibling only means "a child wrote outside its worktree" when the
     surface could belong to a **live** session and is in scope for this
-    repository. Two kinds of surface never qualify (WL-0MWQLHDOS006CAIH):
+    repository. Three kinds of surface never qualify (WL-0MWQLHDOS006CAIH,
+    MS-0MX65PZJN008S1BM):
 
     1. **Out-of-scope debris.** A sibling outside the repository's worktree
        root (``.worklog/worktrees/`` — scratch trees under ``/tmp``, ad-hoc
@@ -21173,12 +23346,18 @@ def _is_live_foreign_surface(
     2. **Terminal-owner debris.** A leftover tree whose owning work item is
        terminal (``completed``/``in_review``/``done``/``deleted``) has no live
        session to race; its dirt predates the run. Wherever it lives.
+    3. **Concurrently held debris.** A sibling whose owning item holds a
+       **live child lock from a different session** is being written by that
+       concurrent session, not by this child (two ``implement.py drive`` runs
+       in one checkout, MS-0MX65PZJN008S1BM). No lock, a stale lock or a lock
+       held by this very session keeps the surface reportable (see
+       :func:`_sibling_lock_is_different_live_session`).
 
     Unresolved ownership stays fail-closed (see
-    :func:`_worktree_owner_is_terminal`). The worklog lookup is reached only
-    from a dirty-surface scan, so the guards' fast paths (the child's own
-    worktree carries work; no dirty siblings) never pay for a ``wl``
-    subprocess.
+    :func:`_worktree_owner_is_terminal`). The worklog lookup and the child-lock
+    probe are reached only from a dirty-surface scan, so the guards' fast paths
+    (the child's own worktree carries work; no dirty siblings) never pay for a
+    ``wl`` subprocess or a lock probe.
 
     Args:
         sibling: The registered sibling worktree under consideration.
@@ -21218,6 +23397,21 @@ def _is_live_foreign_surface(
             "is never evidence of a stray write.",
             sibling_path,
             _worktree_path_to_item_id(sibling_path),
+        )
+        return False
+
+    held_by_other, holder_session = _sibling_lock_is_different_live_session(
+        sibling_path
+    )
+    if held_by_other:
+        LOG.info(
+            "Ignoring registered worktree %s: its owning work item %s holds "
+            "a live child lock from a different session (%s), so its dirt is "
+            "that concurrent session's work, not evidence of a stray write "
+            "by this child.",
+            sibling_path,
+            _worktree_path_to_item_id(sibling_path),
+            holder_session,
         )
         return False
     return True
@@ -21298,6 +23492,7 @@ def _worktree_placement_violation(
     cwd: str | None = None,
     repo_root: str | None = None,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
+    baseline: dict[str, Any] | None = None,
 ) -> str | None:
     """Return an error message when implementation work landed outside the worktree.
 
@@ -21325,6 +23520,11 @@ def _worktree_placement_violation(
             ``os.getcwd()``).
         repo_root: Main repo root (defaults to discovery from *cwd*).
         parent_branch: Branch the worktree forked from (default: ``dev``).
+        baseline: Optional session-baseline record. When supplied, the
+            sibling-branch message splits its dirty paths into post-baseline
+            offenders and pre-existing dirt, adding the pre-dates clause
+            (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged: a dirty live
+            sibling containing cwd is still a violation.
 
     Returns:
         An actionable error message string (naming both roots when the work
@@ -21359,7 +23559,20 @@ def _worktree_placement_violation(
             offending = _main_checkout_offending_paths(
                 str(sibling), expected_dirty=sibling_expected
             )
-            evidence = _placement_path_listing(offending, parent_branch)
+            # Split the full dirty set into post-baseline offenders and
+            # pre-existing dirt when a baseline was supplied, so the clause
+            # names only what pre-dates the session and no path is listed
+            # twice (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged.
+            post, pre = _split_offending_by_baseline(
+                baseline, sibling, offending
+            )
+            if post:
+                evidence = _placement_path_listing(post, parent_branch)
+            elif not pre:
+                evidence = _placement_path_listing(offending, parent_branch)
+            else:
+                evidence = ""
+            pre_clause = _render_preexisting_clause(pre)
             return (
                 f"Work done outside the worktree: uncommitted changes were "
                 f"found in the sibling worktree {sibling} while this "
@@ -21367,7 +23580,7 @@ def _worktree_placement_violation(
                 f"write only inside its own worktree ({wt} — the "
                 f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
                 f"another work item and racing its session is forbidden. "
-                f"{evidence}\n"
+                f"{evidence}{pre_clause}\n"
                 f"Move these changes into {wt} (or discard them), then "
                 f"re-run `implement.py finish`."
             )
@@ -21434,11 +23647,363 @@ def _git_path_has_changes(
     return True  # cannot compare (missing ref, git error); fail open
 
 
+# ---------------------------------------------------------------------------
+# Ambient-dirt session baseline (SA-0MWL0XX88000E38K)
+# ---------------------------------------------------------------------------
+#
+# The placement guard has no notion of time: it treated *any* dirty foreign
+# surface as evidence that the child wrote there. On a long-lived checkout
+# that holds other items' in-flight work, that made ``parent``/``drive``
+# refuse the common case — a never-spawned child whose own worktree is still
+# empty.
+#
+# The baseline records, before a child's session can write, the dirty paths
+# and HEAD of every foreign change surface (the main checkout and each
+# registered sibling worktree). A violation is then reported only for paths
+# or commits that are new/changed *since* the baseline. A genuine
+# post-baseline write still fails closed; pre-existing ambient dirt never
+# does.
+
+
+def _git_head_sha(path: Path) -> str:
+    """Return the current ``HEAD`` sha of *path*, or ``""`` when unreadable."""
+    result = run_cmd(
+        ["git", "rev-parse", "HEAD"], cwd=str(path), check=False, capture=True
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _git_commits_ahead(path: Path, parent_branch: str) -> int:
+    """Return how many commits *path*'s HEAD is ahead of *parent_branch*."""
+    result = run_cmd(
+        ["git", "rev-list", "--count", f"{parent_branch}..HEAD"],
+        cwd=str(path),
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return 0
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def _surface_status_map(
+    surface: Path, expected_dirty: tuple[str, ...]
+) -> dict[str, str]:
+    """Return ``{path: porcelain code}`` for a surface, filtered.
+
+    Excludes ``.worklog/`` and project-declared expected-dirty prefixes so the
+    map matches the offending-path scan. It lets the comparison detect a path
+    whose **status changed** (e.g. ``??`` → ``A``) even though it was already
+    dirty in the baseline.
+    """
+    entries = _main_checkout_status_map(str(surface))
+    return {
+        path: code
+        for path, code in entries.items()
+        if not _path_is_expected_dirty(path, expected_dirty)
+    }
+
+
+def _snapshot_foreign_surfaces(
+    repo_root: str | Path,
+    child_worktree: str | Path,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, dict[str, Any]]:
+    """Capture the foreign change surfaces a child could write into.
+
+    Returns a deterministic, sorted mapping ``{surface_abs_path: {"dirty":
+    [repo-relative paths], "status": {path: code}, "head": "<sha>",
+    "ahead": <int>}}`` covering the main checkout and every registered sibling
+    worktree of the same repository. ``.worklog/`` paths and project-declared
+    expected-dirty paths are excluded from both ``dirty`` and ``status``. The
+    child's own worktree is never a foreign surface.
+
+    Args:
+        repo_root: Main checkout root.
+        child_worktree: The child's own worktree (excluded).
+        parent_branch: Branch used to count commits ahead per surface.
+
+    Returns:
+        Ordered mapping of resolved surface path → snapshot entry.
+    """
+    root = Path(repo_root).resolve()
+    wt = Path(child_worktree).resolve()
+    surfaces: list[Path] = [root]
+    surfaces.extend(_registered_sibling_worktree_paths(wt, root))
+    snapshot: dict[str, dict[str, Any]] = {}
+    for surface in sorted({p.resolve() for p in surfaces}, key=str):
+        expected = expected_dirty_paths(str(surface))
+        snapshot[str(surface)] = {
+            "dirty": _main_checkout_offending_paths(
+                str(surface), expected_dirty=expected
+            ),
+            "status": _surface_status_map(surface, expected),
+            "head": _git_head_sha(surface),
+            "ahead": _git_commits_ahead(surface, parent_branch),
+        }
+    return dict(sorted(snapshot.items()))
+
+
+def _foreign_surface_offenders_since(
+    baseline: dict[str, Any],
+    current: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return the surfaces whose change surface grew since *baseline*.
+
+    For each surface in *current*: the dirty paths that are **new** since the
+    baseline or whose porcelain **status changed**, plus a surface that gained
+    commits ahead (``ahead`` increased). A surface absent from the baseline is
+    entirely new, so all of its dirty paths count.
+
+    Args:
+        baseline: A :func:`_snapshot_foreign_surfaces` mapping captured
+            earlier (or a persisted record carrying it under ``surfaces``).
+        current: The fresh snapshot to compare against.
+
+    Returns:
+        A list of ``{"surface": path, "paths": [...], "ahead_added": bool}``
+        for each surface that grew. Empty when nothing changed.
+    """
+    surfaces = baseline.get("surfaces", baseline)
+    if not isinstance(surfaces, dict):
+        return []
+    offenders: list[dict[str, Any]] = []
+    for surface, cur in current.items():
+        base = surfaces.get(surface)
+        cur_dirty = set(cur.get("dirty", []))
+        if base is None:
+            new_paths = sorted(cur_dirty)
+            status_changed: list[str] = []
+            ahead_added = bool(cur.get("ahead", 0))
+        else:
+            base_dirty = set(base.get("dirty", []))
+            new_paths = sorted(cur_dirty - base_dirty)
+            base_status = base.get("status", {}) or {}
+            cur_status = cur.get("status", {}) or {}
+            status_changed = sorted(
+                p
+                for p in cur_dirty & base_dirty
+                if cur_status.get(p) != base_status.get(p)
+            )
+            ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
+        offending = sorted(set(new_paths) | set(status_changed))
+        if offending or ahead_added:
+            offenders.append(
+                {
+                    "surface": surface,
+                    "paths": offending,
+                    "ahead_added": ahead_added,
+                }
+            )
+    return offenders
+
+
+def _session_baseline_path(worktree_path: str | Path) -> Path:
+    """Return the persisted session-baseline path inside a child's worktree."""
+    return Path(worktree_path) / SESSION_BASELINE_FILE
+
+
+def record_session_baseline(
+    repo_root: str | Path,
+    worktree_path: str | Path,
+    child_id: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Persist the foreign-surface baseline for *child_id* before a session.
+
+    Writes ``<worktree>/.worklog/session-baseline.json`` (a path every
+    dirty-path helper excludes), so the child stays ``CHILD_CLEAN``. The
+    record is refreshed immediately before each spawn so only a session's own
+    writes are attributable afterwards.
+
+    Args:
+        repo_root: Main checkout root.
+        worktree_path: The child's own worktree.
+        child_id: The owning child (a foreign record is never trusted).
+        parent_branch: Branch used for commit-ahead accounting.
+
+    Returns:
+        The persisted record, or ``None`` when the worktree does not exist or
+        the record cannot be written.
+    """
+    wt = Path(worktree_path)
+    if not wt.exists():
+        return None
+    # Best-effort: a bogus/unreadable repo root (or a transient git failure)
+    # must never turn a spawn into a hard error. A child without a record
+    # falls back to the legacy guard, which stays fail-closed.
+    try:
+        surfaces = _snapshot_foreign_surfaces(repo_root, wt, parent_branch)
+    except OSError as exc:
+        LOG.warning(
+            "Could not snapshot foreign surfaces for %s: %s", child_id, exc
+        )
+        return None
+    record = {
+        "child_id": child_id,
+        "parent_branch": parent_branch,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "surfaces": surfaces,
+    }
+    path = _session_baseline_path(wt)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(record, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    except OSError:
+        LOG.warning(
+            "Could not persist the session baseline for %s at %s", child_id, path
+        )
+        return None
+    return record
+
+
+def session_baseline_exists(worktree_path: str | Path) -> bool:
+    """Whether a session-baseline record is present in the worktree."""
+    return _session_baseline_path(worktree_path).exists()
+
+
+def read_session_baseline(
+    worktree_path: str | Path, child_id: str
+) -> dict[str, Any] | None:
+    """Read the persisted session baseline for *child_id*.
+
+    A missing, malformed or foreign-child record returns ``None`` so the
+    caller falls back to the legacy full guard — never a silent exemption.
+
+    Args:
+        worktree_path: The child's own worktree.
+        child_id: The owning child; a record naming another child is foreign.
+
+    Returns:
+        The persisted record, or ``None``.
+    """
+    path = _session_baseline_path(worktree_path)
+    if not path.exists():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if str(record.get("child_id", "")) != child_id:
+        return None
+    if not isinstance(record.get("surfaces"), dict):
+        return None
+    return record
+
+
+def _resolve_child_baseline(
+    child_id: str,
+    worktree_path: str,
+    parent_branch: str,
+) -> dict[str, Any] | None:
+    """Load a child's baseline, recording an ambient one for a fresh child.
+
+    A never-spawned child has no record yet: an ambient baseline is captured
+    now so pre-existing dirt is never attributed to it. A record that exists
+    but is corrupt or names another child is *not* replaced — returning
+    ``None`` makes the guard fall back to the legacy full scan.
+
+    Args:
+        child_id: The child being checked.
+        worktree_path: The child's own worktree.
+        parent_branch: Branch used for commit-ahead accounting.
+
+    Returns:
+        A baseline record/mapping, or ``None`` to signal the legacy guard.
+    """
+    baseline = read_session_baseline(worktree_path, child_id)
+    if baseline is not None:
+        return baseline
+    if session_baseline_exists(worktree_path):
+        # A corrupt/foreign record: fail open to the legacy guard rather than
+        # silently exempting the child.
+        return None
+    if not Path(worktree_path).exists():
+        return None
+    repo_root = _get_repo_root(str(worktree_path))
+    if not repo_root:
+        return None
+    return record_session_baseline(
+        repo_root, worktree_path, child_id, parent_branch
+    )
+
+
+def _format_baseline_violation(
+    child_id: str,
+    wt: Path,
+    root: Path,
+    offenders: list[dict[str, Any]],
+    parent_branch: str,
+    baseline: dict[str, Any] | None = None,
+) -> str:
+    """Render a post-baseline placement violation naming paths and roots.
+
+    Every offending surface is named with the paths that appeared since the
+    baseline (and a note when the surface only gained commits), and the
+    child's own worktree is always named so the operator knows where the work
+    belongs. When *baseline* records pre-existing dirt on an offending
+    surface, the message adds a labelled pre-dates clause naming those paths
+    (RISE-0MWOIAXAG008HMK3 AC3), so the operator can tell "this child wrote
+    here" from "this was already dirty".
+    """
+    surfaces: dict[str, Any] = {}
+    if isinstance(baseline, dict):
+        raw = baseline.get("surfaces", baseline)
+        if isinstance(raw, dict):
+            surfaces = raw
+    parts: list[str] = []
+    for offender in offenders:
+        surface = Path(offender["surface"])
+        paths = list(offender.get("paths") or [])
+        pre_clause = _preexisting_dirt_clause(surfaces, offender, paths)
+        if surface.resolve() == root.resolve():
+            parts.append(
+                f"Child {child_id} produced changes in the main checkout at "
+                f"{root} instead of its worktree {wt} since its session "
+                f"baseline. The worktree has no changes (no dirty files and "
+                f"no commits ahead of {parent_branch}). Offending "
+                f"main-checkout paths:\n{_printable_path_listing(paths)}"
+                f"{pre_clause}"
+            )
+            continue
+        ahead_note = (
+            f" The sibling gained commits ahead of {parent_branch} after "
+            f"the baseline."
+            if offender.get("ahead_added")
+            else ""
+        )
+        parts.append(
+            f"Child {child_id} produced changes in the sibling worktree "
+            f"{surface} instead of its worktree {wt} since its session "
+            f"baseline.{ahead_note} The worktree has no changes (no dirty "
+            f"files and no commits ahead of {parent_branch}), so the child's "
+            f"work did not land in its own worktree — `cwd` is not sufficient "
+            f"and a sibling worktree belongs to another work item. "
+            f"{_placement_path_listing(paths, parent_branch)}"
+            f"{pre_clause}"
+        )
+    return (
+        "\n\n".join(parts)
+        + "\nThese changes appeared after the child's session baseline. "
+        + f"Move them into {wt} (or discard them), then re-run. A driven "
+        + "child MUST run every write/edit with a path that resolves inside "
+        + "its worktree."
+    )
+
+
 def _child_main_checkout_violation(
     child_id: str,
     worktree_path: str,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     repo_root: str | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> str | None:
     """Detect a child session that wrote outside its worktree.
 
@@ -21476,12 +24041,23 @@ def _child_main_checkout_violation(
     record, and only for a child that produced no work, so the genuine
     cross-worktree-write detection (SA-0MW5FIJNQ002Z24I) is unchanged.
 
+    When a **session baseline** is supplied
+    (:func:`record_session_baseline`), the foreign surfaces are compared
+    against it and only paths/commits that are new or changed since the
+    baseline are reported. Pre-existing ambient dirt is therefore never a
+    violation; a genuine post-baseline write still fails closed. With no
+    baseline the legacy full scan runs unchanged, so existing callers keep
+    their behaviour.
+
     Args:
         child_id: The child work item ID (named in the message).
         worktree_path: Absolute path to the child's worktree.
         parent_branch: Branch the worktree forked from (default: ``dev``).
         repo_root: Main checkout root (defaults to discovery from the
             worktree).
+        baseline: Optional session-baseline record (or raw surface mapping)
+            captured before the child's session could write. When ``None``
+            the legacy full guard runs.
 
     Returns:
         An actionable error message naming every offending surface (the
@@ -21520,6 +24096,40 @@ def _child_main_checkout_violation(
             child_id,
         )
         return None
+
+    # Baseline-aware comparison: only dirt that appeared *after* the child's
+    # session started is attributable to it. A never-spawned child's ambient
+    # dirt is captured by the baseline and never reported.
+    if baseline is not None:
+        try:
+            current = _snapshot_foreign_surfaces(root, wt, parent_branch)
+        except OSError as exc:
+            # Fail open to the legacy full scan rather than crash a gate.
+            LOG.warning(
+                "Could not snapshot foreign surfaces for %s (%s); falling "
+                "back to the legacy placement guard.",
+                child_id,
+                exc,
+            )
+            baseline = None
+    if baseline is not None:
+        offenders = _foreign_surface_offenders_since(baseline, current)
+        reportable: list[dict[str, Any]] = []
+        for offender in offenders:
+            surface = Path(offender["surface"]).resolve()
+            if surface == root.resolve():
+                reportable.append(offender)
+                continue
+            # Keep the debris filter: a new surface only counts when it is a
+            # live in-scope sibling (never out-of-root scratch or terminal
+            # debris, WL-0MWQLHDOS006CAIH).
+            if _is_live_foreign_surface(surface, wt, root):
+                reportable.append(offender)
+        if not reportable:
+            return None
+        return _format_baseline_violation(
+            child_id, wt, root, reportable, parent_branch, baseline
+        )
 
     offending = _main_checkout_offending_paths(str(root), expected_dirty=root_expected)
     sibling_offending: list[tuple[Path, list[str]]] = []

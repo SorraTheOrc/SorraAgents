@@ -9,10 +9,19 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_MD = REPO_ROOT / "skill" / "audit" / "SKILL.md"
+AUDIT_REFERENCE_MD = REPO_ROOT / "docs" / "dev" / "audit-skill-reference.md"
+SHIP_REFERENCE_MD = (
+    REPO_ROOT / "skill" / "ship" / "docs" / "dev" / "ship-skill-reference.md"
+)
+AUDIT_RUNNER_PY = REPO_ROOT / "skill" / "audit" / "scripts" / "audit_runner.py"
 
 
 def _skill_md_text() -> str:
     return SKILL_MD.read_text(encoding="utf-8")
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
 
 
 class TestAuditSkillDoc:
@@ -232,6 +241,101 @@ class TestAuditSkillWorkItemIdDetection:
         text = _skill_md_text()
         assert "wl list" in text
         assert "wl in_progress" in text
+
+
+class TestFingerprintSchemaTransitionDocs:
+    """The schema-2 -> schema-3 transition must be documented consistently.
+
+    These assertions pin the accepted-schema set and both versioned marker
+    lines so a later edit cannot quietly reintroduce a v2-only statement. They
+    cover every surface the freshness contract is written to: the audit skill,
+    the audit reference, the ship reference and the runner docstrings.
+    """
+
+    def test_skill_md_documents_accepted_schema_set(self):
+        text = _skill_md_text()
+        assert "{2, 3}" in text
+        assert "AUDIT_CONTENT_FINGERPRINT_SCHEMAS" in text
+
+    def test_skill_md_documents_both_marker_versions(self):
+        text = _skill_md_text()
+        assert "Audit content fingerprint (v2):" in text
+        assert "Audit content fingerprint (v3):" in text
+
+    def test_skill_md_documents_schema3_ac_rows_and_advisory_status(self):
+        text = _skill_md_text()
+        assert "acceptance_criteria" in text
+        assert "position" in text
+        assert "advisory" in text.lower()
+        assert "never gates closure" in text.lower()
+
+    def test_skill_md_documents_schema2_retention(self):
+        text = _skill_md_text()
+        assert "retained only until ContextHub" in text
+
+    def test_skill_md_active_prefix_is_not_v2_only(self):
+        text = _skill_md_text()
+        assert "v2 only" not in text.lower()
+        assert (
+            'AUDIT_CONTENT_FINGERPRINT_PREFIX = "Audit content fingerprint (v2): "'
+            not in text
+        )
+
+    def test_audit_reference_documents_schema_set_and_markers(self):
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "{2, 3}" in text
+        assert "accepted-schema set" in text.lower()
+        assert "Audit content fingerprint (v2):" in text
+        assert "Audit content fingerprint (v3):" in text
+        assert "AUDIT_CONTENT_FINGERPRINT_SCHEMAS" in text
+        assert "AUDIT_CONTENT_FINGERPRINT_PREFIXES" in text
+
+    def test_audit_reference_documents_schema3_payload(self):
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "acceptance_criteria" in text
+        assert "position" in text
+
+    def test_audit_reference_documents_retention_and_advisory(self):
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "retained only until ContextHub" in text
+        assert "dropped by a later work item" in text
+        assert "advisory" in text.lower()
+        assert "never gates closure" in text.lower()
+
+    def test_audit_reference_documents_migration_and_check_freshness(self):
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "Only one re-audit per legacy item" in text
+        assert "check-freshness" in text
+        assert "hasFingerprint" in text
+        assert "declared fingerprint schema unsupported" in text
+
+    def test_audit_reference_does_not_claim_v2_only(self):
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "v2 only" not in text.lower()
+        assert "schema 2 only" not in text.lower()
+        assert (
+            'AUDIT_CONTENT_FINGERPRINT_PREFIX = "Audit content fingerprint (v2): "'
+            not in text
+        )
+
+    def test_ship_reference_documents_both_markers(self):
+        text = _read_text(SHIP_REFERENCE_MD)
+        assert "Audit content fingerprint (v2):" in text
+        assert "Audit content fingerprint (v3):" in text
+        assert "AUDIT_CONTENT_FINGERPRINT_PREFIXES" in text
+        assert "both" in text.lower()
+
+    def test_ship_reference_does_not_claim_v2_only(self):
+        text = _read_text(SHIP_REFERENCE_MD)
+        assert "v2 only" not in text.lower()
+
+    def test_runner_docstrings_document_accepted_set_and_markers(self):
+        text = _read_text(AUDIT_RUNNER_PY)
+        assert "_AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})" in text
+        assert "AUDIT_CONTENT_FINGERPRINT_PREFIXES" in text
+        assert "(v2)" in text
+        assert "(v3)" in text
+        assert "acceptance_criteria" in text
 
 
 class TestAuditSkillImperativeDirective:

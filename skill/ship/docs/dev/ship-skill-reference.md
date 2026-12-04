@@ -73,9 +73,13 @@ verbatim as the leading pitch paragraph of the embed description.
 
 When unset, the pitch is generated from the leading prose of `README.md` (the
 block before the first `##` heading, capped at ~1000 characters) via the shared
-DeepSeek LLM caller (`scripts/llm.js`), summarised into 2–3 sentences. When
-generation is unavailable (no API key, LLM/network error, missing/unreadable
-README) the pitch paragraph is **omitted** and the notification still sends. The
+provider-configurable LLM caller (`scripts/llm.js`), summarised into 2–3
+sentences. The caller defaults to the DeepSeek API (`DEEPSEEK_API_KEY`);
+setting `LLM_BASE_URL=http://localhost:8000/v1 LLM_MODEL=author` retargets it
+at the local proxy's keyless `author` model (see `docs/dev/ship-skill-reference.md`,
+LLM caller configuration). When generation is unavailable (no configured key
+for the default provider, LLM/network error, missing/unreadable README) the
+pitch paragraph is **omitted** and the notification still sends. The
 pitch is never persisted to `config.yaml`.
 
 ### Call-to-action (`cta`, SA-0MUWCIFU2006K39K)
@@ -118,10 +122,11 @@ marker (`…`) when it exceeds the limit.
 | 4 | PR creation (`release/dev-to-main-<timestamp>`) | Yes |
 | 5 | Status check wait & merge (default 10 min) | Yes |
 | 6 | Audit logging (merge hash, PR URL) | No |
-| 7 | Sync dev with main (`syncDevWithMain()`) | No |
-| 8 | Verify release merge (gating — tag exists, ancestor of main) | Yes |
-| 8.5 | Discord notification (non-blocking) | No |
-| 9 | Close work items (non-blocking) | No |
+| 7 | Verify release merge (gating — tag exists, ancestor of main) | Yes |
+| 7.5 | Discord notification (non-blocking) | No |
+| 8 | Close work items (non-blocking) | No |
+| 8.5 | Post-release branch cleanup (non-blocking) | No |
+| 9 | Sync dev with main — **last** and **non-fatal**: a failure warns and names the recovery command `git push origin dev`; exit code 5 is reserved | No |
 
 ### Pre-flight audit refresh (`--refresh-audits`)
 
@@ -136,9 +141,11 @@ it can never run unbounded. `--refresh-audits` is a wrapper-only flag (never
 forwarded to the merge script). The refresh's re-audits are **ship-triggered**
 (`audit_runner.py issue <id> --strict --ship-triggered`), so a pre-flight
 refresh — like the in-gate remediation, see Step 2 — never arms
-`needsProducerReview` on the very items the release is about to ship
-(SA-0MW92TODX00064XQ). The surfaced offline-refresh hint stays marker-free
-(operator-invoked).
+`needsProducerReview` for an unchanged passing re-audit of an item the release
+is about to ship, while a failing re-audit or a content-change re-audit still
+flags (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1 — see the audit-skill
+reference's *Producer-review flag lifecycle*). The surfaced offline-refresh
+hint stays marker-free (operator-invoked).
 
 ### Step 2: Audit readiness gate (exit 6)
 
@@ -186,14 +193,21 @@ runner failure `timeout` / `concurrency` / `provider` / `error`, so an
 infrastructure failure is distinguishable from a work verdict (surfaced as the
 `category` field on the blocking entry and in the reason text).
 
-**Ship-triggered marker (SA-0MW92TODX00064XQ):** every in-gate remediation
-re-audit includes `--ship-triggered`, so a release-gate verification re-audit —
-unlike an operator-invoked run — leaves `needsProducerReview` untouched for
-both `Yes` and `No` verdicts (the release never arms the producer queue it is
-itself gated on). The surfaced **manual remediation commands stay marker-free
-and independent**: `buildRemediationCommand()` emits `audit_runner.py issue
-<id> --strict` (no marker), the budget-exhausted/offline-refresh hint emits
-`audit_runner.py batch --strict` (no marker), and the content-freshness probe
+**Ship-triggered marker (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1):** every
+in-gate remediation re-audit includes `--ship-triggered`, so a release-gate
+verification re-audit — unlike an operator-invoked run — leaves
+`needsProducerReview` untouched **only for a passing verdict on unchanged
+work** (a prior passing audit with the same content fingerprint, or
+never-reviewed work with no review baseline), so the release never re-arms the
+producer queue for work it is itself gated on. The marker never swallows a
+failure or change signal: a ship-triggered `No` verdict, or a ship-triggered
+`Yes` whose audited content changed since the last review, still sets
+`needsProducerReview` exactly as an independent audit would (the full truth
+table lives in the audit-skill reference, *Producer-review flag lifecycle*).
+The surfaced **manual remediation commands stay marker-free and independent**:
+`buildRemediationCommand()` emits `audit_runner.py issue <id> --strict` (no
+marker), the budget-exhausted/offline-refresh hint emits `audit_runner.py
+batch --strict` (no marker), and the content-freshness probe
 `audit_runner.py check-freshness <id> --json` accepts no marker — an
 operator-invoked remediation re-audit therefore flags independently exactly as
 an interactive audit would. The same contract applies to the pre-flight
@@ -228,17 +242,22 @@ audit whose content is unchanged is treated as trustworthy (no re-audit): a
 passing verdict is fresh; a failing verdict is a current genuine failure and
 blocks immediately. Legacy (fingerprint-less) audits, content changes, and
 probe errors fall back to the time gate / re-audit path. The probe is only
-attempted when the stored report actually carries the **versioned**
-`Audit content fingerprint (v2):` line — mirroring the runner's
-`AUDIT_CONTENT_FINGERPRINT_PREFIX` constant — (`hasContentFingerprint()`), so
-fingerprint-less items never spawn the runner. Legacy unversioned reports
+attempted when the stored report actually carries a **versioned** marker
+line — either `Audit content fingerprint (v2):` or
+`Audit content fingerprint (v3):`, mirroring the runner's
+`AUDIT_CONTENT_FINGERPRINT_PREFIXES` dict (schema 2 retained through the
+lockstep transition, SA-0MX1TWA02003XA6F) — (`hasContentFingerprint()`), so
+fingerprint-less items never spawn the runner. The gate reader accepts **both**
+accepted marker versions; the reader's version-to-prefix map lives in
+`check-audit-gate.js` and must stay in sync with the runner's set `{2, 3}`.
+Legacy unversioned reports
 (`Audit content fingerprint: <hex>`) are deliberately **not** matched: their
 fingerprints were computed with superseded formulas and cannot be recomputed,
 so they fall back to the time gate exactly like fingerprint-less audits.
 
 **Content-freshness contract (SA-0MVTU2643004QTQN):** content-fresh audits are
-trusted regardless of `updatedAt` — when the stored v2 content fingerprint
-still matches the work item, the time gate never overrides that verdict, so a
+trusted regardless of `updatedAt` — when the stored content fingerprint
+(either accepted schema) still matches the work item, the time gate never overrides that verdict, so a
 `wl sync`-moved `updatedAt` can never force a re-audit of unchanged content.
 The probe invocation is `audit_runner.py check-freshness <id> --json`; the
 runner accepts `--json` (its output is already a single JSON object), and the

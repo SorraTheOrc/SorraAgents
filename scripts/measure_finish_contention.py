@@ -1021,6 +1021,14 @@ def _finish_fanout_harness(
         implement.ENV_FINISH_LOCK_TIMEOUT
     )
     previous_skip = os.environ.pop(implement.ENV_TEST_SCOPE_SKIP, None)
+    # Isolate the per-work-item child lock (SA-0MX4SK5L9009YWBS): every
+    # session now takes its own item's lock, so the fan-out must use a
+    # throwaway store rather than the developer's ``.worklog/locks`` — even
+    # when the harness runs standalone (`python3 scripts/... fanout`).
+    previous_child_lock_dir = os.environ.get(implement.ENV_CHILD_LOCK_DIR)
+    os.environ[implement.ENV_CHILD_LOCK_DIR] = str(
+        Path(main_checkout).parent / "child-locks"
+    )
     os.environ[implement.ENV_FINISH_LOCK_TIMEOUT] = str(lock_timeout_seconds)
     try:
         with contextlib.ExitStack() as stack:
@@ -1186,6 +1194,10 @@ def _finish_fanout_harness(
             os.environ[implement.ENV_FINISH_LOCK_TIMEOUT] = previous_timeout
         if previous_skip is not None:
             os.environ[implement.ENV_TEST_SCOPE_SKIP] = previous_skip
+        if previous_child_lock_dir is None:
+            os.environ.pop(implement.ENV_CHILD_LOCK_DIR, None)
+        else:
+            os.environ[implement.ENV_CHILD_LOCK_DIR] = previous_child_lock_dir
 
 
 def _load_implement():
@@ -1250,8 +1262,13 @@ def measure_fanout(
                 label = f"fanout-{index}"
                 started = time.monotonic()
                 try:
+                    # Each session finishes its **own** item: the per-child
+                    # lock (SA-0MX4SK5L9009YWBS) forbids two finishes for one
+                    # item, while the fan-out this harness measures is the
+                    # different-items overlap of the pre-lock suite on the
+                    # shared main checkout.
                     report = implement.phase_finish(
-                        "WL-FANOUT", json_output=True, no_refactor=True
+                        f"WL-FANOUT-{index}", json_output=True, no_refactor=True
                     )
                 except Exception as error:  # noqa: BLE001 - reported per row
                     report = {"success": False, "message": repr(error)}

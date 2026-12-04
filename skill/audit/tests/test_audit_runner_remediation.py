@@ -100,6 +100,68 @@ def _git_runner():
     return runner
 
 
+#: The actionable refusal ``main_checkout_dev_commit_refusal`` returns when the
+#: audit runs from the ``dev`` main checkout. Patched in explicitly so the
+#: cases never depend on the ambient checkout (AC5).
+REFUSAL_MESSAGE = (
+    "Refusing to commit on 'dev' in the main checkout "
+    "(/home/rgardler/projects/SorraAgents): the main checkout's dev must "
+    "only fast-forward from an already-pushed tip"
+)
+
+
+def _cfp_chore_item(chore_id: str, key: str, *, status: str = "open") -> dict:
+    """An existing CFP tracking chore as ``wl list --json`` reports it."""
+    return {
+        "id": chore_id,
+        "title": f"ruff chore for {key}",
+        "description": f"Tracking.\n\n{audit_runner.CFP_CHORE_KEY_PREFIX} {key}",
+        "status": status,
+        "issueType": "chore",
+    }
+
+
+def _tracking_runner(*, existing: list[dict] | None = None,
+                     create_ids: list[str] | None = None):
+    """Runner for the tracking block: answers ``wl list``/``wl create`` and
+    records every command so ``git add``/``git commit`` can be ruled out."""
+    commands: list[list[str]] = []
+    created = list(create_ids or ["CHORE-NEW"])
+    runner = mock.MagicMock()
+
+    def _side(cmd, **kwargs):
+        commands.append(list(cmd))
+        joined = " ".join(cmd)
+        if " list " in f" {joined} ":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"success": True,
+                                   "workItems": list(existing or [])}),
+                stderr="",
+            )
+        if " create " in f" {joined} ":
+            cid = created.pop(0) if len(created) > 1 else created[0]
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"success": True,
+                                   "workItem": {"id": cid}}),
+                stderr="",
+            )
+        if joined.startswith("git log --all"):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"{audit_runner._TOUCHED_FILES_COMMIT_MARKER}abc1234\nsrc/bad.py\n",
+                stderr="",
+            )
+        if joined.startswith("git rev-parse"):
+            return SimpleNamespace(returncode=0, stdout="abc1234\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    runner.side_effect = stateful_wl_side_effect(_side)
+    runner.commands = commands
+    return runner, commands
+
+
 def _run_loop(tmp_path, cq_findings, fp_screen_results, runner=None,
               screen_returns=None, cq_returns=None, **kwargs):
     """Invoke _run_remediation_loop with the standard mocks applied."""
@@ -612,6 +674,75 @@ class TestRemediationLoop:
         assert results["iterations"] == 0
         assert not (tmp_path / "ruff.toml").exists()
 
+    def test_refusal_skips_config_edit_and_commit_but_keeps_chore_tracking(
+        self, tmp_path, capsys,
+    ):
+        """AC4: a refused remediation skips only the config-edit/commit path.
+
+        No ``apply_ruff_remediation`` / ``_commit_config_remediation`` call and
+        no ``git add``/``git commit`` command; the actionable refusal is
+        recorded in ``remediation_refused`` and printed to stderr. Crucially,
+        the tracked-work-items block still runs — the existing chore is reused
+        and stamped on the entry — which is what makes this case RED today.
+        """
+        finding = _finding(severity="medium")
+        entry = _screen_entry(finding)
+        key = audit_runner._fp_finding_key(finding)
+        runner, commands = _tracking_runner(
+            existing=[_cfp_chore_item("CHORE-9", key)],
+        )
+        with (
+            mock.patch.object(
+                audit_runner, "main_checkout_dev_commit_refusal",
+                return_value=REFUSAL_MESSAGE,
+            ),
+            mock.patch.object(
+                linter_runner, "apply_ruff_remediation",
+            ) as apply_mock,
+            mock.patch.object(
+                audit_runner, "_commit_config_remediation",
+            ) as commit_mock,
+        ):
+            results = _run_loop(tmp_path, [finding], [entry], runner=runner)
+        # Only the config-edit / commit path is skipped.
+        apply_mock.assert_not_called()
+        commit_mock.assert_not_called()
+        git_mutations = [
+            c for c in commands
+            if c[:1] == ["git"] and len(c) > 1
+            and c[1] in {"add", "commit", "push"}
+        ]
+        assert git_mutations == []
+        assert results["iterations"] == 0
+        assert results["remediation_refused"] == REFUSAL_MESSAGE
+        err = capsys.readouterr().err
+        assert "audit remediation skipped:" in err
+        assert REFUSAL_MESSAGE in err
+        # Tracking still ran: the existing chore is reused (not re-created).
+        assert entry["tracked_chore_id"] == "CHORE-9"
+        assert results["chores_reused"] == [{"id": "CHORE-9", "key": key}]
+        assert results["chores_created"] == 0
+
+    def test_refusal_flags_producer_once_for_untracked_cfp(self, tmp_path):
+        """AC3 at loop level: a refused remediation of an untracked medium/low
+        CFP still creates exactly one tracking chore (no duplicate)."""
+        finding = _finding(severity="medium")
+        entry = _screen_entry(finding)
+        runner, commands = _tracking_runner(existing=[])
+        with mock.patch.object(
+            audit_runner, "main_checkout_dev_commit_refusal",
+            return_value=REFUSAL_MESSAGE,
+        ):
+            results = _run_loop(tmp_path, [finding], [entry], runner=runner)
+        assert results["chores_created"] == 1
+        assert len(results["chore_items"]) == 1
+        cfp_creates = [
+            c for c in commands
+            if " create " in f" {' '.join(c)} "
+            and audit_runner.CFP_CHORE_KEY_PREFIX in " ".join(c)
+        ]
+        assert len(cfp_creates) == 1
+
     def test_cmd_issue_wires_remediation_loop_after_screen(self, capsys):
         """The loop is invoked from the pipeline for a remediable CFP finding
         (after the screen, before the blocking decision). The loop itself is
@@ -622,15 +753,24 @@ class TestRemediationLoop:
         def _neutral_loop(**kwargs):
             captured["cq_findings"] = kwargs.get("cq_findings")
             captured["fp_screen_results"] = kwargs.get("fp_screen_results")
-            # Simulate a post-remediation re-hash: the loop's fingerprint
-            # differs from the pre-loop one (F2 AC3 propagation).
+            # Simulate a post-remediation re-hash (F2 AC3 propagation): the
+            # re-hash runs over the audit's shared prefetched rows
+            # (SA-0MX1UQUII001SXTX) and yields the same item-data digest —
+            # config commits never change the hashed payload. The report
+            # must embed the re-hashed value, which the persist-time
+            # recompute reproduces.
+            rehashed = audit_runner._compute_content_fingerprint(
+                None, "TEST-1",
+                work_item=kwargs.get("work_item"),
+                acceptance_criteria=kwargs.get("acceptance_criteria"),
+            )
             return {
                 "iterations": 1,
                 "max_iterations": 3,
                 "exhausted": False,
                 "commits": [],
                 "fingerprint_before": kwargs.get("content_fingerprint"),
-                "fingerprint_after": "fp-post-remediation",
+                "fingerprint_after": rehashed,
                 "cq_findings": kwargs.get("cq_findings"),
                 "fp_screen_results": kwargs.get("fp_screen_results"),
             }
@@ -710,13 +850,25 @@ class TestRemediationLoop:
         assert captured["fp_screen_results"][0]["classification"] == \
             "confident-false-positive"
         assert captured["cq_findings"] == [finding]
-        # The loop's re-hashed fingerprint replaced the pre-loop one and is
-        # what the report embeds (freshness gate stable after remediation).
+        # The re-hashed fingerprint is what the report embeds: the persist-
+        # time recompute (same rows, same item data) reproduces the loop's
+        # re-hash — config commits never change the hashed payload — so the
+        # freshness gate stays stable after remediation. The digests here
+        # are computed from the mocked item (empty-row prose fallback).
         report = capsys.readouterr().out
-        assert "fp-post-remediation" in report
+        expected = audit_runner._compute_content_fingerprint(
+            None, "TEST-1",
+            work_item={
+                "id": "TEST-1",
+                "description": "## Acceptance Criteria\n- AC1: thing",
+                "status": "in_progress",
+            },
+            acceptance_criteria=[],
+        )
+        assert expected is not None
         assert (
-            f"{audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX}"
-            "fp-post-remediation" in report
+            f"{audit_runner.AUDIT_CONTENT_FINGERPRINT_PREFIX}{expected}"
+            in report
         )
 
 

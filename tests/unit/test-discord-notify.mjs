@@ -655,11 +655,23 @@ function writeCompositionConfig(path, { webhookUrl = WEBHOOK_PROJECT, descriptio
 }
 
 describe('discord-notify: project description + pitch (SA-0MUVWL09T001N5P4)', () => {
-  let savedKey;
-  beforeEach(() => { savedKey = process.env.DEEPSEEK_API_KEY; });
+  const LLM_ENV_KEYS = [
+    'DEEPSEEK_API_KEY', 'LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY_ENV',
+    'LLM_API_KEY', 'LLM_TIMEOUT_MS',
+  ];
+  let savedEnv;
+  beforeEach(() => {
+    savedEnv = {};
+    for (const key of LLM_ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
   afterEach(() => {
-    if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY;
-    else process.env.DEEPSEEK_API_KEY = savedKey;
+    for (const key of LLM_ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
   });
 
   test('extractReadmePitch returns the leading prose before the first ## heading', async () => {
@@ -730,6 +742,28 @@ describe('discord-notify: project description + pitch (SA-0MUVWL09T001N5P4)', ()
       llmFetchFn: stubLlmFetch('One. Two. Three. Four.'),
     });
     assert.equal(pitch, 'One. Two. Three.');
+  });
+
+  test('resolveProjectPitch generates the pitch via the local proxy author model (SA-0MX10FLAI002LEBE)', async () => {
+    process.env.LLM_BASE_URL = 'http://localhost:8000/v1';
+    process.env.LLM_MODEL = 'author';
+    // No DEEPSEEK_API_KEY: the local proxy is keyless.
+    const mod = await import(DISCORD_NOTIFY_PATH);
+    const dir = makeTempProject();
+    let requestUrl;
+    const pitch = await mod.resolveProjectPitch(dir, {
+      globalConfigPath: join(dir, 'none.yaml'),
+      readmeContent: '# Project\n\nA tool for testing releases.',
+      llmFetchFn: async (url) => {
+        requestUrl = url;
+        return {
+          ok: true,
+          json: async () => ({ choices: [{ message: { content: 'Project is a tool for testing releases.' } }] }),
+        };
+      },
+    });
+    assert.equal(requestUrl, 'http://localhost:8000/v1/chat/completions');
+    assert.equal(pitch, 'Project is a tool for testing releases.');
   });
 
   test('resolveProjectPitch omits the pitch when generation is unavailable', async () => {

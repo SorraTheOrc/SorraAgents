@@ -53,6 +53,12 @@ Before merging `dev` into `main`, the Release Manager **must** verify:
    - Smoke tests have passed locally.
    - Critical tests have passed locally.
    - The full test suite has passed locally (see [Release Tests](./release-tests.md) for commands).
+   - The repository build (`npm run build`) passes and type-checks the **full**
+     source tree, package subtrees included. Tests do not type-check, so this
+     is a separate requirement; the release's [Build / Type-Check
+     Gate](#build--type-check-gate) enforces it on the merged tree. A build
+     script whose `tsconfig`/include omits `packages/*` is a project-side
+     configuration error, not an accepted state.
 
 2. **No open merge conflicts**
    - Ensure `dev` has no unresolved conflicts with `main`.
@@ -161,14 +167,19 @@ The script will:
 4. Merge `dev` into the release branch (`dev` → `main`).
 5. **Regenerate derived version files** — when `package.json` declares a
    `build` script, run `npm run build` on the merged tree and commit the
-   regenerated tracked files (non-fatal; see [Derived Version File
-   Regeneration](#derived-version-file-regeneration)).
-6. Create an **annotated git tag** `v<new-version>` on the merge commit.
-7. Push the merge branch and the tag to `origin`.
-8. Create a **GitHub Pull Request** from the temp branch to `main`.
-9. Wait for required status checks to pass on the PR (if any are configured).
-10. Merge the PR using `gh pr merge --merge --delete-branch`.
-11. Record an audit comment in the worklog with the merge commit hash,
+   regenerated tracked files (non-fatal *for regeneration*; see [Derived
+   Version File Regeneration](#derived-version-file-regeneration)).
+6. **Build / type-check gate** — run the repository's build
+   (`package.json` `scripts.build`) on the merged tree and **block the
+   release** on failure (see [Build / Type-Check Gate](#build--type-check-gate)).
+   A tree that does not compile is never tagged or promoted. `SHIP_BUILD_SKIP=1`
+   bypasses (logged; not recommended).
+7. Create an **annotated git tag** `v<new-version>` on the merge commit.
+8. Push the merge branch and the tag to `origin`.
+9. Create a **GitHub Pull Request** from the temp branch to `main`.
+10. Wait for required status checks to pass on the PR (if any are configured).
+11. Merge the PR using `gh pr merge --merge --delete-branch`.
+12. Record an audit comment in the worklog with the merge commit hash,
     PR number, and approver identity.
 
 Example with custom bump:
@@ -312,7 +323,8 @@ v0.1.11"); v1.0.0/v1.2.3 never existed as release tags.
    `getCandidateItemsFn`/`runCloseCommand`/`getCloseStateFn` boundaries; the
    unit tests inject fakes, so running the test suite has zero effect on the
    worklog.
-2. **Merge-verification guard** — `run-release.js` Step 8 calls
+2. **Merge-verification guard** — `run-release.js` Step 9 (inside
+   `runVerifiedPostReleaseTail()`) calls
    `verifyReleaseMerge(version)` (tag exists on origin + tag commit is an
    ancestor of `origin/main`) before closing anything; failure aborts with exit
    code 11 and closes nothing.
@@ -365,10 +377,13 @@ Trigger and constraints:
   would-be regeneration line instead) and only when `package.json` declares a
   `build` script (`scripts.build`). Repos without a build script are
   unaffected.
-- **Non-fatal:** a failed or slow build logs
+- **Non-fatal for regeneration:** a failed or slow build logs
   `Warning: derived version file regeneration failed (continuing with release)`
-  and the release continues — mirroring the post-bump CHANGELOG step. A build
-  failure never aborts the release or changes its exit code.
+  and *this step* continues — mirroring the post-bump CHANGELOG step. This
+  non-fatal contract covers committing regenerated files only. A build
+  **failure** is separately fatal: the [Build / Type-Check
+  Gate](#build--type-check-gate) below runs the same build and blocks the
+  release, so a tree that does not compile is never tagged.
 - **Tracked files only:** regenerated files are staged with `git add -u`, so new
   untracked build droppings (e.g. `dist/`) are never committed. A derived file
   that is generated fresh (untracked/gitignored) is out of scope — the fix
@@ -392,6 +407,44 @@ Trigger and constraints:
 Implementation: `skill/ship/scripts/release/regenerate-version.js` (invoked by
 `merge-dev-to-main.sh` after the dev merge, before the tag).
 
+### Build / Type-Check Gate
+
+The full-suite gate runs the test suite on the merged tree, but **tests do not
+substitute for type-checking**: every test runner in the framework (vitest,
+`node --test`, pytest) transpiles or interprets the source, so a TypeScript
+tree that does not compile can still show a green suite. The release therefore
+runs a separate, **fatal** build assertion on the merged tree, between the
+derived-file regeneration step and the tag (alongside the full-suite gate):
+
+- It runs the repository's build (`package.json` `scripts.build`) via
+  `npm run build`. **A build failure blocks the release** (non-zero exit before
+  tagging, PR creation or promotion).
+- It is **independent of derived-file regeneration**, which keeps its own
+  non-fatal semantics for *its* purpose (committing regenerated files). The
+  assertion never relies on the regeneration step's outcome.
+- **Repos without a `scripts.build` are unaffected** — the assertion is a
+  documented no-op.
+- **`SHIP_BUILD_SKIP=1`** bypasses it, mirroring `SHIP_TEST_SKIP`. The bypass
+  is explicit, must be documented in the release record, and is logged loudly
+  by the script; it is not recommended.
+- A tree whose build fails is blocked **before the tag is created**, so a
+  broken build never reaches `main` (the v1.0.30 incident: a merge dropped an
+  export while leaving its consumers, producing 9 `TS2305`/`TS2724` errors that the green suite did not catch).
+
+**Project-side configuration error — package subtrees.** The gate is only as
+strong as the project's build script. A `build` (or `typecheck`) command must
+cover the **full source tree**, including package subtrees. A root `tsc` whose
+`tsconfig.json` `include` is `["src/**/*"]` does **not** cover
+`packages/*/src/**`, so type errors under `packages/*` stay invisible. Point
+the build/typecheck script at a project-wide `tsconfig` (or one `tsc -b` per
+package) that includes every package subtree. A build that misses package
+subtrees is a **project-side configuration error**, not an accepted release
+state — the release gate cannot compensate for it.
+
+Implementation: `skill/ship/scripts/release/assert-build.mjs` (invoked by
+`merge-dev-to-main.sh` after regeneration, before the tag). Tests:
+`tests/test_release_build_gate.py` and `tests/node/test-assert-build.mjs`.
+
 ### Tag Collision Handling
 
 If a git tag already exists for the computed version (e.g., from a prior
@@ -402,6 +455,64 @@ case:
 2. Decide whether to bump the version manually (e.g., `--bump minor` instead
    of patch) or delete the conflicting tag.
 3. Re-run the release script.
+
+## Partial Release Recovery (`--finish-release`)
+
+If a release **landed on `main`** (merge, PR and tag pushed) but its
+post-release tail never ran — the 2026-11-26 `v0.2.0` case — do **not** re-run
+the normal release. Re-running `run-release.js` cannot work: the released tag
+already exists, so the newly-created-tag gate refuses the run with exit **14**
+by design (SA-0MV13B5WO008CYXA). A partially-applied tail is finished with the
+supported recovery command:
+
+```bash
+node $(skill_path ship)/scripts/run-release.js --finish-release <version>
+# e.g. the 2026-11-26 recovery:
+node $(skill_path ship)/scripts/run-release.js --finish-release 0.2.0
+```
+
+Run it from the **main checkout**, not a worktree.
+
+### What it does
+
+It runs **only the verified post-release tail**, through the same
+`runVerifiedPostReleaseTail()` helper the normal release uses:
+
+1. **Verify the release merge** — the tag `v<version>` exists on `origin` and
+   its commit is an ancestor of `origin/main`. If this fails, the command exits
+   **11** and nothing downstream runs.
+2. **Discord notification** — the confirmed release is announced exactly once
+   per run, with explicit `{ tagCreatedByThisRun: true }` provenance.
+3. **Close work items** — `Shipped in v<version>` closure, idempotent: items
+   that already carry the marker are skipped.
+4. **Branch cleanup.**
+5. **Sync `dev` with `main`** (last, non-fatal).
+
+It performs **no merge, no PR, no tag creation, no version bump and no Code
+Freeze marker**, and it runs **before** every gating check, so it completes the
+tail even while other gates would fail.
+
+### Exit codes
+
+| Exit | Meaning |
+|------|---------|
+| 0 | The verified post-release tail completed |
+| 11 | Merge verification failed — nothing notified, closed, cleaned up or synced |
+| 13 | Invalid/unknown argument (including an invalid or missing version) — nothing executed |
+
+### Caveats
+
+- **Notification is at-most-once.** Re-running the command re-announces the
+  release. This is documented and accepted (no dedupe store is added —
+  explicitly out of scope), so run it once per recovery.
+- **Closure is idempotent.** Re-running does not re-close or re-annotate an item
+  already carrying the `Shipped in v<version>` marker.
+- **Provenance is verification-based.** Unlike a normal release (which proves
+  *this* run created the tag from a pre-run tag snapshot), the recovery path
+  proves the release landed via `verifyReleaseMerge()` and supplies
+  `{ tagCreatedByThisRun: true }` only after that verification succeeds. The
+  notifier still fails closed by default, so a pre-existing tag is never
+  announced on the normal path (SA-0MV0QEI3Q0063KH3).
 
 ## Rollback
 

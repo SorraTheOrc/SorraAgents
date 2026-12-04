@@ -163,12 +163,18 @@ For each identified pressure, proposes **concrete remediation actions**:
 | pace | Suggest throttling concurrent work |
 
 Each action includes the target PID/path, justification, and expected impact.
+One action is proposed per distinct target: the same process set suggested by
+several elevated metrics (e.g. memory usage and swap) appears once.
 
 ### Step 4 — Approval Gate
 
 The skill **stops** and presents the full findings (before table, analysis,
 proposed actions) to the operator/producer. **No destructive action is
 taken** before explicit approval.
+
+Each finding is printed **exactly once per run**, so the numbered
+proposed-actions table is the only place actions are listed and every
+numbered row maps to exactly one action.
 
 The operator reviews the proposed actions and approves or declines each one.
 Only explicitly approved actions are executed.

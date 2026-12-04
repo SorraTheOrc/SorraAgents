@@ -87,6 +87,20 @@ This completes the <skill_name> process for <id> (<title>).
   with the verdict column literally `met` or `unmet`. AC numbers run
   1..N in the order given. When no criteria were evaluated, a single
   `| — | No acceptance criteria supplied | — | — |` row is rendered.
+- **Work-Item Acceptance Criteria** (optional): rendered only when the caller
+  supplies the worklog acceptance-criteria **table rows**
+  (`--ac-table` / `work_item_acceptance_criteria`). Rows are
+  `| <ac#> | <Description> | <Status> |` with the table status carried
+  **verbatim** (`met`/`unmet`/`partial`/`modified`); a row with no status (the
+  description-prose fallback of an un-migrated store) renders `—` and is never
+  guessed from the criterion text. `modified` rows additionally list the
+  preserved original wording and the justification under
+  `### Modified criteria (advisory)`. **Status is advisory** (ContextHub
+  decision Q3): this section never changes the session AC table, the pane
+  status or the Conclusion. Omitted entirely (no heading) when no rows are
+  supplied, so an un-migrated caller's report is byte-identical to before.
+  It sits after the session AC table and before `## Meta-Data`
+  (SA-0MWY748UW002KTPK).
 - **Meta-Data**: each field on its own bullet as `<icon> <text>`; `Children`
   is a plain count (no ContextHub icon exists for it). Deterministic from
   `wl show <id> --children --json` (see [Meta-Data](#meta-data) below).
@@ -124,6 +138,27 @@ This completes the <skill_name> process for <id> (<title>).
 
 The default (`None`) is auto-detection (steps 2-5), which is what keeps
 agent-pasted reports escape-free.
+
+#### Audit verdict gate (SA-0MWIIOMY10054VJI)
+
+**`✅ Ready to ship` in the Conclusion implies the audit passed.** When the
+report is rendered by the **audit** skill (`--skill-name audit`, case-
+insensitive), the verdict is gated on the resolved audit verdict in addition to
+the session ACs:
+
+- audit `readyToClose: true` (legacy `Ready to close: Yes`) **and** every
+  session AC `met` ⇒ `✅ Ready to ship`;
+- audit `readyToClose: false` (legacy `Ready to close: No`) ⇒
+  `🚫 Not ready to ship`, followed by
+  ``Audit verdict: Ready to close: No — see `wl audit-show <id> --json`.``;
+- no persisted audit at all ⇒ `🚫 Not ready to ship` (fail closed), followed by
+  ``Audit verdict: not run — no persisted audit for <id>.``
+
+The header (`# Completed audit` / `# Incomplete audit`) derives from the same
+gated status, so the header and the Conclusion can never disagree. The verdict
+is resolved from data the renderer already fetches (`auditResult` or the legacy
+`audit` mirror) — no extra `wl` calls. Every other skill is unchanged: it never
+consults the audit verdict.
 - **Terminator**: the rendered report's final line is `</end_session>` on its own line (only for terminal sessions; question-ended sessions omit the report and the marker).
 
 ### Producer Actions
@@ -286,14 +321,19 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
   [--producer-actions "<producer actions needed to complete the CURRENT stage; blocking only — omit for 'None needed'>"] \
   [--notes "<freeform context/caveats/assumptions>"] \
   [--next-action <review|plan|implement|...>] \
-  [--use-case "<use-case string>"]
+  [--use-case "<use-case string>"] \
+  [--ac-table]
 ```
 
 > **Note:** The `--ac` values record the **skill session's** own deliverables
 > — not the work item's feature acceptance criteria. Pass the concrete
 > outcomes the skill itself produces (e.g. "brief drafted", "children
 > created", "build green"); the work item's feature ACs belong in the
-> **Use Cases** section (SA-0MTQY7YM5009J6QR).
+> **Use Cases** section (SA-0MTQY7YM5009J6QR). `--ac-table` is the one
+> exception to "feature ACs never appear": it renders the work item's AC
+> **table rows** in a separate advisory section with their status, so a
+> `met`/`modified` criterion is visible verbatim without touching the
+> session verdict.
 
 ```bash
 # Example: intake skill passes its own skill-session deliverables
@@ -380,27 +420,43 @@ than stacking a second one.
 - `render_report(...)` → full report markdown. Accepts an optional
   ``use_cases`` parameter (list of strings or ``None``); when provided,
   a ``## Use Cases`` section is rendered between the title line and the
-  headline.
+  headline. The optional ``audit_verdict`` parameter
+  (``"yes"``/``"no"``/``"unknown"``) gates the Conclusion for the **audit**
+  skill (fails closed when omitted — see
+  [Audit verdict gate](#audit-verdict-gate-sa-0mwiiomy10054vji)). The optional
+  ``work_item_acceptance_criteria`` parameter takes worklog AC **table rows**
+  (``id``, ``text``, ``status``, ``original_text``, ``justification``;
+  camelCase CLI rows and legacy 4-tuples also accepted) and renders the
+  advisory `## Work-Item Acceptance Criteria` section
+  (SA-0MWY748UW002KTPK).
+- `normalise_work_item_acceptance_criteria(rows)` → the advisory rows
+  (``ac``, ``text``, ``status``, ``original_text``, ``justification``);
+  `render_work_item_acceptance_criteria(rows)` → the rendered section lines
+  (``[]`` when no rows).
 - `render_metadata(work_item, children=None, audit_result=None)` → the `## Meta-Data` bullet block. `audit_result` is the **top-level** `auditResult` object from the `wl show --json` envelope; when omitted, the legacy `workItem.auditResult` / `workItem.audit` fallbacks apply (see the precedence list above).
-- `render_report_from_workitem(work_item, *, skill_name, headline, acceptance_criteria, ..., children=None, audit_result=None, use_cases=None, colour=None)` → full report from an already-fetched work-item dict plus the envelope's structured `auditResult`.
+- `render_report_from_workitem(work_item, *, skill_name, headline, acceptance_criteria, ..., children=None, audit_result=None, use_cases=None, colour=None)` → full report from an already-fetched work-item dict plus the envelope's structured `auditResult`. It resolves the audit verdict and forwards it to `render_report`, so an audit report's Conclusion always agrees with its Meta-Data `Audit:` line.
 - `normalise_producer_actions(producer_actions)` → collapses routine-only
   producer actions to `None needed` (returning genuine blocking text
   verbatim) and writes **one** stderr diagnostic naming the discarded text.
   It delegates to the single shared classifier
   `shared/herdr_pane.py:normalise_producer_actions`, which the pane
   status derivation consumes too, so both paths agree by construction.
-- `render_from_wl(skill_name, work_item_id, ..., use_cases=None, colour=None)` → fetches the `wl show <id> --children --json` envelope and threads its top-level `auditResult` into the metadata.
+- `render_from_wl(skill_name, work_item_id, ..., use_cases=None, colour=None, include_ac_table=False)` → fetches the `wl show <id> --children --json` envelope and threads its top-level `auditResult` into the metadata. With `include_ac_table=True` it also reads the item's AC table rows through the shared reader (`shared.tree_coverage.fetch_acceptance_criteria`, prose fallback included) for the advisory section; the read is fail-open (a reader failure omits the section with one stderr diagnostic and never breaks the report).
 - `colour_enabled(env=None, stream=None)` → whether ANSI colour may be
   emitted into `stream` (see [Colour capability](#colour-capability-ac3-sa-0mvyez3v3004aqxn)).
-- CLI (`render_report.py <id> --skill-name ... --ac ... --use-case ... [--colour|--no-colour]`): fetches the item
+- CLI (`render_report.py <id> --skill-name ... --ac ... --use-case ... [--ac-table] [--colour|--no-colour]`): fetches the item
   via `wl show <id> --children --json` (worklog store resolved via the
   shared prefix-to-sibling scan, so it works from any cwd incl. git
   worktrees) and prints the report. Use `--use-case` (repeatable) to
-  supply use-case strings; `--colour` forces escapes into a non-terminal
+  supply use-case strings; `--ac-table` adds the advisory work-item AC
+  section from the AC table (prose fallback for an un-migrated store);
+  `--colour` forces escapes into a non-terminal
   sink and `--no-colour` guarantees plain text (default: auto-detect).
 
-Tests: `./tests/test_render_report.py` (offline — fixture JSON,
-no live `wl` calls). Agent test execution must go through the
+Tests: `./tests/test_render_report.py` and
+`./tests/test_render_report_ac_table.py` (offline — fixture JSON and the
+shared `shared.tests.ac_table_fixtures`, no live `wl` calls). Agent test
+execution must go through the
 test skill (`/skill:test`) — the Test execution policy in
 AGENTS_GLOBAL.md prohibits direct `pytest` invocations.
 

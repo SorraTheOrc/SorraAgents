@@ -129,7 +129,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,11 +169,13 @@ from shared.skill_extensions import (
 from shared.test_tmpdir import prune_stale_test_roots, resolve_test_tmpdir
 from shared.timing import Timer
 from test_cache import (
+    ABORT_EXIT_CODE,
     DEFAULT_TTL_SECONDS,
     STATE_CHANGED_EXIT_CODE,
     STATE_CHANGED_NOTICE_CODE,
     Runner,
     _default_runner,
+    is_abort_result,
     is_worktree_clean,
     query_cached,
     run_cached,
@@ -263,7 +265,15 @@ NOTICE_SUITE_TIMEOUT = "suite_timeout"
 #: so the runner and the cache cannot drift.
 NOTICE_STATE_CHANGED_DURING_RUN = STATE_CHANGED_NOTICE_CODE
 
-#: Stable code for the **non-fatal** resolution notice that a pinned
+#: Stable code for the **non-fatal** notice that a green verdict was served
+#: from the cache after an aborted (hang/killed) run on the same unchanged
+#: git state (SA-0MWEURY420040OMD). The preserved green entry is served *and*
+#: the earlier abort is named, so the gate never silently accepts an abort as
+#: green; ``success`` stays True and the exit status is unchanged (the tree's
+#: green verdict is still valid evidence within the TTL).
+NOTICE_GREEN_PRESERVED_AFTER_ABORT = "green_preserved_after_abort"
+
+#: Stable code for the **non-fatal** notice that a pinned
 #: ``.pi/test-config.json`` ``suiteCommands`` list does not cover some of the
 #: project's hidden skill test directories (SA-0MVQQ9NV4005UKYZ AC3). It is a
 #: notice, never a failure: the pinned list is still returned verbatim and the
@@ -1066,40 +1076,52 @@ class ChangedScopeSelection(NamedTuple):
     """Result of changed-file → test-command selection.
 
     ``commands`` is ``None`` when no safe subset is available, in which case
-    ``reason`` names the specific cause. ``group`` records the named test
-    group that matched when selection came from ``.pi/test-config.json``.
+    ``reason`` names the specific cause. ``group`` records every named test
+    group that matched in ``.pi/test-config.json`` (``None`` when selection
+    came from file-level convention mapping). A change set can match more
+    than one group, so the result is a frozenset rather than a single name
+    (SA-0MWGB25NR009X9G0).
     """
 
     commands: list[str] | None
     reason: str
-    group: str | None = None
+    group: frozenset[str] | None = None
 
 
 def _changed_outside_group_paths(
-    changed: set[str], group_name: str, project_root: Path
+    changed: set[str], group_names: str | Iterable[str], project_root: Path
 ) -> set[str]:
-    """Return the changed paths the named group's ``paths`` spec does not cover.
+    """Return the changed paths no matched group's ``paths`` spec covers.
 
-    A matched group runs a *coarse* command set (e.g. one directory), so any
-    changed file outside its ``paths`` patterns is invisible to that command
-    and needs its own file-level selection
-    (SA-0MWA7OD8O001945I).
+    Each matched group runs a *coarse* command set (e.g. one directory), so a
+    changed file outside **every** matched group's ``paths`` patterns is
+    invisible to those commands and needs its own file-level selection
+    (SA-0MWA7OD8O001945I). Files under any matched group are already covered,
+    so the union of the matches is subtracted rather than a single group's
+    paths (SA-0MWGB25NR009X9G0).
 
     Args:
         changed: The changed-file set.
-        group_name: The group selected by :func:`select_group_from_changed_files`.
+        group_names: The group(s) selected by
+            :func:`select_group_from_changed_files` (a single name is still
+            accepted for convenience).
         project_root: Project root holding ``.pi/test-config.json``.
 
     Returns:
-        Changed paths not matched by any pattern in the group's ``paths``.
-        Empty when the group spec is unavailable (nothing to subtract, so the
-        caller keeps the historical group-only behaviour).
+        Changed paths not matched by any pattern in any matched group's
+        ``paths``. Empty when a spec is unavailable (nothing to subtract, so
+        the caller keeps the historical group-only behaviour).
     """
+    names = [group_names] if isinstance(group_names, str) else list(group_names)
     groups = _read_groups(project_root) or {}
-    spec = groups.get(group_name)
-    if spec is None:
+    paths_spec: list[str] = []
+    for name in names:
+        spec = groups.get(name)
+        if spec is None:
+            return set()
+        paths_spec.extend(spec.get("paths", []))
+    if not names:
         return set()
-    paths_spec = spec.get("paths", [])
     return {p for p in changed if not _paths_match_spec(p, paths_spec)}
 
 
@@ -1239,18 +1261,20 @@ def changed_scope_selection(
 
     Selection order:
 
-    1. **Declared ``groups``** in ``.pi/test-config.json`` — the smallest
-       group whose ``paths`` match a changed file wins and its ``commands``
-       run. Any changed file outside that group's ``paths`` is then unioned
-       in from the file-level selection below (group commands first, then
-       sorted file-level commands, de-duplicated), so a matched group can
-       never silently drop an edit-authored test file
-       (SA-0MWA7OD8O001945I). When nothing lies outside the group the result
-       is the group's commands alone, unchanged. When the outside files are
-       test/source files with no runnable file-level command, the selection
-       fails closed (``commands is None``) so the caller runs the full suite.
-       ``suiteCommands`` no longer disables selection: it defines the *full*
-       suite only, never the changed-scope subset.
+    1. **Declared ``groups``** in ``.pi/test-config.json`` — every group whose
+       ``paths`` match a changed file contributes its ``commands`` (the union,
+       in sorted group-name order), so a cross-skill change set runs all
+       affected suites (SA-0MWGB25NR009X9G0). Any changed file outside the
+       **union** of the matched groups' ``paths`` is then unioned in from the
+       file-level selection below (group commands first, then sorted
+       file-level commands, de-duplicated), so the matched groups can never
+       silently drop an edit-authored test file (SA-0MWA7OD8O001945I). When
+       nothing lies outside the union the result is the groups' commands
+       alone, unchanged. When the outside files are test/source files with no
+       runnable file-level command, the selection fails closed (``commands is
+       None``) so the caller runs the full suite. ``suiteCommands`` no longer
+       disables selection: it defines the *full* suite only, never the
+       changed-scope subset.
     2. **Convention mapping** — a changed test file itself, or a source whose
        stem maps to a test file (pytest, node ``.mjs``, vitest
        ``.test.ts``/``.spec.ts``).
@@ -1269,15 +1293,24 @@ def changed_scope_selection(
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_CHANGES)
 
     # 1. Declared named groups (coarser than file-level, but still targeted).
-    # A group's commands cover only its ``paths``; any changed file outside
-    # them is unioned in from the file-level selection rather than dropped
-    # (SA-0MWA7OD8O001945I). A group-only match keeps the historical result
-    # byte for byte.
-    group_name = select_group_from_changed_files(changed, root)
-    if group_name is not None:
-        group_cmds = group_commands(group_name, root)
-        if group_cmds:
-            uncovered = _changed_outside_group_paths(changed, group_name, root)
+    # Every matched group contributes its commands; a group's commands cover
+    # only its ``paths``, so any changed file outside the *union* of the
+    # matched groups' paths is unioned in from the file-level selection rather
+    # than dropped (SA-0MWA7OD8O001945I, SA-0MWGB25NR009X9G0). A group-only
+    # match keeps the historical result byte for byte.
+    group_names = select_group_from_changed_files(changed, root)
+    if group_names:
+        group_cmds: list[str] = []
+        matched: list[str] = []
+        # Sorted iteration keeps command order deterministic regardless of
+        # frozenset hash order.
+        for name in sorted(group_names):
+            cmds = group_commands(name, root)
+            if cmds:
+                group_cmds.extend(cmds)
+                matched.append(name)
+        if matched:
+            uncovered = _changed_outside_group_paths(changed, matched, root)
             extra_cmds: list[str] = []
             uncovered_selected: set[str] = set()
             if uncovered:
@@ -1288,22 +1321,29 @@ def changed_scope_selection(
                 }
                 extra_cmds = _commands_for_selected_tests(root, uncovered_selected)
                 if not extra_cmds and _selectable_changed(uncovered):
-                    # The group cannot prove coverage of those files and no
-                    # file-level command exists for them: fail closed to the
-                    # full suite instead of silently dropping a changed test
-                    # file (AC1). Non-selectable changes (docs, config) are
-                    # not tests and never force the fallback.
+                    # The matched groups cannot prove coverage of those files
+                    # and no file-level command exists for them: fail closed
+                    # to the full suite instead of silently dropping a changed
+                    # test file (AC1). Non-selectable changes (docs, config)
+                    # are not tests and never force the fallback.
                     return ChangedScopeSelection(
-                        None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_name
+                        None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_names
                     )
+            # _union_commands also guarantees a group matching several changed
+            # files contributes its command exactly once.
             commands = _union_commands(list(group_cmds), extra_cmds)
-            reason = f"matched group '{group_name}'"
+            quoted = ", ".join(f"'{name}'" for name in matched)
+            reason = (
+                f"matched group {quoted}"
+                if len(matched) == 1
+                else f"matched groups {quoted}"
+            )
             if extra_cmds:
                 reason += (
                     f" + {len(uncovered_selected)} changed test file(s) "
-                    "outside the group"
+                    "outside the matched group(s)"
                 )
-            return ChangedScopeSelection(commands, reason, group_name)
+            return ChangedScopeSelection(commands, reason, group_names)
 
     groups_declared = _read_groups(root) is not None
     if not _selectable_changed(changed):
@@ -1823,25 +1863,55 @@ def _paths_match_spec(changed_file: str, paths_spec: list[str]) -> bool:
     return False
 
 
+def _matching_group_coverage(
+    changed_files: set[str], project_root: Path
+) -> dict[str, int] | None:
+    """Count, per declared group, how many changed files its ``paths`` cover.
+
+    ``full`` is never counted — it is the fallback, not a selectable group.
+
+    Returns:
+        ``{group_name: matched_file_count}`` for groups matching at least one
+        changed file, or ``None`` when the project declares no groups.
+    """
+    groups = _read_groups(project_root)
+    if groups is None:
+        return None
+
+    coverage: dict[str, int] = {}
+    for changed_file in changed_files:
+        for group_name, spec in groups.items():
+            if group_name == "full":
+                continue
+            if _paths_match_spec(changed_file, spec["paths"]):
+                coverage[group_name] = coverage.get(group_name, 0) + 1
+    return coverage
+
+
 def select_group_from_changed_files(
     changed_files: set[str] | None = None,
     project_root: Path | None = None,
-) -> str | None:
-    """Select the most relevant group from changed files.
+) -> frozenset[str] | None:
+    """Select **every** group whose paths match a changed file.
 
     Maps touched paths to groups via the ``paths`` spec in each group's
-    definition.  The group that covers the **most changed files** wins.
-    When multiple groups tie on changed-file count, the one with the
-    fewest commands (most specific) breaks the tie.  When no group matches,
-    returns ``None`` so the caller falls back to ``full``.
+    definition and returns the union: a group is included when its ``paths``
+    match at least one changed file, regardless of how many other groups also
+    match. ``full`` is intentionally excluded — it is the fallback, never a
+    selection target.
+
+    The frozenset is built from **sorted** group names so consumers that
+    iterate ``sorted(result)`` get a deterministic command order rather than
+    hash-seed dependent set iteration (SA-0MVEJIHIG003WTH9).
 
     Args:
         changed_files: Changed file set (default: computed from repo).
         project_root: Project root.
 
     Returns:
-        The selected group name (e.g. ``"audit"``), or ``None`` for the
-        ``full`` fallback.
+        The matching group names (e.g. ``frozenset({"audit", "test"})``),
+        or ``None`` when no group matches — the caller then falls back to
+        ``full``.
     """
     root = Path(project_root or REPO_ROOT).resolve()
     if changed_files is None:
@@ -1849,32 +1919,13 @@ def select_group_from_changed_files(
     if not changed_files:
         return None
 
-    groups = _read_groups(root)
-    if groups is None:
+    coverage = _matching_group_coverage(changed_files, root)
+    if not coverage:
         return None
 
-    # Count how many changed files match each group's paths spec.
-    file_count: dict[str, int] = {}
-    # Also track command count for tie-breaking.
-    cmd_count: dict[str, int] = {}
-    for group_name, spec in groups.items():
-        if group_name == "full":
-            continue
-        cmd_count[group_name] = len(spec["commands"])
-
-    for changed_file in changed_files:
-        for group_name, spec in groups.items():
-            if group_name == "full":
-                continue
-            if _paths_match_spec(changed_file, spec["paths"]):
-                file_count[group_name] = file_count.get(group_name, 0) + 1
-
-    if not file_count:
-        return None
-
-    # Prefer the group covering the most changed files; command count
-    # (fewest) breaks ties.
-    return min(file_count, key=lambda g: (-file_count[g], cmd_count.get(g, 0)))
+    # Build from sorted names so the representation never depends on
+    # set/hash iteration order.
+    return frozenset(sorted(coverage))
 
 
 def group_scope_commands(
@@ -2627,6 +2678,46 @@ def parse_failures_with_retry_verdict(
     return _parse_vitest_with_retry_verdict(output)
 
 
+def _abort_classifier_for(command: str) -> Callable[[int, str, str], bool]:
+    """Return a classifier deciding whether a run is a hang/abort.
+
+    The cache uses the verdict (``run_cached(abort_classifier=...)``) to
+    preserve a green entry instead of overwriting it with a no-verdict abort
+    (SA-0MWEURY420040OMD). Classification is **fail-safe for red runs**: a
+    non-zero exit that parsed any structured failure — or that carries the
+    retry runner's own verdict line (e.g. ``coverage-failed``, which exits
+    non-zero with no failing test) — is a genuine red verdict, never an
+    abort. Only exit 124 / a signal kill / a non-zero exit with no parsable
+    result is an abort, so a real failure can never be masked by preserved
+    green evidence.
+
+    Args:
+        command: The suite command whose output is being classified (selects
+            the failure parser).
+
+    Returns:
+        A callable ``(exit_code, stdout, stderr) -> bool``.
+    """
+
+    def classify(exit_code: int, stdout: str, stderr: str) -> bool:
+        if exit_code == 0:
+            return False
+        # A hang (124) or a signal kill is an abort regardless of output.
+        if exit_code == ABORT_EXIT_CODE or exit_code < 0:
+            return True
+        combined = f"{stdout}\n{stderr}"
+        failures, discarded = parse_failures_with_retry_verdict(command, combined)
+        if failures or discarded:
+            # A parsed test failure is a RED verdict — never an abort.
+            return False
+        # No parsable failures: fall back to the shared classifier, which also
+        # treats a retry-runner verdict line (coverage-failed, …) as a real
+        # (red) outcome rather than an abort.
+        return is_abort_result(exit_code, stdout, stderr)
+
+    return classify
+
+
 # ---------------------------------------------------------------------------
 # Suite execution
 # ---------------------------------------------------------------------------
@@ -3255,7 +3346,15 @@ def run_suite(
     consumer never infers what happened:
 
     * ``configured_timeout`` — the per-command timeout that was applied
-      (seconds).
+      (seconds). ``timeoutPerCommand`` is deliberately per command: a
+      changed-scope selection can union several groups' commands and they
+      run sequentially, so the worst-case budget is ``configured_timeout ×
+      command_count``. The report states both rather than a single
+      cumulative cap, which would truncate a legitimate multi-group run
+      (SA-0MWGB3MMZ006HX3D).
+    * ``command_count`` — how many commands this suite executed (or would
+      have executed); ``total_timeout_seconds`` — the per-command timeout
+      multiplied by that count, i.e. the multi-group worst case.
     * ``elapsed_seconds`` — wall time of the command executions only, queue
       wait excluded; ``None`` (never ``0``) when nothing executed (a fully
       cache-served suite, or a slot wait that expired before spawning).
@@ -3380,6 +3479,11 @@ def run_suite(
     overall_returncode = 0
     cached_flags: list[bool] = []
     cache_entries: list[dict[str, Any]] = []
+    #: Green verdicts served from the cache after an abort on the same tree
+    #: (SA-0MWEURY420040OMD): one mapping per preserved entry. Reported as a
+    #: non-fatal notice — the green verdict is valid evidence for the unchanged
+    #: tree, and the earlier abort is named rather than hidden.
+    abort_preserved_flags: list[dict[str, Any]] = []
     interpreters: set[str] = set()
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
@@ -3421,6 +3525,13 @@ def run_suite(
                 sorted(changed_files) if resolvable_scope == "changed" else []
             ),
             "configured_timeout": timeout,
+            # Per-command timeout stays per command; the report also states
+            # how many commands the suite runs and the resulting sequential
+            # worst case, so a multi-group changed-scope union (N groups, N
+            # commands) is never mistaken for a single-command budget
+            # (SA-0MWGB3MMZ006HX3D).
+            "command_count": len(commands),
+            "total_timeout_seconds": timeout * len(commands),
             "elapsed_seconds": _measured_seconds(elapsed_samples),
             "slot_wait_seconds": sum(slot_waits),
             "slot_lane": slot_lane,
@@ -3431,6 +3542,10 @@ def run_suite(
             # entries were reused.
             "cached": use_cache and all(cached_flags) if cached_flags else False,
             "cache_entries": cache_entries,
+            # Green preserved after an abort (SA-0MWEURY420040OMD): entries
+            # whose green verdict was served despite an earlier abort on the
+            # same unchanged tree. Empty on every other path.
+            "green_preserved_after_abort": list(abort_preserved_flags),
             # Mid-run checkout movement (SA-0MW3FF18I003KGZE): None on every
             # stable path; the flag dict {notice_code, checkout, before_commit,
             # after_commit, message} when the guarded checkout moved while a
@@ -3507,6 +3622,7 @@ def run_suite(
                     test_type=test_type,
                     fingerprint=fingerprint,
                     change_set_base_ref=base_ref,
+                    abort_classifier=_abort_classifier_for(cmd),
                 )
                 proc = SimpleNamespace(
                     stdout=run["stdout"], stderr=run["stderr"], returncode=run["exit_code"]
@@ -3515,6 +3631,19 @@ def run_suite(
                 state_changed_flag = run.get("state_changed_during_run")
                 if run["cached"]:
                     cache_entries.append(_cache_entry_metadata(run, cmd))
+                    # A green verdict served after an earlier abort on the same
+                    # git state (SA-0MWEURY420040OMD): report it as a non-fatal
+                    # notice so the gate never silently accepts an abort as
+                    # green.
+                    if run.get("abort_observed"):
+                        abort_preserved_flags.append(
+                            {
+                                "command": run.get("command") or cmd,
+                                "abort_exit_code": run.get("abort_exit_code"),
+                                "abort_completed_at": run.get("abort_completed_at"),
+                                "abort_notice": run.get("abort_notice", ""),
+                            }
+                        )
                 if run.get("interpreter"):
                     interpreters.add(run["interpreter"])
             else:
@@ -3603,6 +3732,26 @@ def run_suite(
             f"runner and discarded (not suite failures): {flaked}"
         )
 
+    # Green-preserved-after-abort notice (SA-0MWEURY420040OMD): a green verdict
+    # was served from the cache for an unchanged tree after an earlier hang or
+    # signal kill. Informational, never a failure — the tree's green verdict is
+    # still valid evidence within the TTL — but the abort is named so it is
+    # never silently accepted as green.
+    abort_notice = ""
+    abort_notice_code = ""
+    if abort_preserved_flags:
+        abort_notice_code = NOTICE_GREEN_PRESERVED_AFTER_ABORT
+        aborts = ", ".join(
+            f"{flag['command']} (exit {flag['abort_exit_code']})"
+            for flag in abort_preserved_flags
+        )
+        abort_notice = (
+            f"[{NOTICE_GREEN_PRESERVED_AFTER_ABORT}] the tree is unchanged "
+            f"within the cache TTL — the earlier abort(s) were served from the "
+            f"preserved green entry: {aborts}. The green verdict stands; re-run "
+            f"after a TTL refresh or with --force to execute afresh."
+        )
+
     result = _result(
         success=overall_returncode == 0 and not all_failures,
         returncode=overall_returncode,
@@ -3610,8 +3759,10 @@ def run_suite(
         command=command,
         failures=all_failures,
         discarded_failures=all_discarded,
-        notice=flagged_notice or discarded_notice,
-        notice_code=flagged_notice_code or discarded_notice_code,
+        notice=flagged_notice or discarded_notice or abort_notice,
+        notice_code=(
+            flagged_notice_code or discarded_notice_code or abort_notice_code
+        ),
         cached=use_cache and all(cached_flags) if cached_flags else False,
         state_changed_during_run=state_changed_detail,
     )
@@ -3668,6 +3819,14 @@ def _render_suite_facts(result: dict[str, Any]) -> str:
         parts.append(f"signal={signal_number}")
     if result.get("configured_timeout") is not None:
         parts.append(f"configured_timeout={result['configured_timeout']}s")
+    command_count = result.get("command_count")
+    if command_count and command_count > 1 and result.get("total_timeout_seconds"):
+        # Per-command timeout × command count: the sequential worst case for
+        # a multi-group changed-scope selection (SA-0MWGB3MMZ006HX3D).
+        parts.append(
+            f"commands={command_count} "
+            f"total_timeout={result['total_timeout_seconds']}s"
+        )
     if result.get("command"):
         parts.append(f"command={result['command']}")
     return ", ".join(parts)
@@ -3757,6 +3916,10 @@ def run_all(
     #: aggregate so a consumer never loses the detail a suite-level notice
     #: references by code alone.
     state_changed_flags: list[dict[str, Any]] = []
+    #: Green-after-abort entries (SA-0MWEURY420040OMD): aggregated so a
+    #: consumer can see which cached green verdicts were served after an
+    #: earlier abort on the same unchanged tree.
+    green_preserved_flags: list[dict[str, Any]] = []
     with Timer("run_all") as _all_timer:
         for name in suites:
             with Timer(f"suite:{name}"):
@@ -3788,6 +3951,8 @@ def run_all(
                 all_failures.append({**failure, "suite": name})
             for discarded in result.get("discarded_failures") or []:
                 all_discarded.append({**discarded, "suite": name})
+            for preserved in result.get("green_preserved_after_abort") or []:
+                green_preserved_flags.append({**preserved, "suite": name})
             if result.get("notice"):
                 notices.append(result["notice"])
             if result.get("notice_code"):
@@ -3806,6 +3971,10 @@ def run_all(
         "discarded_failures": all_discarded,
         "notices": notices,
         "notice_codes": notice_codes,
+        # Green-after-abort (SA-0MWEURY420040OMD): the entries served as green
+        # after an earlier abort on the same unchanged tree. Informational —
+        # they never change ``success`` (the tree's verdict is still valid).
+        "green_preserved_after_abort": green_preserved_flags,
         # Moved-checkout flags (SA-0MW3FF18I003KGZE): the detail behind each
         # ``state_changed_during_run`` notice code.
         "state_changed_during_run": state_changed_flags,

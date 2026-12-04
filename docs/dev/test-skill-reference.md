@@ -77,6 +77,22 @@ hit the same entries because both resolve the same project root.
   failure (e.g. `/tmp` disk quota) is never re-served as a current result for
   the full TTL — it expires quickly and the next query/run re-executes fresh.
   Green runs keep the full 2-hour TTL.
+- **Hang/abort preserves green (SA-0MWEURY420040OMD)**: a hang/abort result
+  — exit **124** (the bounded suite runner's hang), a signal kill, or a
+  non-zero exit with no parsable test result — is classified by
+  `test_cache.is_abort_result()` and **never overwrites a green entry** for
+  the same command + git state within the TTL. Instead the green verdict is
+  kept and the abort is recorded in a side-car (`abort.json`) in the entry
+  directory. `lookup()`/`query_cached()` then serve the green verdict with
+  `abort_observed: true`, the abort's `abort_exit_code`/`abort_completed_at`
+  and an `abort_notice`; `run_suite()` reports it as the non-fatal
+  `green_preserved_after_abort` notice (plus a structured
+  `green_preserved_after_abort` list). A **genuine red run is never masked**:
+  a non-zero exit with a parsable verdict (a failing test, or the retry
+  runner's `coverage-failed` line) overwrites the green and stores normally,
+  as do a changed tree and an expired TTL. `run_cached()` applies this only
+  when the caller supplies `abort_classifier=`; every pre-existing caller is
+  byte-for-byte unchanged.
 - **Pipeline normalization**: output-filtering pipelines (e.g.
   `npm test 2>&1 | grep -E "Test Files|failed"`, `| tail -30`, `| head`,
   `| tee`) normalize to the underlying run and share one cache entry.
@@ -256,6 +272,18 @@ TTL (and, for exactness, the recorded `scope`). Therefore:
   records its verdict tree-keyed (SA-0MW7C6BMZ00931JG), so post-push
   verification resolves the pushed commit's tree and queries that entry before
   falling back to the loose key (SA-0MWAXC5TD00461FN).
+
+**Dual-key (tree-first) audit red diagnostics (SA-0MWL8PX1Y004H3A8).** The
+same tree-first read is used by the audit's **red**-entry diagnostics
+(`_cached_red_failures`), not only green-evidence lookups. It resolves the
+audited `HEAD`'s tree SHA and queries `fingerprint_kind="tree"` first, then
+falls back to the loose worktree key on a tree miss (legacy entries). The
+per-failure provenance (`fingerprint_kind`, plus `tree` when tree-keyed) lets a
+reader tell a reused gate verdict from a loose-key entry. A tree-keyed red
+entry for a *different* tree is a miss (never attributed to the audited
+`HEAD`), an unresolvable tree degrades to the loose query only, and a
+changed-scope entry stays non-evidence — `query_cached()`'s worktree-only
+default is untouched for every other caller.
 
 ### 0.4. Pre-push gate subject binding (SA-0MVTRBT50005DUEH, tree-keyed by SA-0MW7C6BMZ00931JG)
 
@@ -624,7 +652,9 @@ to infer what happened from prose:
 
 | Field | Unit / semantics |
 | --- | --- |
-| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. |
+| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. It is deliberately **per command**, never a cumulative cap: a multi-group changed-scope union runs its N command sets sequentially. |
+| `command_count` | Commands this suite runs (int). A changed-scope group union selects one command set per matched group, so this equals the group count when the selection is group-only. |
+| `total_timeout_seconds` | Seconds (int) — `configured_timeout × command_count`: the sequential worst case for the suite. Reported, never enforced — the repo raises `timeoutPerCommand` rather than capping a legitimate multi-group run (SA-0MWGB3MMZ006HX3D). Non-green CLI output prints `commands=N total_timeout=…` when `N > 1`. |
 | `elapsed_seconds` | Seconds (float) — wall time of the **command executions only**, queue wait excluded. `null` (never `0`) when nothing executed: a fully cache-served suite, or a slot wait that expired before spawning. On a `suite_timeout` result it is how long the command had been running when it was cut off. |
 | `slot_wait_seconds` | Seconds (float) — time spent queued for a host test slot, measured **once** by the pacer's `on_wait` callback (`paced_runner`) and never folded into `elapsed_seconds`. On a `slot_busy` result it is the elapsed bounded wait (nothing executed, so the whole window was queue wait). `0` when no wait occurred. |
 | `exit_code` | The command's process exit code (int), `null` when no child ran (timeout/slot busy/command not found). Negative means signal-terminated. |
@@ -1236,16 +1266,33 @@ evidence.
 > [node-vitest-selection-order.md](node-vitest-selection-order.md)
 > (SA-0MW0LNT970057DM9).
 
-1. **Named test groups** — the smallest group in `.pi/test-config.json`
-   whose `paths` match a changed file wins and its `commands` run
-   (SA-0MUJKF2HP001BR51). `suiteCommands` no longer disables selection: it
+1. **Named test groups — the union of every match.**
+   `select_group_from_changed_files()` returns a `frozenset` of **every**
+   group in `.pi/test-config.json` whose `paths` match at least one changed
+   file (`None` when no group matches), so a cross-skill change set runs all
+   affected suites instead of one arbitrary pick (SA-0MUJKF2HP001BR51,
+   SA-0MVEJIHIG003WTH9). `full` is never a selection target: it is the
+   fallback scope, not a group a change set "wins". `ChangedScopeSelection.group`
+   carries that same `frozenset` back to the caller, and a multi-match reason
+   reads `matched groups 'audit', 'implement', 'test'` (singular
+   `matched group 'audit'` when one matched).
+   The set is built from **sorted** group names and every consumer iterates
+   `sorted(group)`, so the command order never depends on hash-seed set
+   iteration. Matched groups contribute their `commands` in that sorted
+   order, and `_union_commands()` de-duplicates the concatenation, so a group
+   matching several changed files contributes its command exactly once
+   (SA-0MWGB25NR009X9G0). `suiteCommands` no longer disables selection: it
    defines the full suite only, never the changed-scope subset
-   (SA-0MVL7YOMJ006UMDO). A group's commands only cover its own `paths`, so
-   any changed file **outside** them is unioned in from step 2: the emitted
-   command list is the group commands (declared order) followed by the
-   file-level commands (sorted), de-duplicated. A group-only match still
-   emits exactly the group commands, and when a changed source/test file
-   outside the group resolves to no runnable command the selection fails
+   (SA-0MVL7YOMJ006UMDO).
+   A group's commands only cover its own `paths`, so any changed file
+   **outside the union of every matched group's `paths`** is checked by
+   `_changed_outside_group_paths(changed, matched_groups, root)` — it accepts
+   a single group name or the iterable of every match — and unioned in from
+   step 2: the emitted command list is the group commands (sorted group
+   order) followed by the file-level commands (sorted), de-duplicated. A
+   group-only match still emits exactly the group commands, byte-for-byte
+   the historical single-group result, and when a changed source/test file
+   outside the union resolves to no runnable command the selection fails
    closed to the full suite instead of silently dropping it
    (SA-0MWA7OD8O001945I).
 2. **Convention mapping** — a changed file maps to its own tests:
@@ -1304,6 +1351,15 @@ generic list (SA-0MVL7YOMJ006UMDO):
 A scoped run never silently skips testing. `changed_scope_selection()`
 returns the reason alongside the commands (`None` commands = fallback);
 `changed_scope_commands()` is the thin commands-only wrapper.
+
+The multi-group surface in one place:
+
+| Symbol | Contract |
+|---|---|
+| `select_group_from_changed_files(changed_files, project_root)` | `frozenset[str] \| None` — **every** matching group (built from sorted names), or `None` when nothing matches (→ full fallback). |
+| `ChangedScopeSelection.group` | `frozenset[str] \| None` — the same set, so a caller sees all matches rather than one pick. |
+| `_changed_outside_group_paths(changed, group_names, project_root)` | Changed paths outside the **union** of the matched groups' `paths`; accepts one name or an iterable of every match. |
+| `_union_commands(*command_lists)` | Concatenation in argument order (sorted group commands first), de-duplicated. |
 
 **The fallback honours pinned suite commands
 (OSL-0MVNWYRQB0095WXQ).** When the fallback fires, the full-scope command set

@@ -182,9 +182,23 @@ rule](../../docs/dev/worktree-isolation.md#stale-worktree-debris-the-prune-remed
 
 4. Understand the work item
 
-Fetch `wl show <work-item-id> --json`; read `description`, acceptance criteria
-and `comments`. Restate ACs/status; surface blockers/dependencies; inspect
-linked PRDs/plans/docs.
+Read acceptance criteria from the worklog `acceptance_criteria` table:
+
+```bash
+wl ac show <work-item-id> --json
+```
+
+Each criterion is an addressable row (`id`, `text`, `position`, `status`, plus
+`originalText`/`modificationJustification` for `modified`) — cite criteria by
+`id` and per-criterion status, not as a prose checklist. **Fallback:** a store
+that has not run `wl doctor upgrade` has no `wl ac`; when it fails or returns
+no rows, read the `## Acceptance Criteria` prose from `wl show` instead (see
+the reader `shared/tree_coverage.py::fetch_acceptance_criteria`,
+`source="table"` vs `source="prose"`). **AC status is advisory** (ContextHub
+decision Q3): no skill gates closure on AC status yet — back-filled `unmet`
+rows are a progress hint, not the completion test. Still fetch `wl show` for
+`description`, `status`, `stage` and `comments`; restate ACs/status; surface
+blockers/dependencies; inspect linked PRDs/plans/docs.
 
 - **Rejected audits:** fetch `wl audit-show <work-item-id> --json` and
   `wl comment list <work-item-id> --json`; act on the **most recent** rejection.
@@ -283,15 +297,14 @@ fail-open to the headless `pi -p` spawner (default for the downtime worker,
 audit dispatch and CI).
 
 **Blocked children are re-validated (SA-0MVTUFL0U0000NV2).** A `blocked`
-child is re-checked each run against its `wl dep` edges and explicit
-`Blocked by …` line: a non-terminal or unresolvable blocker ⇒
-`skip-blocked` with `blocking_ids`, never started; all blockers terminal ⇒
-the block is stale and the child starts. Precedence: `skip-terminal` →
-`skipped-held` → `skip-in-progress` → `skip-blocked` → `implement`. `drive`
-never spawns a `skip-blocked` or already-terminal child. Vocabulary
-(`blocking_ids`,
-`blocker_details`, `stale_blocks`, `unvalidated_blocks`,
-`unresolved_blockers`, extended `blocked_children` entries) and parsing rule:
+child is re-checked against its `wl dep` edges and `Blocked by …` line: a
+non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`);
+all terminal ⇒ the block is stale and the child starts. A future `startOn`
+is a `skip-not-before` soft wait (`not_before_children`). Precedence:
+`skip-terminal` → `skipped-held` → `skip-in-progress` → `skip-not-before` →
+`skip-blocked` → `implement`. Vocabulary (`blocking_ids`, `blocker_details`,
+`stale_blocks`, `unvalidated_blocks`, `unresolved_blockers`, extended
+`blocked_children` entries) and parsing rule:
 [reference](../../docs/dev/implement-skill-reference.md).
 
 **Driven-session lock holder (SA-0MW7LMUUQ00701KJ).** The long-lived driver,
@@ -346,6 +359,16 @@ Worklog items with REFACTOR comments. Skip with `--no-refactor`. See
   `IMPLEMENT_FINISH_LOCK_TIMEOUT`; `0` = fail-fast), reports the holder and
   proceeds when released. Run it **once** — never in a `for attempt …;
   finish; wait_for_job.py` retry loop.
+
+  **A lost push race rebuilds before the retry push.** A non-fast-forward
+  recovery rebases the feature branch and then **rebuilds** the rebased
+  worktree before the retry push, so the full-suite gate never measures a
+  stale gitignored artefact such as `packages/shared/dist`; a built-tree
+  freshness guard also rebuilds when `HEAD^{tree}` changed since the last
+  build (SA-0MWMRHW01009Q22Q). A rebuild failure **fails closed**: no push,
+  an actionable comment, the item reset to `open`. The uncontended path still
+  pays exactly one build, and a stale-shared symptom is diagnosed against
+  `packages/shared/dist`, never the pushed change set.
 
 - Follow the mandatory **build → test → commit** order.
 - **Add the `## Impact` sentence before finishing.** A newly completed item's

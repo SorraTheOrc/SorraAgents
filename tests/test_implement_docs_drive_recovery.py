@@ -52,6 +52,7 @@ _REFERENCE_MD = _REPO_ROOT / "docs" / "dev" / "implement-skill-reference.md"
 #: consumes (documented with its ``{kind, step, reason, message, steps}``
 #: payload shape); the rest are top-level keys of the produced drive report.
 DRIVE_REPORT_KEYS: tuple[str, ...] = (
+    "model_resolution",
     "finish_failure",
     "infra_retries",
     "infra_retry_limit",
@@ -300,6 +301,10 @@ class TestReportSurfaceMatchesProducedReport:
         assert isinstance(report["infra_retries"], dict)
         assert report["infra_retry_limit"] == 3
         assert isinstance(report["preserved_refs"], list)
+        # The pre-spawn model resolution verdict (SA-0MWOVCA0Z006RPIP) is a
+        # top-level key of every produced drive report — `None` here because
+        # the harness injects its own transport.
+        assert "model_resolution" in report
         # The infra-retry result is emitted for the infra-refusing child.
         assert any(
             entry.get("result") == "infra-retry"
@@ -438,3 +443,152 @@ class TestRecoveryContractDocumentation:
         ), (
             "the reference must state the installed copy is never edited"
         )
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWOVCJP3008A9BA (F5): model-resolution fast fail is documented for the
+# operator whose drive refused to start
+# ---------------------------------------------------------------------------
+
+
+def _drive_flags_table_rows() -> list[tuple[str, str]]:
+    """Parse the drive flags/environment table into ``(variable, effect)``."""
+    text = _read(_REFERENCE_MD)
+    start = text.find("Pane-driving flags and variables")
+    assert start != -1, (
+        "the reference must carry the drive flags/environment table"
+    )
+    rows: list[tuple[str, str]] = []
+    in_table = False
+    for line in text[start:].splitlines():
+        if line.startswith("| Flag / variable | Effect |"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.startswith("|"):
+            break
+        if "|---" in line:
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) >= 2:
+            rows.append((cells[0], cells[1]))
+    return rows
+
+
+def _normalised_section(start_marker: str) -> str:
+    """Return a ``###`` section of the reference, whitespace-normalised."""
+    text = _read(_REFERENCE_MD)
+    start = text.find(start_marker)
+    assert start != -1, f"the reference must carry {start_marker!r}"
+    end = text.find("\n### ", start)
+    section = text[start:] if end == -1 else text[start:end]
+    return " ".join(section.split())
+
+
+class TestDriveModelResolutionDocumentation:
+    """F5: a reader can fix the model configuration from the docs alone.
+
+    The env-var names are read from the code constants, so a rename fails
+    here instead of leaving the operator with a stale instruction.
+    """
+
+    def test_model_env_vars_are_in_the_drive_flags_table(self) -> None:
+        rows = _drive_flags_table_rows()
+        matching = [
+            row for row in rows if implement_mod.DRIVE_PROVIDER_ENV in row[0]
+        ]
+        assert matching, (
+            f"{implement_mod.DRIVE_PROVIDER_ENV} must have a row in the drive "
+            "flags/environment table"
+        )
+        variable_cell, effect = matching[0]
+        assert implement_mod.DRIVE_MODEL_ENV in variable_cell, (
+            "the override row must document both variables together"
+        )
+        effect = effect.lower()
+        assert "together" in effect, (
+            "the table must state the must-be-set-together rule"
+        )
+        assert "concrete" in effect and "provider/model" in effect
+
+    def test_resolution_precedence_is_documented_in_order(self) -> None:
+        text = " ".join(_read(_REFERENCE_MD).split())
+        start = text.find("Model-resolution precedence")
+        assert start != -1, (
+            "the reference must state the model-resolution precedence"
+        )
+        sentence = text[start : start + 700]
+        markers = (
+            implement_mod.DRIVE_PROVIDER_ENV,
+            implement_mod.DRIVE_MODEL_ENV,
+            "PI_PROVIDER",
+            "PI_MODEL",
+            "defaultProvider",
+            "defaultModel",
+            "fail closed",
+        )
+        positions = [sentence.find(marker) for marker in markers]
+        assert all(position != -1 for position in positions), (
+            "every precedence source must be named: "
+            f"{[(m, p) for m, p in zip(markers, positions) if p == -1]}"
+        )
+        assert positions == sorted(positions), (
+            "precedence must be documented override → driver's own resolved "
+            f"model → Pi settings default → fail closed; got {positions}"
+        )
+        # The pair is forwarded explicitly, on both transports.
+        assert "--provider" in sentence and "--model" in sentence
+
+    def test_fast_fail_section_does_not_consume_the_retry_budget(self) -> None:
+        section = _normalised_section("### Model resolution fails fast")
+
+        assert "never consumes the infrastructure-retry budget" in section
+        assert "infra_retries" in section
+        assert "sessions_spawned: 0" in section
+        # The contrast with a still-retryable transient provider failure.
+        assert "finish_reason: error" in section
+        assert "transient" in section
+
+    def test_fast_fail_section_tells_the_operator_what_to_do(self) -> None:
+        section = _normalised_section("### Model resolution fails fast")
+
+        assert implement_mod.DRIVE_PROVIDER_ENV in section
+        assert implement_mod.DRIVE_MODEL_ENV in section
+        assert "enabledModels" in section, (
+            "the second remedy (remove the unservable pattern) must be named"
+        )
+        assert "SA-0MWL5AL4B004X0FN" in section, (
+            "the config-side fix must be cross-referenced, not duplicated"
+        )
+        assert "futile" in section.lower(), (
+            "retrying the same command must be called out as futile"
+        )
+
+    def test_spawn_failure_narrative_contrasts_permanent_and_transient(
+        self,
+    ) -> None:
+        text = " ".join(_read(_REFERENCE_MD).split())
+
+        assert "Unresolvable child-session model" in text, (
+            "the recovery-cost table must carry the pre-spawn refusal row"
+        )
+        assert "A model that cannot resolve is never retried" in text
+        assert "still retryable" in text, (
+            "the narrative must contrast the refusal with a transient "
+            "provider failure that legitimately uses the retry budget"
+        )
+
+    def test_both_spawner_argv_shapes_are_documented(self) -> None:
+        section = _normalised_section("### Spawner argv")
+
+        assert (
+            'pi -p "/skill:implement <child>" --provider <provider> '
+            "--model <model>" in section
+        ), "the headless spawner argv shape must be documented"
+        assert (
+            "herdr agent start drive-<child> --kind pi --pane <id> -- "
+            "--provider <provider> --model <model>" in section
+        ), "the pane spawner argv shape must be documented"
+        assert "glob" in section.lower() and "never" in section.lower()
+        assert "forwarded" in section.lower()

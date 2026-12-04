@@ -674,6 +674,26 @@ _GROUP_CONFIG = {
 }
 
 
+#: Three groups mirroring this repository's own cross-skill layout: a change
+#: touching one file in each group's ``paths`` must run **all three** suites
+#: (SA-0MWGB25NR009X9G0 AC1).
+_MULTI_GROUP_CONFIG = {
+    "groups": {
+        "audit": {
+            "commands": ["pytest -q -r a --disable-warnings skill/audit/tests/"],
+            "paths": ["skill/audit/**"],
+        },
+        "implement": {
+            "commands": ["pytest -q -r a --disable-warnings skill/implement/tests/"],
+            "paths": ["skill/implement/**"],
+        },
+        "test": {
+            "commands": ["pytest -q -r a --disable-warnings skill/test/tests/"],
+            "paths": ["skill/test/**"],
+        },
+    },
+}
+
 #: Groups shaped like this repository's own ``implement`` group: a changed
 #: source under the group's path must still select a changed test file that
 #: lives outside it (SA-0MWA7OD8O001945I).
@@ -710,6 +730,28 @@ def _make_pytest_group_repo(tmp_path: Path, config: dict | None = None) -> Path:
     (repo / ".pi" / "test-config.json").write_text(
         json.dumps(config if config is not None else _PYTEST_GROUP_CONFIG),
         encoding="utf-8",
+    )
+    _init_repo_with_dev(repo)
+    return repo
+
+
+def _make_multi_group_repo(tmp_path: Path) -> Path:
+    """Create a hermetic pytest repo declaring the audit/implement/test groups.
+
+    Each group owns a script and a test directory under ``skill/<name>/``, so
+    a change set touching one script in each group matches all three groups
+    (SA-0MWGB25NR009X9G0).
+    """
+    repo = tmp_path / "multi_group_repo"
+    for name in ("audit", "implement", "test"):
+        (repo / "skill" / name / "scripts").mkdir(parents=True)
+        (repo / "skill" / name / "tests").mkdir()
+        (repo / "skill" / name / "scripts" / f"{name}.py").write_text("x = 1\n")
+        (repo / "skill" / name / "tests" / f"test_{name}.py").write_text("\n")
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / ".pi").mkdir()
+    (repo / ".pi" / "test-config.json").write_text(
+        json.dumps(_MULTI_GROUP_CONFIG), encoding="utf-8"
     )
     _init_repo_with_dev(repo)
     return repo
@@ -754,7 +796,7 @@ class TestChangedScopeGroups:
             "npm --silent test -- tests/cli",
             "npx --no-install vitest run tests/unit/utils.test.ts",
         ], selection.commands
-        assert selection.group == "cli"
+        assert selection.group == frozenset({"cli"})
 
     def test_group_match_unions_changed_pytest_file_outside_group(
         self, tmp_path: Path
@@ -780,7 +822,7 @@ class TestChangedScopeGroups:
             "pytest -q -r a --disable-warnings skill/implement/tests/",
             "pytest -q -r a --disable-warnings tests/test_implement_drive.py",
         ], selection.commands
-        assert selection.group == "implement"
+        assert selection.group == frozenset({"implement"})
 
     def test_group_only_match_emits_exactly_the_group_command(
         self, tmp_path: Path
@@ -797,7 +839,7 @@ class TestChangedScopeGroups:
         )
 
         assert selection.commands == ["npm --silent test -- tests/cli"]
-        assert selection.group == "cli"
+        assert selection.group == frozenset({"cli"})
 
     def test_group_match_fails_closed_when_outside_change_has_no_selection(
         self, tmp_path: Path
@@ -857,6 +899,193 @@ class TestChangedScopeGroups:
         assert "skill/implement/tests/" in joined, captured
         assert "tests/test_implement_drive.py" in joined, captured
 
+    def test_multi_group_run_report_states_command_count_and_total_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        """AC6: the run report states the N-command per-command timeout total.
+
+        ``timeoutPerCommand`` stays per command, so a three-group selection
+        runs three commands sequentially with a 3 × timeout worst-case
+        budget. The report states both the command count and that total so
+        an operator never mistakes ``configured_timeout`` for a wall-clock
+        cap on the whole multi-group run (SA-0MWGB3MMZ006HX3D).
+        """
+        repo = _make_multi_group_repo(tmp_path)
+        for name in ("audit", "implement", "test"):
+            (repo / "skill" / name / "scripts" / f"{name}.py").write_text(
+                "x = 2\n"
+            )
+
+        captured: list[str] = []
+
+        def fake_run(cmd_list, **kwargs):
+            captured.append(" ".join(cmd_list))
+            return SimpleNamespace(returncode=0, stdout="passed", stderr="")
+
+        with mock.patch.object(run_tests, "_run_cmd", side_effect=fake_run), \
+             mock.patch.object(run_tests, "_test_concurrency_slot"):
+            result = run_suite(
+                "all",
+                cwd=repo,
+                timeout=90,
+                scope="changed",
+                base_ref="dev",
+                use_cache=False,
+                force=True,
+            )
+
+        assert result["scope"] == "changed"
+        assert result["configured_timeout"] == 90
+        assert len(captured) == 3, captured
+        assert result["command_count"] == 3, result
+        assert result["total_timeout_seconds"] == 270, result
+
+    def test_all_matched_groups_contribute_their_commands(self, tmp_path: Path) -> None:
+        """AC1: a cross-skill change set runs every matched group's suite.
+
+        One changed script per group (``skill/audit``, ``skill/implement``,
+        ``skill/test``) must select the union of all three group commands, in
+        deterministic (sorted group name) order — not just the first group.
+        """
+        repo = _make_multi_group_repo(tmp_path)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "skill/audit/scripts/audit.py",
+                "skill/implement/scripts/implement.py",
+                "skill/test/scripts/run_tests.py",
+            },
+        )
+
+        assert selection.commands == [
+            "pytest -q -r a --disable-warnings skill/audit/tests/",
+            "pytest -q -r a --disable-warnings skill/implement/tests/",
+            "pytest -q -r a --disable-warnings skill/test/tests/",
+        ], selection.commands
+        assert selection.group == frozenset({"audit", "implement", "test"})
+
+    def test_repository_cross_skill_change_runs_all_three_groups(self) -> None:
+        """AC1 against this repository's own ``.pi/test-config.json``.
+
+        The declared ``audit``/``implement``/``test`` groups each own a
+        ``skill/<name>/**`` path, so a change touching one file in each must
+        select all three group commands (never only the first match).
+        """
+        selection = changed_scope_selection(
+            _REPO_ROOT,
+            base_ref="dev",
+            changed_files={
+                "skill/audit/scripts/audit.py",
+                "skill/implement/scripts/implement.py",
+                "skill/test/scripts/run_tests.py",
+            },
+        )
+
+        assert selection.group == frozenset({"audit", "implement", "test"})
+        expected: list[str] = []
+        for name in ("audit", "implement", "test"):
+            commands = run_tests.group_commands(name, _REPO_ROOT)
+            assert commands, f"group {name!r} must be declared"
+            expected.extend(commands)
+        assert selection.commands == expected, selection.commands
+
+    def test_group_matching_multiple_changed_files_emits_its_command_once(
+        self, tmp_path: Path
+    ) -> None:
+        """AC2: a group matching several changed files still runs once.
+
+        Two changed files under the same group's ``paths`` select its command
+        a single time; no per-file duplicate is emitted.
+        """
+        repo = _make_multi_group_repo(tmp_path)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "skill/test/scripts/run_tests.py",
+                "skill/test/tests/test_run_tests_scope.py",
+            },
+        )
+
+        assert selection.commands == [
+            "pytest -q -r a --disable-warnings skill/test/tests/"
+        ], selection.commands
+        assert selection.group == frozenset({"test"})
+
+    def test_no_group_match_keeps_file_level_selection(self, tmp_path: Path) -> None:
+        """AC3: no group match falls back to the existing file-level selection.
+
+        ``tests/unit/utils.test.ts`` matches no declared group, so the
+        convention-mapped vitest command is selected and ``group`` stays
+        ``None`` — byte-identical to the pre-multi-group behaviour.
+        """
+        repo = _make_vitest_repo(tmp_path, config=_UNION_GROUP_CONFIG)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/unit/utils.test.ts"},
+        )
+
+        assert selection.commands == [
+            "npx --no-install vitest run tests/unit/utils.test.ts"
+        ], selection.commands
+        assert selection.group is None
+
+    def test_group_is_frozenset_of_every_matched_group(self, tmp_path: Path) -> None:
+        """AC4: ``selection.group`` is the frozenset of all matched groups.
+
+        With ``cli`` and ``unit`` both matched, a file inside either group's
+        ``paths`` is **covered** rather than treated as an outside change, so
+        the result is exactly both group commands — no per-file vitest
+        command for ``tests/unit/utils.test.ts``.
+        """
+        repo = _make_vitest_repo(tmp_path, config=_GROUP_CONFIG)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/cli/foo.test.ts",
+                "tests/unit/utils.test.ts",
+            },
+        )
+
+        assert isinstance(selection.group, frozenset)
+        assert selection.group == frozenset({"cli", "unit"})
+        assert selection.commands == [
+            "npm --silent test -- tests/cli",
+            "npm --silent test -- tests/unit",
+        ], selection.commands
+
+    def test_outside_union_fails_closed_for_all_matched_groups(
+        self, tmp_path: Path
+    ) -> None:
+        """AC5: the outside-group check spans the union of every matched group.
+
+        ``src/unrelated.ts`` lies outside both the ``cli`` and ``unit``
+        groups and resolves to no test file, so the selection fails closed
+        with the group-incomplete reason instead of silently dropping it.
+        """
+        repo = _make_vitest_repo(tmp_path, config=_GROUP_CONFIG)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/cli/foo.test.ts",
+                "tests/unit/utils.test.ts",
+                "src/unrelated.ts",
+            },
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_GROUP_INCOMPLETE
+        assert selection.group == frozenset({"cli", "unit"})
+
     def test_suite_commands_present_with_matching_group(self, tmp_path: Path) -> None:
         """A matching group's commands are selected despite suiteCommands."""
         repo = _make_vitest_repo(tmp_path, config=_GROUP_CONFIG)
@@ -866,7 +1095,7 @@ class TestChangedScopeGroups:
         )
 
         assert selection.commands == ["npm --silent test -- tests/cli"]
-        assert selection.group == "cli"
+        assert selection.group == frozenset({"cli"})
         assert "cli" in selection.reason
 
     def test_suite_commands_present_no_group_reports_group_reason(

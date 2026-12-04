@@ -53,6 +53,22 @@ def _free_audit_slot():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_ac_rows():
+    """Pin the schema-3 AC-row source to the deterministic no-rows digest.
+
+    These child-reuse tests pair a persist-side fingerprint (computed with
+    mock runners / explicit items) with a gate-side re-derivation under the
+    STORED schema. Pinning the runner-driven AC fetch to ``[]`` keeps the
+    two sides in lockstep; the criterion-aware rows/prose paths are covered
+    in ``test_audit_runner_fingerprint_schema3.py``.
+    """
+    with mock.patch.object(
+        audit_runner, "fetch_acceptance_criteria", return_value=[]
+    ):
+        yield
+
+
 class TestOptInChildAuditCascade:
     """Tests for the opt-in recursive child-audit cascade (AC1-AC6).
 
