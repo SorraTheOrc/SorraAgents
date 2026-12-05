@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-# <!-- REFACTOR-SA-0MXAQG34V004U7N6
-# smell: unused_import
-# severity: critical
-# description: Unnecessary timezone replacement with zero offset
-# -->
 
 # <!-- REFACTOR-SA-0MVN0IJ7H008OORA
 # smell: unknown
