@@ -166,6 +166,14 @@ Each action includes the target PID/path, justification, and expected impact.
 One action is proposed per distinct target: the same process set suggested by
 several elevated metrics (e.g. memory usage and swap) appears once.
 
+A renice is only proposed when it would actually change the target's
+priority. The target's current nice value is read from `/proc/<pid>/stat`
+(minimum across its PIDs) and named in the justification, e.g. "node consumes
+3072 MB RSS (current nice 10)". When every target PID is already at nice 19
+(the maximum, so a renice is a no-op) the action is dropped silently. PIDs
+whose nice value cannot be read are ignored for that minimum; a target with
+no readable nice value is treated as unknown and still proposed.
+
 ### Step 4 — Approval Gate
 
 The skill **stops** and presents the full findings (before table, analysis,

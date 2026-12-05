@@ -33,6 +33,8 @@ RUNAWAY_RSS_BYTES = 1024 ** 3  # 1 GiB
 TOP_CONTRIBUTORS = 3
 # Max ancestry depth to walk.
 MAX_ANCESTRY_DEPTH = 8
+# Highest (lowest-priority) nice value on Linux; a renice to this is a no-op.
+MAX_NICE = 19
 
 # Process names that are typically safe to terminate when they are runaway.
 EPHEMERAL_TOOL_NAMES = {
@@ -114,6 +116,50 @@ def _cmdline(pid: int, proc_root: str) -> str:
     if not text:
         return ""
     return " ".join(text.split("\x00")).strip()
+
+
+def get_nice_value(pid: int, proc_root: str = "/proc") -> int | None:
+    """Return the scheduling nice value of *pid* from ``/proc/<pid>/stat``.
+
+    Nice is field 19 of ``stat`` (stable since kernel 2.6.22). Parsing is
+    anchored on the last ``)`` because ``comm`` (field 2) may itself contain
+    spaces or parentheses. Missing processes, unreadable files and unexpected
+    layouts degrade to ``None`` rather than raising.
+
+    Args:
+        pid: The process id to inspect.
+        proc_root: The procfs mount point (overridable for tests).
+
+    Returns:
+        The current nice value, or ``None`` when it cannot be read.
+    """
+    text = _read(f"{pid}/stat", proc_root)
+    if not text:
+        return None
+    close = text.rfind(")")
+    if close == -1:
+        return None
+    fields = text[close + 2:].split()
+    # fields[0] is field 3 (state), so field 19 sits at index 16.
+    index = 19 - 3
+    if len(fields) <= index:
+        return None
+    try:
+        return int(fields[index])
+    except ValueError:
+        return None
+
+
+def _min_nice(pids: Sequence[int]) -> int | None:
+    """Return the lowest nice value across *pids*, ignoring unreadable ones.
+
+    PIDs whose nice value cannot be read are excluded from the minimum. When
+    no PID yields a readable value the result is ``None``, which callers treat
+    as "unknown, do not suppress".
+    """
+    values = [nice for nice in (get_nice_value(pid) for pid in pids)
+              if nice is not None]
+    return min(values) if values else None
 
 
 def find_ancestry(pid: int, proc_root: str = "/proc") -> dict[str, Any]:
@@ -355,6 +401,11 @@ def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]
     other large contributors, ``prune`` for zombies/stale locks and ``pace``
     for sustained CPU/load pressure. One action is emitted per distinct
     target: the same target suggested by several pressures is emitted once.
+
+    A ``renice`` is a no-op when the target is already at ``MAX_NICE``, so it
+    is suppressed (dropped silently) rather than proposed. When a renice *is*
+    proposed, the target's current nice value is carried in
+    ``target["nice"]`` and named in the ``reason``.
     """
     actions: list[dict[str, Any]] = []
 
@@ -385,11 +436,24 @@ def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]
                     risk,
                 ))
             elif metric in ("memory_usage", "memory_pressure", "swap_usage"):
+                # A renice to the maximum (current + 10, kernel-clamped at 19)
+                # is a no-op once the target is already at MAX_NICE: drop it
+                # silently rather than proposing wasted, disruptive work.
+                nice = _min_nice(target["pids"])
+                if nice is not None and nice >= MAX_NICE:
+                    continue
                 risk = assess_risk(ancestry, terminating=False)
+                reason = (
+                    f"{contributor.get('name')} consumes "
+                    f"{rss / (1024**2):.0f} MB RSS"
+                )
+                if nice is not None:
+                    target["nice"] = nice
+                    reason += f" (current nice {nice})"
                 actions.append(_action(
                     "renice",
                     target,
-                    f"{contributor.get('name')} consumes {rss / (1024**2):.0f} MB RSS",
+                    reason,
                     "Lower scheduling priority; reduce memory churn",
                     "medium",
                     risk,
