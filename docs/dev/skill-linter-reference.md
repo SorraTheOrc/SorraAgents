@@ -143,6 +143,16 @@ Similar-but-not-identical blocks need human judgement, so they are
 - Near-duplicate spans are not extended and the report never proposes a merged
   text — the operator decides which copy survives or how to shorten it.
 
+**Known consolidation: the standardized end-of-session report.** The first
+large near-duplicate cluster this rule found (SA-0MWY54QTA0082JQF, parent
+SA-0MWXB2WIY007JGC5) was the per-skill end-of-session report block: 272 of
+the 278 recommendations pointed at it. The shared prose now lives once in
+[`skill/shared/skill-boilerplate.md`](../../skill/shared/skill-boilerplate.md),
+and each `skill/*/SKILL.md` keeps only its own `--skill-name` and
+skill-session `--ac` lines. `tests/test_skill_boilerplate_docs.py` pins the
+outcome: no `near_duplicate` finding may sit inside a final-step section, and
+a calling skill's section stays compact.
+
 ### 4.3 Non-essential work-item IDs (`nonessential_id`, `FIX_SAFE`)
 
 `WORK_ITEM_ID_RE` = `\b[A-Z]{2,6}-\d[0-9A-Z]{8,}\b`: an uppercase prefix of

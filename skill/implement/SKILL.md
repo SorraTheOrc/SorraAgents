@@ -421,25 +421,11 @@ No single orchestrator; use project-local build/test/linters
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report ([../report/SKILL.md](../report/SKILL.md)) as the
-**last step**:
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
 
 ```bash
-python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
-  --skill-name implement \
-  --headline "<1-3 sentence summary>" \
-  --ac "Worktree created | implement.py start | met" \
-  --ac "Build and tests green | build/test output | met" \
-  --ac "Commit pushed to dev | git log | met" \
-  [--producer-actions "<...>"] [--notes "<...>"] [--next-action <review|plan|implement|...>]
+python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name implement --headline "<1-3 sentence summary>" --ac "Worktree created | implement.py start | met" --ac "Build and tests green | build/test output | met" --ac "Commit pushed to dev | git log | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
 ```
-
-> **Note:** `--ac` records this skill session's own success criteria, not the
-> work item's feature ACs (shown in Use Cases; SA-0MTQY7YM5009J6QR).
-
-Then paste it verbatim into your final response and close with
-`<work-item-id>: <one-line summary>`. End with `</end_session>` when the
-session ends with no open questions.
 
 ## Final cleanup step: remove the retained worktree (plain leaf sessions)
 

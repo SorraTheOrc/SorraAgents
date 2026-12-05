@@ -513,33 +513,9 @@ The banner is placed **above** the report, so a wrapped report no longer leads w
 
 ## Final step: standardized end-of-session report
 
-The audit's **persisted** machine-verified report (``Ready to close:`` header,
-``## Summary``, ``## Acceptance Criteria Status``) is unchanged and remains
-the authoritative audit record. Only the agent's end-of-session summary
-reconciles with the canonical template — render it as the **last step**:
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`. The Conclusion is also gated on the audit verdict, so `✅ Ready to ship` always implies the audit passed (SA-0MWIIOMY10054VJI).
 
 ```bash
-python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
-  --skill-name audit \
-  --headline "<1-3 sentence headline summary>" \
-  --ac "Work item assessed against acceptance criteria | audit report | met" \
-  --ac "Audit verdict determined and recorded | Ready to close line | met" \
-  --ac "Ready-to-close line added | persisted audit report | met" \
-  [--producer-actions "<producer actions needed to complete the CURRENT stage; blocking only — omit for 'None needed'>"] \
-  [--notes "<freeform context/caveats/assumptions>"] \
-  [--next-action <review|plan|implement|...>]
+python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name audit --headline "<1-3 sentence headline summary>" --ac "Work item assessed against acceptance criteria | audit report | met" --ac "Audit verdict determined and recorded | Ready to close line | met" --ac "Ready-to-close line added | persisted audit report | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
 ```
 
-> **Note:** The report's `## Acceptance Criteria` table records the **audit
-> session's** own deliverables (audit was performed, verdict recorded); the
-> work item's feature ACs are displayed in the **Use Cases** section
-> (SA-0MTQY7YM5009J6QR). The Conclusion is also **gated on the audit verdict**:
-> a failed audit (`Ready to close: No`) or a missing audit renders
-> `🚫 Not ready to ship` with an `Audit verdict:` reason line, even when every
-> session AC is `met`. So `✅ Ready to ship` always implies the audit passed
-> (SA-0MWIIOMY10054VJI).
-
-The script prints the rendered report to stdout — **paste it verbatim into
-your final response**, so the operator sees the report itself (not just the
-tool call), then close with: `<work-item-id>: <one-line summary>`. Do NOT
-re-summarise the report in a different format — the report is the summary. When the session ends in a terminal state with no open questions for the operator, end your final response with `</end_session>` on its own line as the very last line after the summary; if the session ends with questions for the operator, do not emit the marker.

@@ -20,8 +20,8 @@ replace a skill's own workflow or status-lifecycle management.
 
 - **Always at the end of a work-item skill session** — the report is the
   **last thing the skill puts in its final response** before handing control
-  back to the operator (paste the rendered output verbatim — never leave it
-  only as tool output).
+  back to the operator (paste it verbatim into the final response — never
+  leave it only as tool output).
 - When a producer asks "what happened in that session?" — the report is the
   single place to look.
 
@@ -291,94 +291,32 @@ fallback always accompanies the icon so reports stay readable everywhere.
 
 ## How to invoke the helper (the contract)
 
-Other skills embed this block as their **final step**. The helper renders
-the report and prints it to stdout; the calling skill then **pastes the
-printed report verbatim into its final response** so the operator sees it.
+Other skills end with a compact final-step section carrying only their own
+`--skill-name` and skill-session `--ac` lines. The full flag contract, caller
+rules and path-resolution note live once in
+[`../shared/skill-boilerplate.md`](../shared/skill-boilerplate.md#standardized-end-of-session-report);
+this helper documents only what is renderer-specific: `--use-case "<string>"`
+supplies the work item's use-case text, and `--ac-table` renders the work
+item's acceptance-criteria table rows in a separate advisory section with
+their status, so a `met`/`modified` criterion is visible verbatim without
+touching the session verdict (SA-0MTQY7YM5009J6QR).
 
-````markdown
 ### Final step: standardized end-of-session report
-
-**Path resolution (read first):** The `$(skill_path report)` in the command
-below is resolved at runtime by the **`skill_path` shell shim** (installed at
-`~/.pi/agent/bin/skill_path`, first on PATH). When pasting this block into a
-bash command, the shim resolves `$(skill_path report)` to the absolute skill
-directory — it works from any project CWD. The shim mirrors the pi
-`skill_path` tool's search order (`~/.pi/agent/skills/<name>`, then
-`<cwd>/.pi/skills/<name>/`).
-
-> ⚠️ **Do NOT** try to "resolve via the skill_path tool" separately and then
-> paste the literal `$(skill_path report)` into bash — that was the original
-> bug (SA-0MT7U3NCB000T1SR). The shim handles it automatically.
-
-Render the canonical report before returning control to the operator:
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
-  --skill-name <skill_name> \
+  --skill-name <skill-name> \
   --headline "<1-3 sentence headline summary>" \
-  --ac "<skill-session deliverable 1 description>|<verification metric>|met" \
-  --ac "<skill-session deliverable 2 description>|<verification metric>|met" \
-  [--producer-actions "<producer actions needed to complete the CURRENT stage; blocking only — omit for 'None needed'>"] \
-  [--notes "<freeform context/caveats/assumptions>"] \
-  [--next-action <review|plan|implement|...>] \
-  [--use-case "<use-case string>"] \
-  [--ac-table]
+  --ac "<skill-session deliverable>|<verification metric>|met" \
+  [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>] \
+  [--use-case "<use-case string>"] [--ac-table]
 ```
 
-> **Note:** The `--ac` values record the **skill session's** own deliverables
-> — not the work item's feature acceptance criteria. Pass the concrete
-> outcomes the skill itself produces (e.g. "brief drafted", "children
-> created", "build green"); the work item's feature ACs belong in the
-> **Use Cases** section (SA-0MTQY7YM5009J6QR). `--ac-table` is the one
-> exception to "feature ACs never appear": it renders the work item's AC
-> **table rows** in a separate advisory section with their status, so a
-> `met`/`modified` criterion is visible verbatim without touching the
-> session verdict.
-
-```bash
-# Example: intake skill passes its own skill-session deliverables
-python3 $(skill_path report)/scripts/render_report.py SA-0EXAMPLE0000 \
-  --skill-name intake \
-  --headline "Interviewed the producer, captured requirements, and drafted the brief." \
-  --ac "Producer interview completed — requirements captured | interview notes | met" \
-  --ac "Feature brief drafted and linked to work item | wl show --json | met" \
-  --ac "Open questions identified and recorded | appendix entries | met" \
-  [--producer-actions "Answer the OPEN QUESTION in comment SA-C0EXAMPLE before proceeding."] \
-  [--notes "Interview took 15 minutes; producer confirmed budget constraints."] \
-  [--next-action plan]
-```
-
-The script prints the rendered report to stdout — **paste it verbatim into
-your final response**, so the operator sees the report itself (not just the
-tool call), then close with: `<work-item-id>: <one-line summary>`. Do NOT
-re-summarize the report in a different format — the report is the summary.
-````
-
-Rules for callers:
-
-1. **AC verdicts come from the calling skill's own evaluation** — the
-   renderer never guesses them; pass one `--ac` per criterion.
-2. **Skill-session ACs, not work-item ACs.** The `--ac` table records the
-   **skill session's** own success criteria (e.g. brief drafted, children
-   created, build green, audit performed). **Work-item feature ACs** are
-   surfaced in the **Use Cases** section (SA-0MTQY7YM5009J6QR), not in
-   the `--ac` table. Passing the work item's feature ACs (which are
-   unmet until the feature is built) would incorrectly render the report
-   as "Not ready to ship" even though the skill session completed
-   successfully.
-3. **Meta-Data is rendered by the script** from live `wl show --json` —
-   the caller supplies only prose (headline, Producer Actions, Notes,
-   next action).
-   `--producer-actions` carries **blocking, current-stage** actions only;
-   omit it (or pass `None needed`) when the next step is just the next
-   phase of the workflow.
-4. Run it as the **final step**, after all status/stage transitions, so the
-   Meta-Data reflects the end-of-session state.
-5. Output is stdout markdown; the calling skill **pastes it verbatim into
-   its final response** — tool output alone does not put the report in front
-   of the operator. (Persisting the report to the work item is a follow-up;
-   v1 is stdout only.)
-6. The rendered report ends with `</end_session>` on its own line as its final line for terminal sessions; question-ended sessions do not render the report or the marker.
+> **Note:** `--ac` records the skill session's own deliverables, not the work
+> item's feature ACs (shown in Use Cases; SA-0MTQY7YM5009J6QR); paste it
+> verbatim into your final response, then close with `<work-item-id>:
+> <one-line summary>`. The rendered report ends with `</end_session>` for
+> terminal sessions; question-ended sessions do not render the marker.
 
 ## Pane-title status indicator
 
