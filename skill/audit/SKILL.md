@@ -195,7 +195,39 @@ of the worklog:
   root**, so a reader can tell which repository the evidence came from —
   and can distinguish a genuine `Ready to close: No` from a mis-scoped one —
   without remembering which flags were passed. The section is emitted on
-  **every** persisted report, including default (owning-root) audits.
+  **every** persisted report, including default (owning-root) audits. It also
+  records the root the model session **actually read** (`Actually read root:`,
+  `Git top-level:`, `Source listing:`) — a bounded `git ls-files` top-level
+  listing captured from the per-audit root — so a contaminated read is
+  visible to a report reader rather than only the *configured* root being
+  stated (WL-0MX8WKFOG0056BZF AC1).
+
+### Reproducible verdicts and evidence scope (WL-0MX8WKFOG0056BZF)
+
+A failing verdict must be reproducible and must never cite another
+repository's sources. Three deterministic guarantees back this:
+
+- **The model session is pinned** to the per-audit target root: `_call_pi`
+  spawns `pi` with `cwd=<per-audit target root>` (`_ACTIVE_AUDIT_ROOT`), so
+  every relative path in the prompt (Key Files, touched files, FILE SCOPE
+  manifest) and the session's own `ls`/`read` resolve against the audited
+  checkout — not the runner's launch directory, which is how an audit of one
+  repo came to cite a sibling project's `TheRising*` game modules.
+- **Existence probes fail closed.** A file-existence probe used to decide
+  evidence or scope rejects a path that resolves **outside** the audited
+  repository root (`_path_is_outside_root`, judged by `git
+  rev-parse --git-common-dir`, so a same-repository worktree or an explicit
+  `--code-root` stays *inside*), and the historic cwd-relative
+  `Path(path).exists()` fallback in `_filter_existing_paths` is gone — a
+  ghost path can no longer be admitted from the launch checkout.
+- **A residual contaminated verdict is bounded, not fatal.** The release
+  gate (`check-audit-gate.js`) normally blocks a content-fresh `Ready to
+  close: No` immediately; when that verdict's evidence cites a
+  repository-**external** path (`evidenceCitesExternalRepoPath`) it re-runs
+  the audit **once** and reports **both** verdicts before blocking, so a
+  single contaminated `No` cannot silently block the release or cost a manual
+  re-audit cycle. The re-run is bounded by the shared remediation budget and
+  skipped under `--skip-audit-remediation`.
 
 Without `--code-root`, a cross-repo item fails closed with an `Audit scope
 error` naming the sibling project whose repository holds the item's touched

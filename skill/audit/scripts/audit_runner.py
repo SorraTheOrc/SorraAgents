@@ -2279,6 +2279,131 @@ def _same_git_repository(root_a: Path, root_b: Path) -> bool:
         return False
 
 
+def _path_is_outside_root(path: str, root: Path) -> bool:
+    """True when *path* resolves outside the audited repository *root*.
+
+    Fail-closed evidence/scope probe (WL-0MX8WKFOG0056BZF AC2): a path that
+    resolves outside the audited repository must never be admitted as
+    evidence for its ACs — that is how an audit of one repository came to
+    cite a sibling project's sources (the "TheRising modules" shape).
+
+    A "repo-external" judgement is made against the **per-audit target
+    root**, not string prefixes: a legitimate worktree of the same git
+    repository (``<root>/.worklog/worktrees/…``) or an explicit
+    ``--code-root`` is *inside*. When *path* and *root* are checkouts of the
+    same git repository (:func:`_same_git_repository`) the path is inside;
+    git failures degrade to the path-containment comparison so the probe
+    never raises.
+
+    Returns ``False`` (fail open) when *path* cannot be interpreted.
+    """
+    try:
+        candidate = Path(path).expanduser()
+    except (OSError, ValueError):
+        return False
+    try:
+        root_resolved = Path(root).resolve()
+    except OSError:
+        root_resolved = Path(root)
+    try:
+        resolved = (
+            candidate.resolve() if candidate.is_absolute()
+            else (root_resolved / candidate).resolve()
+        )
+    except OSError:
+        return False
+    if resolved == root_resolved or root_resolved in resolved.parents:
+        return False
+    # A same-repository checkout (e.g. a worktree under .worklog/worktrees)
+    # is inside even though it is not a path descendant of *root*.
+    probe = resolved if resolved.is_dir() else resolved.parent
+    try:
+        if _same_git_repository(root_resolved, probe):
+            return False
+    except Exception:  # noqa: BLE001, S110 -- containment is best-effort
+        pass
+    return True
+
+
+#: Matches absolute filesystem paths and home-relative (``~/...``) paths in
+#: free-text evidence. The negative lookbehind ``(?<![\w./-])`` stops a mid-path
+#: slash (the ``/commands`` in ``src/commands``) being mistaken for an absolute
+#: path, so a repo-relative citation is never misclassified as external.
+#: Deliberately permissive otherwise: a false positive only costs one bounded
+#: re-run (AC3), never a wrong verdict.
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?<![\w./-])(?:~|/)[^\s\"'`()\[\]{}<>|,;]+"
+)
+
+
+def _evidence_cites_external_path(text: str, root: Path) -> list[str]:
+    """Return repo-external paths cited in *text* (evidence).
+
+    Used by the bounded re-run trigger (WL-0MX8WKFOG0056BZF AC3): when a
+    ``Ready to close: No`` verdict's evidence cites a path outside the
+    audited repository root, the verdict is suspect and the audit is re-run
+    once. Only absolute (``/…``) and home-relative (``~/…``) citations are
+    considered — a repo-relative citation is always in scope by definition.
+    Returns a de-duplicated, order-preserving list (empty when clean).
+    """
+    if not text:
+        return []
+    hits: list[str] = []
+    for match in _EVIDENCE_PATH_RE.findall(text):
+        citation = match.rstrip(".:;)]}")
+        if not citation or citation in hits:
+            continue
+        if not citation.startswith(("/", "~")):
+            continue
+        try:
+            if _path_is_outside_root(citation, root):
+                hits.append(citation)
+        except Exception:  # noqa: BLE001, S112 -- never abort a run on parsing
+            continue
+    return hits
+
+
+def _actually_read_attestation(read_root: Path | None) -> str:
+    """Build the ``Actually read`` attestation block for the audit report.
+
+    WL-0MX8WKFOG0056BZF AC1: every persisted report records the code root the
+    model session was *actually* pinned to — ``git rev-parse
+    --show-toplevel`` run from that root plus a bounded top-level source
+    listing (reusing :func:`_project_top_levels`) — so a contaminated read is
+    visible to a report reader rather than only the *configured* root being
+    stated. The block is bounded and deterministic (no full file walk) and
+    degrades to explicit ``<unavailable>``/``<empty>`` markers on git failure
+    so the report never lies by omission.
+    """
+    if read_root is None:
+        return (
+            "Actually read root: <unavailable>\n"
+            "Git top-level: <unavailable>\n"
+            "Source listing: <empty>"
+        )
+    root = Path(read_root)
+    top: str | None = None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False, timeout=30,
+            env=git_env_for_repo(root),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            top = proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = None
+    try:
+        listing = _project_top_levels(root)
+    except Exception:  # noqa: BLE001 -- attestation is best-effort, never fatal
+        listing = []
+    return (
+        f"Actually read root: {root}\n"
+        f"Git top-level: {top if top else '<unavailable>'}\n"
+        f"Source listing: {', '.join(listing) if listing else '<empty>'}"
+    )
+
+
 def _verify_launch_context(issue_id: str,
                            worklog_dir: str | None = None) -> str | None:
     """Return a fatal error only when the item's owner is undeterminable.
@@ -7109,6 +7234,21 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             # failing fast, then acquires a slot when one is free
             # (SA-0MTG5RYH8005RQNM).
             with _acquire_audit_slot(issue_id=issue_id, priority=priority):
+                # Pin the model session to the per-audit target root
+                # (WL-0MX8WKFOG0056BZF AC1): without ``cwd=`` the session
+                # inherits the runner's *launch* directory, so every relative
+                # path in the prompt (Key Files, touched files, FILE SCOPE
+                # manifest) plus the session's own ``ls``/``read`` resolve
+                # against the wrong checkout — the "TheRising modules"
+                # contamination shape where an audit of one repository cited
+                # a sibling project's sources. ``_ACTIVE_AUDIT_ROOT`` is the
+                # per-audit root published by ``_phase_gate``; it is ``None``
+                # outside a run, where ``cwd=None`` keeps the historic
+                # launch-dir behaviour for direct/unit callers.
+                session_cwd = (
+                    str(_ACTIVE_AUDIT_ROOT)
+                    if _ACTIVE_AUDIT_ROOT is not None else None
+                )
                 try:
                     process = subprocess.Popen(
                         cmd,
@@ -7117,6 +7257,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                         text=True,
                         bufsize=1,
                         env=pi_env,
+                        cwd=session_cwd,
                     )
                 except FileNotFoundError:
                     raise RuntimeError(f"pi binary not found: {pi_bin}")
@@ -8230,9 +8371,20 @@ def _filter_existing_paths(paths: Sequence[str],
 
     *project_root* is the base for repo-relative paths; it defaults to the
     cwd-derived ``TARGET_PROJECT_ROOT`` (the launch-root fallback).
+
+    Fail-closed (WL-0MX8WKFOG0056BZF AC2): a path that resolves **outside** an
+    *explicitly supplied* *project_root* is rejected rather than admitted, and
+    the historic cwd-relative ``Path(path).exists()`` fallback is gone — that
+    branch let a ghost path be admitted from the runner's launch checkout,
+    which is how an audit of one repository came to admit a sibling project's
+    file. When no explicit root is supplied (the cwd-derived fallback used by
+    :func:`_git_changed_files`) absolute paths keep the legacy existence-only
+    check, because the git-derived changed set is already rooted in the
+    audited repository and the fallback root is not the audit target.
     """
+    explicit_root = project_root is not None
     root = (
-        Path(project_root).resolve() if project_root is not None
+        Path(project_root).resolve() if explicit_root
         else Path(TARGET_PROJECT_ROOT).resolve()
     )
     existing: list[str] = []
@@ -8246,9 +8398,11 @@ def _filter_existing_paths(paths: Sequence[str],
         try:
             p = Path(path)
             if p.is_absolute():
-                if p.exists():
+                if p.exists() and not (
+                    explicit_root and _path_is_outside_root(path, root)
+                ):
                     existing.append(path)
-            elif (root / p).exists() or Path(path).exists():
+            elif (root / p).exists():
                 existing.append(path)
         except OSError:
             continue
@@ -17907,7 +18061,17 @@ def _phase_report(ctx: _AuditContext) -> int:
         audit_scope = (
             "## Audit Scope\n\n"
             f"Code root: {code_root}\n"
-            f"Worklog root: {worklog_root}"
+            f"Worklog root: {worklog_root}\n"
+            # Actually-read attestation (WL-0MX8WKFOG0056BZF AC1): the
+            # configured root alone cannot distinguish a genuine verdict from
+            # a mis-scoped read, so record the root the model session was
+            # pinned to (the per-audit target root) plus a bounded top-level
+            # source listing captured from it. A contaminated read shows the
+            # wrong listing to the report reader.
+            + _actually_read_attestation(
+                Path(ctx.per_audit_project_root)
+                if ctx.per_audit_project_root else None
+            )
         )
 
         def _assemble_report() -> str:

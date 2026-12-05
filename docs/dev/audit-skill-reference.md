@@ -1408,6 +1408,9 @@ the resolved **code root** and the **worklog root**:
 
 Code root: /path/to/code-repository
 Worklog root: /path/to/worklog-owner
+Actually read root: /path/to/code-repository
+Git top-level: /path/to/code-repository
+Source listing: docs, skill, src, tests
 ```
 
 - **Code root** is `_AuditContext.per_audit_project_root` — the explicit
@@ -1416,6 +1419,15 @@ Worklog root: /path/to/worklog-owner
   repository). **Worklog root** is the parent of the resolved worklog store
   (`.worklog`), i.e. the project whose worklog holds the item; it is
   independent of the code root.
+- **Actually read attestation (WL-0MX8WKFOG0056BZF AC1):** `Actually read
+  root` is the per-audit target root the model session was pinned to
+  (`_call_pi` passes `cwd=`), `Git top-level` is `git rev-parse
+  --show-toplevel` run from that root, and `Source listing` is a bounded
+  `_project_top_levels` (git-tracked top-level entries) listing captured from
+  it. This proves the evidence came from the audited tree — a contaminated
+  read shows the wrong top-level listing — rather than only restating the
+  configured root. All three degrade to explicit `<unavailable>`/`<empty>`
+  markers on git failure so the report never lies by omission.
 - **Emitted on every persisted report**, including default (owning-root)
   audits — a reader must be able to tell which repository the evidence came
   from, and a cross-repo run is exactly the case where nobody remembers to
@@ -1431,6 +1443,38 @@ Worklog root: /path/to/worklog-owner
 - Parsed by the report-format contract test
   `skill/audit/tests/test_audit_report_audit_scope.py`
   (`TestPersistedReportAuditScope`).
+
+**Reproducible verdicts and evidence scope (WL-0MX8WKFOG0056BZF):** a
+failing verdict must be reproducible and must never cite another repository's
+sources. Three deterministic guarantees back this, with the regression
+fixture in `skill/audit/tests/test_audit_runner_reproducible_verdict.py`
+(the incident evidence cited `~/projects/tce-the-rising/src/…`, a sibling
+project reached only through the runner's launch checkout):
+
+1. **Model session pinned to the audit root (AC1).** `_call_pi` spawns `pi`
+   with `cwd=<per-audit target root>` (published as `_ACTIVE_AUDIT_ROOT` by
+   `_phase_gate`). Without it the session inherits the runner's launch
+   directory, so relative prompt paths and the session's own `ls`/`read`
+   resolve against the wrong checkout. Outside a run (`_ACTIVE_AUDIT_ROOT is
+   None`) `cwd` is not overridden, preserving direct/unit-caller behaviour.
+2. **Existence probes fail closed (AC2).** `_path_is_outside_root(path, root)`
+   judges a path **outside** the audited repository root using `git rev-parse
+   --git-common-dir` (via `_same_git_repository`), so a worktree of the same
+   repository or an explicit `--code-root` counts as *inside*. It is applied
+   by `_filter_existing_paths` for an explicitly supplied project root, and
+   its historic cwd-relative `Path(path).exists()` fallback is removed — a
+   ghost path is never admitted from the launch checkout. Evidence that cites
+   an out-of-root path is rejected, never silently reported as `unmet`.
+3. **A residual contaminated verdict is bounded (AC3).** The ship audit gate
+   (`skill/ship/scripts/check-audit-gate.js`) normally blocks a content-fresh
+   `Ready to close: No` immediately. When the verdict's evidence cites a
+   repository-external path (`evidenceCitesExternalRepoPath`), the gate
+   re-runs the audit **once** (bounded by the shared remediation budget,
+   skipped under `--skip-audit-remediation`) and reports **both** verdicts
+   before blocking — a single contaminated `No` can no longer silently block
+   a release or cost a manual re-audit cycle. The placement is the gate (not
+   the runner) per the work item's documented assumption, reusing the existing
+   tested remediation path.
 
 **Concurrency:** `--max-concurrency N` bounds the number of concurrent pi/audit subprocesses host-wide. Precedence: `--max-concurrency` flag > `AUDIT_MAX_CONCURRENCY` env var > live proxy slot status > 6 static default. When no explicit request is present the ceiling is **derived from the live proxy slot capacity** (`/llama/local/status` → `max(1, min(available_slots, total_slots))`) so a 2-slot proxy never queues six pi sessions behind two slots (SA-0MVF1NKZQ009P3ZG AC3): six concurrent pi sessions used to queue behind two slots and the queue wait was charged against each call's own timeout budget, inflating p90 and pushing calls onto their 600 s/1,800 s caps. The derivation is fail-open and logged once per run (`Audit ceiling: ceiling=<N> source=<cli|env|slots|static> available_slots=<N> total_slots=<N>`) so the decision is observable in the audit log. An explicit `--max-concurrency` or `AUDIT_MAX_CONCURRENCY` is authoritative and is never silently overridden by slot discovery; an invalid env value warns and falls back to the static ceiling. The host-wide `issue` ingress cap (`AUDIT_MAX_HOST_AUDITS`, default 6) separately bounds independently launched `audit_runner.py issue` processes. Both defaults were right-sized to the host's measured audit-slot capacity (SA-0MUSZJRB9006ZCHE): the F7 harness (`skill/shared/validate_fanout.py`) showed the old ingress cap of 3 was the binding constraint on concurrent audits, and 6 (= 2x the 3-slot local LLM proxy pool) drains bursts with a batch-attributable load delta <= 1.63 and no swap growth on the 16-core host. Each pi launch holds one audit slot; when the ceiling is saturated the launch **waits on a shared bounded priority queue** (SA-0MTG5RYH8005RQNM) instead of failing fast: it enqueues a ticket at its work item's priority (critical > high > medium > low; missing/unknown priority defaults to medium), and is admitted in priority order (FIFO within a tier) as slots free up. The total wait for admission + slot is bounded by `AUDIT_QUEUE_TIMEOUT` (default 90s); `AUDIT_LOCK_TIMEOUT` now bounds only each individual semaphore attempt inside the admission poll (default 0s = immediate retry). Log lines (`Audit slot acquired: queued_at=<ts> priority=<level> queue_position=<N> dequeued_at=<ts> wait_seconds=<N> ticket=<id>`) make queue behaviour observable from stderr (AC4). If the bound is exhausted the audit still completes gracefully with the `unmet` evidence "Audit concurrency limit reached" (bounded, never fail-fast). Queue/admission and downtime-gate metrics are collected read-only by [`skill/shared/audit_gate_metrics.py`](../../skill/shared/audit_gate_metrics.py) (a pure-Python metrics collector); its host measurements and the keep-the-gate recommendation are recorded in [`downtime-idle-gate-evaluation.md`](downtime-idle-gate-evaluation.md) (SA-0MTG5UPBR0028K50).
 
