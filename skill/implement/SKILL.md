@@ -38,8 +38,7 @@ automatically. Pushing the feature branch into `dev` (Step 9) is
 passes and the test gate is green. `implement.py finish` validates with
 **changed scope only**; the **full suite first runs at the dev-push
 integration gate** (`run_tests.py --scope full` in the pre-push hook), and the
-ship release gate re-runs it on the merged dev→main tree
-(SA-0MVECQUGF0064U81, SA-0MT6BYQHB008DOGC, SA-0MWFJS3820032YB4).
+ship release gate re-runs it on the merged dev→main tree.
 
 Privacy note: avoid secrets/tokens/PII in comments or PR bodies; mask/redact
 sensitive values.
@@ -141,14 +140,14 @@ Claim with a **status-only** update:
 status, not a stage; `wl` applies both atomically and would reject the update.
 
 > **Code Freeze gate:** `implement.py start <id>` checks the Code Freeze
-> marker (`.worklog/code-freeze.json`, WL-0MSBU4KMA004PKSR) **before**
+> marker (`.worklog/code-freeze.json`) **before**
 > claiming; a release in progress refuses the run without changing the item
 > status. No `--force` bypass; fail-open when the marker is missing/corrupt.
 
 2. Safety gate: handle dirty working tree
 
 `implement.py start` performs this gate automatically (a **Key-Files-aware**
-gate, SA-0MV0NSOGE000OSMR). Run `git rev-parse --is-inside-work-tree` and
+gate). Run `git rev-parse --is-inside-work-tree` and
 `git status --porcelain=v1 -b`.
 
 **CRITICAL: Never stash, commit, or revert the user's uncommitted changes
@@ -247,16 +246,14 @@ cd .worklog/worktrees/wl-<WIP-id>-<short-slug>
 ```
 
 > **`node_modules` is a worktree-local link farm:** `start` materialises
-> per-package and nested symlinks (supersedes whole-directory symlink,
-> SA-0MSGS763C006SM1B). **Do NOT run `npm install` inside a worktree** — it
+> per-package and nested symlinks (supersedes whole-directory symlink). **Do NOT run `npm install` inside a worktree** — it
 > corrupts the shared install. Submodules initialise before `node_modules`
-> (SA-0MVTOR53E003IIEQ; failures **WARNING**). Ref:
+> (failures **WARNING**). Ref:
 > [reference](../../docs/dev/implement-skill-reference.md#relocated-step-5--create-a-worktree-from-dev-and-branch-inside-it).
 >
 > **Shared package built at start:** missing/stale `packages/shared/dist`
-> builds (no-op without it); failure is one `npm run build:shared` message
-> (SA-0MWHUVJFO009R9EC, WL-0MW3EDP6D002U6V4; helper shared with
-> WL-0MW8G1X3V007CGAE). See ContextHub `docs/dev/wl-shared-dist-diagnostic.md`.
+> builds (no-op without it); failure is one `npm run build:shared` message.
+> See ContextHub `docs/dev/wl-shared-dist-diagnostic.md`.
 
 `implement.py start` handles the rest (idempotent resume, stale-resolution
 gate).
@@ -296,7 +293,7 @@ child, serial in dependency order. Pane-driving flags (`--pane-sessions`,
 fail-open to the headless `pi -p` spawner (default for the downtime worker,
 audit dispatch and CI).
 
-**Blocked children are re-validated (SA-0MVTUFL0U0000NV2).** A `blocked`
+**Blocked children are re-validated.** A `blocked`
 child is re-checked against its `wl dep` edges and `Blocked by …` line: a
 non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`);
 all terminal ⇒ the block is stale and the child starts. A future `startOn`
@@ -307,7 +304,7 @@ is a `skip-not-before` soft wait (`not_before_children`). Precedence:
 `blocked_children` entries) and parsing rule:
 [reference](../../docs/dev/implement-skill-reference.md).
 
-**Driven-session lock holder (SA-0MW7LMUUQ00701KJ).** The long-lived driver,
+**Driven-session lock holder.** The long-lived driver,
 not the short-lived `start` subprocess, holds the child's per-child lock for
 the session's whole lifetime (`IMPLEMENT_CHILD_LOCK_TOKEN` re-entry, released
 on every spawner outcome); a killed driver is the residual window
@@ -346,7 +343,7 @@ Worklog items with REFACTOR comments. Skip with `--no-refactor`. See
 
   `finish` builds, tests (changed scope), commits, pushes to `dev`, verifies
   post-push and marks the item `in_review`; the terminal write and assignee
-  release are its **last lifecycle action** (SA-0MVXUSK02003ZMDN) — nothing
+  release are its **last lifecycle action** — nothing
   lifecycle-relevant runs after it. A commit-less finish is refused unless the
   verification-only opt-in is present — see
   [No-op finish](#no-op-finish-refusal-by-default---verification-only-opt-in).
@@ -365,7 +362,7 @@ Worklog items with REFACTOR comments. Skip with `--no-refactor`. See
   worktree before the retry push, so the full-suite gate never measures a
   stale gitignored artefact such as `packages/shared/dist`; a built-tree
   freshness guard also rebuilds when `HEAD^{tree}` changed since the last
-  build (SA-0MWMRHW01009Q22Q). A rebuild failure **fails closed**: no push,
+  build. A rebuild failure **fails closed**: no push,
   an actionable comment, the item reset to `open`. The uncontended path still
   pays exactly one build, and a stale-shared symptom is diagnosed against
   `packages/shared/dist`, never the pushed change set.

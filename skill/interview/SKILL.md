@@ -31,7 +31,7 @@ by a repo or work-item search.
 **Multiple-choice preferred; freeform allowed.** Present short option lists
 where practical, but accept and record freeform responses without penalty.
 
-### 3. Explicit preferred option (SA-0MUBVLFP70064SPJ)
+### 3. Explicit preferred option
 
 For every interview question or round, state the agent's **preferred option**
 explicitly using the following marker:

@@ -246,11 +246,6 @@ validation and the swap/memory cross-check are documented both above and in
   never auto-remediated.
 - All actions are logged with timestamps and outcomes.
 
-## Related Work Items
-
-- `WL-0MUJL0PTS009MC8F` — Audit debug log retention
-- `WL-0MUJL1NAH0042GOS` — Session close lifecycle
-
 ## Final step: standardized end-of-session report
 
 Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.

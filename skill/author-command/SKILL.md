@@ -46,7 +46,7 @@ No CLI runner script. Use Pi prompt invocation or agent command framework.
 
 ```
 /skill:author-command "Create a command to format dates for display"
-wl show SA-0MPYMFZXO0004ZU4 --json
+wl show <work-item-id> --json
 ```
 
 End.

@@ -9,8 +9,7 @@ disable-model-invocation: true
 Produce a concise standup report in the **first person**, written to be read aloud by a TTS engine — three questions, clustered into categories, under 2 minutes.
 The script is the deterministic data layer; **you, the invoking agent, cluster
 and render** the narrative from its structured JSON.
-Source of truth for "most important item" is the **Herdr selection list**
-(WL-0MTK1ILM2009QYB2): `fetcher.ts:fetchNextItems` → `smart-selection.ts:selectWorkItems`
+Source of truth for "most important item" is the **Herdr selection list**: `fetcher.ts:fetchNextItems` → `smart-selection.ts:selectWorkItems`
 → `grouping.ts:regroupWorkItems`. The downtime dispatcher consumes the same list head
 by construction — no second ranking.
 
@@ -79,7 +78,7 @@ pushes the current branch so standup history is versioned automatically.
 - **Disable** with `--no-commit` for offline/deterministic runs.
 
 > The machine-local `standups/` entry in `.git/info/exclude` was a stopgap and
-> has been removed (SA-0MUDYRHVZ005PQP4) — an ignored path would make `git add`
+> has been removed — an ignored path would make `git add`
 > silently skip the file and the commit a silent no-op.
 
 ### Podcast publication (post-step)
@@ -133,9 +132,8 @@ the standup's exit code or the report just written:
 - an already-produced date reports `up-to-date` and is an idempotent no-op, so
   re-running never duplicates an episode.
 
-The ContentCreator contract lives in item WL-0MWHZ71FZ002N431 (entry point) and
-WL-0MWHZ60XD00455C7 (parameterised CLI); the hook is built contract-first and
-degrades to a warning if that contract is unavailable.
+The ContentCreator contract (entry point plus parameterised CLI) is built
+contract-first and degrades to a warning if that contract is unavailable.
 
 ## Report Rendering
 
@@ -254,7 +252,7 @@ Today's focus list includes **all** open critical items (regardless of count) pl
 ## Rules
 
 1. **Scope**: Only items in the Herdr selection list. Items not in the Herdr window are excluded unless mentioned as blockers. No fallback ranking — if the Herdr window is empty, today is empty.
-2. **Herdr list is sole ranking path** (WL-0MTK1ILM2009QYB2): `fetchNextItems` (`wl next -n N` merged with `wl list --priority critical --root-only` and `wl list --status completed --stage in_review --root-only`, then `selectWorkItems` + `regroupWorkItems`) is the only ordering. Safety gates (code-freeze, dispatched-marker, single-flight/CAS) are filters on that sequence, never a competing rank. Do not add or fall back to a separate `wl next` tier ordering.
+2. **Herdr list is sole ranking path**: `fetchNextItems` (`wl next -n N` merged with `wl list --priority critical --root-only` and `wl list --status completed --stage in_review --root-only`, then `selectWorkItems` + `regroupWorkItems`) is the only ordering. Safety gates (code-freeze, dispatched-marker, single-flight/CAS) are filters on that sequence, never a competing rank. Do not add or fall back to a separate `wl next` tier ordering.
 3. **First person**: The report speaks as "I" — e.g. "Yesterday I completed...", "My focus today is...".
 4. **TTS-friendly prose**: Dates as "5th September 2026" and times as "6:00 am", never "2026-09-05 06:00". Render grouped paragraphs rather than bullets, and keep IDs, brackets, backticks and underscores out of every spoken line.
 5. **Selection cap**: Always include every open critical item; fill remaining slots with the Herdr-ordered non-critical items up to 5 total.

@@ -99,8 +99,7 @@ This completes the <skill_name> process for <id> (<title>).
   decision Q3): this section never changes the session AC table, the pane
   status or the Conclusion. Omitted entirely (no heading) when no rows are
   supplied, so an un-migrated caller's report is byte-identical to before.
-  It sits after the session AC table and before `## Meta-Data`
-  (SA-0MWY748UW002KTPK).
+  It sits after the session AC table and before `## Meta-Data`.
 - **Meta-Data**: each field on its own bullet as `<icon> <text>`; `Children`
   is a plain count (no ContextHub icon exists for it). Deterministic from
   `wl show <id> --children --json` (see [Meta-Data](#meta-data) below).
@@ -122,7 +121,7 @@ This completes the <skill_name> process for <id> (<title>).
   The `next_action` value is no longer rendered; it is retained only for
   backward compatibility.
 
-#### Colour capability (AC3, SA-0MVYEZ3V3004AQXN)
+#### Colour capability (AC3)
 
 `colour_enabled()` decides whether escapes are emitted, in this precedence:
 
@@ -139,7 +138,7 @@ This completes the <skill_name> process for <id> (<title>).
 The default (`None`) is auto-detection (steps 2-5), which is what keeps
 agent-pasted reports escape-free.
 
-#### Audit verdict gate (SA-0MWIIOMY10054VJI)
+#### Audit verdict gate
 
 **`✅ Ready to ship` in the Conclusion implies the audit passed.** When the
 report is rendered by the **audit** skill (`--skill-name audit`, case-
@@ -299,7 +298,7 @@ this helper documents only what is renderer-specific: `--use-case "<string>"`
 supplies the work item's use-case text, and `--ac-table` renders the work
 item's acceptance-criteria table rows in a separate advisory section with
 their status, so a `met`/`modified` criterion is visible verbatim without
-touching the session verdict (SA-0MTQY7YM5009J6QR).
+touching the session verdict.
 
 ### Final step: standardized end-of-session report
 
@@ -313,7 +312,7 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
 ```
 
 > **Note:** `--ac` records the skill session's own deliverables, not the work
-> item's feature ACs (shown in Use Cases; SA-0MTQY7YM5009J6QR); paste it
+> item's feature ACs (shown in Use Cases); paste it
 > verbatim into your final response, then close with `<work-item-id>:
 > <one-line summary>`. The rendered report ends with `</end_session>` for
 > terminal sessions; question-ended sessions do not render the marker.
@@ -323,7 +322,7 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
 When the report is rendered through the CLI, the helper also prepends a
 status prefix to the current herdr pane label (the pane title), so an operator
 watching a grid of panes can see at a glance how each session ended — without
-opening the pane (`SA-0MTFLQEQQ0083EW1`).
+opening the pane.
 
 The prefix is prepended to the existing title (e.g. `✅ Manually triggered
 intake`) and the update is idempotent: re-running replaces the prefix rather
@@ -361,12 +360,11 @@ than stacking a second one.
   headline. The optional ``audit_verdict`` parameter
   (``"yes"``/``"no"``/``"unknown"``) gates the Conclusion for the **audit**
   skill (fails closed when omitted — see
-  [Audit verdict gate](#audit-verdict-gate-sa-0mwiiomy10054vji)). The optional
+  [Audit verdict gate](#audit-verdict-gate)). The optional
   ``work_item_acceptance_criteria`` parameter takes worklog AC **table rows**
   (``id``, ``text``, ``status``, ``original_text``, ``justification``;
   camelCase CLI rows and legacy 4-tuples also accepted) and renders the
-  advisory `## Work-Item Acceptance Criteria` section
-  (SA-0MWY748UW002KTPK).
+  advisory `## Work-Item Acceptance Criteria` section.
 - `normalise_work_item_acceptance_criteria(rows)` → the advisory rows
   (``ac``, ``text``, ``status``, ``original_text``, ``justification``);
   `render_work_item_acceptance_criteria(rows)` → the rendered section lines
@@ -381,7 +379,7 @@ than stacking a second one.
   status derivation consumes too, so both paths agree by construction.
 - `render_from_wl(skill_name, work_item_id, ..., use_cases=None, colour=None, include_ac_table=False)` → fetches the `wl show <id> --children --json` envelope and threads its top-level `auditResult` into the metadata. With `include_ac_table=True` it also reads the item's AC table rows through the shared reader (`shared.tree_coverage.fetch_acceptance_criteria`, prose fallback included) for the advisory section; the read is fail-open (a reader failure omits the section with one stderr diagnostic and never breaks the report).
 - `colour_enabled(env=None, stream=None)` → whether ANSI colour may be
-  emitted into `stream` (see [Colour capability](#colour-capability-ac3-sa-0mvyez3v3004aqxn)).
+  emitted into `stream` (see [Colour capability](#colour-capability-ac3)).
 - CLI (`render_report.py <id> --skill-name ... --ac ... --use-case ... [--ac-table] [--colour|--no-colour]`): fetches the item
   via `wl show <id> --children --json` (worklog store resolved via the
   shared prefix-to-sibling scan, so it works from any cwd incl. git
@@ -403,7 +401,7 @@ AGENTS_GLOBAL.md prohibits direct `pytest` invocations.
 ```markdown
 # Completed plan
 
-**Standardize skill session end-of-session reporting via helper report skill** (SA-0MSJ082OY003IQ8S)
+**Standardize skill session end-of-session reporting via helper report skill** (<work-item-id>)
 
 ## Use Cases
 
@@ -443,7 +441,7 @@ Plan deferred until the report-helper tests land (dependency: tests → impl →
 ## Conclusion
 
 ✅ Ready to ship
-This completes the plan process for SA-0MSJ082OY003IQ8S (Standardize skill session end-of-session reporting via helper report skill).
+This completes the plan process for <work-item-id> (Standardize skill session end-of-session reporting via helper report skill).
 ```
 
 ### Non-plan example: audit
@@ -455,7 +453,7 @@ displayed in the Use Cases section instead.
 ```markdown
 # Completed audit
 
-**Add unit tests for the payment processing module** (SA-0EXAMPLEAUDIT0)
+**Add unit tests for the payment processing module** (<work-item-id>)
 
 ## Use Cases
 
@@ -494,7 +492,7 @@ All feature ACs are covered by tests; implementation follows the design docs.
 ## Conclusion
 
 ✅ Ready to ship
-This completes the audit process for SA-0EXAMPLEAUDIT0 (Add unit tests for the payment processing module).
+This completes the audit process for <work-item-id> (Add unit tests for the payment processing module).
 ```
 
 ## Related

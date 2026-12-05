@@ -296,7 +296,7 @@ Refactor-Affected-Lines: <n>, <m>
 - `Refactor-Fingerprint` is the **sha256** of the target file's bytes, a NUL
   separator, and the rule code. It changes when the file content or rule
   changes and is stable otherwise; the path is not hashed, so worktree and
-  main-checkout scans agree. Re-verification (SA-0MW7Z1JCE009G6J3) consumes
+  main-checkout scans agree. Re-verification consumes
   this value to decide whether a finding still reproduces.
 - `Refactor-Verification-Command` is the exact command a later sweep re-runs
   to reproduce the finding, e.g.
@@ -327,7 +327,7 @@ union of every occurrence.
 ### Repeat findings: occurrence comments, never new items
 
 A smell re-found on an existing open identity is a **repeat**, not a new
-finding (SA-0MWE1EGLM002KE7Z):
+finding:
 
 - **No new work item** is ever created for a repeat. The pre-creation guard
   returns the existing item's id.
@@ -344,10 +344,10 @@ finding (SA-0MWE1EGLM002KE7Z):
   bounded by real re-occurrence, not by every scan.
 - The existing item's title, description identity marker and content
   fingerprint are **never touched** by a repeat. The occurrence record lives
-  in comments so re-verification (SA-0MW7Z1JCE009G6J3) can rely on a stable
+  in comments so re-verification can rely on a stable
   record.
 
-### Re-verifying stale findings (SA-0MW7Z1JCE009G6J3)
+### Re-verifying stale findings
 
 A filed finding does not stay valid forever: the target file can be deleted,
 or the diagnostic can stop firing after a refactor. The re-verification sweep
@@ -392,7 +392,7 @@ scheduled maintenance job, or run it ad hoc before a backlog review. Only add
 
 The identity dedupe stops NEW duplicates, but the backlog accumulated while
  dedupe was a substring match still holds clones. A one-off tool collapses it
- using the same identity helper (SA-0MWE1ELZO004J1DY):
+ using the same identity helper:
 
 ```bash
 python3 $(skill_path refactor)/scripts/consolidate_duplicates.py          # dry run
@@ -420,7 +420,7 @@ python3 $(skill_path refactor)/scripts/consolidate_duplicates.py --apply  # coll
 The audit skill creator files `ruff <RULE> in <path>:<line> — candidate
 false positive` chores for ruff diagnostics it deems false positives. The
 refactor producer consults that family too, so the two producers cannot mint
-blind twins for the same diagnostic (SA-0MWE1EAR30045VHO):
+blind twins for the same diagnostic:
 
 ```bash
 wl list "candidate false positive" --json
@@ -444,7 +444,7 @@ is required), but the twin is visible and linked.
 When a pre-existing smell is detected, a structured REFACTOR comment is injected:
 
 ```
-<!-- REFACTOR-SA-0MOCK9999
+<!-- REFACTOR-<work-item-id>
 smell: <type>
 severity: <level>
 description: <text>

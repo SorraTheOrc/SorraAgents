@@ -19,8 +19,8 @@ guarded by the deterministic conformance test
 `tests/test_test_skill_directory.py`. An ad-hoc
 `npx vitest run`/`pytest` at the same commit does not populate the cache, so the
 audit cannot auto-verify those ACs (it auto-executes the suite itself on a cache
-miss — F3, SA-0MSTN5KRF0097TVP — or the operator attests with `--green-run HEAD`;
-it never hard-blocks — F4, SA-0MSTN8CWM003AAU9).
+miss — F3 — or the operator attests with `--green-run HEAD`;
+it never hard-blocks — F4).
 
 Inputs
 ------
@@ -53,19 +53,19 @@ python3 $(skill_path test)/scripts/run_tests.py --json
 
 **Project-root resolution:** the runner targets the invoking project (see [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md)).
 
-**Suite-command resolution order (F2, SA-0MSTMYE79006NA61):** the full suite is `full_suite_commands(project_root)`, resolved in this order:
+**Suite-command resolution order (F2):** the full suite is `full_suite_commands(project_root)`, resolved in this order:
 
 1. **`.pi/test-config.json` extension file** (repo root) — overrides convention detection entirely: `{"suiteCommands": ["pytest ...", "node --test ..."], "timeoutPerCommand": 600}`. A pinned `suiteCommands` list is returned **verbatim** — the resolver never appends the hidden skill-test command to it, and records a non-fatal notice when the pin leaves hidden skill test directories uncovered (D3). Use it for bespoke suites (e.g. a monorepo package command) that conventions would miss.
 2. **pytest** — `pytest -q -r a --disable-warnings` (canonicalised via `canonicalize_quiet_test_command` from `../test_runner.py`) ONLY when the repo declares a pytest suite (`pytest.ini` / `[tool.pytest.ini_options]` / pytest-style `tests/**/test_*.py` files).
 3. **Project-local hidden skill tests** — exactly **one** extra quiet pytest command scoped to every `.pi/skills/<name>/tests` (or `test`) candidate that exists and holds a `*.py`, e.g. `pytest -q -r a --disable-warnings .pi/skills/proxy-usage-analysis/tests`. pytest's default `norecursedirs` includes `.*`, so the canonical recursive run never traverses `.pi/`; naming the directories **explicitly** collects them while the default pass prunes them. Full scope only — see *Hidden project-local skill tests* below.
-4. **Node suite dirs** — `node --test "tests/node/**/*.mjs" "tests/cli/**/*.mjs" "tests/unit/**/*.mjs"` (or `npm --silent test` per suite dir). Glob patterns required — node v22.22.1 rejects a bare dir (SA-0MSF8KNE3003JDVD). Only suite dirs that **exist** under the target repo are included — missing dirs are skipped (SA-0MSJELL44009XYIL), so a repo without `tests/node` never gets a guaranteed-failing phantom command.
+4. **Node suite dirs** — `node --test "tests/node/**/*.mjs" "tests/cli/**/*.mjs" "tests/unit/**/*.mjs"` (or `npm --silent test` per suite dir). Glob patterns required — node v22.22.1 rejects a bare dir. Only suite dirs that **exist** under the target repo are included — missing dirs are skipped, so a repo without `tests/node` never gets a guaranteed-failing phantom command.
 5. **npm-test convention** — `npm --silent test` for repos whose `package.json` declares a `test` script (TCE-like layouts), emitted ONLY when nothing above resolved (no pinned list, no pytest suite, no hidden skill-test candidates, no node suite dirs).
 
-An empty resolved set (no extension file, no pytest suite, no hidden skill tests, no node dirs, no npm test script) is NOT an error — the runner reports zero commands with the stable `no_suites_detected` notice code, exits 0, and the dev-push gate passes without `TEST_SCOPE_SKIP=1` (SA-0MWNZLB07007S8QU); the audit skill treats such a repo as execution-impossible (fail-open partial, never blocks — F4 AC2).
+An empty resolved set (no extension file, no pytest suite, no hidden skill tests, no node dirs, no npm test script) is NOT an error — the runner reports zero commands with the stable `no_suites_detected` notice code, exits 0, and the dev-push gate passes without `TEST_SCOPE_SKIP=1`; the audit skill treats such a repo as execution-impossible (fail-open partial, never blocks — F4 AC2).
 
-**Hidden project-local skill tests (SA-0MVQJSGLY0098DVB).** Pytest's default `norecursedirs` includes `.*`, so a recursive `pytest` run from the repository root never traverses `.pi/` — the tests a project ships with its *project-local* skills (`<root>/.pi/skills/<name>/tests` or `.../test`) are silently absent from the "full" suite (measured on the llm repo: 5 264 collected recursively vs 529 in the skill's own test directory — SA-0MVOBJGB4001TQ8X). pytest's `pytest_ignore_collect` hook only affects *explicit* initial paths, so naming a directory on the command line collects it even though the default recursive run prunes it. The resolver scans exactly that hidden root — a candidate is a directory that exists and contains at least one `*.py` (recursive); candidates are sorted, de-duplicated and `shlex`-quoted for deterministic command strings; no other hidden root (`.claude/`, `.git/`, `.worklog/`) is ever scanned. When at least one candidate exists the resolver emits **exactly one** additional quiet pytest command listing every candidate, immediately after the canonical pytest command and before any node command. One command (not one per directory) keeps a single cache entry, a single timeout budget and the existing semaphore accounting. Emission is independent of `repo_has_pytest_suite()` — a project shipping only skill tests still gets the command; no candidates → the command is not emitted and resolution is byte-identical to today.
+**Hidden project-local skill tests.** Pytest's default `norecursedirs` includes `.*`, so a recursive `pytest` run from the repository root never traverses `.pi/` — the tests a project ships with its *project-local* skills (`<root>/.pi/skills/<name>/tests` or `.../test`) are silently absent from the "full" suite (measured on the llm repo: 5 264 collected recursively vs 529 in the skill's own test directory). pytest's `pytest_ignore_collect` hook only affects *explicit* initial paths, so naming a directory on the command line collects it even though the default recursive run prunes it. The resolver scans exactly that hidden root — a candidate is a directory that exists and contains at least one `*.py` (recursive); candidates are sorted, de-duplicated and `shlex`-quoted for deterministic command strings; no other hidden root (`.claude/`, `.git/`, `.worklog/`) is ever scanned. When at least one candidate exists the resolver emits **exactly one** additional quiet pytest command listing every candidate, immediately after the canonical pytest command and before any node command. One command (not one per directory) keeps a single cache entry, a single timeout budget and the existing semaphore accounting. Emission is independent of `repo_has_pytest_suite()` — a project shipping only skill tests still gets the command; no candidates → the command is not emitted and resolution is byte-identical to today.
 
-**D3 — project-local configuration stays authoritative** (the framework contract this must not weaken — SA-0MVO0EB1U007L7DS, SA-0MV5SQZ0T004R8UG):
+**D3 — project-local configuration stays authoritative** (the framework contract this must not weaken):
 
 | Project-local input | Required behaviour |
 |---|---|
@@ -138,7 +138,7 @@ python3 $(skill_path test)/scripts/run_tests.py --type full --json   # release e
 the same git state within the **2-hour TTL** is served from cache. Details:
 [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md).
 
-### 0.1 Concurrency lanes (SA-0MVWZQ269009SJXV)
+### 0.1 Concurrency lanes
 
 Actual executions are bounded host-wide in **two independent semaphore lanes**
 so a short partial run never queues behind a long full suite:
@@ -165,11 +165,11 @@ python3 $(skill_path test)/scripts/run_tests.py --force                         
 
 The **audit skill** consumes the cache read-only via `query_cached()`: a green
 full-suite run at the audited git state within the TTL auto-verifies
-execution-dependent ACs (SA-0MSIU5HFI0024D7W). Failed (non-zero-exit) runs use
+execution-dependent ACs. Failed (non-zero-exit) runs use
 a short 5-minute TTL so transient infra failures are not re-served as current
-results (SA-0MSJELL44009XYIL).
+results.
 
-**Hang/abort preserves green (SA-0MWEURY420040OMD).** A hang/abort — exit
+**Hang/abort preserves green.** A hang/abort — exit
 `124`, a signal kill, or a non-zero exit with no parsable test result — never
 destroys the green entry for the same command + git state within the TTL. The
 green verdict is preserved and the abort recorded beside it (`abort.json`), so
@@ -193,22 +193,20 @@ fingerprint (a failing/locked index, a leaked `GIT_DIR`, an unreadable dirty
 path) and it keys each entry on the state the run *left behind*, so a completed
 run is always queryable afterwards. It cannot know whether **you** need fresh
 evidence, though — that is what `--no-cache` is for. Cache-served runs are
-marked `[cached]` in non-JSON output and carry `cached: true` per suite in JSON
-(SA-0MSGN5OJ4002OZKY).
+marked `[cached]` in non-JSON output and carry `cached: true` per suite in JSON.
 
-**Scope-aware execution (SA-0MT6BYQHB008DOGC):** `run_tests.py --scope full|changed`
+**Scope-aware execution:** `run_tests.py --scope full|changed`
 — the FULL suite by default, or only the tests affected by changes since
 `--target-branch` (default `origin/dev`) via named test groups, convention
 mapping (pytest, node and vitest/TypeScript `*.test.ts`/`*.spec.ts`), Python
-AST import-graph expansion, and a static **TypeScript import-graph** expansion
-(SA-0MWHUVI5J005RQHZ, WL-0MW3EDP6D002U6V4). Editing a `.ts`/`.tsx` module
+AST import-graph expansion, and a static **TypeScript import-graph** expansion. Editing a `.ts`/`.tsx` module
 selects the tests that import it — directly or transitively — following static
 `import`/`export … from` statements (barrel re-exports included) and the
 TypeScript `x.js` → `x.ts`/`x.tsx` specifier convention. Over-match is
 preferred to under-match: dynamic `import()`/`require()` and path aliases are
 not resolved, and a change set with no `.ts`/`.tsx` files never walks the TS
 graph, so TypeScript-less repos pay nothing. The worktree shared-package build
-precondition (freshness helper shared with WL-0MW8G1X3V007CGAE) is documented
+precondition (freshness helper) is documented
 in [implement/SKILL.md](../implement/SKILL.md); ContextHub's
 `docs/dev/wl-shared-dist-diagnostic.md` is the operator-facing diagnostic. `full` is the only scope accepted as full-suite
 evidence: changed-scope runs get independent cache keys, record `scope:
@@ -216,14 +214,14 @@ changed` in their metadata, and NEVER populate the full-suite cache entry —
 the audit's read-only full-suite query rejects `changed` entries, so a
 partial run can never satisfy a "full test suite passes" AC. `suiteCommands`
 describes the **full** suite only and no longer disables changed-scope
-selection (SA-0MVL7YOMJ006UMDO); a declared `groups` entry whose `paths` match
+selection; a declared `groups` entry whose `paths` match
 the change is preferred, then file-level mapping. When no subset can be
 selected the fallback names the **specific** reason (no changed files, no
 changed source/test files, no matching group, no convention-matched tests, or
 no runnable tooling for the selection) instead of a generic list.
 
-**Repo-declared vitest runner (`vitestCommandTemplate`, MS-0MX94D6YF0090Z3A).** A repo can declare the wrapper used for changed-scope vitest commands in `.pi/test-config.json`: `{"vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}"}`. When the key is a non-blank string containing `{args}`, the selector substitutes the shell-quoted, sorted file list for `{args}` and splits a mixed selection by the repo-wide `*.browser.test.ts` convention into one command per bucket — `{args}` becomes `--project browser <browser files>` or `--project unit <unit files>` — so every selected browser test goes through the repo's retry / wall-clock-bound runner and receives its stage-specific bound. The template must **not** embed `--project` (the skill injects it). Absent, non-string, blank or `{args}`-less values are ignored and the historical `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`) command is emitted byte-identically, so existing repos are unaffected.
-**Deleted/non-existent paths are never selected (LP-0MTZYRTNF0092JKW):**
+**Repo-declared vitest runner (`vitestCommandTemplate`).** A repo can declare the wrapper used for changed-scope vitest commands in `.pi/test-config.json`: `{"vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}"}`. When the key is a non-blank string containing `{args}`, the selector substitutes the shell-quoted, sorted file list for `{args}` and splits a mixed selection by the repo-wide `*.browser.test.ts` convention into one command per bucket — `{args}` becomes `--project browser <browser files>` or `--project unit <unit files>` — so every selected browser test goes through the repo's retry / wall-clock-bound runner and receives its stage-specific bound. The template must **not** embed `--project` (the skill injects it). Absent, non-string, blank or `{args}`-less values are ignored and the historical `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`) command is emitted byte-identically, so existing repos are unaffected.
+**Deleted/non-existent paths are never selected:**
 `map_changed_to_tests()` excludes any changed path absent from the worktree
 (a deleted or renamed-away test file still appears in `git diff`), and
 `changed_scope_commands()` filters the selection to on-disk paths and returns
@@ -239,9 +237,9 @@ full suite (`--scope full`), feature-branch pushes skip tests
 (`TEST_SCOPE_SKIP=1` bypasses); the implement skill validates the worktree
 with **changed scope only** during implementation — the full suite first runs
 at the dev-push integration gate (pre-push hook), and the ship release gate
-re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81).
+re-runs it on the merged dev→main tree.
 
-**The gate's subject is the pushed commit (SA-0MVTRBT50005DUEH).** The hook
+**The gate's subject is the pushed commit.** The hook
 forwards git's `<local_sha>` as `run_tests.py --gate-commit <sha>`, and the
 runner resolves a checkout whose `HEAD` is that commit with no dirty paths
 (the push cwd when it qualifies, else a clean `git worktree list` checkout),
@@ -260,7 +258,7 @@ Details: [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.
 and fails the run (non-zero exit + an actionable diff) when the suite changed
 it. This stops a test that mutates the live checkout from being reported as green
 — and, because the `.githooks/pre-push` gate relies only on the exit code, from
-being pushed to `dev`/`main` (SA-0MUG0WFP8008WN63). The guard is **detect-only**:
+being pushed to `dev`/`main`. The guard is **detect-only**:
 it does not prevent the mutation, it makes the run fail. It is armed on
 cache-served runs too (nothing executes, but the delta is still verified) and for
 every scope/type.
@@ -278,7 +276,7 @@ non-ignored paths). Non-git project roots are a no-op.
   fails the run;
 - the `refs/worklog/` data namespace (churned by `wl` during a run).
 
-**Working-tree attribution** (SA-0MUIJAHXS003M7BG): a path that was **already
+**Working-tree attribution**: a path that was **already
 dirty at run start** and is clean at run end was *resolved* during the run — a
 sibling session committing work it had itself dirtied in the shared checkout —
 so it is churn, not a mutation. It never fails the run; it is reported as an
@@ -365,8 +363,8 @@ After fixing or removing failures, repeat from step 1 until the full suite passe
 ### 6. Follow-up wiring item (do not duplicate)
 
 When the loop completes, reference the pre-created follow-up work item wiring
-this skill into all code-touching skills and the master AGENTS.md:
-**SA-0MSAC1IAS007I3K8** (referenced instead of duplicated).
+this skill into all code-touching skills and the master AGENTS.md (referenced
+instead of duplicated).
 
 Change-authorization policy
 ---------------------------

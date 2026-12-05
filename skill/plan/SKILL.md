@@ -48,7 +48,7 @@ background processes is deprecated.
 
 See [AGENTS_GLOBAL](../../AGENTS_GLOBAL.md#workflow-for-ai-agents) for the claim-first pattern.
 
-**Invariant (SA-0MTFTFUIH000UWM9): actively worked => `in_progress`; release to `open` only at true handoff.** No agent process may perform work-item mutations (create children, update description, wire deps, add completion comments) while `status: open`. Use `StatusLifecycle.require_claimed(<id>)` as a guard before any mutation, and `StatusLifecycle.ensure_claimed(<id>)` to re-claim on in-session resume.
+**Invariant: actively worked => `in_progress`; release to `open` only at true handoff.** No agent process may perform work-item mutations (create children, update description, wire deps, add completion comments) while `status: open`. Use `StatusLifecycle.require_claimed(<id>)` as a guard before any mutation, and `StatusLifecycle.ensure_claimed(<id>)` to re-claim on in-session resume.
 
 Claim with `StatusLifecycle.update_status(<work-item-id>, "in_progress")`
 — plan claims **with no `assignee`**, so it never *sets* a scheduling hold;
@@ -61,7 +61,7 @@ the item in a **valid terminal status** (`open`, `blocked`, or `completed`)
 when the skill ends — including on error:
 
 - **On completion:** `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
-- **Pausing for producer input (handoff-only, genuine decisions only):** Release to `open` AND mark needs-producer-review **only for a genuine producer handoff** — a decision only the producer can make, per the shared [interview contract](../interview/SKILL.md#4-producer-review-handoff). **Routine** questions the agent can resolve itself (repo research or a documented assumption recorded in the Appendix) never set the flag: record the answer and continue. Release only when the session genuinely hands control back **for an open-ended wait with no in-session resume**. Do **not** release when an in-session resume is expected (e.g. interactive approval pane — see Resume re-claim below). A downtime-dispatched run with no interactive approver that hits the approval gate must **hold `in_progress` or abort cleanly — never release to `open` mid-run** (the `open` window caused duplicate dispatch of AH-0MTFPDKDU006QUDC on 2026-08-30):
+- **Pausing for producer input (handoff-only, genuine decisions only):** Release to `open` AND mark needs-producer-review **only for a genuine producer handoff** — a decision only the producer can make, per the shared [interview contract](../interview/SKILL.md#4-producer-review-handoff). **Routine** questions the agent can resolve itself (repo research or a documented assumption recorded in the Appendix) never set the flag: record the answer and continue. Release only when the session genuinely hands control back **for an open-ended wait with no in-session resume**. Do **not** release when an in-session resume is expected (e.g. interactive approval pane — see Resume re-claim below). A downtime-dispatched run with no interactive approver that hits the approval gate must **hold `in_progress` or abort cleanly — never release to `open` mid-run** (the `open` window caused duplicate dispatch on 2026-08-30):
   ```bash
   wl reviewed <work-item-id> true
   ```
@@ -117,7 +117,7 @@ the autoplan decision logic).
    `effort`/`risk` **unchanged** — it never writes a zeroed
    `Extra Small`/`Low` estimate. A zeroed estimate previously made the
    pre-check return `skip` for every item, silently skipping planning for
-   epics (SA-0MW0LPXXY0002CQ0). When an epic's children carry stored
+   epics. When an epic's children carry stored
    effort/risk labels, those are aggregated into the estimate instead.
 
 3. Act on the decision:
@@ -166,7 +166,7 @@ default conservatively to requesting approval (a human checkpoint is never
 silently skipped); a value that is present but unrecognised (outside the
 canonical `wl` effort/risk vocabulary) likewise defaults conservatively to
 requesting approval, so a future vocabulary addition never silently skips
-the checkpoint (SA-0MUIUTJJS008W06Y).
+the checkpoint.
 
 - **`request_approval == true`**: present the plan and ask the user to
   accept, edit, reorder, or split/merge — iterating until approved. State
@@ -342,7 +342,7 @@ Then output a summary of what each stage checked/found.
    - `result["action"] == "auto_close"` → unambiguous gaps were closed by creating covering children (each restating the uncovered parent AC); a comment records what was auto-closed.
    - `result["action"] == "stop"` → unresolvable conflicts exist; **do NOT advance the stage**. The item is left `open` with a comment describing the conflicts and which parent ACs are uncovered.
 
-   Direct children tagged `test-failure` (auto-created by the triage skill) are excluded from the parent-vs-child AC comparison — they are incident fixes, not a decomposition. They stay visible in `result["review"]["excluded_children"]`, and a parent whose only children are triage items therefore reaches `proceed`. Tag-less feature children stay gated exactly as before; a closed child is exempt only when it is also tagged `test-failure`. See [plan-skill-reference.md](../../docs/dev/plan-skill-reference.md#ac-coverage-review-triage-generated-children-are-excluded) (AH-0MVWNR4XF007FX5T).
+   Direct children tagged `test-failure` (auto-created by the triage skill) are excluded from the parent-vs-child AC comparison — they are incident fixes, not a decomposition. They stay visible in `result["review"]["excluded_children"]`, and a parent whose only children are triage items therefore reaches `proceed`. Tag-less feature children stay gated exactly as before; a closed child is exempt only when it is also tagged `test-failure`. See [plan-skill-reference.md](../../docs/dev/plan-skill-reference.md#ac-coverage-review-triage-generated-children-are-excluded).
 
    The review reads both sides through `fetch_acceptance_criteria` (table first, prose
    fallback). When both sides are table-backed, criteria are matched by row identity rather
@@ -352,7 +352,7 @@ Then output a summary of what each stage checked/found.
 
 7. Update work items (agent)
 
-   - **Guard (SA-0MTFTFUIH000UWM9):** before any mutation in this step, assert `StatusLifecycle.require_claimed(<work-item-id>)` — fails closed if the item is `open` (the 2026-08-30 gap left AH-0MTFPDKDU006QUDC `open` while creating 3 children). On in-session approval resume, `StatusLifecycle.ensure_claimed(<work-item-id>)` first.
+   - **Guard:** before any mutation in this step, assert `StatusLifecycle.require_claimed(<work-item-id>)` — fails closed if the item is `open` (the 2026-08-30 gap left an item `open` while creating 3 children). On in-session approval resume, `StatusLifecycle.ensure_claimed(<work-item-id>)` first.
    - **Test-first creation**: create test/verification items before implementation items.
    - Create child work items: `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
    - Add dependency edges: `wl dep add <DependentId> <PrereqId>`
@@ -384,8 +384,7 @@ Then output a summary of what each stage checked/found.
   when the command fails or returns no rows, the shared reader
   `../shared/tree_coverage.py::fetch_acceptance_criteria` reads the `## Acceptance Criteria`
   prose instead, marking fallback rows `source="prose"` rather than `source="table"`.
-  **AC status is advisory** (ContextHub decision Q3; the table is delivered by
-  `WL-0MWXBHODR002ZLJG`): no skill gates closure on AC status yet — back-filled `unmet` rows
+  **AC status is advisory** (ContextHub decision Q3): no skill gates closure on AC status yet — back-filled `unmet` rows
   are a progress hint, not the completion test. See
   [plan-skill-reference.md](../../docs/dev/plan-skill-reference.md#acceptance-criteria-source-the-ac-table).
 - **AC list formats** (prose fallback / AC coverage review): when criteria come from prose,

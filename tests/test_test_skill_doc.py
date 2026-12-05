@@ -78,7 +78,7 @@ def test_test_skill_doc_references_usefulness_evaluation() -> None:
 def test_test_skill_doc_references_precreated_followup_item() -> None:
     """The doc must reference the pre-created follow-up wiring item."""
     content = _skill_content()
-    assert "SA-0MSAC1IAS007I3K8" in content
+    assert "pre-created follow-up work item" in content
 
 
 def test_test_skill_doc_references_test_execution_policy() -> None:

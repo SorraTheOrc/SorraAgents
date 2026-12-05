@@ -566,7 +566,7 @@ disagree on the digest:
 ## Test-failure modes — strict and permissive (SA-0MW0JJ36Z000AF57)
 
 Full contract for the `--strict` / `AUDIT_STRICT` audit mode. Summary in
-[`skill/audit/SKILL.md`](../../skill/audit/SKILL.md#test-failure-modes-sa-0mw0jj36z000af57).
+[`skill/audit/SKILL.md`](../../skill/audit/SKILL.md#test-failure-modes).
 
 ### Mode resolution and default (AC1)
 

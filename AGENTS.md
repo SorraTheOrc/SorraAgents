@@ -12,12 +12,12 @@ Read the global agent instructions at `~/.pi/agent/AGENTS.md` — they define th
 All implementation work MUST happen inside the worktree created by
 `implement.py start`; never edit, commit or push from the main checkout. A
 foreign write there trips the `start`/`finish` guards and can block unrelated
-items (AH-0MWFH7P4D0058L0A, AH-0MWEWYZLQ0078G0D). Recovery and full detail:
+items. Recovery and full detail:
 [docs/dev/worktree-isolation.md](docs/dev/worktree-isolation.md).
 
 ## Compaction Configuration
 
-Pi client-side auto-compaction is **disabled** (`.pi/settings.json` → `compaction.enabled: false`) for the Local Proxy/plan fallback model path. The Local Proxy at `192.168.0.199:8000` handles server-side compaction at ~88k/120k tokens before reaching the Qwen context limit. Pi's client-side compaction double-fires and miscalculates context size because the proxy has no `contextWindow` configured, causing Pi to assume a default 128k window and use stale `totalTokens` values for threshold estimation. This configuration change prevents compaction artefacts (stale token counts, double-fired compaction cycles) in long sessions using the Local Proxy fallback path. See **SA-0MTT7EUH30054I41** for full details.
+Pi client-side auto-compaction is **disabled** (`.pi/settings.json` → `compaction.enabled: false`) for the Local Proxy/plan fallback model path. The Local Proxy at `192.168.0.199:8000` handles server-side compaction at ~88k/120k tokens before reaching the Qwen context limit. Pi's client-side compaction double-fires and miscalculates context size because the proxy has no `contextWindow` configured, causing Pi to assume a default 128k window and use stale `totalTokens` values for threshold estimation. This configuration change prevents compaction artefacts (stale token counts, double-fired compaction cycles) in long sessions using the Local Proxy fallback path.
 
 ## Project-specific guidance
 

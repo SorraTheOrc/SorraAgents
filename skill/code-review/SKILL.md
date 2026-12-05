@@ -98,7 +98,7 @@ Via `$(skill_path audit)/scripts/audit_runner.py`: Critical/high findings block 
 ## Worklog context
 
 ```bash
-wl show SA-0MPYMFZXO0004ZU4 --json
+wl show <work-item-id> --json
 python3 $(skill_path code-review)/scripts/code_quality.py --path . --json
 ```
 

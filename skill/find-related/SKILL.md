@@ -22,7 +22,7 @@ Discover related work for a work item via Worklog search, file inspection, and o
 2. Derive keywords from title/description; stop words excluded, 3+ chars, numeric-only tokens dropped; **the skill's own automated-report section is stripped first** so report tokens never feed back; ordered by **descending weight** where a title occurrence weighs `TITLE_WEIGHT` (3) body occurrences (v4) so the top-k terms are the item's compressed subject
 3. Suppress **project-generic scaffold terms** — `PROJECT_STOP_WORDS` ("work", "item", "report", "review", "skill", "related", "find", …) — so a capped search sweep never spends a query slot on a term that matches most of the corpus (v4; zero extra subprocess cost)
 4. Probe `wl search --semantic` — use hybrid ranking if available
-5. **Cap** worklog search to the top `MAX_SEARCH_KEYWORDS` weighted keywords, one `wl search` subprocess each, **run concurrently** via a bounded thread pool (v5, SA-0MUG4654N000DFLQ — per-subprocess latency dominates, so the batch now costs ~the slowest single query instead of the sum; multi-term batched queries were measured to collapse conjunctively, so capping plus concurrency — not batching — preserves recall); results are aggregated in keyword order so ranking stays deterministic
+5. **Cap** worklog search to the top `MAX_SEARCH_KEYWORDS` weighted keywords, one `wl search` subprocess each, **run concurrently** via a bounded thread pool (v5 — per-subprocess latency dominates, so the batch now costs ~the slowest single query instead of the sum; multi-term batched queries were measured to collapse conjunctively, so capping plus concurrency — not batching — preserves recall); results are aggregated in keyword order so ranking stays deterministic
 6. **Rank** work items by descending **distinct-keyword match count**, then ascending best `score` (more negative = better — matching wl's own best-first `score` ordering), then id (v4; fixes the v2 inverted descending-score sort that surfaced the *worst* matches first)
 7. Search repo files (`.md`, `.py`, `.js`, `.mjs`, `.txt`, excluding `.git`, `.worklog`, `node_modules`, etc. — the main checkout is authoritative; stale worktrees/sidecar output are never scanned). This scan runs **in parallel with the Worklog search phase** (steps 4–5), since both consume the same derived keywords (v5)
 8. **Rank** repo files by distinct keyword match count, cap at `MAX_REPO_FILE_RESULTS`
@@ -49,7 +49,7 @@ Discover related work for a work item via Worklog search, file inspection, and o
 | `MAX_REPO_FILE_RESULTS` | 3 | Maximum repo file matches shown. Same soft-limit semantics. |
 | `MAX_KEYWORDS_PER_FILE` | 5 | Maximum matched keywords listed per repo file match. Raw keyword word-lists are the dominant source of report bloat (measured ~58% of the related-work section), so lists are capped with a `(+N more)` marker to keep descriptions/prompts compact. |
 | `MAX_SEARCH_KEYWORDS` | 8 | Maximum keywords fed to Worklog search. Bounds the subprocess fan-out (v2 spawned one `wl search` per keyword, growing 14 → 82 → 523 across runs) while preserving per-keyword recall — measured 26 distinct items from 6 spawns vs 1 result from a 25-term batched semantic query. |
-| `MAX_SEARCH_WORKERS` | 8 | Maximum `wl search` subprocesses run simultaneously (v5, SA-0MUG4654N000DFLQ). The searches are independent and latency-bound, so overlapping them costs ~the slowest single call instead of the sum. The whole batch still runs at a lower bound, just in more waves. |
+| `MAX_SEARCH_WORKERS` | 8 | Maximum `wl search` subprocesses run simultaneously (v5). The searches are independent and latency-bound, so overlapping them costs ~the slowest single call instead of the sum. The whole batch still runs at a lower bound, just in more waves. |
 | `TITLE_WEIGHT` | 3 | Weight of one title occurrence relative to one body occurrence (v4). A zero-extra-cost IDF proxy; setting it to `1` reverts to v3 frequency-only ordering. |
 | `PROJECT_STOP_WORDS` | see source | Project-scaffold terms ("work", "item", "report", "review", "skill", "related", "find", …) suppressed in addition to the general English `STOP_WORDS` (v4); documented per-term in `find_related.py`. |
 
@@ -143,7 +143,7 @@ Work item: <id> | Related: 3 | Repo matches: 2 | Added IDs: REL-001, REL-002
 ### Runtime expectations
 
 Typical runs finish in **~2–4s** (v5), inside the skill's <5s target.
-Measured end-to-end on the reference item `SA-0MUG4654N000DFLQ` (8 keyword
+Measured end-to-end on a reference item (8 keyword
 searches): **3.7s / 4.1s / 4.4s** — and that was with the host already
 carrying other agents' CPU load. The cost model changed with v5:
 
@@ -165,14 +165,14 @@ scanned files) so stale worktrees and the sidecar full report are neither
 read nor matched. See `docs/dev/find-related-v3-analysis.md` for the pre-v5
 before/after.
 
-> **Measurement (v5, recorded on work item SA-0MUG4654N000DFLQ).**
+> **Measurement (v5).**
 >
 > - *Fan-out overlap* — on the reference item the search phase reported
 >   `search_wall=4.89s sum_of_query_durations=30.51s slowest_query=4.87s
 >   max_queries_in_flight=8`: the batch costs the *slowest* query, not the
 >   30s sum.
 > - *End-to-end* — three runs of the script with `--work-item-id
->   SA-0MUG4654N000DFLQ --json` against a snapshot copy of the worklog store
+>   <work-item-id> --json` against a snapshot copy of the worklog store
 >   (used to remove cross-agent `wl`/`wl sync` contention) measured 3.72s /
 >   4.09s / 4.43s, recall unchanged (3 related items, 3 repo matches).
 > - *Old vs new under identical load* — alternating the pre-v5 and v5 script
@@ -197,7 +197,7 @@ replaced with the section instead of being orphaned or stacked. Manual
 
 Fully offline (local `wl` + filesystem). Conservative keyword matching. Scans `.md`, `.py`, `.js`, `.mjs`, `.txt` files only.
 
-### Changes in v5 (runtime — SA-0MUG4654N000DFLQ)
+### Changes in v5 (runtime)
 
 - **Concurrent search fan-out:** the bounded per-keyword `wl search` batch
   now runs through a `ThreadPoolExecutor` capped at `MAX_SEARCH_WORKERS`
@@ -218,7 +218,7 @@ Fully offline (local `wl` + filesystem). Conservative keyword matching. Scans `.
 - **Resilience:** a keyword whose search raises now yields no results for
   that keyword instead of aborting the batch.
 
-### Changes in v4 (keyword relevance — SA-0MUG46NJE003JOCD)
+### Changes in v4 (keyword relevance)
 
 - **Title weighting:** a title occurrence weighs `TITLE_WEIGHT` (3) body
   occurrences, so a distinctive term in the title leads the keyword list.
@@ -242,7 +242,7 @@ Fully offline (local `wl` + filesystem). Conservative keyword matching. Scans `.
   (`MAX_WORK_ITEM_RESULTS`) is retained (Appendix Q2 of the intake brief);
   keywords with no results are simply absent.
 
-### Changes in v3 (speed & value — SA-0MNCDAQ8W008KOG9)
+### Changes in v3 (speed & value)
 
 - **Bounded worklog search:** only the top `MAX_SEARCH_KEYWORDS` (8)
   frequency-ranked keywords are queried, one `wl search` subprocess each

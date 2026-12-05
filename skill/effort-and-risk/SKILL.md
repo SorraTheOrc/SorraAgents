@@ -15,7 +15,7 @@ Produce a machine-readable engineering estimate (effort + risk) and human-readab
 
 `run_skill.py` does **not** modify the work item's `status` or `stage`.
 
-The pre-run status is captured and restored deterministically via the shared `StatusLifecycle` helpers (`StatusLifecycle.show` / `StatusLifecycle.update_status`). The `StatusLifecycle` **context manager** is deliberately not used here: its success exit sets `status=completed`, which would violate the documented lifecycle — items at `intake_complete`/`plan_complete` stay `open` until the post-release close. **Invariant (SA-0MTFTFUIH000UWM9): actively worked => `in_progress`.** No `wl` mutation while `status: open`; callers that resume in-session must `StatusLifecycle.ensure_claimed` before mutating, or gate with `require_claimed`.
+The pre-run status is captured and restored deterministically via the shared `StatusLifecycle` helpers (`StatusLifecycle.show` / `StatusLifecycle.update_status`). The `StatusLifecycle` **context manager** is deliberately not used here: its success exit sets `status=completed`, which would violate the documented lifecycle — items at `intake_complete`/`plan_complete` stay `open` until the post-release close. **Invariant: actively worked => `in_progress`.** No `wl` mutation while `status: open`; callers that resume in-session must `StatusLifecycle.ensure_claimed` before mutating, or gate with `require_claimed`.
 
 ## Worklog resolution
 
@@ -97,10 +97,10 @@ After Producer sets stage to `intake_complete` or `plan_complete`.
 ### Example
 
 ```sh
-python3 $(skill_path effort-and-risk)/scripts/run_skill.py --issue SA-0MPYMFZXO0004ZU4 <<'JSON' > /tmp/effort-risk-final-SA-0MPYMFZXO0004ZU4.json
+python3 $(skill_path effort-and-risk)/scripts/run_skill.py --issue <work-item-id> <<'JSON' > /tmp/effort-risk-final-<work-item-id>.json
 { ... }
 JSON
-wl show SA-0MPYMFZXO0004ZU4 --format full
+wl show <work-item-id> --format full
 ```
 
 

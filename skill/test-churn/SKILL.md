@@ -69,8 +69,7 @@ directory (default: the project root):
 
 ### Corrected metrics
 
-The analyser implements the corrected methodology re-homed from ContextHub
-(`SA-0MV2JE6MG003B0SW`):
+The analyser implements the corrected methodology re-homed from ContextHub:
 
 1. Real git `--name-status` (A/M/D/R/T) with rename detection — never an
    assumed status.

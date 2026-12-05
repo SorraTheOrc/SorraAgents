@@ -31,7 +31,7 @@ $(skill_path speak)/scripts/speak.sh --endpoint http://127.0.0.1:8000/v1/audio/s
 ### Timing wrapper (recommended)
 
 For a per-invocation timing report, call the Python wrapper instead of
-`speak.sh` directly (per SA-0MT319YGQ002E801 AC4 — shell scripts are not
+`speak.sh` directly (shell scripts are not
 instrumented internally; callers wrap the call in timing):
 
 ```bash
@@ -166,4 +166,4 @@ SPEAK_DIR="/tmp/my-speech" $(skill_path speak)/scripts/speak.py "Custom output"
 ## See Also
 
 - `$(skill_path speak)/scripts/speak.sh` -- the underlying implementation script (not modified by the timing wrapper)
-- `$(skill_path speak)/scripts/speak.py` -- caller-side timing wrapper (SA-0MTACU3CQ0085KVO)
+- `$(skill_path speak)/scripts/speak.py` -- caller-side timing wrapper

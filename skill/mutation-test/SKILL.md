@@ -45,7 +45,7 @@ The wrapper writes two deterministic artefacts to the chosen output directory
   breakdown (killed / survived / timeout / error / no-coverage), runtime,
   budget-breach flag and the documented caveats.
 - `mutation_report.json` — the same analysis, machine-readable, shaped for the
-  test-value aggregator (`SA-0MVXVBZT7003VOCO`).
+  test-value aggregator.
 
 ## Workflow
 
@@ -148,8 +148,7 @@ that could mislead:
 - **Brittle kills** — a mutant can be killed because a test asserts an
   internal collaborator call rather than observable behaviour. Such kills
   inflate the score without proving behavioural coverage; record them
-  separately with the assertion-quality signal
-  (`SA-0MVXVC33N007Q71K`, `SA-0MV28WX8Y005B05G`).
+  separately with the assertion-quality signal.
 - **Runtime cost** — mutation testing is not part of a project's normal CI
   suite; it runs under the bound above.
 - **Tool pinning** — results are only comparable between runs of the same
