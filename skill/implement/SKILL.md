@@ -245,6 +245,10 @@ git worktree add --track -b wl-<WIP-id>-<short-slug> .worklog/worktrees/wl-<WIP-
 cd .worklog/worktrees/wl-<WIP-id>-<short-slug>
 ```
 
+> **Orphaned branch left by an abort?** `start` reconciles the leftover
+> `wl-*` branch: delete if unmodified, reuse if it has commits. Ref:
+> [reference](../../docs/dev/implement-skill-reference.md#relocated-step-5--create-a-worktree-from-dev-and-branch-inside-it).
+>
 > **`node_modules` is a worktree-local link farm:** `start` materialises
 > per-package and nested symlinks (supersedes whole-directory symlink). **Do NOT run `npm install` inside a worktree** — it
 > corrupts the shared install. Submodules initialise before `node_modules`

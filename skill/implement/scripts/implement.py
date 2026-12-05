@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MXAQG34V004U7N6
+# smell: unused_import
+# severity: critical
+# description: Unnecessary timezone replacement with zero offset
+# -->
 
 # <!-- REFACTOR-SA-0MVN0IJ7H008OORA
 # smell: unknown
@@ -118,7 +123,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2427,8 +2432,8 @@ def _start_on_holds(
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    reference = now or datetime.now(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    reference = now or datetime.now(UTC)
     return parsed if parsed > reference else None
 
 
@@ -3263,7 +3268,7 @@ def _snapshot_main_checkout(repo_root: str) -> dict[str, Any]:
         ``{"taken_at": <ISO timestamp>, "status": {path: code}}``.
     """
     return {
-        "taken_at": datetime.now(timezone.utc).isoformat(),
+        "taken_at": datetime.now(UTC).isoformat(),
         "status": _main_checkout_status_map(repo_root),
     }
 
@@ -4259,6 +4264,155 @@ def git_worktree_add(
     return result.returncode == 0
 
 
+def git_worktree_attach(branch: str, worktree_path: str) -> bool:
+    """Create a worktree by attaching an **existing** branch.
+
+    Unlike :func:`git_worktree_add` this never passes ``-b``, so the branch
+    is checked out as-is (its commits are preserved) instead of being
+    recreated from a parent ref. Used when an aborted run left an orphaned
+    ``wl-<id>-<slug>`` branch behind that still carries unique commits
+    (VC-0MXAPAGZM000M33B).
+
+    Args:
+        branch: Name of the existing local branch.
+        worktree_path: Path for the worktree directory.
+
+    Returns:
+        True if the worktree was created.
+    """
+    result = run_cmd(
+        ["git", "worktree", "add", worktree_path, branch],
+        check=False,
+        timeout=120,
+    )
+    return result.returncode == 0
+
+
+def _local_branch_tip(cwd: str, branch: str) -> str | None:
+    """Return the commit a local branch points at, or ``None`` if absent."""
+    result = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _worktree_holding_branch(cwd: str, branch: str) -> str | None:
+    """Return the path of the worktree that has *branch* checked out, if any."""
+    result = run_cmd(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return None
+    current_path: str | None = None
+    for line in result.stdout.splitlines():
+        if line.startswith("worktree "):
+            current_path = line[len("worktree ") :]
+        elif line.strip() == f"branch refs/heads/{branch}":
+            return current_path
+    return None
+
+
+def _commits_ahead(cwd: str, base_ref: str, branch: str) -> int:
+    """Count commits reachable from *branch* but not from *base_ref*."""
+    result = run_cmd(
+        ["git", "rev-list", "--count", f"{base_ref}..{branch}"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return 0
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def reconcile_orphaned_branch(
+    branch: str,
+    worktree_path: str,
+    base_ref: str,
+    repo_root: str,
+) -> dict[str, Any]:
+    """Reconcile a stale ``wl-*`` branch left behind by an aborted run.
+
+    ``phase_abort`` removes the worktree directory but leaves the branch, so a
+    later ``start`` finds the tree absent while the branch still exists. Plain
+    ``git worktree add -b <branch>`` then fails with \"a branch named ...
+    already exists\" (VC-0MXAPAGZM000M33B).
+
+    Decision matrix (only called when the worktree is absent):
+
+    * **no branch** → ``{"action": "none"}`` — the historical creation path.
+    * **branch first** → ``{"action": "deleted"}`` — no unique commits, so
+      the orphaned branch is deleted and recreated from *base_ref* (the
+      surgical abort-path fix).
+    * **branch ahead** → ``{"action": "reused"}`` — unique commits are
+      preserved by re-attaching the worktree to the existing branch instead of
+      deleting it (never discard a crashed run's work).
+    * **branch checked out elsewhere** → ``{"action": "conflict"}`` with the
+      holding ``worktree`` — an actionable failure, never a silent takeover.
+
+    Args:
+        branch: Branch name (``wl-<id>-<slug>``).
+        worktree_path: Absolute path the worktree should occupy.
+        base_ref: Ref the fresh branch would fork from (``worktree_base``).
+        repo_root: Main checkout root used as the git cwd.
+
+    Returns:
+        Dict describing the branch tip, action and (for ``conflict``) holder.
+    """
+    if _is_worktree(Path(worktree_path)):
+        # The caller only reconciles an absent tree; guard against misuse so a
+        # live worktree is never mutated by a branch cleanup.
+        return {"action": "none", "branch": branch, "reason": "worktree_present"}
+
+    tip = _local_branch_tip(repo_root, branch)
+    if tip is None:
+        return {"action": "none", "branch": branch}
+
+    holder = _worktree_holding_branch(repo_root, branch)
+    if holder is not None:
+        return {
+            "action": "conflict",
+            "branch": branch,
+            "tip": tip,
+            "worktree": holder,
+        }
+
+    ahead = _commits_ahead(repo_root, base_ref, branch)
+    if ahead > 0:
+        return {
+            "action": "reused",
+            "branch": branch,
+            "tip": tip,
+            "ahead": ahead,
+        }
+
+    result = run_cmd(
+        ["git", "branch", "-D", branch],
+        cwd=repo_root,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return {
+            "action": "delete_failed",
+            "branch": branch,
+            "tip": tip,
+            "error": (result.stderr or result.stdout or "").strip(),
+        }
+    return {"action": "deleted", "branch": branch, "tip": tip}
+
+
 # A parent branch whose ``remote`` key must never change: a worktree
 # registration writes ``.`` into ``branch.<new-wl-branch>.remote`` only; the
 # parent's key is guarded by :func:`assert_parent_tracking_untouched`.
@@ -4703,7 +4857,7 @@ def _build_churn_baseline(cwd: str) -> dict[str, Any]:
     dirty = sorted(_tracked_dirty_paths(cwd))
     known = {**_index_gitlinks(cwd), **gitlinks}
     return {
-        "taken_at": datetime.now(timezone.utc).isoformat(),
+        "taken_at": datetime.now(UTC).isoformat(),
         "gitlinks": gitlinks,
         "index_gitlinks": _index_gitlinks(cwd),
         "dirty_paths": {
@@ -6310,7 +6464,7 @@ def _resolve_post_push_verification(
         "change_set": change_set,
         "entries": [],
         "reason": reason,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
         "cache_roots": [worktree_path, repo_root],
     }
     if not commands:
@@ -13962,6 +14116,72 @@ def _phase_start_locked(
             worktree_base,
             base_resolution.get("reason", "in_sync"),
         )
+        # An aborted run removes the worktree directory but leaves its
+        # ``wl-<id>-<slug>`` branch behind, so a later start would otherwise
+        # fail on ``git worktree add -b`` with \"a branch named ... already
+        # exists\" (VC-0MXAPAGZM000M33B). Reconcile the stale branch before
+        # registering the tree: reuse it when it carries unique commits,
+        # delete it when it does not, and refuse loudly when another worktree
+        # holds it.
+        branch_reconciliation = reconcile_orphaned_branch(
+            branch, abs_wt_path, worktree_base, repo_root
+        )
+        report["steps"]["branch_reconciliation"] = branch_reconciliation
+        action = branch_reconciliation.get("action")
+        if action == "conflict":
+            msg = (
+                f"Cannot start {work_item_id}: branch {branch} is already "
+                f"checked out at {branch_reconciliation.get('worktree')}. "
+                "Finish or abort that run (or remove the other worktree) and "
+                "re-run start."
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            report["branch_conflict"] = branch_reconciliation
+            wl_add_comment(work_item_id, f"Start phase refused: {msg}")
+            try:
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError:
+                LOG.error("Failed to reset work item %s status to open", work_item_id)
+            if json_output:
+                print(format_json_output(report))
+            return report
+        if action == "delete_failed":
+            msg = (
+                f"Failed to create worktree at {abs_wt_path} from "
+                f"{worktree_base}: could not remove the orphaned branch "
+                f"{branch} ({branch_reconciliation.get('error')})"
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            try:
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError:
+                LOG.error("Failed to reset work item %s status to open", work_item_id)
+            if json_output:
+                print(format_json_output(report))
+            return report
+        if action == "deleted":
+            LOG.info(
+                "Removed orphaned branch %s left by an aborted run (tip %s)",
+                branch,
+                branch_reconciliation.get("tip"),
+            )
+        elif action == "reused":
+            LOG.info(
+                "Reusing orphaned branch %s (%s commit(s) ahead of %s); "
+                "re-attaching the worktree to preserve its commits",
+                branch,
+                branch_reconciliation.get("ahead"),
+                worktree_base,
+            )
+            worktree_base_note = (
+                f"{branch} (reused existing branch, "
+                f"{branch_reconciliation.get('ahead')} commit(s) ahead of "
+                f"{worktree_base})"
+            )
         # Snapshot the parent's tracking config BEFORE the registration so the
         # post-add guard can distinguish "this registration poisoned the
         # parent" (a hard failure) from a pre-existing defect (detection's
@@ -13971,7 +14191,11 @@ def _phase_start_locked(
             _git_config_get(repo_root, f"branch.{parent_branch}.remote"),
             _git_config_get(repo_root, f"branch.{parent_branch}.merge"),
         )
-        if not git_worktree_add(branch, abs_wt_path, worktree_base):
+        if action == "reused":
+            created = git_worktree_attach(branch, abs_wt_path)
+        else:
+            created = git_worktree_add(branch, abs_wt_path, worktree_base)
+        if not created:
             msg = (
                 f"Failed to create worktree at {abs_wt_path} from "
                 f"{worktree_base}"
@@ -15219,7 +15443,7 @@ def _phase_finish_locked(
         "lock_path": str(_main_checkout_lock_path(repo_root)),
         "acquired": lock_fd is not None,
         "acquired_at": (
-            datetime.now(timezone.utc).isoformat() if lock_fd is not None else None
+            datetime.now(UTC).isoformat() if lock_fd is not None else None
         ),
         "timeout_seconds": lock_timeout,
         "waited_seconds": lock_wait_seconds,
@@ -23845,7 +24069,7 @@ def record_session_baseline(
     record = {
         "child_id": child_id,
         "parent_branch": parent_branch,
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "recorded_at": datetime.now(UTC).isoformat(),
         "surfaces": surfaces,
     }
     path = _session_baseline_path(wt)

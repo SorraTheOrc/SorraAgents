@@ -4630,6 +4630,20 @@ cd .worklog/worktrees/wl-<WIP-id>-<short-slug>
 > an absolute override is used as given, a relative one resolves against
 > `cwd`.
 
+> **Orphaned-branch reconciliation.** `implement.py abort` removes the
+> worktree directory but deliberately leaves the `wl-<id>-<slug>` branch, so a
+> later `start` can find the tree absent while the branch still exists. Before
+> registering the tree, `start` reconciles that branch
+> (`reconcile_orphaned_branch`, reported as
+> `report["steps"]["branch_reconciliation"]`): a branch with **no** commits
+> beyond the resolved base is deleted and recreated from the base; a branch
+> **ahead** of the base is preserved by re-attaching the worktree to it
+> (a crashed run's commits are never discarded); a branch checked out in
+> another worktree is a **conflict** — `start` refuses, names the holding
+> worktree and resets the item to `open` instead of taking it over silently
+> (VC-0MXAPAGZM000M33B). This holds for a direct `start` and for the
+> `parent`/`drive` phases, which invoke the same `start` path.
+
 > **`node_modules` is a worktree-local link farm:** `implement.py start`
 > materialises `<worktree>/node_modules` as a **real directory** (not a
 > whole-directory symlink) holding one symlink per entry of the main
