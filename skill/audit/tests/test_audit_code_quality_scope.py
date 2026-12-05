@@ -334,3 +334,125 @@ def test_dropped_out_of_scope_paths_are_reported_on_stderr(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "code-quality scope" in err
     assert "1" in err
+
+
+# ---------------------------------------------------------------------------
+# Cwd-independence: project_root != process cwd (SA-0MWR0XLS5000J3NE)
+# ---------------------------------------------------------------------------
+#
+# A cross-repo audit launched from a checkout other than the audited
+# ``project_root`` (``--code-root``) must never admit a path that only exists
+# relative to the *process* cwd. Before the fix ``_filter_existing_paths``
+# kept such a path through its ``Path(path).exists()`` fallback; the relative
+# path was then handed to the linter, which resolved it against the launch
+# checkout and reported a false-high ``E902`` (WL-0MWTZEDWG008YMGQ).
+#
+# These tests pin the scope-resolution half of that fix: the unit filter, its
+# backward-compatible same-repo behaviour, and the integration through
+# ``_resolve_code_quality_scope``. The linter-invocation half (the argv
+# resolves under the pinned linter cwd, so no ``E902``) is pinned separately by
+# ``tests/test_linter_runner_cwd.py``.
+
+
+def _make_launch_checkout(tmp_path: Path) -> Path:
+    """Create a launch checkout (the process cwd) holding a ghost module.
+
+    ``ghost.py`` exists *only* here, relative to the process cwd; it must
+    never survive scope resolution against a different ``project_root``.
+    """
+    launch = tmp_path / "launch"
+    (launch / "src").mkdir(parents=True)
+    (launch / "ghost.py").write_text("ghost = 1\n", encoding="utf-8")
+    return launch
+
+
+def _empty_git_runner(cmd):
+    """Git double reporting no working-tree changes and no matching commits."""
+    if cmd[:4] == ["git", "diff", "--name-only", "HEAD"]:
+        return _proc(0, "")
+    if cmd[:2] == ["git", "status"]:
+        return _proc(0, "")
+    if cmd[:2] == ["git", "log"]:
+        return _proc(0, "")
+    raise AssertionError(f"unexpected git call: {cmd}")
+
+
+def test_filter_existing_paths_drops_cwd_only_relative_path(tmp_path, monkeypatch):
+    """AC1 — a cwd-relative ghost is dropped when project_root differs.
+
+    The path exists only under the process cwd (the launch checkout) and
+    not under ``project_root``; the removed ``Path(path).exists()`` fallback
+    used to admit it.
+    """
+    project = tmp_path / "project"
+    _make_project(project)
+    launch = _make_launch_checkout(tmp_path)
+    monkeypatch.chdir(launch)
+
+    kept = audit_runner._filter_existing_paths(
+        ["ghost.py", "src/app.py"], project_root=project,
+    )
+
+    assert "ghost.py" not in kept, f"cwd-only ghost survived: {kept!r}"
+    assert kept == ["src/app.py"]
+
+
+def test_filter_existing_paths_keeps_relative_paths_when_root_is_cwd(
+    tmp_path, monkeypatch,
+):
+    """AC2 — same-repo behaviour is unchanged (root == process cwd)."""
+    root = tmp_path / "same-repo"
+    _make_project(root)
+    monkeypatch.chdir(root)
+
+    kept = audit_runner._filter_existing_paths(
+        ["src/app.py"], project_root=root,
+    )
+
+    assert kept == ["src/app.py"]
+
+
+def test_resolve_scope_drops_cwd_relative_ghost_from_touched_files(
+    tmp_path, monkeypatch,
+):
+    """AC3/AC4 — scope resolution admits only code-root files.
+
+    Exercises both layers required by the item: the unit filter above and the
+    integration through ``_resolve_code_quality_scope`` with a mocked runner.
+    With ``project_root`` != process cwd, the Key Files source resolves to
+    only ``src/app.py`` — no cwd-relative survivor reaches the linter.
+    """
+    project = tmp_path / "project"
+    _make_project(project)
+    launch = _make_launch_checkout(tmp_path)
+    monkeypatch.chdir(launch)
+
+    description = (
+        "## Key Files\n\n"
+        "- ghost.py\n"
+        "- src/app.py\n"
+    )
+
+    scope = audit_runner._resolve_code_quality_scope(
+        _empty_git_runner, "SA-TEST-CWD",
+        work_item={"description": description}, project_root=project,
+    )
+
+    assert scope == ["src/app.py"]
+    assert "ghost.py" not in scope
+
+
+def test_resolve_scope_same_repo_keeps_relative_paths(tmp_path, monkeypatch):
+    """AC2 — the integration path is unchanged when root == process cwd."""
+    project = tmp_path / "project"
+    _make_project(project)
+    monkeypatch.chdir(project)
+
+    description = "## Key Files\n\n- src/app.py\n"
+
+    scope = audit_runner._resolve_code_quality_scope(
+        _empty_git_runner, "SA-TEST-SAME-REPO",
+        work_item={"description": description}, project_root=project,
+    )
+
+    assert scope == ["src/app.py"]

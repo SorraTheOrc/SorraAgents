@@ -1238,6 +1238,19 @@ content from the worklog by supplying an explicit **code-repository root**:
   passing `--code-root <owning-root>` (or the worktree checkout) is a strict
   no-op: identical manifest, HEAD attestation and verdict — the git command
   stream is byte-identical.
+- **Code-quality scan is cwd-independent (SA-0MWQZGQVH003JWG1).** With
+  `--code-root DIR` the code-quality file scope is resolved against `DIR`
+  (never the launch checkout), and the linter subprocess runs with its cwd
+  pinned to `DIR` (`_invoke_pinned`), so relative path arguments and ruff
+  config discovery both resolve under the code root. Launching from a
+  checkout other than `DIR` therefore no longer fabricates `E902 No such
+  file or directory` findings for files that exist under `DIR`
+  (WL-0MWTZEDWG008YMGQ). A path that does not exist under the code root is
+  dropped from the scope before linting; when the whole scope is filtered
+  out the scan is skipped with the documented empty-scope reason rather than
+  widening to a whole-repository lint. Launching from the code root remains
+  the safest option — it keeps `wl` resolution and the launch context
+  aligned — but it is no longer *required* for a correct linter result.
 
 Cross-repo invocation:
 

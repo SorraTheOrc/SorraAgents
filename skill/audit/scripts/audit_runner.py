@@ -8581,6 +8581,12 @@ def _resolve_code_quality_scope(
     (``_CODE_QUALITY_SCOPE_EMPTY_REASON``), because ``_run_ruff_check``
     treats a falsy ``files`` argument as a WHOLE-PROJECT scan — passing
     ``None`` or ``[]`` would scan the entire repository.
+
+    The surviving paths stay relative to *project_root* when their source
+    was; the linter invocation pins its subprocess cwd to *project_root*
+    (:func:`linter_runner._invoke_pinned`), so a launch from a different
+    checkout cannot re-resolve them against the launch root and fabricate
+    ``E902`` ghost findings (SA-0MWQZGQVH003JWG1, WL-0MWTZEDWG008YMGQ).
     """
     changed = _git_changed_files(runner)
     if changed:

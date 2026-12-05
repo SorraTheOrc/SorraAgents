@@ -353,3 +353,110 @@ class TestAuditReadOnlyCodeQuality:
         assert set(captured["files"]) == {"src/a.py", "src/b.py"}, (
             "code-quality scan must be scoped to the git changed-file list"
         )
+
+
+# ===========================================================================
+# Cross-repo launch: scope resolution -> linter invocation
+# (SA-0MWQZGQVH003JWG1)
+# ===========================================================================
+
+
+class TestCrossRepoScopeResolvesUnderCodeRoot:
+    """A cross-repo audit (process cwd != code root) emits no E902 ghosts.
+
+    The two layers are pinned separately:
+    ``_resolve_code_quality_scope`` in ``skill/audit/tests/`` and
+    ``_run_ruff_check`` in ``tests/test_linter_runner_cwd.py``. This is the
+    end-to-end glue the original bug slipped through: the scope is resolved
+    against the ``--code-root`` while the process cwd is a *different*
+    checkout, then handed to the linter. Every scoped path must resolve to
+    an existing file under the code root, so no ``E902`` is produced.
+    """
+
+    def test_scope_then_lint_from_foreign_cwd_emits_no_e902(
+        self, tmp_path, monkeypatch
+    ):
+        from audit.scripts import audit_runner
+        from code_review.scripts.code_quality import run_code_quality
+
+        code_root = tmp_path / "code-root"
+        (code_root / "src").mkdir(parents=True)
+        (code_root / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+        launch = tmp_path / "launch-checkout"
+        launch.mkdir()
+        # A same-named ghost that exists ONLY relative to the process cwd; it
+        # must never be admitted to the scope for a different code root.
+        (launch / "ghost.py").write_text("ghost = 1\n", encoding="utf-8")
+        monkeypatch.chdir(launch)
+
+        description = "## Key Files\n\n- ghost.py\n- src/app.py\n"
+
+        def git_runner(cmd, cwd=None):
+            if cmd[:4] == ["git", "diff", "--name-only", "HEAD"]:
+                return _mock_result(0, "")
+            if cmd[:2] == ["git", "status"]:
+                return _mock_result(0, "")
+            if cmd[:2] == ["git", "log"]:
+                return _mock_result(0, "")
+            raise AssertionError(f"unexpected git call: {cmd}")
+
+        scope = audit_runner._resolve_code_quality_scope(
+            git_runner, "SA-TEST-CROSS-REPO",
+            work_item={"description": description}, project_root=code_root,
+        )
+        assert scope == ["src/app.py"], (
+            f"scope admitted a cwd-relative ghost: {scope!r}"
+        )
+
+        calls: list[dict] = []
+
+        def ruff_runner(cmd, cwd=None):
+            """Emulate ruff: resolve non-absolute targets against its cwd."""
+            effective = Path(cwd) if cwd is not None else Path.cwd()
+            calls.append({"cmd": list(cmd), "cwd": cwd})
+            findings = []
+            for arg in cmd[2:]:
+                if arg.startswith("-"):
+                    break
+                target = Path(arg)
+                if not target.is_absolute():
+                    target = effective / target
+                if not target.exists():
+                    findings.append({
+                        "code": "E902",
+                        "message": "No such file or directory (os error 2)",
+                        "filename": str(target),
+                        "location": {"row": 1, "column": 1},
+                    })
+            return _mock_result(1 if findings else 0, json.dumps(findings))
+
+        ruff_probe = {"name": "ruff", "available": True}
+        with (
+            patch("code_review.scripts.linter_runner.detect_languages",
+                  return_value=["python"]),
+            patch("code_review.scripts.linter_runner.probe_linter",
+                  return_value=ruff_probe),
+            patch("code_review.scripts.code_quality.detect_languages",
+                  return_value=["python"]),
+            patch("code_review.scripts.code_quality.get_linters_for_language",
+                  return_value=["ruff"]),
+            patch("code_review.scripts.code_quality.probe_linter",
+                  return_value=ruff_probe),
+        ):
+            result = run_code_quality(
+                project_root=code_root, runner=ruff_runner, fix=False,
+                files=scope,
+            )
+
+        assert result["success"] is True
+        assert result["findings"] == [], (
+            f"cross-repo scan produced ghost findings: {result['findings']}"
+        )
+        ruff_calls = [c for c in calls if c["cmd"] and c["cmd"][0] == "ruff"]
+        assert ruff_calls, "expected a ruff invocation"
+        # The linter must run in the code root, not the launch checkout, so
+        # every relative scope path resolves to an existing code-root file.
+        assert all(c["cwd"] == str(code_root) for c in ruff_calls), (
+            f"linter cwd not pinned to the code root: {ruff_calls}"
+        )
