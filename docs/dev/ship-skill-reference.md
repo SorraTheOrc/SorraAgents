@@ -10,6 +10,13 @@ every command/flag documented here is still valid.
 > follow the shared [tool-output budget](../../skill/shared/tool-output-budget.md)
 > — `jq` over `cat`, capped searches, ~10 KB per result.
 
+> **2026-12 size reduction (SA-0MWY538TB002C3DA):** `skill/ship/SKILL.md` was
+> condensed from 47,311 to ~25,500 bytes so it stays an agent-facing operational
+> brief. Every gate, flag, exit code, step and safety rule is retained; the
+> verbose rationale, incident narratives and implementation detail referenced
+> here remain the canonical deep reference. See
+> [ship-skill-size-reduction-report.md](ship-skill-size-reduction-report.md).
+
 ## Work-item exemption
 
 **No work item is required for a release.** Running a release
@@ -552,7 +559,6 @@ candidate whose subtree contains a descendant outside the close-candidate set is
 **refused** and reported in `refusedItems` rather than swept (AC9/AC10).
 
 ### Remediation sweep: test-spuriously-closed work items
-### Remediation sweep: test-spuriously-closed work items
 
 If the test-isolation bug ever recurs (work items closed with reason
 "Shipped in v1.0.0" or "Shipped in v1.2.3" that never shipped), run the
@@ -669,3 +675,64 @@ This optional release test gate is wired via SA-0MSBXQZCG0078SEW.
 See [`docs/dev/release-tests.md`](release-tests.md) for local test commands.
 
 ## Preferred execution behaviour (policy)
+
+- Always invoke `run-release.js` for dev→main merges; do not substitute ad-hoc
+  git commands. Manual fallback only when the script is missing, fails with
+  operator-okayed fallback, or a human explicitly requests it — otherwise
+  direct the operator to `docs/dev/release-process.md`.
+
+## Relocated from SKILL.md (SA-0MWY538TB002C3DA)
+
+The 2026-12 size reduction condensed the operational brief. These implementation
+details were previously stated only in `SKILL.md` and are preserved here so no
+functional instruction is lost.
+
+### Derived version-file regeneration (Release Process step 5)
+
+When `package.json` declares a `scripts.build`, `merge-dev-to-main.sh` runs
+`npm run build` on the merged tree and commits the regenerated **tracked** files
+with the subject `Regenerate derived version files for v<version>`, so consumer
+repos' derived version files (e.g. ContextHub `src/version.ts`) match the bumped
+`package.json`. It runs only on a real release (never `--dry-run`), after the
+bump and before the tag, and is **non-fatal** (a failed build logs
+`Warning: derived version file regeneration failed (continuing with release)`
+and the release proceeds). Only already-tracked files are committed (`git add
+-u`, so `dist/` droppings are never staged).
+
+**Submodule pointers and pins are restored:** any staged gitlink (index mode
+`160000`) is restored to its recorded entry before committing, and any staged
+tracked pin file the build rewrote to record the advanced submodule SHA (e.g.
+main-street's `configs/engine-pin.json`) is restored with it — so a build that
+advances a submodule checkout (main-street's `engine:sync` moving `./core`) can
+never bump a pointer or leave a pin that disagrees with the recorded pointer. A
+pin the release bumped itself is preserved (the restore returns to `HEAD`), and
+the regeneration line names the restored paths. The fatal `assert-build.mjs`
+gate (below) is independent: a build *failure* always blocks, while the
+non-fatal contract only governs committing regenerated files.
+
+### Close-work-items result detail (Release Process step 11)
+
+- The idempotency boundary defaults to a live `wl comment list`; tests inject a
+  fake. An item already carrying `Shipped in v<version>` is reported in
+  `alreadyShippedCount`/`alreadyShippedItems`.
+- A candidate whose `--force` close would sweep descendants outside the
+  candidate set is refused; a descendant held back solely by
+  `needsProducerReview=true` is reported with the distinct reason
+  `descendant(s) need producer review` rather than the generic collateral list.
+- **Fallback cascade:** a candidate whose audit passed but whose subtree still
+  holds non-terminal descendants — the case produced when the audit was
+  recorded outside the runner via `wl audit-set` — is cascade-closed (each
+  descendant set to `completed`/`done` with a comment naming the authorising
+  parent and audit timestamp, then the parent). A per-child cascade failure
+  leaves that child as collateral so a partial subtree is never force-closed.
+- Unclosed items are listed by id in `unclosedCount`/`unclosedItems` and
+  `success` is `false`; the summary never claims blanket success. The step stays
+  non-blocking.
+
+### Path resolution
+
+Every `$(skill_path ship)/scripts/...` reference resolves at runtime through the
+`skill_path` shell shim (installed at `~/.pi/agent/bin/skill_path`). The shim
+mirrors the pi `skill_path` tool's search order (`~/.pi/agent/skills/<name>`,
+then `<cwd>/.pi/skills/<name>/`) and expands to the absolute skill directory
+from any CWD; never use `./scripts/...` or `../` relative paths.

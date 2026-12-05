@@ -6,6 +6,11 @@ The ship skill automates the `dev` → `main` release workflow and provides
 related tooling (`pushToDev`, audit gate, branch checks).  All scripts are
 internal — the only user-facing action is `release`.
 
+> **2026-12 size reduction (SA-0MWY538TB002C3DA):** `SKILL.md` was condensed to
+> an agent-facing operational brief (~25,500 bytes). This reference keeps the
+> deeper implementation detail; see
+> [docs/dev/ship-skill-size-reduction-report.md](../../../../docs/dev/ship-skill-size-reduction-report.md).
+
 ## Work-item exemption
 
 **No work item is required for a release.** Running a release
