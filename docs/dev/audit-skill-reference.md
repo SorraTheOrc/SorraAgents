@@ -2043,3 +2043,72 @@ Tests: `skill/audit/tests/test_audit_runner_core.py`
 `TestGetPiSessionDir`, `TestPruneAuditSessions`,
 `TestResolveSessionRetentionDays`, `TestRunSessionCleanup`,
 `TestSessionCliFlags`).
+
+## Relocated from SKILL.md (SA-0MWY532JA001UNRS)
+
+Detail trimmed from the agent-facing `skill/audit/SKILL.md` during the
+2026-12 size reduction. The operational brief keeps the summary; this section
+preserves the exact implementation notes so nothing is lost. Sizes, section
+treatments and the no-instruction-lost evidence are recorded in
+[audit-skill-size-reduction-report.md](audit-skill-size-reduction-report.md).
+
+### Verified terminal transitions
+
+After each terminal `wl update` the runner reads the item back via
+`wl show <id> --json` and confirms the status/stage actually changed to the
+expected values (`completed`/`in_review`, `open`/`plan_complete`, or the
+restored pre-audit state). A `wl update` that exits 0 without applying is
+retried up to **3** times with short delays. If still unverified, the runner
+prints a loud diagnostic, best-effort restores the captured pre-audit state and
+exits **non-zero** — a passing audit can never leave an item stranded in its
+pre-audit stage silently.
+
+### Persistence ordering contract
+
+Any `wl comment add` that records an audit result MUST be ordered **before**
+`persist_audit.py` / `wl audit-set`. The persisted audit report is the record of
+the audit; no separate post-persist audit-result comment is needed. A comment
+added after `wl audit-set` bumps `workItem.updatedAt` via
+`touchWorkItemUpdatedAt()`, which can push `updatedAt` past `auditedAt + 60 s`
+and make `isAuditFresh` return stale for a just-persisted passed audit. If a
+post-persist comment is unavoidable, re-verify freshness via the
+content-fingerprint gate; the 30 s persistence-write tolerance on the legacy
+time gate covers the runner's own writes only.
+
+### Candidate-false-positive chore markers
+
+Each medium/low tracking chore records, in its description:
+
+- `CFP-Chore-Key: <linter>:<rule>:<file>:<line>` — the dedup key;
+- `Audit-Verification-Command:` — the exact `ruff check --isolated --select
+  <RULE> <path>` that reproduces the finding;
+- `Audit-Fingerprint:` — file hash + rule.
+
+The re-verification sweep re-runs the verification command and closes the chore
+once the finding stops reproducing. A finding the producer accepted once is
+recorded with `audit_waiver.py add <id> --rule <code> --file <path> [--line
+<n>] --justification "<why>"` (an `AUDIT-FP-WAIVER:` comment marker) and never
+creates a chore or blocks again.
+
+### Per-project suite extension (F2) — configuration shape
+
+`.pi/test-config.json` at the repo root overrides convention detection:
+
+```json
+{"suiteCommands": ["npm --silent test"], "timeoutPerCommand": 600}
+```
+
+Resolution order: extension file > npm-test convention (`npm --silent test`) >
+pytest (only when the repo declares a pytest suite) + node suite dirs
+(`tests/{unit,node,cli}` that exist).
+
+### Separate-process child parsing diagnostics
+
+The false-positive screen is implemented by `_screen_ruff_findings` in
+`audit_runner.py` (context `false-positive-screen`, child-screen timeout
+budget). When a separate-process child response cannot be parsed into a verdict
+array, the runner issues exactly one bounded JSON re-ask (`verdict_reask`);
+only on re-ask failure does it fall back to `partial`, and the explicit
+`child_ac_fallback` debug-log entry records the failing `phase` plus a
+truncated head+tail of the raw subprocess output (`raw_stdout_truncated`) so a
+genuine format mismatch is diagnosable without demoting a valid model response.
