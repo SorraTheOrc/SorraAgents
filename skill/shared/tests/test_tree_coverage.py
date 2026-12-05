@@ -13,6 +13,7 @@ Related work item: SA-0MSLRVQIF0040GAM
 """
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -2166,3 +2167,196 @@ class TestTableAwareGapResolution:
 
         assert result["resolved"] is True
         assert result["match_kind"] == "similarity"
+
+
+def _is_not_started(child: dict) -> bool:
+    """True when *child* carries a ``startOn`` that lies in the future.
+
+    Mirrors the real ``wl list`` default, which hides a child whose
+    ``startOn`` is still in the future unless ``--include-not-started`` is
+    passed (WL-0MXAW6WRD005TSV0).
+    """
+    raw = child.get("startOn")
+    if not raw:
+        return False
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return when > datetime.now(timezone.utc)
+
+
+class _RunNotBeforeRunner:
+    """Serve a run-not-before tree while mimicking ``wl list``'s filter.
+
+    ``wl list --parent`` excludes a child whose ``startOn`` lies in the future
+    unless ``--include-not-started`` is supplied. This runner reproduces that
+    filter so the regression tests fail when the production command omits the
+    flag, and records every command so the flag itself can be asserted.
+
+    Criteria are served as prose (``wl ac show`` returns an empty table, so the
+    documented ``wl show`` fallback is exercised) because the comparison only
+    needs the historical similarity path here.
+    """
+
+    def __init__(
+        self,
+        children_by_parent: dict[str, list[dict]],
+        descriptions: dict[str, str],
+    ):
+        self._children = children_by_parent
+        self._descriptions = descriptions
+        #: Every command received, in call order (flag-injected form).
+        self.calls: list[list[str]] = []
+        self.created: list[str] = []
+        self.advanced = False
+
+    def __call__(self, cmd):
+        tokens = [str(token) for token in cmd]
+        self.calls.append(tokens)
+        target = next((t for t in tokens if t.startswith("SA-")), None)
+
+        if "ac" in tokens:
+            # Migrated store, no AC rows for this item: prose fallback.
+            return _FakeResult(json.dumps({"success": True, "criteria": []}))
+        if "list" in tokens and "--parent" in tokens:
+            include = "--include-not-started" in tokens
+            children = self._children.get(target, [])
+            visible = [
+                child
+                for child in children
+                if include or not _is_not_started(child)
+            ]
+            return _FakeResult(
+                json.dumps({"success": True, "workItems": visible})
+            )
+        if "dep" in tokens and "list" in tokens:
+            return _FakeResult(
+                json.dumps({"success": True, "inbound": [], "outbound": []})
+            )
+        if "create" in tokens:
+            self.created.append(target or "<unknown>")
+            return _FakeResult(
+                json.dumps({"success": True, "workItem": {"id": "SA-NEW"}})
+            )
+        if "update" in tokens:
+            self.advanced = True
+            return _FakeResult(json.dumps({"success": True}))
+        if "show" in tokens and target in self._descriptions:
+            return _FakeResult(
+                json.dumps(
+                    {
+                        "success": True,
+                        "workItem": {
+                            "id": target,
+                            "description": self._descriptions[target],
+                        },
+                    }
+                )
+            )
+        return _FakeResult("{}", returncode=1)
+
+
+class TestRunNotBeforeChildrenVisibility:
+    """The tree walk must see children gated by a future ``startOn``.
+
+    ``wl list`` hides a not-yet-started child by default, so the coverage
+    review used to miss a run-not-before child entirely and fail closed on an
+    otherwise fully-covered parent (WL-0MXAW6WRD005TSV0).
+    """
+
+    _PARENT_DESCRIPTION = (
+        "## Acceptance Criteria\n"
+        "- Feature A implemented\n"
+        "- Feature B implemented\n"
+    )
+    # The gated child restates the parent's ACs verbatim, so it covers them.
+    _GATED_DESCRIPTION = (
+        "## Acceptance Criteria\n"
+        "- Feature A implemented\n"
+        "- Feature B implemented\n"
+    )
+    _UNRELATED_DESCRIPTION = (
+        "## Acceptance Criteria\n"
+        "- Unrelated telemetry work\n"
+    )
+
+    @staticmethod
+    def _gated_child() -> dict:
+        """A child whose ``startOn`` is far in the future (run-not-before)."""
+        return {
+            "id": "SA-02",
+            "title": "Gated measurement",
+            "startOn": "2999-12-31T23:59:59Z",
+        }
+
+    @staticmethod
+    def _unrelated_child() -> dict:
+        return {"id": "SA-03", "title": "Unrelated work"}
+
+    def _runner(self) -> _RunNotBeforeRunner:
+        return _RunNotBeforeRunner(
+            {
+                "SA-01": [self._gated_child(), self._unrelated_child()],
+            },
+            {
+                "SA-01": self._PARENT_DESCRIPTION,
+                "SA-02": self._GATED_DESCRIPTION,
+                "SA-03": self._UNRELATED_DESCRIPTION,
+            },
+        )
+
+    # -- AC1: the list command opts not-started children in --------------
+
+    def test_wl_list_parent_includes_not_started_flag(self):
+        """``_wl_show_children`` must ask ``wl list`` to include gated children."""
+        runner = self._runner()
+
+        fetch_descendant_tree("SA-01", runner=runner)
+
+        list_calls = [
+            call
+            for call in runner.calls
+            if "list" in call and "--parent" in call
+        ]
+        assert list_calls, "expected at least one wl list --parent call"
+        assert all(
+            "--include-not-started" in call for call in list_calls
+        ), f"missing --include-not-started in {list_calls!r}"
+
+    # -- AC2: the gated child is visible and counts toward coverage ------
+
+    def test_future_starton_child_appears_and_counts_toward_coverage(self):
+        """A future-``startOn`` child is listed and its ACs cover the parent."""
+        result = run_coverage_review("SA-01", runner=self._runner())
+
+        summary = {entry["id"]: entry for entry in result["child_summary"]}
+        assert "SA-02" in summary
+        assert summary["SA-02"]["excluded"] is False
+        assert summary["SA-02"]["ac_count"] == 2
+        # Child index 0 is the gated child, and it covers both parent ACs.
+        assert result["coverage"]["fully_covered"] is True
+        assert result["coverage"]["coverage_map"] == {0: [0], 1: [0]}
+
+    # -- AC3: the run-not-before coverer yields ``proceed`` --------------
+
+    def test_run_not_before_only_coverer_recommends_proceed(self):
+        """Coverage complete thanks to the gated child ⇒ ``proceed``, not ``stop``."""
+        result = run_coverage_review("SA-01", runner=self._runner())
+
+        assert result["recommendation"] == "proceed"
+
+    # -- AC4: no duplicate child is created for the covered AC -----------
+
+    def test_apply_review_creates_no_duplicate_for_gated_coverage(self):
+        """``apply_coverage_review`` creates no child when the gated child covers."""
+        runner = self._runner()
+
+        result = apply_coverage_review(
+            "SA-01", target_stage="plan_complete", runner=runner
+        )
+
+        assert result["action"] == "proceed"
+        assert result["created_children"] == []
+        assert runner.created == []
+        assert runner.advanced is True

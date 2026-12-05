@@ -202,8 +202,18 @@ def _wl_show_children(
     ``wl show <id> --children`` form returns the *full descendant set*, which
     would make grandchildren look like siblings; the tree helpers require
     direct children so recursion and coverage walks stay correct.
+
+    ``--include-not-started`` is passed deliberately. ``wl list`` hides a child
+    whose ``startOn`` lies in the future unless the flag is given, but a child
+    gated by a run-not-before ``startOn`` is still a decomposition of its
+    parent's acceptance criteria: excluding it would make the coverage review
+    miss its ACs entirely and fail closed on an otherwise fully-covered parent
+    (WL-0MXAW6WRD005TSV0).
     """
-    cmd = ["wl", "list", "--parent", work_item_id, "--json"]
+    cmd = [
+        "wl", "list", "--parent", work_item_id,
+        "--include-not-started", "--json",
+    ]
     cmd[1:1] = resolve_worklog_flags(cmd)
     proc = _execute_subprocess(cmd, runner=runner)
     if proc.returncode != 0:
