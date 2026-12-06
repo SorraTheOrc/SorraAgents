@@ -159,6 +159,9 @@ try:
     )
     from shared.timing import Timer as SharedTimer
     from shared.tree_coverage import fetch_acceptance_criteria
+    from shared.worktree_deps import (
+        ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
+    )
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 from test.scripts.run_tests import (
@@ -13282,16 +13285,12 @@ def _integrate_into_dev(ctx: _AuditContext,
         evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
 
         # Build + test (build → test → commit order per AGENTS.md).
-        # node_modules is shared via symlink (implement-skill convention,
-        # SA-0MSGS763C006SM1B): never npm-install inside a worktree.
-        if (owning_root / "node_modules").exists() and not (worktree_path / "node_modules").exists():
-            try:
-                (worktree_path / "node_modules").symlink_to(
-                    owning_root / "node_modules", target_is_directory=True
-                )
-                evidence.append("node_modules symlinked into integration worktree")
-            except OSError as exc:
-                evidence.append(f"node_modules symlink failed: {exc} (best-effort)")
+        # Root + vendored node_modules symlinks (implement-skill convention,
+        # SA-0MSGS763C006SM1B; SA-0MWQZGZ83001RSO6): never npm-install inside
+        # a worktree.
+        evidence.extend(
+            _provision_worktree_dependencies(worktree_path, owning_root)
+        )
         # Conditional build: skip if no package.json or no build script
         # (docs-only repos, AC1/AC2).  Fail-open on malformed manifest.
         if _has_build_script(str(worktree_path)):
@@ -13545,6 +13544,56 @@ def _link_submodule_node_modules(worktree_path: Path, host_root: Path) -> list[s
     return evidence
 
 
+def _provision_worktree_dependencies(
+    worktree_path: Path, host_root: Path,
+) -> list[str]:
+    """Provision the root and vendored ``node_modules`` trees into a worktree.
+
+    The audit's throwaway worktrees (F3 execution, merge-gate integration)
+    are detached checkouts of ``origin/dev``: ``node_modules`` is gitignored,
+    so a suite run there resolves no dependencies unless they are linked from
+    the populated host checkout. This mirrors the implement-skill convention
+    (SA-0MSGS763C006SM1B): the shared **root** ``node_modules`` plus every
+    nested/vendored tree under ``.pi/packages/*/node_modules``
+    (SA-0MWQZGZ83001RSO6). Without the vendored trees, a suite that exercises
+    a vendored pi package fails with ``Cannot find package …`` inside the
+    worktree while passing in the real checkout — a failure that then mints a
+    spurious ``test-failure`` child on the audited item.
+
+    Symlink-only and fail-open: never copies, installs, or invokes a package
+    manager inside the worktree, and a per-candidate failure is logged and
+    reported rather than raised.
+
+    Args:
+        worktree_path: Absolute path to the audit worktree.
+        host_root: Absolute path to the populated host checkout.
+
+    Returns:
+        Human-readable evidence lines describing what was provisioned.
+    """
+    evidence: list[str] = []
+    if (host_root / "node_modules").exists() \
+            and not (worktree_path / "node_modules").exists():
+        try:
+            (worktree_path / "node_modules").symlink_to(
+                host_root / "node_modules", target_is_directory=True
+            )
+            evidence.append("node_modules symlinked into worktree")
+        except OSError as exc:
+            evidence.append(
+                f"node_modules symlink failed: {exc} (best-effort)"
+            )
+
+    created = _ensure_nested_node_modules_symlinks(
+        str(worktree_path), str(host_root)
+    )
+    if created:
+        evidence.append(
+            f"vendored node_modules: {created} symlink(s) created"
+        )
+    return evidence
+
+
 def _execution_worktree_host(code_root: str | Path | None,
                              owning_root: Path) -> Path:
     """Root that hosts the F3 execution worktree.
@@ -13633,17 +13682,9 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # checkout-relative rot-check sees the same materialised paths it
         # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
-        # Reuse the merge-gate node_modules symlink convention
-        # (SA-0MSGS763C006SM1B): never npm-install inside a worktree.
-        if (host_root / "node_modules").exists() \
-                and not (worktree_path / "node_modules").exists():
-            try:
-                (worktree_path / "node_modules").symlink_to(
-                    host_root / "node_modules", target_is_directory=True
-                )
-                evidence.append("node_modules symlinked into execution worktree")
-            except OSError:
-                evidence.append("node_modules symlink failed (best-effort)")
+        # Root + vendored node_modules symlinks (SA-0MSGS763C006SM1B,
+        # SA-0MWQZGZ83001RSO6): never npm-install inside a worktree.
+        evidence.extend(_provision_worktree_dependencies(worktree_path, host_root))
         return worktree_path, "\n".join(evidence)
     except Exception as exc:  # noqa: BLE001 -- fail-open: fall back to launch
         return None, f"execution worktree creation error: {exc}"

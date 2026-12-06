@@ -118,6 +118,12 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
         _REPO_ROOT / "skill" / "shared" / "repo_lock.py"
     ).read_text()
     (skill_pkg / "shared" / "repo_lock.py").write_text(real_rl)
+    # Provide the worktree dependency provisioner (SA-0MWQZGZ83001RSO6) —
+    # implement.py re-exports its nested-node_modules helpers at module load.
+    real_wd = (
+        _REPO_ROOT / "skill" / "shared" / "worktree_deps.py"
+    ).read_text()
+    (skill_pkg / "shared" / "worktree_deps.py").write_text(real_wd)
     # Provide the test cache + runner modules (SA-0MSGN5OJ4002OZKY) —
     # implement.py's run_tests() routes through the cache at import time.
     real_tc = (_REPO_ROOT / "skill" / "test_cache.py").read_text()
