@@ -369,3 +369,210 @@ class TestSubmoduleNodeModulesLink:
     def test_missing_gitmodules_declares_no_paths(self, tmp_path):
         """AC2: a repo without submodules is unaffected."""
         assert audit_runner._declared_submodule_paths(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Pre-flight validation of the execution worktree (SA-0MWZAU93A0076S3D)
+#
+# In the 2026-11-27 audit run the F3 suite executed against an
+# ``audit-exec-*`` worktree that was missing/only partially populated: pytest
+# imported its ``tests/`` but could not import the package under test, and
+# that execution-environment failure was triaged as a real product failure.
+# ``_validate_execution_worktree`` is the pre-flight gate: a broken worktree
+# aborts F3 (no tests, no triage) and fails open to the partial verdict.
+# ---------------------------------------------------------------------------
+
+class TestValidateExecutionWorktree:
+    """Each failed check is detected and reported (AC1/AC4)."""
+
+    @staticmethod
+    def _ls_files_runner(stdout: str, returncode: int = 0):
+        def runner(cmd):
+            return SimpleNamespace(
+                returncode=returncode, stdout=stdout, stderr="",
+            )
+        return runner
+
+    def test_missing_path_is_rejected(self, tmp_path):
+        """AC4: a non-existent worktree path fails validation."""
+        missing = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-1"
+        ok, diagnostic = audit_runner._validate_execution_worktree(missing)
+        assert ok is False
+        assert str(missing) in diagnostic
+        assert "missing" in diagnostic.lower()
+
+    def test_missing_git_file_is_rejected(self, tmp_path):
+        """AC4: a directory without its ``.git`` file is not a worktree."""
+        path = tmp_path / "audit-exec-WL-2"
+        path.mkdir()
+        ok, diagnostic = audit_runner._validate_execution_worktree(path)
+        assert ok is False
+        assert ".git" in diagnostic
+        assert str(path) in diagnostic
+
+    def test_empty_tracked_tree_is_rejected(self, tmp_path):
+        """AC4: a registered-but-unpopulated worktree is detected."""
+        path = tmp_path / "audit-exec-WL-3"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner(""),
+        )
+        assert ok is False
+        assert "tracked" in diagnostic.lower()
+        assert str(path) in diagnostic
+
+    def test_unresolvable_suite_command_is_rejected(self, tmp_path, monkeypatch):
+        """AC4: a repo whose suite cannot be resolved aborts F3 — today that
+        run would execute zero commands and (pre-fix) still triage."""
+        path = tmp_path / "audit-exec-WL-4"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        monkeypatch.setattr(
+            audit_runner, "full_suite_commands", lambda root: [],
+        )
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("tests/test_x.py\n"),
+        )
+        assert ok is False
+        assert "suite" in diagnostic.lower()
+        assert str(path) in diagnostic
+
+    def test_valid_worktree_passes_without_a_diagnostic(self, tmp_path, monkeypatch):
+        """AC2: a populated worktree with a resolvable suite proceeds."""
+        path = tmp_path / "audit-exec-WL-5"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        monkeypatch.setattr(
+            audit_runner, "full_suite_commands",
+            lambda root: ["pytest -q -r a --disable-warnings"],
+        )
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("src/main.py\ntests/test_x.py\n"),
+        )
+        assert ok is True
+        assert diagnostic == ""
+
+    def test_git_probe_failure_is_fail_open(self, tmp_path):
+        """A failing ``git ls-files`` probe is a diagnostic, never a crash."""
+        path = tmp_path / "audit-exec-WL-6"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("", returncode=128),
+        )
+        assert ok is False
+        assert "probe" in diagnostic.lower()
+
+    def test_suite_resolution_error_is_fail_open(self, tmp_path, monkeypatch):
+        """A raising suite resolver is a diagnostic, never a crash."""
+        path = tmp_path / "audit-exec-WL-7"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+
+        def boom(root):
+            raise RuntimeError("suite resolution exploded")
+
+        monkeypatch.setattr(audit_runner, "full_suite_commands", boom)
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("tracked\n"),
+        )
+        assert ok is False
+        assert "suite" in diagnostic.lower()
+        assert "exploded" in diagnostic
+
+
+class TestPhaseGateWorktreeValidation:
+    """``_phase_gate`` validates before F3 and fails open on a broken tree."""
+
+    @staticmethod
+    def _ctx(tmp_path: Path, *, run_tests: bool = True) -> audit_runner._AuditContext:
+        ctx = audit_runner._AuditContext(
+            issue_id="WL-WTVAL", persist=False, timeout=None,
+            parent_timeout=None, pi_bin="pi", model=None, model_source="local",
+            runner=lambda cmd: _ok(""),
+            json_mode=False, debug_log=None, force=True, worklog_dir=None,
+            batch_phase2=False, green_run=None, audit_children=False,
+            max_child_audits=None, run_tests=run_tests,
+            owning_root=str(tmp_path), description="", work_item={},
+        )
+        ctx.per_audit_project_root = str(tmp_path)
+        return ctx
+
+    def _phase_gate(self, ctx, owning: Path, create_result):
+        with (
+            mock.patch.object(
+                audit_runner, "_verify_launch_context", return_value=None,
+            ),
+            mock.patch.object(
+                audit_runner, "_resolve_owning_project_root",
+                return_value=owning,
+            ),
+            mock.patch.object(
+                audit_runner, "TARGET_PROJECT_ROOT", owning,
+            ),
+            mock.patch.object(
+                audit_runner, "_launch_checkout_divergence",
+                return_value=(False, [], ""),
+            ),
+            mock.patch.object(
+                audit_runner, "_create_execution_worktree",
+                return_value=create_result,
+            ),
+            mock.patch.object(
+                audit_runner, "_auto_green_run_outcome",
+                return_value=(
+                    None, None, audit_runner._FULL_SUITE_CACHE_MISS,
+                ),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_tests_via_test_skill",
+            ) as run_mock,
+            mock.patch.object(
+                audit_runner, "_write_audit_state_file",
+                return_value=str(owning / "state.json"),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_wl",
+                return_value={"workItem": {"status": "open", "stage": "open"}},
+            ),
+            mock.patch.object(
+                audit_runner, "_check_audit_freshness", return_value=None,
+            ),
+        ):
+            rc = audit_runner._phase_gate(ctx)
+        return rc, run_mock
+
+    def test_broken_worktree_skips_f3_and_records_the_diagnostic(self, tmp_path):
+        """AC1/AC3: no suite execution, no triage, diagnostic in evidence,
+        partial verdict path (``None`` = continue) and the path is retained
+        for teardown."""
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-WTVAL"
+        broken.mkdir(parents=True)  # registered path, but no .git → partial
+        ctx = self._ctx(tmp_path)
+
+        rc, run_mock = self._phase_gate(
+            ctx, tmp_path, (broken, f"execution worktree created at {broken}"),
+        )
+
+        assert rc is None, "a validation failure must fail open, never abort"
+        run_mock.assert_not_called()
+        assert ctx.execution_worktree == str(broken), (
+            "the created path must be retained so teardown still removes it"
+        )
+        assert "Execution worktree validation failed" in ctx.merge_gate_evidence
+        assert str(broken) in ctx.merge_gate_evidence
+        assert ".git" in ctx.merge_gate_evidence
+
+    def test_broken_worktree_falls_back_for_other_execution_consumers(
+        self, tmp_path,
+    ):
+        """AC3: an invalid worktree is not used as the execution base; other
+        consumers resolve the per-audit root (fail-open)."""
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-WTVAL"
+        broken.mkdir(parents=True)
+        ctx = self._ctx(tmp_path)
+
+        self._phase_gate(ctx, tmp_path, (broken, "created"))
+
+        assert ctx.execution_root == tmp_path

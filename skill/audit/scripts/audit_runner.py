@@ -12808,14 +12808,23 @@ class _AuditContext:
     can never contaminate an audit.
     """
 
+    execution_worktree_invalid: bool = False
+    """Whether the created execution worktree failed pre-flight validation
+    (SA-0MWZAU93A0076S3D).
+
+    ``execution_worktree`` is still retained (so teardown removes the broken
+    tree), but ``execution_root`` falls back to ``per_audit_root`` and F3
+    suite execution is skipped — the audit fails open to a partial verdict
+    with the diagnostic recorded in the merge-gate evidence.
+    """
+
     @property
     def execution_root(self) -> Path:
-        """Execution base: the fresh origin/dev worktree when available,
-        else the per-audit target root (fail-open)."""
-        return (
-            Path(self.execution_worktree)
-            if self.execution_worktree else self.per_audit_root
-        )
+        """Execution base: the fresh origin/dev worktree when available and
+        valid, else the per-audit target root (fail-open)."""
+        if self.execution_worktree and not self.execution_worktree_invalid:
+            return Path(self.execution_worktree)
+        return self.per_audit_root
 
     resolved_model: str = DEFAULT_MODEL
     resolved_phase1_model: str = DEFAULT_MODEL
@@ -13690,6 +13699,66 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         return None, f"execution worktree creation error: {exc}"
 
 
+def _validate_execution_worktree(worktree_path: Path | str | None,
+                                 runner: Runner | None = None,
+                                 ) -> tuple[bool, str]:
+    """Pre-flight validation of the F3 execution worktree (fail-open).
+
+    SA-0MWZAU93A0076S3D: ``_create_execution_worktree`` accepts a worktree as
+    soon as its directory and ``.git`` file exist. In the 2026-11-27 audit run
+    the F3 suite then executed against a *partially populated* worktree —
+    pytest imported ``tests/`` but could not import the package under test —
+    and that execution-environment failure was triaged as a real product
+    failure. Validate the essentials before any suite execution:
+
+    1. the worktree path exists and is a directory;
+    2. its ``.git`` file exists (it really is a registered worktree);
+    3. the tracked tree is populated (``git -C <path> ls-files`` non-empty);
+    4. the suite working directory resolves (``full_suite_commands`` yields at
+       least one command — an empty resolution would execute zero commands).
+
+    Returns ``(ok, diagnostic)``. Never raises: a probe or resolver failure is
+    a diagnostic string, so the caller fails open to the partial audit verdict
+    instead of crashing the audit.
+    """
+    if not worktree_path:
+        return False, "execution worktree path missing (validation impossible)"
+    path = Path(worktree_path)
+    try:
+        if not path.is_dir():
+            return False, f"execution worktree path missing: {path}"
+        if not (path / ".git").exists():
+            return False, f"execution worktree .git missing: {path}"
+        probe = runner or _default_runner
+        try:
+            proc = probe(["git", "-C", str(path), "ls-files"])
+        except Exception as exc:  # noqa: BLE001 -- fail-open diagnostic
+            return False, (
+                f"execution worktree tracked-file probe failed: {path}: {exc}"
+            )
+        if proc.returncode != 0:
+            return False, (
+                "execution worktree tracked-file probe failed "
+                f"(rc={proc.returncode}): {path}"
+            )
+        if not (proc.stdout or "").strip():
+            return False, f"execution worktree tracked tree is empty: {path}"
+        try:
+            commands = full_suite_commands(path)
+        except Exception as exc:  # noqa: BLE001 -- fail-open diagnostic
+            return False, (
+                f"execution worktree suite resolution failed: {path}: {exc}"
+            )
+        if not commands:
+            return False, (
+                "execution worktree suite command unresolvable: "
+                f"{path} (full_suite_commands returned no command)"
+            )
+        return True, ""
+    except OSError as exc:  # fail-open: filesystem probe errors never crash
+        return False, f"execution worktree validation error: {path}: {exc}"
+
+
 def _remove_execution_worktree(owning_root: Path | None, runner: Runner,
                                worktree_path: str | None) -> None:
     """Remove the fresh origin/dev execution worktree (best-effort).
@@ -14388,8 +14457,32 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     execution_worktree_path, execution_worktree_evidence = _create_execution_worktree(
         owning_root, runner, issue_id, code_root=ctx.code_root or None,
     )
+    # SA-0MWZAU93A0076S3D: validate the created worktree BEFORE any F3 suite
+    # execution. A broken/partial worktree is retained (so teardown removes
+    # it) but marked invalid: ``execution_root`` fails open to the per-audit
+    # root and the F3 execution paths below are skipped — no tests, no
+    # triage, partial verdict with the diagnostic in the audit evidence.
+    execution_worktree_invalid = False
     if execution_worktree_path is not None:
         ctx.execution_worktree = str(execution_worktree_path)
+        worktree_ok, worktree_diagnostic = _validate_execution_worktree(
+            execution_worktree_path, runner,
+        )
+        if not worktree_ok:
+            execution_worktree_invalid = True
+            ctx.execution_worktree_invalid = True
+            ctx.merge_gate_evidence += (
+                "\nExecution worktree validation failed: "
+                + worktree_diagnostic
+                + " — F3 suite execution and test-failure triage skipped "
+                "(fail-open partial verdict)"
+            )
+            print(
+                "Execution worktree validation failed: "
+                f"{worktree_diagnostic} — F3 suite execution skipped "
+                "(fail-open partial verdict; no tests executed, no triage).",
+                file=sys.stderr,
+            )
         ctx.merge_gate_evidence += (
             "\nExecution worktree (fresh origin/dev):\n"
             + execution_worktree_evidence
@@ -14429,8 +14522,9 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
         if auto_sha is not None:
             green_run_block = auto_block
             auto_green_run_sha = auto_sha
-        elif run_tests or (not no_execute
-                           and auto_status == _FULL_SUITE_CACHE_MISS):
+        elif (not execution_worktree_invalid
+              and (run_tests or (not no_execute
+                                 and auto_status == _FULL_SUITE_CACHE_MISS))):
             # F3 (SA-0MSTN5KRF0097TVP): default auto-execution on cache miss.
             # The audit's read-only mandate is lifted for suite execution:
             # when no operator attestation and no cached green evidence exist
@@ -14537,9 +14631,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                         test_skill_run_sha = head_sha
                 # A blocked cached-red stays fail-open partial (today's
                 # behaviour) with the evidence recorded on ctx.
-            elif (run_tests
-                  or not (_suite_run_in_progress()
-                          or os.environ.get("PYTEST_CURRENT_TEST"))):
+            elif (not execution_worktree_invalid
+                  and (run_tests
+                       or not (_suite_run_in_progress()
+                               or os.environ.get("PYTEST_CURRENT_TEST")))):
                 # No parseable failures in the cached output → execute the
                 # suite as on a miss (AC4). Suppressed under an owning suite
                 # run or inside a test process so a nested/real suite can
