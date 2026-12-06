@@ -161,6 +161,32 @@ duplicate per worktree. A finding whose target resolves under
 than filed, because the work item would become unactionable once that worktree
 is removed (SA-0MW7Z11PV003V7O2).
 
+## Finding identity, dedupe and re-verification
+
+Each filed smell carries a machine-readable identity `(<rule/smell code>,
+<repository-relative path>)`, written into the work-item description as a
+`Refactor-Finding-Key` marker (plus `Refactor-Fingerprint`,
+`Refactor-Verification-Command` and `Refactor-Affected-Lines`). A later scan
+looks the identity up once (`wl list "Refactor-Finding-Key:" --json`) and
+compares it **exactly**, so a re-found smell at a new line, from a different
+worktree, or with a truncated title matches its existing item.
+
+- **Repeats** never open a second item: genuinely new lines append a
+  `Refactor-Repeat:` comment; identical re-scans are a silent dedupe.
+- **Stale findings** are pruned by `scripts/reverify.py` (dry-run by default;
+  `--apply` closes only provably stale `no-longer-reproduces`/`target-gone`
+  items and never touches human-authored work).
+- **Legacy duplicate backlogs** are collapsed by
+  `scripts/consolidate_duplicates.py` (dry-run by default; `--apply` keeps the
+  oldest open canonical and unions every member's affected lines).
+- **Cross-family twins** are suppressed against open audit
+  false-positive chores, and the audit producer cross-references the matching
+  refactor item with a `Refactor-Twin` marker.
+
+The full identity definition, marker specifications, re-verification
+classifier, safety rules and both tools' contracts live in
+[dev/refactor-skill-reference.md](dev/refactor-skill-reference.md#finding-identity-and-dedupe).
+
 ## Usage
 
 ### Via Implement Skills
@@ -432,4 +458,6 @@ python3 skill/refactor/scripts/refactor.py --config .my-refactor.json
 
 - [Implement Skill](../skill/implement/SKILL.md)
 - [Refactor Skill](../skill/refactor/SKILL.md)
+- [Refactor skill reference](dev/refactor-skill-reference.md) — scan scope,
+  configuration, finding identity and dedupe deep detail
 - [Code Review Skill](../skill/code-review/SKILL.md)

@@ -7,141 +7,66 @@ description: "Detect and fix code smells. EXECUTE immediately when no ID (full s
 
 ## ⚠️ Agent instruction: run immediately, never ask
 
-**When invoked without a work-item ID** (`/skill:refactor` with no ID):
-→ Run `python3 $(skill_path refactor)/scripts/refactor.py` **immediately**.
-→ It performs a full project scan, auto-fixes, detects smells, and files work items.
-→ **Do NOT ask the user what to refactor, which files to target, or how to proceed.**
-→ Report results when done.
+`/skill:refactor` **without** an ID → run `python3 $(skill_path refactor)/scripts/refactor.py` **immediately**: full-project scan, auto-fix, smell detection and work-item filing. Do **NOT** ask what to refactor, which files to target, or how to proceed; report results when done.
 
-**When invoked with a work-item ID** (`/skill:refactor <id>`):
-→ Run `python3 $(skill_path refactor)/scripts/refactor.py <id>` — session-only analysis.
+`/skill:refactor <id>` → run `python3 $(skill_path refactor)/scripts/refactor.py <id>` — session-only analysis.
 
 ## Overview
 
-The refactor skill provides automated code smell detection and remediation for
-agent-implemented code changes. It runs after implementation completes (but
-before the final commit) to identify and address code quality issues.
+Automated code-smell detection and remediation for agent-implemented code, run after implementation before the final commit.
 
-### Key Concepts
-
-- **Full-project scan** (default, no work-item ID): All source files in the
-  project are analysed for lint errors and code smells.
-- **Session boundary** (with work-item ID): Only files modified in the
-  current session are analyzed (git diff against parent branch).
-- **Hybrid detection**: Combines linter-based mechanical checks with LLM-based
-  design/architectural analysis
-- **Auto-fix**: Auto-fixable linters (ruff, eslint) resolve mechanical issues
-  in-place before detection
-- **Pre-existing smells**: Non-auto-fixable issues become Worklog work items
-  with REFACTOR comments to prevent duplicates
-- **Sync-first**: `wl sync --if-idle` runs as the first worklog operation (see
-  [Worklog sync](#worklog-sync)) so analysis and work-item creation never race
-  a stale local store
+- **Full-project scan** (no work-item ID): all project source files analysed for lint errors and code smells.
+- **Session boundary** (with work-item ID): only files modified in the current session (git diff vs parent branch).
+- **Hybrid detection**: linter-based mechanical checks combined with LLM design/architectural analysis.
+- **Auto-fix**: auto-fixable linters (ruff, eslint) resolve mechanical issues in place before detection.
+- **Pre-existing smells**: non-auto-fixable issues become Worklog items with structured REFACTOR comments (deduped by finding identity, see below).
+- **Sync-first**: `wl sync --if-idle` runs first so analysis and work-item creation never race a stale local store.
 
 ### Architecture
 
 ```
 refactor/
-├── SKILL.md                   # This file
-├── __init__.py                # Package init
-├── path_filters.py           # Scan-scope filtering (external paths, .gitignore, exclude/include)
-├── session_boundary.py        # Git diff session boundary detection
-├── smell_detection.py         # Hybrid linter + LLM smell detection
-├── workitem_creation.py       # Worklog work item creation
-├── comment_injection.py       # Structured REFACTOR comment injection
-└── scripts/
-    ├── __init__.py            # Scripts package init
-    └── refactor.py            # Main orchestration script
+├── SKILL.md, __init__.py        # brief + package init
+├── path_filters.py              # scan-scope filtering (external paths, .gitignore, exclude/include)
+├── session_boundary.py          # git diff session boundary detection
+├── smell_detection.py           # hybrid linter + LLM detection
+├── workitem_creation.py         # work item creation (identity, dedupe)
+├── comment_injection.py         # structured REFACTOR comments
+└── scripts/refactor.py          # main orchestration
 ```
 
-## Scan scope — which files are analysed
+## Scan scope
 
-The refactor skill analyses **only code that belongs to the project**. Both
-scan modes (full-project and session-boundary) drop external paths before
-auto-fix and detection, so the report, the work items, and the injected
-`REFACTOR` comments never mention code the project does not own.
+Only project code is analysed; both modes drop external paths before auto-fix and detection. Excluded at any depth: VCS/build/env/worklog dirs (`.git/`, `__pycache__/`, `build/`, `dist/`, `.venv/`, `venv/`, `.tox/`, `.eggs/`, `*.egg-info/`, `.worklog/`) and vendored/npm dirs (`node_modules/`, `vendor/`, `third_party/`, `third-party/`, `site-packages/`, `bower_components/`, `jspm_packages/`, `packages/`). `.gitignore` rules are honoured even for tracked files (one batched `git check-ignore --no-index --stdin -z`; git unavailable/not a repo → warning, remaining filters still apply). Project-owned directories (`skill/`, `command/`, `scripts/`, `pi-client/`, `tests/`, `src/`, …) always stay in scope; `packages/` defaults to external but can be re-included via `include`.
 
-Excluded by default, at **any depth**:
+### Precedence (per candidate file)
 
-| Group | Directory names / patterns |
-|---|---|
-| VCS, build output, environments, worklog state | `.git/`, `__pycache__/`, `build/`, `dist/`, `.venv/`, `venv/`, `.tox/`, `.eggs/`, `*.egg-info/`, `.worklog/` |
-| Vendored code and npm-installed packages | `node_modules/`, `vendor/`, `third_party/`, `third-party/`, `site-packages/`, `bower_components/`, `jspm_packages/`, `packages/` |
+1. **`include`** (`.refactor.json`) — wins over every exclusion: defaults, `exclude`, `.gitignore`.
+2. Source-extension check (full-project only: `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`); session scans keep every touched file.
+3. Default external/build directory exclusion (above).
+4. **`exclude`** — additive to the defaults.
+5. **`.gitignore`** via `git check-ignore`.
 
-In addition, **`.gitignore` rules are honoured even for tracked files** (a
-vendored file that was force-added but is gitignored is still excluded). This
-uses one batched `git check-ignore --no-index --stdin -z` call; when git is
-unavailable or the directory is not a git repository, a warning is logged and
-the remaining filters still apply.
-
-Project-owned directories (`skill/`, `command/`, `scripts/`, `pi-client/`,
-`tests/`, `src/`, …) always stay in scope.
-
-`packages/` is treated as npm-installed/external by default. A monorepo that
-keeps its own source there can re-include it (see
-[Path filters](#path-filters-exclude--include)).
-
-### Precedence
-
-Path decisions are applied in this order for each candidate file:
-
-1. **`include`** (from `.refactor.json`) — an explicit re-include wins over
-   every exclusion, including the defaults, `exclude`, and `.gitignore`.
-2. Source-extension check (full-project scans only: `.py`, `.js`, `.jsx`,
-   `.ts`, `.tsx`, `.mjs`, `.cjs`). Session scans keep every touched file so
-   non-source changes are still reported.
-3. Default external/build directory exclusion (table above).
-4. **`exclude`** (from `.refactor.json`) — additive to the defaults.
-5. **`.gitignore`** filtering via `git check-ignore`.
+Full detail: [refactor-skill-reference](../../docs/dev/refactor-skill-reference.md#scan-scope--which-files-are-analysed).
 
 ## Worklog sync
 
-Before doing anything else, the script runs `wl sync` (via the shared
-`worklog_sync` helper) so the local store includes remote
-changes. This prevents duplicate `REFACTOR` work items and stale analysis.
-
-- The sync is **lock-aware**: it passes `--if-idle`, so if another sync is in
-  progress the command skips (exit 0) instead of blocking and piling up.
-- The sync is **non-fatal**: offline, unborn-HEAD, author-gate, or
-  lock-contention failures log a warning and the script continues with local
-  data. The script's exit-code semantics are unchanged.
-- When no `.worklog` context is resolvable the sync is skipped gracefully.
-- Pass `--no-sync` to skip the sync entirely (offline or deterministic runs).
+`wl sync --if-idle` runs first via the shared `worklog_sync` helper: **lock-aware** (another sync in progress → skip, exit 0), **non-fatal** (offline, unborn-HEAD, author-gate or lock-contention failures log a warning and continue; exit-code semantics unchanged), skipped gracefully when no `.worklog` context resolves. Pass `--no-sync` to skip (offline or deterministic runs).
 
 ## When To Use
 
-- As a post-implementation quality check in the implement workflow.
-- Manually via `/refactor <work-item-id>` to run code smell analysis on
-  session changes only.
-- Run **without** a work-item ID to do a complete scan of the entire project
-  looking for lint errors and refactor opportunities.
-- Integrated into CI/CD pipelines for automated code quality gates.
+- Post-implementation quality check in the implement workflow.
+- Manually via `/refactor <work-item-id>` — session changes only.
+- **Without** a work-item ID — complete full-project scan for lint errors and refactor opportunities.
+- Integrated into CI/CD pipelines for automated code-quality gates.
 
 ## Verification
 
-Refactoring changes must be verified against the full project test suite
-before completion. Run the suite via the
-[test skill](../test/SKILL.md) (`/skill:test` — run → triage → evaluate →
-loop until green), following the test skill's output contract, so refactor fixes do
-not silently break behavior.
+Refactoring changes must be verified against the full project test suite before completion — run via the [test skill](../test/SKILL.md) (`/skill:test`, run → triage → evaluate → loop until green), so fixes do not silently break behaviour.
 
 ## Status Management
 
-The refactor script manages work item status automatically via the shared
-`StatusLifecycle` context manager when invoked with a work-item-id.
-
-- **On entry:** Status is set to `in_progress`
-- **On success:** Original status is restored (`restore_on_exit=True` — this
-  read-only skill never advances the item to `completed`, which wl only
-  allows for `in_review`/`done` stages)
-- **On error:** Status is restored to its original value
-
-No manual `wl update --status` commands are needed — the script handles
-lifecycle transparently. Stage is NOT modified by this skill. The item is
-never left in `in_progress` when the script exits.
-
-> In `--dry-run` mode, status management is skipped entirely, since no
-> changes are being made and no work item context is expected.
+With a work-item id, the shared `StatusLifecycle` context manager manages status: **on entry** `in_progress`; **on success** and **on error** the original status is restored (`restore_on_exit=True` — this read-only skill never advances the item to `completed`, which wl only allows for `in_review`/`done` stages). Stage is never modified; the item is never left `in_progress` when the script exits. `--dry-run` skips status management entirely.
 
 ## Invocation
 
@@ -151,58 +76,29 @@ python -m skill.refactor.scripts.refactor [<work-item-id>] [--no-llm] [--no-lint
 
 | Invocation | Scan scope | Status management |
 |---|---|---|
-| `refactor.py` (no args) | **Entire project** — every source file | None |
-| `refactor.py <work-item-id>` | Session changes only (git diff) | `StatusLifecycle` |
-| `refactor.py --dry-run` | **Entire project** (same as no args) | None |
+| no args | **Entire project** — every source file | None |
+| `<work-item-id>` | Session changes only (git diff) | `StatusLifecycle` |
+| `--dry-run` | **Entire project** (same as no args) | None |
 
-- If a `<work-item-id>` is provided and `--dry-run` is not set, the script will manage the work item's status using `StatusLifecycle`.
-- If no `<work-item-id>` is provided or `--dry-run` is set, the script runs a full-project scan without any work item status interaction.
+A `<work-item-id>` without `--dry-run` manages status via `StatusLifecycle`; otherwise a full-project scan runs without status interaction.
 
-## Usage
+## Output
 
-### Invocation
-
-```bash
-python -m skill.refactor.scripts.refactor [<work-item-id>] [--no-llm] [--no-linter] [--dry-run] [--json] [--parent-branch <branch>] [--config <path>] [--no-sync]
-```
-
-Agent invocation: `/refactor <work-item-id>` (session-only mode)
-or `/skill:refactor` with no ID for a full-project scan.
-
-| Invocation | Scan scope | Status management |
-|---|---|---|
-| `/skill:refactor` (no ID) | **Entire project** — every source file | None |
-| `/skill:refactor <work-item-id>` | Session changes only (git diff) | `StatusLifecycle` |
-
-### Output
-
-A human-readable report titled ``=== <project_name> Refactor Report ===``,
-where ``<project_name>`` is resolved from ``.worklog/config.yaml``'s
-``projectName`` key (falling back to the project directory name).  The report
-includes: files analyzed, smells detected, smells fixed, work items created,
-REFACTOR comments injected.
-
-The ``--json`` flag outputs a structured JSON dict instead of the human-readable
-report.  The ``--dry-run`` flag renders the same ``=== <project_name> Refactor
-Report ===`` heading without making any changes.
+Report titled `=== <project_name> Refactor Report ===` (`<project_name>` from `.worklog/config.yaml`'s `projectName`, falling back to the project directory name); includes files analyzed, smells detected, smells fixed, work items created, REFACTOR comments injected. `--json` emits a structured dict instead; `--dry-run` renders the same heading without making changes.
 
 ## Configuration
 
-### Command-line flags
-
 | Flag | Description |
 |------|-------------|
-| `--no-llm` | Disable LLM-based detection (linter only) |
-| `--no-linter` | Disable linter detection (LLM only) |
-| `--dry-run` | Show what would be changed without making changes |
-| `--json` | Output results in JSON format |
-| `--parent-branch <branch>` | Override parent branch for diff (default: dev) |
-| `--config <path>` | Path to custom `.refactor.json` config file |
-| `--no-sync` | Skip the initial `wl sync` (offline/deterministic runs) |
+| `--no-llm` | Linter-only detection |
+| `--no-linter` | LLM-only detection |
+| `--dry-run` | Show what would change, change nothing |
+| `--json` | JSON output |
+| `--parent-branch <branch>` | Parent branch for diff (default: dev) |
+| `--config <path>` | Custom `.refactor.json` |
+| `--no-sync` | Skip the initial `wl sync` |
 
-### `.refactor.json` Configuration
-
-Example config (project root; automatically discovered, or pass `--config`):
+`.refactor.json` (project root; auto-discovered, or `--config`):
 
 ```json
 {
@@ -218,26 +114,7 @@ Example config (project root; automatically discovered, or pass `--config`):
 
 ### Path filters (`exclude` / `include`)
 
-Two optional keys control the scan scope (see
-[Scan scope](#scan-scope--which-files-are-analysed) for the defaults):
-
-| Key | Effect |
-|---|---|
-| `exclude` | Extra directories/globs to exclude. **Additive** to the built-in defaults. |
-| `include` | Directories/globs to re-include. **Overrides** the defaults, `exclude`, and `.gitignore` for the matched paths. |
-
-Entries may be directory names (`vendor`), directory paths (`src/legacy`),
-whole-path globs (`src/generated/**`, `*.min.js`), or component globs
-(`packages`, `*.generated.ts`). Slash-free entries match at any depth. Both
-keys are optional: a config file without them keeps the default behaviour, so
-existing config files need no change.
-
-```json
-{
-  "exclude": ["src/legacy", "*.min.js"],
-  "include": ["packages/my-app-package"]
-}
-```
+`exclude` — extra directories/globs, **additive** to the built-in defaults. `include` — re-include, **overrides** the defaults, `exclude` and `.gitignore` for matched paths. Entries may be directory names (`vendor`), directory paths (`src/legacy`), whole-path globs (`src/generated/**`, `*.min.js`) or component globs (`packages`); slash-free entries match at any depth. Both optional — omit for default behaviour (existing configs need no change).
 
 ## Smell Types
 
@@ -257,191 +134,19 @@ existing config files need no change.
 
 ## Finding identity and dedupe
 
-Every work item the refactor skill files for a detected smell carries a
-**machine-readable finding identity** so a later scan recognises the same
-smell instead of filing a clone.
+Every work item filed for a detected smell carries a **machine-readable identity** `(<rule/smell code>, <repository-relative path>)` so a later scan recognises the same smell instead of filing a clone. New items embed markers near the top of the description: `Refactor-Finding-Key: <code>:<path>`, `Refactor-Fingerprint: <sha256>`, `Refactor-Verification-Command: <exact linter command>`, `Refactor-Affected-Lines: <n>, <m>`.
 
-### Identity definition
+- **Duplicate prevention**: one `wl list "Refactor-Finding-Key:" --json` lookup; identity compared **exactly** (no substring matching); terminal items ignored; repeated identities in one batch grouped into a **single** item with unioned lines.
+- **Repeat findings**: never a new item — genuinely new lines append a `Refactor-Repeat:` comment via `wl comment add`; identical line sets are a silent dedupe; existing items are never mutated.
+- **Re-verify stale findings**: `python3 $(skill_path refactor)/scripts/reverify.py [--apply|--json]` (dry-run default) re-runs the recorded verification command and closes only provably stale findings (`no-longer-reproduces`, `target-gone`); `unverifiable` and `still-reproduces` are reported/untouched; attribution-only; never silent; idempotent; cron-safe.
+- **Backlog consolidation**: `python3 $(skill_path refactor)/scripts/consolidate_duplicates.py [--apply]` collapses legacy clones onto the oldest open canonical (unions affected lines, comments `superseded by <canonical>`, closes); audit `needsProducerReview` chores are reported and cross-referenced, never auto-closed.
+- **Cross-family twin suppression**: creation is suppressed when the `(rule, path)` identity matches an open audit false-positive chore (`wl list "candidate false positive" --json`); audit chores are never closed or mutated; in reverse, the audit producer embeds a `Refactor-Twin: <refactor-item-id>` cross-reference when identities match.
 
-The identity of a finding is:
-
-```
-(<rule/smell code>, <repository-relative path>)
-```
-
-- The **rule/smell code** is the finding's `code` (e.g. `S112`, `F401`), or
-  its `smell_type` when no code is present.
-- The **path** is always repository-relative, normalised with the shared
-  `_repo_relative_path` helper. An absolute path, a `.worklog/worktrees/**`
-  prefix, and the line number are **never** part of the identity. The same
-  file scanned from an implement worktree and from the main checkout therefore
-  has one identity.
-- The identity is written as `<code>:<path>` and split on the **first** colon.
-  File paths containing a colon are out of scope (matching the audit-side
-  `CFP-Chore-Key` precedent).
-
-### Description markers
-
-Newly filed items embed the identity near the top of the description, so
-listing truncation cannot hide it:
-
-```
-Refactor-Finding-Key: <code>:<repository-relative path>
-Refactor-Fingerprint: <sha256>
-Refactor-Verification-Command: <exact linter command>
-Refactor-Affected-Lines: <n>, <m>
-```
-
-- `Refactor-Finding-Key` is the exact identity the pre-creation guard matches.
-- `Refactor-Fingerprint` is the **sha256** of the target file's bytes, a NUL
-  separator, and the rule code. It changes when the file content or rule
-  changes and is stable otherwise; the path is not hashed, so worktree and
-  main-checkout scans agree. Re-verification consumes
-  this value to decide whether a finding still reproduces.
-- `Refactor-Verification-Command` is the exact command a later sweep re-runs
-  to reproduce the finding, e.g.
-  `ruff check --isolated --select S112 src/x.py`. It is recorded only for
-  ruff-derived findings; an LLM smell or an eslint rule cannot be re-run, so
-  it records none and the sweep reports it `unverifiable` (never guesses).
-- `Refactor-Affected-Lines` is the full, deduplicated, sorted list of observed
-  lines. It is preserved when duplicates are consolidated so line-level
-  reporting survives grouping.
-
-### Duplicate prevention
-
-Before creating an item the skill makes **one** lookup:
-
-```bash
-wl list "Refactor-Finding-Key:" --json
-```
-
-It parses every marker locally, ignores terminal (`completed`/`deleted`)
-items, normalises the paths, and compares the identity **exactly** — there is
-no substring matching anywhere. A re-found smell at a new line, from a
-different worktree, or with a truncated title still matches its existing item.
-
-When a batch run detects the same identity more than once, the findings are
-grouped into a **single** item whose `Refactor-Affected-Lines` marker is the
-union of every occurrence.
-
-### Repeat findings: occurrence comments, never new items
-
-A smell re-found on an existing open identity is a **repeat**, not a new
-finding:
-
-- **No new work item** is ever created for a repeat. The pre-creation guard
-  returns the existing item's id.
-- **Genuinely new lines** (not already present in the existing item's
-  `Refactor-Affected-Lines`) are recorded by appending a comment via
-  `wl comment add`:
-
-  ```
-  Refactor-Repeat: <code> in <path> — lines <n>, <m>
-  ```
-
-- **Identical line sets** (a re-scan of the exact same finding) are a silent
-  dedupe: nothing is appended, nothing is mutated — comment volume is
-  bounded by real re-occurrence, not by every scan.
-- The existing item's title, description identity marker and content
-  fingerprint are **never touched** by a repeat. The occurrence record lives
-  in comments so re-verification can rely on a stable
-  record.
-
-### Re-verifying stale findings
-
-A filed finding does not stay valid forever: the target file can be deleted,
-or the diagnostic can stop firing after a refactor. The re-verification sweep
-re-checks every linter-derived item against the current tree and closes only
-the ones it can prove are stale — so the backlog means "work that still needs
-doing".
-
-```bash
-python3 $(skill_path refactor)/scripts/reverify.py          # dry run (default)
-python3 $(skill_path refactor)/scripts/reverify.py --apply  # close stale items
-python3 $(skill_path refactor)/scripts/reverify.py --json   # machine output
-```
-
-Per item it re-runs the recorded `Refactor-Verification-Command`
-(`Audit-Verification-Command` for audit chores, or a derived
-`ruff check --isolated --select <RULE> <path>`) and classifies it:
-
-| Classification | Meaning | `--apply` action |
-|---|---|---|
-| `still-reproduces` | the diagnostic still fires | **untouched** |
-| `no-longer-reproduces` | 0 findings from the command | comment + close |
-| `target-gone` | the target file no longer exists | comment + close |
-| `unverifiable` | no safe command / non-ruff rule | untouched (reported) |
-
-Safety:
-
-- **Dry-run is the default**: without `--apply` the sweep makes ZERO worklog
-  mutations and only reports what it would do.
-- **Attribution only**: it touches items carrying a `Refactor-Finding-Key` /
-  `Refactor: … in <path>` identity, a `[SEVERITY] <path>:<line> — … (<RULE>)`
-  quality title, or an audit `CFP-Chore-Key` / `ruff <RULE> in <path>` title.
-  Human-authored `bug`/`feature`/`epic` items are never touched.
-- **Never silent**: each closure records a `Reverify-Evidence:` comment and a
-  close rationale; a failed comment blocks the close.
-- **Idempotent**: closed items are terminal and skipped on the next run.
-
-**Scheduling:** the command is cron-safe (dry-run by default). Add it to the
-scheduled maintenance job, or run it ad hoc before a backlog review. Only add
-`--apply` where automated closure of proven-stale findings is intended.
-
-### Consolidating the historical duplicate backlog
-
-The identity dedupe stops NEW duplicates, but the backlog accumulated while
- dedupe was a substring match still holds clones. A one-off tool collapses it
- using the same identity helper:
-
-```bash
-python3 $(skill_path refactor)/scripts/consolidate_duplicates.py          # dry run
-python3 $(skill_path refactor)/scripts/consolidate_duplicates.py --apply  # collapse
-```
-
-- **Dry-run is the default**: groups are listed (canonical = oldest open
-  item, then the duplicates) and ZERO worklog mutations occur; an accidental
-  run is harmless.
-- ``--apply`` keeps the canonical item, **unions** every member's affected
-  lines into its `Refactor-Affected-Lines` marker (no diagnostic detail is
-  lost), then comments each duplicate `superseded by <canonical> — duplicate
-  identity` and closes it with that recorded reason.
-- Audit-created false-positive chores that twin a consolidated identity are
-  **reported and cross-referenced, never auto-closed** — they carry
-  `needsProducerReview` by design.
-- Re-running after `--apply` is idempotent: closed duplicates are terminal
-  and no longer form groups. Both the modern `Refactor-Finding-Key` items and
-  the legacy (pre-marker) structured items are consolidated; paths are
-  normalised against the main checkout root, so worktree-prefix drift cannot
-  split one identity into multiple groups.
-
-### Cross-family twin suppression (audit false-positive chores)
-
-The audit skill creator files `ruff <RULE> in <path>:<line> — candidate
-false positive` chores for ruff diagnostics it deems false positives. The
-refactor producer consults that family too, so the two producers cannot mint
-blind twins for the same diagnostic:
-
-```bash
-wl list "candidate false positive" --json
-```
-
-The guard parses each audit chore's title, ignores the trailing line number,
-normalises the path, and suppresses creation when the (rule, repository-
-relative path) identity matches an open chore. Terminal (`completed`/
-`deleted`) audit chores never suppress. The audit chore itself is **never**
-closed or mutated — it carries `needsProducerReview` by design; only the
-refactor creation is skipped.
-
-In the reverse direction the audit producer consults open `Refactor-Finding-
-Key` items (one lookup per run) before minting a chore and embeds a
-`Refactor-Twin: <refactor-item-id>` cross-reference in the chore description
-when the identity matches — the chore is still created (a producer decision
-is required), but the twin is visible and linked.
+Full detail: [refactor-skill-reference](../../docs/dev/refactor-skill-reference.md#finding-identity-and-dedupe).
 
 ## REFACTOR Comments
 
-When a pre-existing smell is detected, a structured REFACTOR comment is injected:
+Pre-existing smells get a structured comment (delimiters vary by file type — `#` Python, `//` JS/TS, `<!-- -->` HTML/Markdown):
 
 ```
 <!-- REFACTOR-<work-item-id>
@@ -451,22 +156,16 @@ description: <text>
 -->
 ```
 
-Comment delimiters vary by file type — `#` for Python, `//` for JS/TS, `<!-- -->` for HTML/Markdown.
-
 ## Error Handling
 
-- **Missing git repo**: Returns empty session (no files to analyze)
-- **No linter**: Falls back to LLM-only detection
-- **No LLM client**: Falls back to linter-only detection
-- **File permission errors**: Skips file, logs warning
-- **Binary files**: Handled gracefully
+Missing git repo → empty session; no linter → LLM-only fallback; no LLM client → linter-only fallback; file permission errors → skip file + log warning; binary files → handled gracefully.
 
 ## Related Skills
 
 - [Implement](../implement/SKILL.md) — Integrated refactor step
-- [Code Review](../code-review/SKILL.md) — Complementary code quality skill
+- [Code Review](../code-review/SKILL.md) — Complementary code-quality skill
+- [Refactor skill reference](../../docs/dev/refactor-skill-reference.md) — full scan-scope, config and dedupe detail
 - [Tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result
-
 
 ## Final step: standardized end-of-session report
 
@@ -475,4 +174,3 @@ Render the canonical report from [skill boilerplate](../shared/skill-boilerplate
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name refactor --headline "<1-3 sentence headline summary>" --ac "Code smells detected across changed scope | smell report | met" --ac "Refactoring plan drafted and reviewed | plan note | met" --ac "Changes applied and verified | diffs/tests | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
 ```
-
