@@ -156,7 +156,7 @@ SA-0MT4DFE8Y004J8SP):
   "global_agents": 16268,
   "project_agents": 3875,
   "skills_prose": 2339,
-  "skill_implement_md": 22500,
+  "skill_implement_md": 13223,
   "total": 22482
 }
 ```
@@ -167,8 +167,9 @@ The implement skill's `SKILL.md` is inlined verbatim into **every**
 `/skill:implement` invocation, so its byte size is a per-turn cost separate
 from the startup surface above. It regrew ~5× after the F5 trim (15,447 B
 budget → 99,749 B by 2026-11-07), so it now has its own measured component
-and threshold: `skill_implement_md: 22500` (AC1/AC4; raised from 20,000 — see
-the revision note below). The component is reported by `measure_context.py`
+and threshold: `skill_implement_md: 13223` (AC1/AC4; the 23,829 B body was
+reduced by the 2026-12 size reduction — see the revision note below). The
+component is reported by `measure_context.py`
 and is **excluded from `total`** — it is not startup context, and the
 pre-push hook enforces it alongside the startup thresholds.
 
@@ -205,15 +206,26 @@ pre-push hook enforces it alongside the startup thresholds.
 > implementing. The body grew to **23,829 B**, so the committed
 > `skill_implement_md` threshold was revised to **23,840 B** and the
 > `SKILL_IMPLEMENT_MD_CAP` to **23,950 B**. Conscious, recorded revision.
+>
+> **Size reduction (2026-12, SA-0MWY541XK002SV8V):** the brief was condensed
+> from **23,719 B to 13,223 B** (−44.2 %; target < 13 KB met) with no
+> functional instruction removed: every gate, rule, flag and doc-test-pinned
+> phrase stays in the brief, and the pre-condensation body is archived
+> verbatim in the
+> [implement reference](implement-skill-reference.md#appendix--pre-condensation-implement-brief-sa-0mwy541xk002sv8v).
+> The committed `skill_implement_md` threshold ratchets down to **13,223 B**
+> (the measured body). `SKILL_IMPLEMENT_MD_CAP` stays 23,950 B as the outer
+> ceiling; a future increase above the measured body is a conscious, recorded
+> budget revision.
 
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):
 
 | Component | Before (2026-11-07) | After | Notes |
 |---|---|---|---|
-| `skill/implement/SKILL.md` body | 99,749 B / ~24,937 tok | **22,249 B / ~5,562 tok** | ≥78% cut; ≤22,500 B gate (AC1, revised by SA-0MW74IL6B001AMQN and SA-0MUUI6ZCX001RO8V) |
+| `skill/implement/SKILL.md` body | 99,749 B / ~24,937 tok | **13,223 B / ~3,306 tok** | ≥86% cut from 99,749 B; 13,223 B gate (AC1, revised by SA-0MW74IL6B001AMQN, SA-0MUUI6ZCX001RO8V and SA-0MWY541XK002SV8V) |
 | System prompt (AGENTS_GLOBAL + project AGENTS + skills prose) | ~21,080 B / ~5,270 tok | ~21,274 B / ~5,318 tok | unchanged by this item |
-| **Cold implement turn (body + system)** | **~30,200 tok** | **~10,300 tok** | the intake-measured P50 was ~24–25k before further growth |
+| **Cold implement turn (body + system)** | **~30,200 tok** | **~8,650 tok** | the intake-measured P50 was ~24–25k before further growth |
 
 The deep reference prose was relocated **verbatim** to
 `docs/dev/implement-skill-reference.md` (appendix "relocated SKILL.md prose"),
