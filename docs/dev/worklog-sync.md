@@ -148,6 +148,72 @@ never trigger the warning.
 install, with no `WORKLOG_SKIP_POST_PULL=1` or `core.hooksPath=/dev/null`
 workaround. Regression coverage: `tests/test_githooks_portability.py`.
 
+### Bounding the hook's sync (timeout, tuning and recovery)
+
+The hook's sync is **bounded** (SA-0MXAWIJUT001A18P). Before this change a
+hook-triggered `wl sync` could stall on the worklog-ref fetch while
+holding `.worklog/worklog-data.jsonl.lock`, so every other `wl` writer blocked
+behind it until its 30 s lock timeout. The bound covers the whole
+`wl sync` invocation — the ref fetch, merge, export and push alike — because
+the hook cannot reach inside the `wl` binary.
+
+- **Default bound:** 120 s, roughly 30× an observed healthy sync (~5 s) and
+  far below the 10-minute-plus hang seen in the incident.
+- **Tuning knob:** `WORKLOG_SYNC_TIMEOUT` — a positive integer number of
+  seconds. A non-numeric, empty or zero value falls back to the 120 s default
+  rather than disabling the bound. Raise it for a very large store or a slow
+  link:
+
+  ```sh
+  # Hook runs inherit the caller's environment, so export it before the git
+  # operation that fires the hook:
+  WORKLOG_SYNC_TIMEOUT=300 git checkout dev
+  ```
+
+- **On expiry:** the hook snapshots the sync's own descendant tree (portable
+  `ps`), then sends `SIGTERM` and, after a one-second grace, `SIGKILL` to the
+  whole tree so no orphaned `git fetch` keeps `.git/FETCH_HEAD.lock`. Where
+  `ps` is unavailable only the direct `wl` child can be signalled — the same
+  residual limitation the plan's `perl alarm` fallback would have had.
+- **Fail-open:** the hook still exits **0** on a timeout (and on any sync
+  failure), so a slow or stalled sync never aborts the `git checkout`,
+  `git merge` or `git worktree add` that triggered it. A timed-out sync is a
+  *skipped* sync; the next checkout/merge retries it.
+- **`--if-idle`:** a hook-triggered sync passes `--if-idle`, so a contended
+  lock skips immediately (exit 0) instead of queueing behind a hung one for
+  its 30 s lock timeout. The sync also runs with `GIT_TERMINAL_PROMPT=0`,
+  `GIT_ASKPASS=/bin/true` and HTTP low-speed limits so it can never block on a
+  credential prompt.
+
+**Diagnostic.** On expiry the hook writes exactly one actionable stderr line
+naming the timed-out `wl sync`, the bound and `WORKLOG_SYNC_TIMEOUT`, the fact
+that the killed process held the worklog store lock, and — when the process
+tree makes it resolvable — the hung child command (for example `git fetch
+origin +refs/worklog/data:...`). A successful sync stays silent.
+
+**Lock recovery.** The hook never unlinks `.worklog/worklog-data.jsonl.lock`
+itself: forcing a lock it does not own could steal a live session's lock.
+Because the killed process is gone, the next `wl` write reclaims the lock
+automatically — `acquireFileLock` removes a same-host lock whose holder PID is
+dead — so **no `wl unlock` is needed** after a bounded timeout. The residual
+case is a lock whose holder is still alive or lives on another host; only then
+inspect and remove it explicitly:
+
+```sh
+wl unlock            # inspect the holder
+wl unlock --force    # remove it, once the holder is known dead
+```
+
+**Not bounded here:** the `wl` **binary** itself still runs `wl sync`
+unbounded, so a manually invoked `wl sync` (outside the hook) can still hang.
+That gap is tracked upstream in `WL-0MXB2H10H006BYTQ`; do not infer a
+binary-level guarantee from this hook bound.
+
+Regression coverage: `tests/test_githooks_portability.py`
+(`test_hung_sync_is_bounded_and_lock_is_reclaimable`,
+`test_timeout_diagnostic_names_the_hung_command`,
+`test_real_wl_write_reclaims_a_dead_pid_lock`).
+
 ## `wl sync` on a repo with no commits (unborn HEAD)
 
 `wl sync` pushes worklog data through a temporary git worktree created from

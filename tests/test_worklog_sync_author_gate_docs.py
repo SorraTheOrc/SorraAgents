@@ -83,3 +83,42 @@ class TestInstallReferenceDocumentsIdentityRequirement:
         assert "syncAllowedAuthors" in text
         assert "--allow-foreign-author" in text
         assert "docs/dev/worklog-sync.md" in text
+
+
+class TestSyncDocBoundedPostPullHook:
+    """SA-0MXAWIJUT001A18P: the sync bound, tuning knob and recovery are documented."""
+
+    HEADING = "### Bounding the hook's sync (timeout, tuning and recovery)"
+
+    def test_documents_the_bound_and_the_tuning_knob(self):
+        text = _text(SYNC_DOC)
+        flat = _flat(text)
+        assert self.HEADING in text
+        assert "WORKLOG_SYNC_TIMEOUT" in flat
+        # The default bound and its units.
+        assert "120 s" in flat
+        # A positive integer is required; anything else falls back to default.
+        assert "positive integer" in flat
+        assert "falls back to the 120 s default" in flat
+
+    def test_documents_the_process_tree_kill_and_fail_open(self):
+        flat = _flat(_text(SYNC_DOC))
+        assert "SIGKILL" in flat
+        assert "process tree" in flat or "descendant tree" in flat
+        assert "--if-idle" in flat
+        # Fail-open: a timeout never aborts the triggering git operation.
+        assert "exits **0**" in flat or "exits 0" in flat
+        assert "git checkout" in flat and "git merge" in flat
+
+    def test_documents_lock_recovery_without_force_unlock(self):
+        flat = _flat(_text(SYNC_DOC))
+        assert "never unlinks" in flat
+        assert "same-host lock whose holder PID is dead" in flat
+        assert "no `wl unlock` is needed" in flat
+        assert "wl unlock --force" in flat
+
+    def test_documents_the_upstream_binary_gap(self):
+        flat = _flat(_text(SYNC_DOC))
+        # The hook bound must not be read as a guarantee for the wl binary.
+        assert "WL-0MXB2H10H006BYTQ" in flat
+        assert "unbounded" in flat
