@@ -4,7 +4,9 @@ Deep implementation-reference detail relocated from `skill/test/SKILL.md`
 (relocation tracked by SA-0MSLK7SAE0032V9K). The SKILL.md is the agent-facing
 operational brief; this document preserves the full implementation reference
 for maintainers. Workflow semantics are unchanged — every command documented
-here is still valid.
+here is still valid. The size-reduction record (original/new size, sections
+relocated, evidence no instruction was lost) is in
+[test-skill-skill-md-trim-report.md](test-skill-skill-md-trim-report.md).
 
 ## Test execution policy and conformance gate (SA-0MTYIMWQP0020ZUC)
 
@@ -1308,18 +1310,17 @@ evidence.
    that import the changed module (deterministic, no heuristic coverage
    tools).
 
-**TypeScript import-graph expansion is deliberately descoped
-(SA-0MVL7YOMJ006UMDO, OPEN QUESTION 1 default).** The TypeScript side uses
-only the conservative stem convention (`src/foo.ts` → `foo.test.ts` /
-`foo.spec.ts` anywhere in the repo), plus a declared `groups` entry. A
-trustworthy TS import graph needs a resolver for `tsconfig` paths and
-package aliases; a wrong graph narrows the run and hides breakage, whereas
-the stem convention can only ever *under*-match (and then fall back to the
-full suite). The full-suite gate at the dev push still covers whatever a
-narrowed selection misses, so under-matching costs time, not correctness.
-Consequence: a changed `src/foo.ts` whose tests are named differently (e.g.
-`tests/cli/commands.test.ts` importing it) falls back to the full suite
-unless a `groups` entry matches the path.
+**TypeScript import-graph expansion is implemented
+(SA-0MWHUVI5J005RQHZ, superseding the SA-0MVL7YOMJ006UMDO descope).** Editing a
+`.ts`/`.tsx` module selects the tests that import it — directly or
+transitively — following static `import`/`export … from` statements (barrel
+re-exports included) and the TypeScript `x.js` → `x.ts`/`x.tsx` specifier
+convention, using the same BFS shape as the Python expansion. Only static
+statements are followed: dynamic `import()`/`require()` and path aliases are
+not resolved, and a change set with no `.ts`/`.tsx` files never walks the TS
+graph, so TypeScript-less repos pay nothing. Over-match is preferred to
+under-match; the full-suite gate at the dev push still covers whatever a
+narrowed selection misses.
 
 Selected test files are passed explicitly (`pytest tests/test_foo.py ...`,
 `node --test ...`, or `vitest run tests/unit/foo.test.ts`), so a scoped run
