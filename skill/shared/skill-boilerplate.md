@@ -70,7 +70,9 @@ session ends with `</end_session>` on its own line as the very last line; a
 session that ends with questions for the operator does not emit the marker.
 
 Renderer detail that only the helper needs (colour/icon vocabulary, pane-title
-status derivation) lives in [`../report/SKILL.md`](../report/SKILL.md).
+status derivation) lives in [`../report/SKILL.md`](../report/SKILL.md) and its
+deep reference
+[`../../docs/dev/report-skill-reference.md`](../../docs/dev/report-skill-reference.md).
 
 ## Tool-output budget reminder
 
