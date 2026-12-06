@@ -12,12 +12,6 @@ This skill defines the shared interview-conduct rules used by **intake** and
 by running a script. Both consuming skills reference it from their § Interview
 sections instead of restating the rules inline.
 
-> **Consuming skills:** `$(skill_path intake)/SKILL.md` (§ Interview),
-> `$(skill_path plan)/SKILL.md` (§ Interview).
-> Each consuming skill retains its own skill-specific capture fields
-> (seed context, target outcome, DoD, etc.) alongside the shared-conduct
-> reference.
-
 ## Rules
 
 ### 1. Question volume
@@ -96,15 +90,9 @@ decision.
 >
 > No repo evidence can settle this, and a wrong guess would change a
 > customer-facing contract, so it is a genuine handoff:
->
-> ```bash
-> wl reviewed <work-item-id> true
-> ```
->
-> The agent records the question in the Appendix, marks it `OPEN QUESTION`,
-> **STOP**s and waits for the producer. Once the answer is received the agent
-> continues the interview and releases the hold (`wl reviewed <work-item-id>
-> false`).
+> `wl reviewed <work-item-id> true`. The agent records the question in the
+> Appendix, marks it `OPEN QUESTION`, **STOP**s and waits for the producer;
+> once answered, `wl reviewed <work-item-id> false` releases the hold.
 
 **Consuming skills:** `plan` and `intake` inherit this rule by reference to
 this contract. They must not restate a laxer version that flags routine
@@ -119,15 +107,13 @@ description) and to the work item.
 Per entry: question text as asked, answer, answering party, and evidence/link
 (id, path, PR). Update existing records — **never duplicate** — on re-runs.
 
-Example format:
-
 - Q: "Who is the primary user?" — Answer (user@acme): "Internal support engineers". Source: interactive reply.
 - Q: "Can we reuse library Y?" — Answer (eng): "Partially; needs a wrapper." Research: inspected `libs/y`, no adapter found.
 
-Behaviour: append before final approval; **idempotent** (update existing
-records, never duplicate); mark open questions "OPEN QUESTION" with context;
-respect `.gitignore`. Privacy: record only user/authorized-stakeholder
-information; redact secrets with a note ("[REDACTED sensitive snippet]").
+Behaviour: append before final approval; **idempotent**; mark open questions
+"OPEN QUESTION" with context; respect `.gitignore`. Privacy: record only
+user/authorized-stakeholder information; redact secrets with a note
+("[REDACTED sensitive snippet]").
 
 ### 6. No invented requirements
 

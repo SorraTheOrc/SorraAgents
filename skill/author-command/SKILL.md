@@ -5,8 +5,6 @@ description: "Author a new agent-framework command per project conventions. Use 
 
 # Author Command
 
-## Overview
-
 Author a new command for the agent framework following project best practices and conventions.
 
 ## When To Use
@@ -15,13 +13,12 @@ User requests a new command ("Create a command to <do something>", "I need a com
 
 ## Behavior
 
-1. Review [command authoring docs](https://docs.pi.ai/commands) and [examples](https://claude.ai/public/artifacts/e2725e41-cca5-48e5-9c15-6eab92012e75)
+1. Review the [command authoring docs](https://docs.pi.ai/commands) and [examples](https://claude.ai/public/artifacts/e2725e41-cca5-48e5-9c15-6eab92012e75)
 2. Gather requirements: functionality, inputs, outputs, constraints
-3. Draft command in markdown following example format
-4. Review with user, revise until approved (do not proceed without approval)
-5. Place final command in `./command/` directory
-6. Document in README.md
-7. **Verify the new command against the full project test suite** via the [test skill](../test/SKILL.md) (`/skill:test` — run → triage → evaluate → loop until green) before declaring completion, so the authored command does not break existing behaviour.
+3. Draft the command in markdown following the example format
+4. Review with the user; revise until approved (do not proceed without approval)
+5. Place the final command in `./command/` and document it in README.md
+6. **Verify the new command against the full project test suite** via the [test skill](../test/SKILL.md) (`/skill:test` — run → triage → evaluate → loop until green) before declaring completion, so the authored command does not break existing behaviour.
 
 ## Framework placeholders
 
@@ -32,24 +29,15 @@ User requests a new command ("Create a command to <do something>", "I need a com
 
 ## Scripts
 
-No CLI runner script. Use Pi prompt invocation or agent command framework.
+No CLI runner script — use Pi prompt invocation or the agent command framework.
 
 - Template: `./assets/command-template.md`
 - Tool output: follow the shared [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result
 
 ### Policy
 
-- Prefer canonical scripts where available
-- No ad-hoc commits/pushes without explicit approval
-
-### Examples
-
-```
-/skill:author-command "Create a command to format dates for display"
-wl show <work-item-id> --json
-```
-
-End.
+Prefer canonical scripts where available; no ad-hoc commits/pushes without
+explicit approval.
 
 
 ## Final step: standardized end-of-session report

@@ -13,38 +13,31 @@ Produce a machine-readable engineering estimate (effort + risk) and human-readab
 
 ## Status lifecycle
 
-`run_skill.py` does **not** modify the work item's `status` or `stage`.
-
-The pre-run status is captured and restored deterministically via the shared `StatusLifecycle` helpers (`StatusLifecycle.show` / `StatusLifecycle.update_status`). The `StatusLifecycle` **context manager** is deliberately not used here: its success exit sets `status=completed`, which would violate the documented lifecycle — items at `intake_complete`/`plan_complete` stay `open` until the post-release close. **Invariant: actively worked => `in_progress`.** No `wl` mutation while `status: open`; callers that resume in-session must `StatusLifecycle.ensure_claimed` before mutating, or gate with `require_claimed`.
+`run_skill.py` does **not** modify the work item's `status` or `stage`. The
+pre-run status is captured and restored deterministically via the shared
+`StatusLifecycle` helpers (`StatusLifecycle.show` / `StatusLifecycle.update_status`).
+The context manager is deliberately **not** used here: its success exit sets
+`status=completed`, which would violate the lifecycle — items at
+`intake_complete`/`plan_complete` stay `open` until the post-release close.
+**Invariant: actively worked => `in_progress`.** No `wl` mutation while
+`status: open`; in-session resumers must `StatusLifecycle.ensure_claimed`
+before mutating, or gate with `require_claimed`.
 
 ## Worklog resolution
 
 `orchestrate_estimate.py` injects the resolved `--worklog-dir` into every `wl`
 call (`wl show`, the effort/risk `wl update`, and `wl comment add`) via the
-shared resolution in `../shared/status_lifecycle.py`:
-
-1. **Explicit `--worklog-dir` value** (from a CLI flag / caller)
-2. **Prefix-to-sibling scan** — the work-item id prefix (e.g. `OSL`) is matched
-   against sibling projects' `config.yaml` so a non-SorraAgents item resolves
-   to its own worklog store even when the harness cwd is the framework repo
-3. **cwd chain** — `<cwd>/.worklog`, git root, nearest initialized ancestor
-4. **No flag** — `wl` resolves from cwd (failures surface real error detail)
-
-The script resolves the correct worklog store regardless of the directory it
-is invoked from. See `docs/dev/worklog-sync.md` for the shared resolution
-order and `wl sync` failure modes.
+shared resolution in `../shared/status_lifecycle.py` (explicit flag →
+prefix-to-sibling scan → cwd chain → `wl` cwd default), so the correct store
+resolves regardless of invocation directory. See `docs/dev/worklog-sync.md`.
 
 ## Gating
 
 Issue MUST be in `intake_complete` or `plan_complete` stage. If not, refuse with: "The issue does not have a sufficiently detailed plan... Run the intake skill with `/skill:intake <issue-id>` or the plan command with `/skill:plan <issue-id>`." No other output on refusal.
 
-## Orchestrator
-
-`orchestrate_estimate.py` accepts items in `intake_complete` or `plan_complete` stages. Estimates can be applied early and refined later.
-
 ## When to use
 
-After Producer sets stage to `intake_complete` or `plan_complete`.
+After the Producer sets stage to `intake_complete` or `plan_complete`. Estimates can be applied early and refined later.
 
 ## Required inputs
 
@@ -58,8 +51,7 @@ After Producer sets stage to `intake_complete` or `plan_complete`.
 
 ## Principles
 
-- Canonical unit: effort_units
-- Estimate: E = (O + 4M + P) / 6 (PERT)
+- Canonical unit: effort_units; E = (O + 4M + P) / 6 (PERT)
 - Surface assumptions and unknowns explicitly
 - T-shirt boundaries from `references/t-shirt_sizes.json`
 
@@ -83,16 +75,12 @@ After Producer sets stage to `intake_complete` or `plan_complete`.
 
 ## Scripts
 
-- Orchestrator: `$(skill_path effort-and-risk)/scripts/orchestrate_estimate.py`
-- CLI wrapper: `$(skill_path effort-and-risk)/scripts/run_skill.py`
-- Calculators: `calc_effort.py`, `calc_risk.py`, `calc_effort_with_risk.py`
-- Formatters: `assemble_json.py`, `json_to_human.py`
-- Tool output: follow the shared [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result
+- Orchestrator: `$(skill_path effort-and-risk)/scripts/orchestrate_estimate.py`; CLI wrapper: `run_skill.py`; calculators: `calc_effort.py`, `calc_risk.py`, `calc_effort_with_risk.py`; formatters: `assemble_json.py`, `json_to_human.py`.
+- Tool output: follow the shared [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
 
 ### Policy
 
-- **Prefer orchestrator script** over ad-hoc commands
-- If script missing/fails, request human guidance
+- **Prefer the orchestrator script** over ad-hoc commands; if it is missing/fails, request human guidance.
 
 ### Example
 

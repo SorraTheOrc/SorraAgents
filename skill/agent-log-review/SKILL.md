@@ -8,11 +8,11 @@ description: "Analyse recent pi session logs for agent-confusion patterns and au
 ## Overview
 
 Analyse the last 20 pi session logs (`~/.pi/agent/sessions/<project-slug>/*.jsonl`)
-of the project from which the skill is invoked, detect repeated agent
-confusion patterns (shell quoting mistakes, missing Python imports, skill
-invocation confusion, permission issues, self-correction loops), and file
-actionable skill-improvement recommendations as worklog comments + child work
-items — without implementing them.
+of the invoking project, detect repeated agent-confusion patterns (shell
+quoting mistakes, missing Python imports, skill-invocation confusion,
+permission issues, self-correction loops), and file actionable
+skill-improvement recommendations as worklog comments + child work items —
+without implementing them.
 
 **Hybrid design:** deterministic heuristics extract distilled signals (tool
 call distributions, thinking-keyword hits, tool-result errors, retry
@@ -22,12 +22,9 @@ are never sent to the model and never persisted.
 
 ## When To Use
 
-1. An operator/producer asks for a review of recent agent behaviour in this
-   project.
-2. As a periodic hygiene pass to catch recurring skill-invocation or shell
-   quoting problems before they block other work.
-3. When the same failure pattern appears repeatedly in sessions and needs a
-   tracked improvement item.
+1. An operator/producer asks for a review of recent agent behaviour.
+2. As a periodic hygiene pass to catch recurring skill-invocation or shell-quoting problems.
+3. When the same failure pattern appears repeatedly and needs a tracked item.
 
 ## Inputs
 
@@ -105,19 +102,14 @@ python3 $(skill_path agent-log-review)/scripts/agent_log_review.py --parent-id S
 
 ## Bundled Resources
 
-- `scripts/agent_log_review.py` — parser, heuristic extractors, LLM
-  classification, report rendering, worklog integration and the CLI.
-- `tests/test_agent_log_review.py` + `tests/conftest.py` — offline unit and
-  mocked-subprocess integration tests (no real `pi` or `wl` calls).
+- `scripts/agent_log_review.py` — parser, heuristic extractors, LLM classification, report rendering, worklog integration and the CLI.
+- `tests/test_agent_log_review.py` + `tests/conftest.py` — offline unit and mocked-subprocess integration tests (no real `pi` or `wl` calls).
 
 ## Privacy & Redaction
 
-- Only distilled signals (counts + capped excerpts) are sent to the model —
-  never raw log content.
-- Secrets (`sk-…` keys, `Bearer …` tokens, `.ssh`/`.env` paths) are redacted
-  from every prompt, report and comment via `redact_secrets()`.
-- Nothing is persisted outside `.worklog/tmp/`; worklog writes are limited to
-  the `--parent-id` comment + child creation.
+- Only distilled signals (counts + capped excerpts) reach the model — never raw log content.
+- Secrets (`sk-…` keys, `Bearer …` tokens, `.ssh`/`.env` paths) are redacted from every prompt, report and comment via `redact_secrets()`.
+- Nothing is persisted outside `.worklog/tmp/`; worklog writes are limited to the `--parent-id` comment + child creation.
 
 ## References
 

@@ -5,31 +5,28 @@ description: "Clean up completed work: prune merged branches and report. Use whe
 
 # Cleanup Skill
 
-Triggers
-
-- "clean up"
-- "tidy up"
-- "cleanup"
-- "housekeeping"
+Triggers: "clean up", "tidy up", "cleanup", "housekeeping".
 
 ## Purpose
 
-Inspect repository branches, identify merged or stale work, remove safely deletable branches, and produce a concise report of actions and next steps.
+Inspect repository branches, identify merged or stale work, remove safely
+deletable branches, and produce a concise report of actions and next steps.
 
 ## Required tools
 
-- `git` (required)
-- `gh` (GitHub CLI) — optional for PR summaries
-
-Scripts (implementation)
-
-- The skill ships a set of deterministic scripts under `$(skill_path cleanup)/scripts/` that implement the non-interactive behaviour described below. Each script supports `--dry-run`, `--yes`, `--report <path>`, `--quiet`, and `--verbose`.
+- `git` (required) and `gh` (GitHub CLI) — the latter optional, for PR summaries.
+- Deterministic scripts under `$(skill_path cleanup)/scripts/` implement the
+  non-interactive steps below. Each supports `--dry-run`, `--yes`,
+  `--report <path>`, `--quiet`, and `--verbose`.
 
 ## Policy
 
-- **Prefer canonical scripts** over ad-hoc git commands. Run the repo's cleanup scripts (`inspect_current_branch.py`, `switch_to_default_and_update.py`, `summarize_branches.py`, `prune_local_branches.py`, `delete_remote_branches.py`) by default.
-- **Fall back** to manual git only in edge cases (script missing/unexpected error) and only after explicit user instruction.
-- **Refuse** to run scripts when risky conditions exist (uncommitted/modified scripts) without confirmation.
+- **Prefer canonical scripts** (`inspect_current_branch.py`,
+  `switch_to_default_and_update.py`, `summarize_branches.py`,
+  `prune_local_branches.py`, `delete_remote_branches.py`) over ad-hoc git.
+  Fall back to manual git only in edge cases and only on explicit instruction.
+- **Refuse** to run scripts when risky conditions exist (uncommitted/modified
+  scripts) without confirmation.
 - **Offer audit skill** as an option when presenting choices to the user.
 
 ## Preconditions & safety
@@ -48,7 +45,7 @@ Before any branch operations, determine whether the current branch is associated
    - **No `work_item_id`** (e.g. on `main` or a branch without a work-item token) → skip this step and proceed to Step 1.
    - **`work_item_id` present** → continue below.
 
-2. **Invoke the audit skill.** Audit the work item using the existing audit skill — e.g. `/skill:audit <work-item-id>` or the canonical runner `python3 $(skill_path audit)/scripts/audit_runner.py issue <work-item-id>` (see `../audit/SKILL.md`). Do not implement audit logic here; reuse the audit skill as-is. For long-running audits, follow the audit skill's Monitored Run Execution contract.
+2. **Invoke the audit skill.** Reuse the existing audit skill — `/skill:audit <work-item-id>` or `python3 $(skill_path audit)/scripts/audit_runner.py issue <work-item-id>` (see `../audit/SKILL.md`); do not implement audit logic here. For long audits, follow its Monitored Run Execution contract.
 
 3. **Apply the decision rule.** Read the audit report's `Ready to close:` verdict and its `## Acceptance Criteria Status` table (or `No acceptance criteria defined.` when none exist):
 
@@ -56,9 +53,9 @@ Before any branch operations, determine whether the current branch is associated
      1. Transition the work item: `wl update <work-item-id> --status completed --stage in_review --assignee "" --json` (the `--assignee ""` releases the item's scheduling hold — see the [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant))
      2. Add a comment: `wl comment add <work-item-id> --comment "Cleanup audit passed on branch <branch-name>. Work item transitioned to in_review." --author <agent-name> --json`
      3. Proceed to Step 1.
-   - **Any criterion `unmet` or `partial`** → **abort cleanup**. Output a clear message listing which criteria failed and their verdicts, referencing the audit report. Do not perform any branch operations — skip Steps 1-8 entirely. Suggest next steps (e.g. "Fix the unmet criteria and re-run cleanup").
-   - **No acceptance criteria defined** → **abort cleanup**. Output a message explaining that the work item's completion cannot be verified and cleanup is aborted. Suggest adding acceptance criteria to the work item and re-running cleanup.
-   - **No parseable verdict / audit failure** → **abort cleanup** (completion cannot be verified). Follow the audit skill's failure handling and report the outcome to the user.
+   - **Any criterion `unmet` or `partial`** → **abort cleanup**. List the failed criteria and verdicts; skip Steps 1-8 entirely and suggest fixing the unmet criteria and re-running.
+   - **No acceptance criteria defined** → **abort cleanup**: completion cannot be verified. Suggest adding acceptance criteria and re-running.
+   - **No parseable verdict / audit failure** → **abort cleanup** and follow the audit skill's failure handling.
 
 ### 1. Inspect current branch
 
@@ -100,9 +97,10 @@ Remove temporary files. Produce a concise report: branches deleted (local + remo
 
 ## Worklog context
 
-Fetch relevant work item context before cleanup decisions: `wl show <id> --json`. Include clear comments referencing branches and actions in any work item updates. Size every read per the shared [tool-output budget](../shared/tool-output-budget.md) — one `wl show` per item per session.
-
-End.
+Fetch relevant work item context before cleanup decisions: `wl show <id> --json`.
+Reference branches and actions in work item comments. Size every read per the
+shared [tool-output budget](../shared/tool-output-budget.md) — one `wl show` per
+item per session.
 
 
 ## Final step: standardized end-of-session report

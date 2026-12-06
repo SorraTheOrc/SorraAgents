@@ -9,15 +9,12 @@ This skill guides the agent in conducting professional and thorough code reviews
 
 ## Workflow
 
-### 1. Review Target
+### 1. Preparation
 
-**Local Changes**: Target staged and unstaged changes in the working tree.
+Target staged and unstaged changes in the working tree. Identify them with
+`git status`, then read the diffs with `git diff` and `git diff --staged`.
 
-### 2. Preparation
-
-- **Identify Changes**: `git status` to check state; `git diff` and `git diff --staged` to read diffs.
-
-### 3. Analysis
+### 2. Analysis
 
 Evaluate changes against:
 
@@ -29,7 +26,7 @@ Evaluate changes against:
 - **Edge Cases & Error Handling**: Appropriate handling?
 - **Testability**: Adequately covered by tests? If the reviewed changes are expected to keep the full suite green, verify via the [test skill](../test/SKILL.md) (`/skill:test`) — run → triage → evaluate → loop until green — rather than ad-hoc test commands.
 
-### 4. Feedback
+### 3. Feedback
 
 **Summary**: High-level overview.
 **Findings**: Critical (bugs, security), Smells (quality/performance), Nitpicks (formatting, optional).
@@ -42,11 +39,10 @@ Provides **automated linting** via canonical Python scripts in `$(skill_path cod
 
 ### Pipeline
 
-1. **Language Detection** (`detection.py`) — Scans file extensions (`.py`→Python, `.ts`→TypeScript)
-2. **Linter Probing** (`detection.py`) — Checks linter availability (ruff, eslint)
-3. **Linting** (`linter_runner.py`) — Runs linters, parses JSON output
-4. **Severity Classification** (`linter_runner.py`) — Maps to critical/high/medium/low
-5. **Work Item Creation** (`create_quality_epics.py`) — Creates/reuses "Quality Improvement" epic
+`detection.py` scans file extensions (`.py`→Python, `.ts`→TypeScript) and
+probes linter availability (ruff, eslint); `linter_runner.py` runs the linters,
+parses JSON output and maps findings to critical/high/medium/low;
+`create_quality_epics.py` creates or reuses the "Quality Improvement" epic.
 
 ### Scripts
 
@@ -104,7 +100,6 @@ python3 $(skill_path code-review)/scripts/code_quality.py --path . --json
 
 Size every read and search per the shared [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
 
-End.
 
 
 ## Final step: standardized end-of-session report

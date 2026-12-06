@@ -55,92 +55,16 @@ classified as **low** (green), **warning** (amber), or **critical** (red):
 
 ### Pressure stall (PSI) semantics
 
-`/proc/pressure/*` files expose up to two lines per resource:
-
-- **`some`** — the percentage of the last 10 s during which *at least one*
-task was stalled on the resource. It fires long before capacity is
-exhausted and is the only line the CPU file provides (a CPU is never
-stalled for every task at once).
-- **`full`** — the percentage of the last 10 s during which *all* runnable
-tasks were stalled. This is the "nothing made progress" signal and is what
-makes memory and I/O pressure actionable.
-
-Line selection is deliberate and explicit in `metrics.py`
-(`_read_proc_pressure(key, which)`): **cpu → `some`, memory → `full`,
-io → `full`**. Each metric's `description` in the rendered table names the
-selected line and its basis, so a row is self-documenting.
-
-**No fallback.** If the kernel does not expose the requested line (e.g. a
-pre-4.20 PSI backport that only ships `some` for memory), the metric
-degrades to `n/a` with a description naming the line that was requested —
-never a silent fallback to the other line, because mixing `some` and `full`
-would misstate severity. The same `n/a` degradation applies on non-Linux
-hosts and to kernels without pressure-stall info; the workflow continues and
-no metric crashes.
-
-**Stall percentage is not usage percentage.** `memory_usage` (from
-`/proc/meminfo`) is a *capacity* figure, so it is calibrated at 80/95 %.
-`memory_pressure` (the `full` PSI line) is a *stall* figure: a host can sit
-at 50 % RAM and still stall 20 % of wall time under reclaim churn, while 95 %
-RAM used with no stalls is not a memory stall problem at all. The two are not
-comparable, which is why `memory_pressure` has its own block
-(`warning: 5`, `critical: 20`) rather than borrowing the memory-usage
-thresholds — the latter would leave the metric permanently green and throw
-away the signal.
-
-**Threshold provenance.** `cpu_pressure` (70/85) and `io_pressure` (50/80)
-are inherited from the pre-parser-fix configuration and have not yet been
-validated against real stall data; `memory_pressure` (5/20) is a starting
-calibration for `full`-line semantics. Tune them in `config.yaml` from
-observed runs.
-
-#### Multi-agent host calibration (process and thread counts)
-
-`process_count` and `thread_count` have their **own** blocks; neither reuses
-the `runnable_processes` scheduler thresholds. A herdr multi-agent host runs
-16–21 concurrent pi sessions, and each session plus its test/build children
-legitimately contributes dozens of processes and ~100+ threads:
-
-- `process_count`: warn `cores * 48`, crit `cores * 96`. On a 16-core host:
-  768 / 1536 — a busy 560-process host is green; >1536 is critical.
-- `thread_count`: warn `cores * 160`, crit `cores * 320`. On a 16-core host:
-  2560 / 5120 — ~2250 threads is green; >5120 is critical.
-
-Both blocks are independently overridable in `config.yaml`, so a thread-heavy
-host can be retuned without loosening the process alarm (and vice versa).
-This recalibrates the alarm rather than disabling it: values above each
-critical multiplier still classify `critical`.
-
-#### Stale-lock validation (`/var/lock`)
-
-Each regular file in `/var/lock` is validated before it can count as stale:
-
-1. **Kernel-owned boot locks** (`asound.state.lock`, `card0.lock`,
-   `card1.lock`, `card2.lock` — ALSA locks created at boot) are never stale.
-2. **Ownership** — root-owned lock files are system/operator-managed and are
-   never reported as stale.
-3. **Age** — a lock touched within the last 24 h is treated as active.
-4. **Owning-process liveness** — when the lock file records a bare PID, a
-   live PID means the lock is held; only a dead PID (with age and ownership
-   satisfied) is stale.
-
-Only genuinely stale locks increment `stale_lock_files` and feed the
-pressure-analysis prune proposal. `actions.py` additionally refuses to
-remove stale locks automatically ("stale lock removal is
-operator-managed"), as defence in depth, so a misclassified lock is never
-removed.
-
-#### Swap/memory cross-check
-
-`swap_usage` is a **historical** figure: swap accumulates over days of paging
-and stays occupied after pressure has passed. Swap occupancy therefore only
-warns when memory is under *current* pressure — `memory_usage` at/above its
-warning threshold, or the PSI `memory_pressure` (`full` avg10) at/above its
-warning threshold. A warning-level swap reading is escalated to `critical`
-when `memory_usage` is critical. If PSI memory data is unavailable, the
-capacity figure (`memory_usage`) is the sole signal (graceful degradation).
-This is why a host at 69 % swap with 35 % RAM and no memory stalls now reads
-green instead of warning.
+`/proc/pressure/*` exposes `some` (at least one task stalled — the only CPU
+line) and `full` (all tasks stalled — used for memory and I/O). Line selection
+is explicit: **cpu → `some`, memory → `full`, io → `full`**; an unavailable
+line degrades to `n/a` rather than silently falling back. Stall percentage is
+not usage percentage, so `memory_pressure` has its own block (warning 5 /
+critical 20) rather than borrowing `memory_usage`'s 80/95 capacity thresholds.
+`swap_usage` only warns under *current* memory pressure. Full rationale
+(threshold provenance, multi-agent process/thread calibration, stale-lock
+validation, swap/memory cross-check):
+[docs/dev/machine-hygiene-reference.md](../../docs/dev/machine-hygiene-reference.md).
 
 ### Step 2 — Pressure Analysis
 
@@ -164,15 +88,10 @@ For each identified pressure, proposes **concrete remediation actions**:
 
 Each action includes the target PID/path, justification, and expected impact.
 One action is proposed per distinct target: the same process set suggested by
-several elevated metrics (e.g. memory usage and swap) appears once.
-
-A renice is only proposed when it would actually change the target's
-priority. The target's current nice value is read from `/proc/<pid>/stat`
-(minimum across its PIDs) and named in the justification, e.g. "node consumes
-3072 MB RSS (current nice 10)". When every target PID is already at nice 19
-(the maximum, so a renice is a no-op) the action is dropped silently. PIDs
-whose nice value cannot be read are ignored for that minimum; a target with
-no readable nice value is treated as unknown and still proposed.
+several elevated metrics (e.g. memory usage and swap) appears once. A renice is
+only proposed when it would actually change the target's priority (already at
+nice 19 → dropped silently; unreadable nice value → still proposed). Detail:
+[docs/dev/machine-hygiene-reference.md](../../docs/dev/machine-hygiene-reference.md).
 
 ### Step 4 — Approval Gate
 
@@ -201,27 +120,21 @@ residual/legitimate load (e.g. active test suites, ongoing sessions).
 
 ## Scripts
 
-- `$(skill_path machine-hygiene)/scripts/config.py` — Configuration loader; reads `config.yaml` with fallback defaults.
-- `$(skill_path machine-hygiene)/scripts/metrics.py` — Metric collection; gathers system metrics and classifies them.
-- `$(skill_path machine-hygiene)/scripts/pressure_analysis.py` — Pressure analysis and remediation proposal.
-- `$(skill_path machine-hygiene)/scripts/tables.py` — Before/after table rendering.
-- `$(skill_path machine-hygiene)/scripts/actions.py` — Approved remediation execution (kill, renice, prune).
-- `$(skill_path machine-hygiene)/scripts/evaluate.py` — Main orchestrator; runs Steps 1–6.
+Deterministic scripts under `$(skill_path machine-hygiene)/scripts/`:
+`config.py`, `metrics.py`, `pressure_analysis.py`, `tables.py`, `actions.py`
+and the `evaluate.py` orchestrator (Steps 1–6). See
+[docs/dev/machine-hygiene-reference.md](../../docs/dev/machine-hygiene-reference.md#scripts).
 
 ## Configuration
 
 Thresholds are configurable via `config.yaml` in the skill directory
-(`~/.pi/agent/skills/machine-hygiene/config.yaml`). See the config file
-for documented defaults and descriptions.
-
-Each pressure metric has its own block: `cpu_pressure`, `memory_pressure`
-and `io_pressure` apply to the `avg10` value of the PSI line named in the
-metric table above; `memory_usage` and `swap_usage` are `/proc/meminfo`
-percentages; `process_count`, `thread_count`, `runnable_processes` and
-`load_average` are core-count multipliers. Threshold provenance, the
-`some` vs `full` rationale, the multi-agent calibration, stale-lock
-validation and the swap/memory cross-check are documented both above and in
-`config.yaml`.
+(`~/.pi/agent/skills/machine-hygiene/config.yaml`). Each pressure metric has
+its own block (`cpu_pressure`, `memory_pressure`, `io_pressure`);
+`memory_usage`/`swap_usage` are `/proc/meminfo` percentages; `process_count`,
+`thread_count`, `runnable_processes` and `load_average` are core-count
+multipliers. See the config file and
+[docs/dev/machine-hygiene-reference.md](../../docs/dev/machine-hygiene-reference.md#configuration-detail)
+for the rationale behind each default.
 
 ## Exit Codes
 

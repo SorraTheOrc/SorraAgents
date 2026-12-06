@@ -18,10 +18,9 @@ suite against each; a mutant that makes a test fail is *killed*, one that
 survives exposes a behaviour the suite does not pin. The score
 (`killed / (killed + survived + timeout + error)`, with surviving mutants
 excluded from *equivalent* accounting where documented) is the honest
-fault-detection measure behind TDD return on investment.
-
-The skill is **read-only against the analysed repository** and requires no
-per-project code changes to run.
+fault-detection measure behind TDD return on investment. The skill is
+**read-only against the analysed repository** and requires no per-project
+code changes to run.
 
 ## When to use
 
@@ -136,33 +135,21 @@ repeat runs cheap; the first run of a large module pays the full cost.
 ## Caveats and limitations
 
 A mutation score is evidence, not a verdict. The report states every caveat
-that could mislead:
-
-- **Sampling / scoping** — only the modules named by the suite→source map are
-  mutated, and large modules are function-scoped. The score is about the
-  sampled code, not the whole project.
-- **Equivalent mutants** — some injected faults cannot change observable
-  behaviour, so no correct test can kill them. They depress the score for
-  reasons that are not weak testing; the report samples and flags survivors
-  for manual review rather than treating every survivor as a gap.
-- **Brittle kills** — a mutant can be killed because a test asserts an
-  internal collaborator call rather than observable behaviour. Such kills
-  inflate the score without proving behavioural coverage; record them
-  separately with the assertion-quality signal.
-- **Runtime cost** — mutation testing is not part of a project's normal CI
-  suite; it runs under the bound above.
-- **Tool pinning** — results are only comparable between runs of the same
-  pinned Stryker version and the same suite→source map.
+that could mislead: **sampling/scoping** (only mapped, function-scoped modules
+are mutated); **equivalent mutants** that no correct test can kill;
+**brittle kills** that assert internal collaborators rather than observable
+behaviour; **runtime cost**; and **tool pinning** (only same-version runs are
+comparable). Full discussion:
+[docs/dev/mutation-testing.md](../../docs/dev/mutation-testing.md).
 
 ## Tool selection
 
 **Stryker Mutator** with the **vitest runner** (`@stryker-mutator/core`,
 `@stryker-mutator/api`, `@stryker-mutator/vitest-runner`), pinned to
-**10.1.1** and licensed **Apache-2.0**. Rationale: the target projects are
-TypeScript on vitest; Stryker has a first-class vitest runner, runs the
-project's real test command, and emits a machine-readable JSON report the
-wrapper parses. The exact versions are locked in `package-lock.json`; the base
-config lives in `stryker.conf.json`. See
+**10.1.1** and licensed **Apache-2.0**. The target projects are TypeScript on
+vitest, and Stryker runs the project's real test command and emits a
+machine-readable JSON report the wrapper parses. Versions are locked in
+`package-lock.json`; the base config lives in `stryker.conf.json`. See
 [docs/dev/mutation-testing.md](../../docs/dev/mutation-testing.md) for the
 method, worked interpretation and periodic-run instructions.
 
@@ -188,9 +175,9 @@ When inspecting Stryker artefacts, follow the shared
 
 ## Tests
 
-Unit tests live under `tests/` in this skill directory and cover the wrapper
-(config merge, project-root resolution, argument parsing, budget logic) and the
-report parser (score arithmetic, budget-breach detection) with Stryker mocked
-(no real mutation run). Agent test execution must go through the test skill
-(`/skill:test`) — the Test execution policy in `AGENTS_GLOBAL.md` prohibits
-direct `pytest` invocations.
+Unit tests live under `tests/` and cover the wrapper (config merge, project-root
+resolution, argument parsing, budget logic) and the report parser (score
+arithmetic, budget-breach detection) with Stryker mocked (no real mutation
+run). Agent test execution must go through the test skill (`/skill:test`) — the
+Test execution policy in `AGENTS_GLOBAL.md` prohibits direct `pytest`
+invocations.

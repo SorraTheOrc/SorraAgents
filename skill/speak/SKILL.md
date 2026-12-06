@@ -96,29 +96,15 @@ even if no audio player is available or playback fails.
 ## API Format
 
 The script calls an OpenAI-compatible `/v1/audio/speech` endpoint with a JSON
-payload:
-
-```json
-{
-  "model": "tts-1",
-  "input": "Text to speak",
-  "voice": "ryan"
-}
-```
-
-The `voice` field defaults to `ryan` for backwards compatibility and can be
-selected per invocation with `--voice <name>` or globally with the
-`TTS_VOICE` environment variable (`--voice` wins). The endpoint is selected
-per invocation with `--endpoint <url>`, else `TTS_API_URL`, else the remote
-default (`--endpoint` wins). The local CosyVoice server exposes `ryan`,
-`default`, `nova`, and `ginny_di`; any other OpenAI-compatible endpoint may
-expose different names.
-
-A 60-second timeout is applied to the API call.
-
-When the endpoint returns a non-2xx status, the script prints the HTTP status
-**and** the server's response body on stderr, so an unknown voice reports the
-available voices instead of an opaque HTTP error.
+payload (`{"model": "tts-1", "input": "Text to speak", "voice": "ryan"}`) and
+a 60-second timeout. The `voice` field defaults to `ryan` and can be selected
+per invocation with `--voice <name>` or globally with `TTS_VOICE` (`--voice`
+wins). The endpoint is selected per invocation with `--endpoint <url>`, else
+`TTS_API_URL`, else the remote default (`--endpoint` wins). The local CosyVoice
+server exposes `ryan`, `default`, `nova`, and `ginny_di`; any other
+OpenAI-compatible endpoint may expose different names. On a non-2xx status the
+script prints the HTTP status **and** the server's response body on stderr, so
+an unknown voice reports the available voices instead of an opaque error.
 
 ## Exit Codes
 
@@ -134,20 +120,11 @@ available voices instead of an opaque HTTP error.
 # Basic usage (with timing wrapper)
 python3 $(skill_path speak)/scripts/speak.py "Hello, world!"
 
-# Basic usage (direct — no timing report)
-$(skill_path speak)/scripts/speak.sh "Hello, world!"
-
-# Multi-word phrase
-$(skill_path speak)/scripts/speak.py 'The TTS system is now working.'
-
 # Stream raw audio to stdout (pipe over SSH to local player)
 $(skill_path speak)/scripts/speak.py --stream "Hello" | aplay
 ssh user@host "$(skill_path speak)/scripts/speak.py --stream 'hi'" | aplay
 
-# Custom API endpoint (environment variable)
-TTS_API_URL="http://localhost:8000/v1/audio/speech" $(skill_path speak)/scripts/speak.py "Test"
-
-# Custom API endpoint (explicit flag -- takes precedence over TTS_API_URL)
+# Custom API endpoint (explicit flag takes precedence over TTS_API_URL)
 $(skill_path speak)/scripts/speak.py --endpoint http://127.0.0.1:8000/v1/audio/speech "Hello from the local server."
 
 # Select a specific server-side voice
@@ -155,9 +132,6 @@ $(skill_path speak)/scripts/speak.py --voice nova "Hi, I'm Nova."
 
 # Default voice via the environment (an explicit --voice overrides it)
 TTS_VOICE=ginny_di $(skill_path speak)/scripts/speak.py "Hello from ginny_di."
-
-# Voice selection also works with --stream
-$(skill_path speak)/scripts/speak.py --voice nova --stream "Hello" | aplay
 
 # Custom output directory
 SPEAK_DIR="/tmp/my-speech" $(skill_path speak)/scripts/speak.py "Custom output"

@@ -10,32 +10,22 @@ metadata:
 
 ## What I do
 
-- Fetch code review comments from a GitHub pull request
-- Check out the PR branch
-- Analyze each code review comment and categorize it
-- Present a detailed plan of proposed fixes (or disagreements) for approval
+- Fetch code review comments from a GitHub pull request and check out the PR branch
+- Categorise each comment and present a detailed plan of proposed fixes (or disagreements) for approval
 - After approval, implement fixes, commit, push, reply to threads, and resolve them
 - For non-code comments (general PR comments, questions), propose responses in chat without taking action
 
 ## When to use me
 
-Use this skill when:
-
-- You have a PR with code review comments that need to be addressed
-- You want to systematically review and resolve all feedback
-- You need to reply to reviewers explaining what was fixed (or why you disagree)
+Use this skill when a PR has review comments to address, you want to systematically resolve all feedback, or you need to reply to reviewers explaining what was fixed (or why you disagree).
 
 ## Required information
 
-Provide one of:
-
-- **PR URL**: e.g., `https://github.com/owner/repo/pull/123`
-- **PR number + repository**: e.g., `PR #123 in owner/repo`
-- **PR number only**: If already in the correct repository context
+Provide one of: a **PR URL** (`https://github.com/owner/repo/pull/123`),
+**PR number + repository** (`PR #123 in owner/repo`), or **PR number only**
+(when already in the correct repository context).
 
 ---
-
-## Workflow
 
 ## Workflow
 
@@ -62,10 +52,6 @@ Present a structured plan:
 > <quoted comment>
 **Category:** Actionable fix | **Action:** <description> | **Files:** <list>
 
-#### [<file>:<line>] by @<reviewer>
-> <quoted comment>
-**Category:** Disagreement | **Reasoning:** <explanation> | **Response:** <reply>
-
 ### General PR Comments
 #### by @<reviewer>
 > <quoted comment> | **Proposed response:** <suggested reply>
@@ -79,28 +65,13 @@ Present a structured plan:
 Only proceed after user confirms the plan.
 
 1. **Implement fixes**: Edit files for each approved actionable fix; track addressed comment IDs.
-2. **Build, test, commit**: Follow build → test → commit order. Never commit without passing tests. Run the full suite via the [test skill](../test/SKILL.md) (`/skill:test` — run → triage → evaluate → loop until green) so PR-comment fixes are verified against the whole project, not just a single command:
-
-   ```bash
-   npm run build   # build first (skip if the project has no build script)
-   ```
-
-   Then run the full suite through the canonical cached pipeline — never
-   `npm --silent test` directly, which bypasses the per-repo test cache:
-
-   ```
-   /skill:test
-   ```
-
-   Only when green, stage, commit, and push:
+2. **Build, test, commit**: Follow build → test → commit order; never commit without passing tests. Build (`npm run build`, skip if no build script), then run the full suite via the [test skill](../test/SKILL.md) (`/skill:test` — run → triage → evaluate → loop until green). Never run `npm --silent test` directly (it bypasses the per-repo test cache). Only when green, stage, commit, and push, capturing the commit hash for replies:
 
    ```bash
    git add <files> \
      && git commit -m "Address PR review feedback\n\n- <summary of fix 1>\n- <summary of fix 2>" \
      && git push origin <branch_name>
    ```
-
-   Capture the commit hash for replies.
 
 3. **Reply to threads**:
 
@@ -125,14 +96,12 @@ Only proceed after user confirms the plan.
 
 ## Guidelines
 
-1. **Never auto-execute** — present the plan and wait for approval
-2. **Respect disagreements** — explain why clearly and professionally
-3. **Group related fixes** from multiple comments on the same issue
-4. **Reference commits** in replies so reviewers can verify
-5. **Don't resolve questions** — only threads where action was taken
-6. **Verify push access** before making changes
-7. **Handle conflicts** — notify user if the branch is behind
-8. **Size reads and searches** — follow the shared [tool-output budget](../shared/tool-output-budget.md): `jq` over `cat`, ~10 KB per result
+Never auto-execute (present the plan and wait for approval); respect and
+explain disagreements clearly; group related fixes; reference commits in
+replies; do not resolve questions (only threads where action was taken); verify
+push access; notify the user if the branch is behind; and size reads/searches
+per the shared [tool-output budget](../shared/tool-output-budget.md) (`jq` over
+`cat`, ~10 KB per result).
 
 ## Error handling
 
@@ -145,7 +114,6 @@ Only proceed after user confirms the plan.
 
 This skill does not ship an orchestrator script. Use `gh` + local edit/build/test steps as documented above.
 
-End.
 
 
 ## Final step: standardized end-of-session report

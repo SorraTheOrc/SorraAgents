@@ -52,20 +52,16 @@ Matching Heuristics (in order)
 
 If multiple candidates, prefer most recently updated.
 
-Behavior
---------
+## Behavior
 
-- Conservative matching: return existing issue id if any heuristic matches
-- No match: create new `critical` issue from template with assignee `Build`
-- Route test execution through the test skill (`/skill:test`) — the Test
-  execution policy in AGENTS_GLOBAL.md prohibits direct test-command
-  invocation by agents
-- Enhance existing issues by adding comment with new evidence (don't overwrite fields)
+- Conservative matching: return the existing issue id if any heuristic matches
+- No match: create a new `critical` issue from the template with assignee `Build`
+- Route test execution through the test skill (`/skill:test`) — the Test execution policy in AGENTS_GLOBAL.md prohibits direct test-command invocation by agents
+- Enhance existing issues by adding a comment with new evidence (do not overwrite fields)
 
 Telemetry: emits `triage.issue.created` / `triage.issue.enhanced` to stderr.
 
-Examples
---------
+## Examples
 
 ```bash
 cat <<'JSON' > payload.json
@@ -79,8 +75,7 @@ JSON
 python3 $(skill_path triage)/scripts/check_or_create.py payload.json
 ```
 
-Output (new issue): `{"issueId": "SA-NEW", "created": true, "reason": "No matching incomplete test-failure issue found; created new."}`
-
+Output (new): `{"issueId": "SA-NEW", "created": true, "reason": "No matching incomplete test-failure issue found; created new."}`
 Output (matched): `{"issueId": "SA-EXISTING", "created": false, "matchedId": "SA-EXISTING", "reason": "Matched existing test-failure issue by test name."}`
 
 
