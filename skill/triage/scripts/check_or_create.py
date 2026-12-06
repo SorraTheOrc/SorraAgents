@@ -51,6 +51,7 @@ if _SKILLS_ROOT_STR in sys.path:
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from scripts.failure_notice import FailureNotice
+from shared.test_infra import INFRA_NOTICE_CODE
 from test_runner import canonicalize_quiet_pytest_command
 
 # ---------------------------------------------------------------------------
@@ -107,6 +108,66 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
             "notice_code": "state_changed_during_run",
         }
     return None
+
+
+#: Runner notice codes that identify an **infrastructure** verdict: the suite
+#: ran in an isolated worktree in which a dependency that the populated
+#: checkout resolves is absent (SA-0MWQZGZ83001RSO6). Such a failure is an
+#: artefact of the harness, not a product defect, so it must never mint (or
+#: enhance) a ``test-failure`` item.
+INFRA_NOTICE_CODES = frozenset({INFRA_NOTICE_CODE})
+
+
+def detect_infrastructure(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return suppression facts when *payload* is an infrastructure verdict.
+
+    Sibling of :func:`detect_phantom`, and deliberately equally conservative:
+    suppression fires only on an **explicit** signal from the runner that
+    already proved the failure is environmental (a dependency present in the
+    populated checkout but missing from the isolated worktree). A genuine
+    missing dependency — absent everywhere — is never suppressed. Recognised
+    signals, in order:
+
+    * ``infrastructure: true`` — an explicit flag from a caller that already
+      proved environment causality (``infrastructure_reason`` is optional
+      detail);
+    * ``notice_code`` in :data:`INFRA_NOTICE_CODES`;
+    * a truthy ``missing_dependency_in_worktree`` notice emitted by
+      :func:`shared.test_infra.classify_infrastructure_failure`.
+
+    Args:
+        payload: The triage request payload.
+
+    Returns:
+        ``{"reason": <str>, "notice_code": <str>}`` when the payload is a
+        known infrastructure verdict, or ``None`` to continue normal triage.
+    """
+    if payload.get("infrastructure") is True:
+        return {
+            "reason": payload.get("infrastructure_reason")
+            or "explicit infrastructure flag supplied by the caller",
+            "notice_code": payload.get("notice_code") or INFRA_NOTICE_CODE,
+        }
+    notice_code = payload.get("notice_code")
+    if notice_code in INFRA_NOTICE_CODES:
+        return {
+            "reason": (
+                f"runner notice {notice_code} "
+                "(missing dependency inside an isolated worktree)"
+            ),
+            "notice_code": notice_code,
+        }
+    if payload.get("missing_dependency_in_worktree"):
+        return {
+            "reason": (
+                "a dependency resolved by the populated checkout is missing "
+                "from the isolated execution worktree (environmental, not a "
+                "product failure)"
+            ),
+            "notice_code": INFRA_NOTICE_CODE,
+        }
+    return None
+
 
 # ---------------------------------------------------------------------------
 # WL CLI helpers
@@ -562,6 +623,29 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             "matchedId": None,
             "reason": f"suppressed_phantom ({phantom['reason']})",
             "notice_code": phantom["notice_code"],
+        }
+
+    # Infrastructure suppression runs immediately after phantom suppression and
+    # still before any lookup or creation: a failure proven to be an artefact of
+    # an isolated execution worktree must never mint (or enhance) a critical
+    # test-failure item (SA-0MWQZGZ83001RSO6).
+    infrastructure = detect_infrastructure(payload)
+    if infrastructure is not None:
+        emit_event(
+            "triage.issue.suppressed",
+            {
+                "testName": payload.get("test_name"),
+                "reason": infrastructure["reason"],
+                "noticeCode": infrastructure["notice_code"],
+            },
+        )
+        return {
+            "suppressed": True,
+            "created": False,
+            "issueId": None,
+            "matchedId": None,
+            "reason": f"suppressed_infrastructure ({infrastructure['reason']})",
+            "notice_code": infrastructure["notice_code"],
         }
 
     # Parse input — support both flat and nested failure_signature formats

@@ -5441,6 +5441,12 @@ def _run_tests_via_test_skill(
     #: skipped, so the suppression reason is visible in the run report
     #: (WL-0MVSPZ1FH000RWET AC3).
     suppressed_phantoms: list[dict] = []
+    #: Failures proven to be artefacts of the isolated execution worktree
+    #: (a dependency present in the populated checkout but missing from the
+    #: worktree). They keep the run red — no green evidence — but are never
+    #: triaged, so they cannot mint a phantom ``test-failure`` child
+    #: (SA-0MWQZGZ83001RSO6).
+    suppressed_infrastructure: list[dict] = []
     notice = ""
     for command in full_suite_commands(project_root):
         try:
@@ -5522,13 +5528,46 @@ def _run_tests_via_test_skill(
     # triage loops when parse_pytest_failures over-produces records
     # (SA-0MUMC6LGE005UQNS).
     if failures:
+        # Partition infrastructure failures BEFORE any triage (and therefore
+        # before any ``wl`` mutation): a failure whose evidence proves it is an
+        # artefact of the isolated execution worktree (a dependency present in
+        # the populated checkout but absent from the worktree) must never mint
+        # a critical ``test-failure`` child (SA-0MWQZGZ83001RSO6). The run
+        # stays red — infrastructure failures yield no green evidence.
+        product_failures: list[dict] = []
+        try:
+            from shared.test_infra import classify_infrastructure_failure
+        except ImportError:  # pragma: no cover - partial skill install
+            classify_infrastructure_failure = None
+        for failure in failures:
+            verdict = None
+            if classify_infrastructure_failure is not None:
+                try:
+                    verdict = classify_infrastructure_failure(
+                        failure,
+                        worktree_root=project_root,
+                        main_checkout_root=mirror_to,
+                    )
+                except Exception:  # noqa: BLE001 -- classification must fail open
+                    verdict = None
+            if verdict is None:
+                product_failures.append(failure)
+                continue
+            suppressed_infrastructure.append({**failure, **verdict})
+            print(
+                "notice: [missing_dependency_in_worktree] "
+                f"{failure.get('test_name', '<unknown>')} — "
+                f"{verdict['reason']}; not triaged.",
+                file=sys.stderr,
+            )
+        failures_to_triage = product_failures
         try:
             from triage.scripts.check_or_create import check_or_create
         except ImportError:
             check_or_create = None
         seen: set[str] = set()
         triaged_calls = 0
-        for failure in failures:
+        for failure in failures_to_triage:
             test_name = failure.get("test_name", "")
             if test_name in seen:
                 continue  # dedup — only triage each distinct test once
@@ -5597,6 +5636,7 @@ def _run_tests_via_test_skill(
     print(
         f"Test skill run completed: success={success} commands={len(results)} "
         f"failures={len(failures)} triaged={len(triaged)} "
+        f"suppressed_infrastructure={len(suppressed_infrastructure)} "
         f"state_changed={len(state_changed)} "
         f"suppressed_phantoms={len(suppressed_phantoms)} "
         f"notice={notice or 'none'}",
@@ -5629,6 +5669,9 @@ def _run_tests_via_test_skill(
         "state_changed_during_run": state_changed,
         # Mixed-tree verdicts suppressed from triage (WL-0MVSPZ1FH000RWET AC3).
         "suppressed_phantoms": suppressed_phantoms,
+        # Infrastructure verdicts suppressed from triage (SA-0MWQZGZ83001RSO6):
+        # present-in-checkout dependencies missing from the isolated worktree.
+        "suppressed_infrastructure": suppressed_infrastructure,
         "notice": notice,
     }
 
