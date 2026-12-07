@@ -3951,19 +3951,25 @@ production selector.
 ### `_pane_session_spawner`
 
 `_pane_session_spawner(child_id, worktree_path, timeout, env, verbose=False,
-*, focus=False, client=None)` mirrors the headless spawner's contract and adds
-`pane_id` and `transport`:
+*, focus=False, client=None, model=None, child_title=None)` mirrors the headless
+spawner's contract and adds `pane_id` and `transport`:
 
 1. `pane split --current --direction right --cwd <worktree> --env K=V … --no-focus`
    — a sibling pane in the caller's tab (never `tab create` / `workspace
    create`).
-2. `agent start drive-<child-id> --kind pi --pane <id> -- --provider
+2. `pane rename <pane_id> "Implement <child title> - <child id>"` — names the
+   pane the instant it exists, before the agent starts (see [Naming on
+   creation](#naming-on-creation-sa-0mwuvmyu40071coy)). Herdr 0.9.5's `pane split` has no
+   naming flag, so the label is applied with a follow-up rename; the child
+   title is threaded from `phase_drive`'s `wl show --children` records and a
+   blank title falls back to `Implement - <child id>`.
+3. `agent start drive-<child-id> --kind pi --pane <id> -- --provider
    <provider> --model <model> --approve --no-extensions` — the same
    extensions-disabled child session shape as the headless path, carrying the
    same pre-resolved model pair in the same argv position
    (`_provider_model_argv`); `agent_not_ready` is retried within a 30 s
    readiness budget.
-3. `agent prompt <name> "/skill:implement <child>" --wait --until done --until
+4. `agent prompt <name> "/skill:implement <child>" --wait --until done --until
    blocked --timeout <child budget>` — the interactive turn that runs the leaf
    workflow. Completion is still decided by the next `phase_parent` stage
    re-read; the prompt wait only occupies the session like the headless
@@ -3978,6 +3984,35 @@ fail-open: a split, start or prompt failure is a reported `reason` (with the
 herdr error code), never an exception, and the chain stops cleanly. A prompt
 timeout is worded as `… timed out after Ns: …` so `_reconcile_spawn_failure`
 still classifies it as a bound rather than a verdict.
+
+### Naming on creation (SA-0MWUVMYU40071COY)
+
+A drive-created child pane is **named on creation**, so the operator can tell
+which child it is working on the moment it appears without reading scrollback.
+The label is composed by
+`shared.herdr_pane.compose_drive_pane_label`:
+
+```
+Implement <child title> - <child id>      # e.g. Implement Fix pane naming - SA-0MW54FB49007Q7OT
+Implement - <child id>                    # when no title is available
+```
+
+- **60-unit bound.** The label is bounded by Herdr's 60 UTF-16-unit pane-title
+  limit. When it would overflow, the descriptive part is truncated with `…`
+  and the trailing ` - <child id>` suffix is **preserved**.
+- **Id-suffix contract.** ContextHub's pane reaper
+  (`paneItemIdFromLabel`) parses that trailing ` - <work-item-id>` to look up
+  `needsProducerReview`. Without it the item id is empty and the flag defaults
+  to false, making a review-pending pane eligible for automatic closure. The
+  suffix is therefore never truncated away.
+- **Fail-open.** Naming is advisory: a `pane rename` failure is logged and
+  recorded on the spawn result (`pane_label_updated: false`, plus the herdr
+  `reason`) and the drive continues — split → rename → agent start → prompt is
+  never aborted by a naming failure.
+- **Verdict composition.** The later done/blocked/retained verdict rename
+  prepends `✅`/`⚠️`/`🚫` to this base label via
+  `herdr_pane.compose_pane_title`. Prefixes never stack and the id suffix is
+  preserved through the verdict rename.
 
 ### Pane lifecycle and report parity (SA-0MVPHZ1CI0045QR0)
 

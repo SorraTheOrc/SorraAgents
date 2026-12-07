@@ -90,6 +90,7 @@ import contextlib
 import errno
 import fnmatch
 import functools
+import inspect
 import json
 import logging
 import os
@@ -132,6 +133,7 @@ from import_guard import guard_shared_import
 
 try:
     from shared.code_freeze import is_code_freeze_active
+    from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
     from shared.herdr_session import HerdrSessionClient, agent_name_for_child
@@ -19066,6 +19068,53 @@ def _pane_child_env(env: Mapping | None) -> dict[str, str]:
     return pairs
 
 
+def _label_driven_pane(
+    herdr: Any,
+    pane_id: str,
+    child_id: str,
+    child_title: str | None,
+    result: dict[str, Any],
+) -> None:
+    """Name a drive-created child pane, fail-open (SA-0MWUVMYU40071COY).
+
+    The label is composed by :func:`shared.herdr_pane.compose_drive_pane_label`
+    (``Implement <title> - <id>``, bounded and suffix-preserving) and applied
+    with ``herdr pane rename`` immediately after the split, so the pane is
+    identifiable before the agent starts. Naming is **advisory**: a rename
+    failure is logged and recorded on *result*, never raised, so it cannot
+    fail a drive chain (AC3).
+
+    Args:
+        herdr: The ``HerdrSessionClient``-compatible client used for the split.
+        pane_id: The freshly split pane.
+        child_id: The child work item the pane is driving.
+        child_title: The child's display title (may be blank).
+        result: The spawner result dict, annotated with the label outcome.
+    """
+    label = _compose_drive_pane_label(child_id, child_title)
+    result["pane_label"] = label
+    try:
+        rename = herdr.rename_pane(pane_id, label)
+    except Exception as exc:  # noqa: BLE001 - naming is advisory by design
+        LOG.warning(
+            "Failed to label Herdr pane %s for %s: %s",
+            pane_id, child_id, exc,
+        )
+        result["pane_label_updated"] = False
+        result["pane_label_reason"] = str(exc)
+        return
+    if not rename.get("success"):
+        reason = rename.get("reason") or "unknown herdr failure"
+        LOG.warning(
+            "Failed to label Herdr pane %s for %s: %s",
+            pane_id, child_id, reason,
+        )
+        result["pane_label_updated"] = False
+        result["pane_label_reason"] = reason
+        return
+    result["pane_label_updated"] = True
+
+
 def _pane_session_spawner(
     child_id: str,
     worktree_path: str,
@@ -19076,6 +19125,7 @@ def _pane_session_spawner(
     focus: bool = DEFAULT_PANE_FOCUS,
     client: Any | None = None,
     model: str | None = None,
+    child_title: str | None = None,
 ) -> dict[str, Any]:
     """Drive *child_id* as an interactive Pi TUI agent in a sibling pane.
 
@@ -19084,11 +19134,17 @@ def _pane_session_spawner(
 
     1. ``pane split --current --cwd <worktree> --env K=V… [--focus|--no-focus]``
        — a sibling pane in the caller's tab, never a new tab/workspace.
-    2. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
+    2. ``pane rename <pane_id> "Implement <title> - <child>"`` (fail-open) —
+       names the pane the instant it appears, so the operator can tell which
+       work item it is working on without reading scrollback. The trailing
+       `` - <child>`` suffix is a contract: ContextHub's pane reaper parses it
+       to look up ``needsProducerReview``. A rename failure is logged and the
+       chain continues; naming is never allowed to fail a drive.
+    3. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
        <provider> --model <model>] --approve --no-extensions`` — the same
        extensions-disabled child session shape as the headless path, naming
        the same resolved model in the same argv position.
-    3. ``agent prompt <name> "/skill:implement <child>" --wait --until done
+    4. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
@@ -19132,6 +19188,10 @@ def _pane_session_spawner(
             never killed by the client's 60 s default (SA-0MW7PAKSF008H8OH).
         model: The resolved ``provider/model`` pair to pin the child to, or
             ``None`` for a direct/manual caller (child argv unchanged).
+        child_title: The child's display title, used to label the pane at
+            creation (``Implement <title> - <id>``). Optional so a caller that
+            only knows the id still gets the id-only label (``Implement -
+            <id>``).
 
     Returns:
         ``{"success", "returncode", "reason", "pane_id", "transport"}`` —
@@ -19177,6 +19237,10 @@ def _pane_session_spawner(
 
     pane_id = str(split["pane_id"])
     result["pane_id"] = pane_id
+    # Name the pane the instant it exists, before the agent starts (AC1). A
+    # rename failure is reported on the result and logged, never raised: the
+    # drive chain and the agent argv are unaffected (AC3).
+    _label_driven_pane(herdr, pane_id, child_id, child_title, result)
     agent_name = agent_name_for_child(child_id)
     result["agent_name"] = agent_name
 
@@ -19255,26 +19319,86 @@ def _pane_lifecycle_client(client: Any | None = None) -> Any:
 
 
 def _driven_pane_fields(spawn_result: Mapping[str, Any]) -> dict[str, Any]:
-    """The ``transport``/``pane_id`` report fields for a driven child entry.
+    """The pane report fields for a driven child entry.
 
-    Report parity (AC5): every ``children_driven`` entry carries both keys, so
-    a pane-driven child is distinguishable from a headless one in the human
-    summary and in ``--json``. A spawner that predates the pane transport (or
-    a test double) reports neither: the transport then defaults to
-    ``headless`` and ``pane_id`` is ``None``.
+    Report parity (AC5): every ``children_driven`` entry carries ``transport``
+    and ``pane_id``, so a pane-driven child is distinguishable from a headless
+    one in the human summary and in ``--json``. A spawner that predates the
+    pane transport (or a test double) reports neither: the transport then
+    defaults to ``headless`` and ``pane_id`` is ``None``.
+
+    A pane-transport result that named (or tried to name) its pane also
+    contributes the label and its outcome, so a fail-open rename failure is
+    visible in the report and not only in the log
+    (SA-0MWUVMYU40071COY AC3).
 
     Args:
         spawn_result: The spawner's result dict.
 
     Returns:
-        ``{"transport": str, "pane_id": str | None}``.
+        The ``transport``/``pane_id`` fields plus, for a pane result, the
+        ``pane_label`` / ``pane_label_updated`` / ``pane_label_reason``
+        fields when present.
     """
     transport = str(spawn_result.get("transport") or TRANSPORT_HEADLESS)
     pane_id = spawn_result.get("pane_id")
-    return {
+    fields: dict[str, Any] = {
         "transport": transport,
         "pane_id": str(pane_id) if pane_id else None,
     }
+    if spawn_result.get("pane_label"):
+        fields["pane_label"] = str(spawn_result["pane_label"])
+    if "pane_label_updated" in spawn_result:
+        fields["pane_label_updated"] = bool(
+            spawn_result["pane_label_updated"]
+        )
+    if spawn_result.get("pane_label_reason"):
+        fields["pane_label_reason"] = str(spawn_result["pane_label_reason"])
+    return fields
+
+
+def _call_spawner(
+    spawner: Callable[..., dict[str, Any]],
+    child_id: str,
+    worktree_path: str,
+    timeout: int,
+    env: dict[str, str],
+    child_title: str = "",
+) -> dict[str, Any]:
+    """Invoke *spawner*, threading ``child_title`` only when it accepts it.
+
+    The title is a pane-transport concern: the headless spawner and the
+    injected ``spawn_session`` test doubles predate it, so the boundary stays
+    backward compatible. Only a spawner that declares the keyword (the pane
+    spawner, directly or bound into a ``functools.partial``) receives it; a
+    blank title is omitted entirely.
+
+    Args:
+        spawner: The selected transport callable.
+        child_id: The child work item to drive.
+        worktree_path: The child's pre-created worktree.
+        timeout: Per-child session budget in seconds.
+        env: The child environment.
+        child_title: The child's display title used to label the pane.
+
+    Returns:
+        The spawner's result dict, unchanged.
+    """
+    if not child_title:
+        return spawner(child_id, worktree_path, timeout, env)
+    try:
+        parameters = inspect.signature(spawner).parameters
+    except (TypeError, ValueError):  # pragma: no cover - unusual callables
+        return spawner(child_id, worktree_path, timeout, env)
+    accepts_title = "child_title" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_title:
+        return spawner(
+            child_id, worktree_path, timeout, env, child_title=child_title,
+        )
+    return spawner(child_id, worktree_path, timeout, env)
 
 
 def _pane_inspect_remedy(pane_id: str) -> str:
@@ -21647,8 +21771,10 @@ def phase_drive(
         remedy) and ``worktree_sweep`` records the start-of-run sweep of
         terminal children's leftover trees (SA-0MVTE8XAJ002IUDR). Every
         ``children_driven`` entry additionally carries ``transport`` and
-        ``pane_id`` (``None`` for the headless transport); a child whose pane
-        was closed once its terminal stage was confirmed records
+        ``pane_id`` (``None`` for the headless transport) plus the
+        ``pane_label`` / ``pane_label_updated`` / ``pane_label_reason`` fields
+        for the label applied at creation (SA-0MWUVMYU40071COY); a child whose
+        pane was closed once its terminal stage was confirmed records
         ``pane_closed``/``pane_cleanup``, while a pane kept open is named in
         ``retained_panes`` with its verdict and inspection remedy. A child
         whose driven agent reported ``blocked`` sets ``blocked_child`` /
@@ -21716,6 +21842,15 @@ def phase_drive(
         )
         _emit_phase_report(report, json_output)
         return report
+
+    # Title lookup for the pane label (SA-0MWUVMYU40071COY): the child dicts
+    # from ``wl show --children`` already carry ``title``. A child added mid-run
+    # (or a stale parent report) falls back to the id-only label.
+    child_titles: dict[str, str] = {
+        str(child.get("id")): str(child.get("title") or "")
+        for child in children
+        if child.get("id")
+    }
 
     # ── Resolve + pre-validate the child-session model ──────────────
     # One resolution per invocation, before the child loop and before any
@@ -22516,7 +22651,14 @@ def phase_drive(
                 child_id, attempts[child_id], max_child_sessions,
                 worktree_path,
             )
-            spawn_result = spawner(child_id, worktree_path, timeout, env)
+            spawn_result = _call_spawner(
+                spawner,
+                child_id,
+                worktree_path,
+                timeout,
+                env,
+                child_title=child_titles.get(str(child_id), ""),
+            )
         finally:
             # AC3: the release is bounded to the session, on every outcome —
             # success, non-zero exit and timeout all leave no stale flock, so

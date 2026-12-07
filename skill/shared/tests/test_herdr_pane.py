@@ -305,6 +305,77 @@ class TestComposePaneTitle:
         result = herdr_pane.compose_pane_title("Short", "done")
         assert result == "✅ Short"
 
+    def test_drive_label_gets_the_verdict_prefix(self):
+        label = "Implement Fix pane naming - SA-0MW54FB49007Q7OT"
+        assert herdr_pane.compose_pane_title(label, "done") == (
+            "✅ Implement Fix pane naming - SA-0MW54FB49007Q7OT"
+        )
+
+    def test_repeated_verdict_never_stacks_the_prefix(self):
+        label = "Implement Fix pane naming - SA-0MW54FB49007Q7OT"
+        once = herdr_pane.compose_pane_title(label, "attention")
+        twice = herdr_pane.compose_pane_title(once, "attention")
+        assert once == twice
+        assert once.count("🚫") == 1
+
+    def test_long_drive_label_keeps_the_id_suffix_under_a_verdict(self):
+        item_id = "SA-0MW54FB49007Q7OT"
+        label = herdr_pane.compose_drive_pane_label(
+            item_id, "A very long child title that cannot possibly fit "
+            "inside the sixty unit pane limit " + "x" * 50,
+        )
+        result = herdr_pane.compose_pane_title(label, "attention")
+        assert result.endswith(f" - {item_id}")
+        assert result.startswith("🚫 ")
+        assert herdr_pane.js_length(result) <= herdr_pane.MAX_PANE_TITLE_LENGTH
+
+
+class TestComposeDrivePaneLabel:
+    """A drive-created child pane is named from the moment it is split.
+
+    The label is ``Implement <title> - <id>`` (falling back to
+    ``Implement - <id>``), bounded by the herdr limit with the trailing id
+    suffix preserved so the pane reaper can still resolve the work item.
+    """
+
+    def test_token_title_and_id_are_composed(self):
+        assert herdr_pane.compose_drive_pane_label(
+            "SA-0MW54FB49007Q7OT", "Fix pane naming"
+        ) == "Implement Fix pane naming - SA-0MW54FB49007Q7OT"
+
+    @pytest.mark.parametrize("title", [None, "", "   "])
+    def test_blank_title_falls_back_to_the_id_only_shape(self, title):
+        assert herdr_pane.compose_drive_pane_label(
+            "SA-0MW54FB49007Q7OT", title
+        ) == "Implement - SA-0MW54FB49007Q7OT"
+
+    def test_short_label_within_the_herdr_limit_is_unchanged(self):
+        label = herdr_pane.compose_drive_pane_label(
+            "SA-0MW54FB49007Q7OT", "Small"
+        )
+        assert label == "Implement Small - SA-0MW54FB49007Q7OT"
+        assert herdr_pane.js_length(label) <= herdr_pane.MAX_PANE_TITLE_LENGTH
+
+    def test_long_title_is_truncated_but_preserves_the_id_suffix(self):
+        item_id = "SA-0MW54FB49007Q7OT"
+        label = herdr_pane.compose_drive_pane_label(
+            item_id, "A very long child title that cannot possibly fit "
+            "inside the sixty unit pane limit " + "x" * 50,
+        )
+        assert label.endswith(f" - {item_id}")
+        assert label.startswith("Implement ")
+        assert "\u2026" in label
+        assert herdr_pane.js_length(label) <= herdr_pane.MAX_PANE_TITLE_LENGTH
+
+    def test_the_token_is_configurable(self):
+        assert herdr_pane.compose_drive_pane_label(
+            "SA-0MW54FB49007Q7OT", "Fix pane naming", token="Fix"
+        ) == "Fix Fix pane naming - SA-0MW54FB49007Q7OT"
+
+    def test_empty_id_degrades_to_the_bounded_base_label(self):
+        label = herdr_pane.compose_drive_pane_label("", "Fix pane naming")
+        assert label == "Implement Fix pane naming"
+
 
 class TestTruncatePaneTitle:
     """Plain truncation mirrors herdr's own behaviour."""

@@ -261,6 +261,7 @@ def test_prompt_preserved_for_various_ids(child_id):
 
 PANE_CHILD = "SA-0MVPHYIIE002OBC8"
 PANE_WORKTREE = "/wt/pane-child"
+PANE_TITLE = "Fix pane naming"
 FAKE_HERDR_BIN = "/fake/bin/herdr"
 PANE_AGENT_NAME = impl_mod.agent_name_for_child(PANE_CHILD)
 
@@ -277,8 +278,9 @@ def _pane_env(**overrides) -> dict:
 
 
 def _pane_script(*, status: str = "done") -> list[dict]:
-    """The three successful herdr responses: split, start, prompt."""
+    """The four successful herdr responses: split, rename, start, prompt."""
     return [
+        {"stdout": fake.pane_info_response("w1:p9")},
         {"stdout": fake.pane_info_response("w1:p9")},
         {"stdout": fake.agent_started_response(PANE_AGENT_NAME, "w1:p9")},
         {
@@ -327,7 +329,8 @@ class TestPaneSessionSpawner:
         client, runner = _pane_client(_pane_script(), env=env)
 
         result = impl_mod._pane_session_spawner(
-            PANE_CHILD, PANE_WORKTREE, 3600, env, client=client,
+            PANE_CHILD, PANE_WORKTREE, 3600, env,
+            client=client, child_title=PANE_TITLE,
         )
 
         calls = runner.arguments()
@@ -338,6 +341,10 @@ class TestPaneSessionSpawner:
                 "--env", "IMPLEMENT_DRIVE_ACTIVE=1",
                 "--env", f"IMPLEMENT_WORKTREE_PATH={PANE_WORKTREE}",
                 "--no-focus",
+            ],
+            [
+                "pane", "rename", "w1:p9",
+                f"Implement {PANE_TITLE} - {PANE_CHILD}",
             ],
             [
                 "agent", "start", PANE_AGENT_NAME, "--kind", "pi",
@@ -361,6 +368,86 @@ class TestPaneSessionSpawner:
         assert result["transport"] == "pane"
         assert result["returncode"] == 0
         assert result["agent_status"] == "done"
+        assert result["pane_label"] == (
+            f"Implement {PANE_TITLE} - {PANE_CHILD}"
+        )
+        assert result["pane_label_updated"] is True
+
+    def test_pane_is_named_after_the_split_and_before_the_agent_starts(self):
+        """AC1 ordering: split → rename → agent start → prompt."""
+        client, runner = _pane_client(_pane_script())
+
+        impl_mod._pane_session_spawner(
+            PANE_CHILD, PANE_WORKTREE, 60, _pane_env(),
+            client=client, child_title=PANE_TITLE,
+        )
+
+        assert [argv[:2] for argv in runner.arguments()] == [
+            ["pane", "split"], ["pane", "rename"],
+            ["agent", "start"], ["agent", "prompt"],
+        ]
+
+    def test_a_blank_title_falls_back_to_the_id_only_label(self):
+        client, runner = _pane_client(_pane_script())
+
+        result = impl_mod._pane_session_spawner(
+            PANE_CHILD, PANE_WORKTREE, 60, _pane_env(), client=client,
+        )
+
+        assert runner.arguments()[1] == [
+            "pane", "rename", "w1:p9", f"Implement - {PANE_CHILD}",
+        ]
+        assert result["pane_label"] == f"Implement - {PANE_CHILD}"
+
+    def test_a_long_title_is_truncated_and_keeps_the_id_suffix(self):
+        client, runner = _pane_client(_pane_script())
+        long_title = (
+            "A very long child title that cannot possibly fit inside the "
+            "sixty unit pane limit " + "x" * 50
+        )
+
+        result = impl_mod._pane_session_spawner(
+            PANE_CHILD, PANE_WORKTREE, 60, _pane_env(),
+            client=client, child_title=long_title,
+        )
+
+        rename_label = runner.arguments()[1][3]
+        assert rename_label.endswith(f" - {PANE_CHILD}")
+        assert "\u2026" in rename_label
+        assert len(rename_label.encode("utf-16-le")) // 2 <= 60
+        assert result["pane_label"] == rename_label
+
+    def test_rename_failure_is_fail_open_and_the_session_still_runs(self):
+        """AC3: a failed rename is reported; split/start/prompt continue."""
+        client, runner = _pane_client([
+            {"stdout": fake.pane_info_response("w1:p9")},
+            {
+                "stdout": fake.error_response("rename_failed", "nope"),
+                "exit_code": 1,
+            },
+            {"stdout": fake.agent_started_response(PANE_AGENT_NAME, "w1:p9")},
+            {
+                "stdout": fake.agent_prompted_response(
+                    PANE_AGENT_NAME, "w1:p9", status="done",
+                )
+            },
+        ])
+
+        result = impl_mod._pane_session_spawner(
+            PANE_CHILD, PANE_WORKTREE, 60, _pane_env(),
+            client=client, child_title=PANE_TITLE,
+        )
+
+        assert result["success"] is True
+        assert result["agent_status"] == "done"
+        assert result["pane_label_updated"] is False
+        assert "rename_failed" in result["pane_label_reason"]
+        # The chain still reached the agent: nothing after the split was
+        # suppressed by the naming failure.
+        assert [argv[:2] for argv in runner.arguments()] == [
+            ["pane", "split"], ["pane", "rename"],
+            ["agent", "start"], ["agent", "prompt"],
+        ]
 
     def test_result_shape_is_a_superset_of_the_headless_spawner(self):
         client, _runner = _pane_client(_pane_script())
@@ -409,6 +496,7 @@ class TestPaneSessionSpawner:
     def test_start_failure_is_reported_with_the_created_pane(self):
         client, runner = _pane_client([
             {"stdout": fake.pane_info_response("w1:p9")},
+            {"stdout": fake.pane_info_response("w1:p9")},
             {
                 "stdout": fake.error_response(
                     "pane_not_found", "pane vanished",
@@ -425,7 +513,7 @@ class TestPaneSessionSpawner:
         assert "pane_not_found" in result["reason"]
         # The pane exists: the caller can retain/report it (AC4 next slice).
         assert result["pane_id"] == "w1:p9"
-        assert len(runner.arguments()) == 2
+        assert len(runner.arguments()) == 3
 
     def test_agent_not_ready_is_retried_within_the_readiness_budget(self):
         now = [0.0]
@@ -437,6 +525,7 @@ class TestPaneSessionSpawner:
             now[0] += seconds
 
         runner = fake.FakeHerdrRunner([
+            {"stdout": fake.pane_info_response("w1:p9")},
             {"stdout": fake.pane_info_response("w1:p9")},
             {
                 "stdout": fake.error_response(
@@ -464,14 +553,15 @@ class TestPaneSessionSpawner:
         )
 
         assert result["success"] is True
-        # split, start (not ready), start (ready), prompt
+        # split, rename, start (not ready), start (ready), prompt
         assert [argv[:2] for argv in runner.arguments()] == [
-            ["pane", "split"], ["agent", "start"],
+            ["pane", "split"], ["pane", "rename"], ["agent", "start"],
             ["agent", "start"], ["agent", "prompt"],
         ]
 
     def test_prompt_timeout_is_reported_as_a_timeout(self):
         client, _runner = _pane_client([
+            {"stdout": fake.pane_info_response("w1:p9")},
             {"stdout": fake.pane_info_response("w1:p9")},
             {"stdout": fake.agent_started_response(PANE_AGENT_NAME, "w1:p9")},
             {"stdout": fake.error_response("timeout", "wait expired"), "exit_code": 1},
@@ -516,9 +606,9 @@ class TestPaneSessionSpawner:
         )
 
         assert result["success"] is True
-        assert len(runner.kwargs) == 3
-        # Every herdr subprocess call (split, start, prompt) runs under the
-        # scaled timeout — the prompt wait (the long turn) above all.
+        assert len(runner.kwargs) == 4
+        # Every herdr subprocess call (split, rename, start, prompt) runs under
+        # the scaled timeout — the prompt wait (the long turn) above all.
         assert all(
             kwargs["timeout"] > child_budget for kwargs in runner.kwargs
         )
@@ -527,6 +617,7 @@ class TestPaneSessionSpawner:
         """AC1: a >60 s turn surfaces the herdr CLI's ``--timeout`` verdict,
         not the client's ``herdr call timed out`` kill message."""
         runner = fake.FakeHerdrRunner([
+            {"stdout": fake.pane_info_response("w1:p9")},
             {"stdout": fake.pane_info_response("w1:p9")},
             {"stdout": fake.agent_started_response(PANE_AGENT_NAME, "w1:p9")},
             {
@@ -546,7 +637,7 @@ class TestPaneSessionSpawner:
         assert "herdr call timed out" not in result["reason"]
         # The client did not kill the subprocess: the budget-scale timeout was
         # in place for the wait that produced the CLI verdict.
-        assert runner.kwargs[2]["timeout"] > child_budget
+        assert runner.kwargs[3]["timeout"] > child_budget
 
 
 class TestPaneEnvironmentIsolation:
@@ -732,11 +823,94 @@ class TestPhaseDrivePaneTransport:
         assert report["sessions_spawned"] == 1
         # The production selector chose the pane spawner: herdr really ran.
         assert [argv[:2] for argv in runner.arguments()] == [
-            ["pane", "split"], ["agent", "start"], ["agent", "prompt"],
+            ["pane", "split"], ["pane", "rename"],
+            ["agent", "start"], ["agent", "prompt"],
         ]
         entry = report["children_driven"][0]
         assert entry["id"] == PANE_CHILD
         assert entry["result"] == "finished"
+        assert entry["pane_label"] == f"Implement - {PANE_CHILD}"
+        assert entry["pane_label_updated"] is True
+
+    def test_drive_threads_the_child_title_into_the_pane_label(self, monkeypatch):
+        """AC1: the rename argv carries the child's display title."""
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv("HERDR_BIN_PATH", FAKE_HERDR_BIN)
+        client, runner = _pane_client(_pane_script())
+        parent_reports = [
+            {"success": True, "next_child": PANE_CHILD,
+             "worktree_path": PANE_WORKTREE},
+            {"success": True, "parent_advanced": True, "message": "advanced",
+             "children_processed": []},
+        ]
+
+        with (
+            patch.object(impl_mod, "wl_show", return_value={"id": "SA-PARENT"}),
+            patch.object(impl_mod, "wl_show_children", return_value=[
+                {
+                    "id": PANE_CHILD,
+                    "title": PANE_TITLE,
+                    "status": "open",
+                    "stage": "intake_complete",
+                },
+            ]),
+            patch.object(impl_mod, "_discover_worktree", return_value=""),
+            patch.object(impl_mod, "wl_add_comment", return_value=True),
+        ):
+            report = impl_mod.phase_drive(
+                "SA-PARENT",
+                parent_runner=lambda *a, **k: parent_reports.pop(0),
+                pane_sessions=True,
+                pane_client=client,
+            )
+
+        assert report["success"] is True
+        assert runner.arguments()[1] == [
+            "pane", "rename", "w1:p9",
+            f"Implement {PANE_TITLE} - {PANE_CHILD}",
+        ]
+
+    def test_injected_spawner_without_the_title_kwarg_still_runs(self):
+        """AC4: the ``spawn_session`` injection point is unchanged.
+
+        A test double (or an older caller) that does not accept ``child_title``
+        must still be called with the original four positional arguments, even
+        when the child carries a title.
+        """
+        seen: list[tuple] = []
+
+        def _headless(child_id, worktree_path, timeout, env, verbose=False):
+            seen.append((child_id, worktree_path, timeout, env))
+            return {"success": True, "returncode": 0, "reason": ""}
+
+        parent_reports = [
+            {"success": True, "next_child": PANE_CHILD,
+             "worktree_path": PANE_WORKTREE},
+            {"success": True, "parent_advanced": True, "message": "advanced",
+             "children_processed": []},
+        ]
+
+        with (
+            patch.object(impl_mod, "wl_show", return_value={"id": "SA-PARENT"}),
+            patch.object(impl_mod, "wl_show_children", return_value=[
+                {
+                    "id": PANE_CHILD,
+                    "title": PANE_TITLE,
+                    "status": "open",
+                    "stage": "intake_complete",
+                },
+            ]),
+            patch.object(impl_mod, "_discover_worktree", return_value=""),
+            patch.object(impl_mod, "wl_add_comment", return_value=True),
+        ):
+            report = impl_mod.phase_drive(
+                "SA-PARENT",
+                parent_runner=lambda *a, **k: parent_reports.pop(0),
+                spawn_session=_headless,
+            )
+
+        assert seen and seen[0][0] == PANE_CHILD
+        assert report["parent_advanced"] is True
 
     def test_drive_without_opt_in_keeps_the_headless_spawner(self):
         spawned: list[str] = []
@@ -842,9 +1016,10 @@ class TestPhaseDrivePaneTransport:
         assert report["success"] is False
         assert report["blocked_child"] == PANE_CHILD
         assert report["blocked_pane"] == "w1:p9"
-        # No `pane close` was ever issued: split, start, prompt only.
+        # No `pane close` was ever issued: split, rename, start, prompt only.
         assert [argv[:2] for argv in runner.arguments()] == [
-            ["pane", "split"], ["agent", "start"], ["agent", "prompt"],
+            ["pane", "split"], ["pane", "rename"],
+            ["agent", "start"], ["agent", "prompt"],
         ]
         assert report["children_driven"][0]["result"] == "blocked"
         retained = report["retained_panes"]
@@ -1543,7 +1718,7 @@ class TestPaneSpawnerArgvModelPinning:
         result, runner = _pane_spawn(model=_F2_MODEL)
 
         assert result["success"] is True
-        start_argv = runner.arguments()[1]
+        start_argv = runner.arguments()[2]
         assert start_argv == [
             "agent", "start", PANE_AGENT_NAME, "--kind", "pi",
             "--pane", "w1:p9", "--timeout", "300000",
@@ -1556,7 +1731,7 @@ class TestPaneSpawnerArgvModelPinning:
         """AC4 parity: the pane transport forwards no literal wildcard either."""
         _result, runner = _pane_spawn(model=_F2_SLASHED_MODEL)
 
-        start_argv = runner.arguments()[1]
+        start_argv = runner.arguments()[2]
         assert _F2_SLASHED_PROVIDER in start_argv
         assert _F2_SLASHED_MODEL_ID in start_argv
         assert not any("*" in arg or "?" in arg for arg in start_argv), (
@@ -1750,7 +1925,7 @@ class TestPhaseDrivePinsTheResolvedPair:
             )
 
         assert report["success"] is True
-        start_argv = runner.arguments()[1]
+        start_argv = runner.arguments()[2]
         assert start_argv[
             start_argv.index("--provider"):
         ] == [

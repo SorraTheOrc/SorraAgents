@@ -335,6 +335,49 @@ def compose_pane_title(existing_label, status, use_icons: bool = True) -> str:
     return truncate_pane_title(combined)
 
 
+#: Skill token that leads a drive-created child pane label.
+DRIVE_PANE_LABEL_TOKEN = "Implement"
+
+
+def compose_drive_pane_label(
+    work_item_id: str,
+    title: str | None = None,
+    *,
+    token: str = DRIVE_PANE_LABEL_TOKEN,
+) -> str:
+    """Compose the label a drive-created child pane carries from creation.
+
+    The label is ``"<token> <title> - <work-item-id>"``, falling back to
+    ``"<token> - <work-item-id>"`` when the child has no title. The trailing
+    `` - <work-item-id>`` shape is a contract: ContextHub's pane reaper
+    (``paneItemIdFromLabel``) parses it to look up ``needsProducerReview``, so
+    it is preserved even when the label exceeds herdr's
+    :data:`MAX_PANE_TITLE_LENGTH` (the descriptive part is truncated instead).
+
+    Args:
+        work_item_id: The child work-item id (the suffix contract).
+        title: The child's display title; blank/``None`` falls back to the
+            token alone.
+        token: The skill token that leads the label (``Implement``).
+
+    Returns:
+        A label of at most :data:`MAX_PANE_TITLE_LENGTH` UTF-16 units.
+    """
+    base = f"{token} {str(title or '').strip()}".strip()
+    if not work_item_id:
+        return truncate_pane_title(base)
+    suffix = f" - {work_item_id}"
+    full = f"{base}{suffix}"
+    if js_length(full) <= MAX_PANE_TITLE_LENGTH:
+        return full
+    budget = MAX_PANE_TITLE_LENGTH - js_length(suffix) - 1  # 1 for the ellipsis
+    if budget > 0:
+        head = _truncate_to_js_length(base, budget).rstrip()
+        if head:
+            return head + "\u2026" + suffix
+    return truncate_pane_title(full)
+
+
 # ---------------------------------------------------------------------------
 # herdr CLI interaction
 # ---------------------------------------------------------------------------
