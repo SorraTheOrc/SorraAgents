@@ -7217,6 +7217,39 @@ def _phase_label(context: str) -> str:
     return context or "unknown phase"
 
 
+_PROMPT_BYTES_PER_TOKEN_EST = 4
+"""Bytes-per-token divisor of the ``prompt_tokens_est`` estimate.
+
+A widely used rule of thumb for English/code text is ~4 UTF-8 bytes per
+model token. The estimate is deliberately cheap and deterministic — it is a
+size *signal* for the per-call timing line, not a billed token count — so an
+operator can compare a failing prompt with a succeeding one from the log alone
+(SA-0MWXYCEU800148UB AC2). The contract matches the C1 fixture's
+``estimate_prompt_tokens`` (``ceil(bytes / 4)``).
+"""
+
+
+def _measure_prompt(prompt: str) -> dict:
+    """Measure an outgoing prompt's size in bytes and estimated tokens.
+
+    The measurement is taken from the prompt text itself *before* the pi
+    subprocess is launched, so it survives every return path — including a
+    provider error whose stream carries no ``agent_end`` usage block, where
+    the stream-derived ``input_tokens`` measurement is necessarily absent
+    (SA-0MWXYCEU800148UB AC1/AC3).
+
+    Returns:
+        ``{"prompt_bytes": <utf-8 byte length>,
+        "prompt_tokens_est": <ceil(bytes / 4)>}``.
+    """
+    prompt_bytes = len(prompt.encode("utf-8"))
+    divisor = _PROMPT_BYTES_PER_TOKEN_EST
+    return {
+        "prompt_bytes": prompt_bytes,
+        "prompt_tokens_est": (prompt_bytes + divisor - 1) // divisor,
+    }
+
+
 def _provider_error_evidence(provider_error: str, context: str, model: str,
                              attempts: int | None = None,
                              elapsed_seconds: float | None = None) -> str:
@@ -7352,6 +7385,11 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     provider_error: str | None = None
     stdout = ""
     stderr = ""
+    # Pre-launch prompt-size measurement (SA-0MWXYCEU800148UB AC1/AC3):
+    # measured from the outgoing prompt text before launch so every return
+    # path carries it — including a provider error whose stream has no
+    # ``agent_end`` usage block, where ``input_tokens`` is absent.
+    prompt_size = _measure_prompt(prompt)
     # Wall-clock baseline for per-call timing instrumentation. Measures the
     # full call including any provider-error retries so operators can see the
     # true per-call duration in the Phase 2 performance baseline. Routed
@@ -7430,6 +7468,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                         "extracted_text": "",
                         "_timeout": True,
                         "elapsed_seconds": _call_timer.elapsed,
+                        **prompt_size,
                     }
         except TimeoutError as exc:
             # Ceiling saturated past the bounded wait: do not launch yet
@@ -7449,6 +7488,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                 "extracted_text": "",
                 "_concurrency_timeout": True,
                 "elapsed_seconds": _call_timer.elapsed,
+                **prompt_size,
             }
 
         # Detect provider errors (e.g. "finish_reason: error" where the model
@@ -7489,11 +7529,12 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             "_provider_error_attempts": attempt,
             "_provider_error_retried": attempt > 1,
             "elapsed_seconds": elapsed_seconds,
+            **prompt_size,
         }
 
     raw = stdout or ""
     if not raw:
-        return {"verdict": "unmet", "evidence": "", "raw_stdout": stdout, "raw_stderr": stderr, "elapsed_seconds": elapsed_seconds, **retry_meta}
+        return {"verdict": "unmet", "evidence": "", "raw_stdout": stdout, "raw_stderr": stderr, "elapsed_seconds": elapsed_seconds, **retry_meta, **prompt_size}
 
     # Parse JSON lines looking for the final agent_end message
     text = extract_pi_text(raw)
@@ -7524,6 +7565,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             ),
             "elapsed_seconds": elapsed_seconds,
             **retry_meta,
+            **prompt_size,
         }
 
     # Input-token capture (AC2 of SA-0MSISKM8F004NW1U): the pi JSON stream's
@@ -7546,12 +7588,13 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                 "elapsed_seconds": elapsed_seconds,
                 "input_tokens": input_tokens,
                 **retry_meta,
+                **prompt_size,
             }
     except json.JSONDecodeError:
         pass
 
     # If Pi returned free-form text, use it as evidence and default to met
-    return {"verdict": "met", "evidence": text.strip()[:200], "raw_stdout": stdout, "raw_stderr": stderr, "extracted_text": text, "elapsed_seconds": elapsed_seconds, "input_tokens": input_tokens, **retry_meta}
+    return {"verdict": "met", "evidence": text.strip()[:200], "raw_stdout": stdout, "raw_stderr": stderr, "extracted_text": text, "elapsed_seconds": elapsed_seconds, "input_tokens": input_tokens, **retry_meta, **prompt_size}
 
 
 def _truncate_raw_output(raw: str | None, limit: int) -> str:
@@ -10533,6 +10576,17 @@ def _call_pi_and_maybe_log(issue_id: str, context: str, prompt: str,
         input_tokens = result.get("input_tokens")
         if input_tokens is not None:
             timing += f" input_tokens={input_tokens}"
+        # Measured prompt size (SA-0MWXYCEU800148UB AC2): unlike
+        # ``input_tokens``, this is captured before launch, so it is present
+        # for a failing provider call that emitted no usage block. An operator
+        # can compare a failing prompt's size with a succeeding one from the
+        # timing line alone.
+        prompt_bytes = result.get("prompt_bytes")
+        if prompt_bytes is not None:
+            timing += f" prompt_bytes={prompt_bytes}"
+            prompt_tokens_est = result.get("prompt_tokens_est")
+            if prompt_tokens_est is not None:
+                timing += f" prompt_tokens_est={prompt_tokens_est}"
         if ac_count is not None:
             timing += f" ac_count={ac_count}"
             if ac_count > 0:
@@ -10607,6 +10661,8 @@ def _call_pi_and_maybe_log(issue_id: str, context: str, prompt: str,
             "provider_error_retried": result.get("_provider_error_retried"),
             "elapsed_seconds": result.get("elapsed_seconds"),
             "input_tokens": result.get("input_tokens"),
+            "prompt_bytes": result.get("prompt_bytes"),
+            "prompt_tokens_est": result.get("prompt_tokens_est"),
             "prompt": prompt[:1000],
         }
         try:

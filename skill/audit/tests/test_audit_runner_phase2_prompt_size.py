@@ -12,17 +12,11 @@ Measurement contract (implemented by C3, SA-0MWXYCEU800148UB)::
     prompt_bytes      = len(prompt.encode("utf-8"))
     prompt_tokens_est = ceil(prompt_bytes / 4)   # ~4 bytes/token
 
-The measured fields must be attached to the call result dict, appended to the
+The measured fields are attached to the call result dict, appended to the
 per-call timing line (``prompt_bytes=<n> prompt_tokens_est=<n>``) and recorded
 in the debug-log entry — on the success path **and** on a provider-error path
 whose stream carries no ``agent_end`` usage block (so the failing prompt size
 is never lost).
-
-Test-first state: the capture assertions (AC2/AC3) are marked
-``xfail(strict=True)`` until C3 lands; C3's key files include this module, so
-it removes the markers when the production measurement arrives. They were
-verified RED against the pre-change implementation: without the markers every
-capture assertion fails on the absent ``prompt_bytes`` key.
 """
 
 from __future__ import annotations
@@ -50,18 +44,6 @@ from audit.tests.fixtures.large_parent_phase2 import (
     estimate_prompt_tokens,
     measure_prompt,
     offline_runner,
-)
-
-#: Item that lands the production measurement and removes the red markers.
-C3_WORK_ITEM = "SA-0MWXYCEU800148UB"
-
-RED_UNTIL_C3 = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Prompt-size capture is landed by C3 "
-        f"({C3_WORK_ITEM}); this test is the red-first contract and C3 removes "
-        "the marker."
-    ),
 )
 
 
@@ -106,6 +88,19 @@ def _provider_error_stream(message: str = "boom") -> str:
             "errorMessage": message,
         }],
     })
+
+
+def _offline_subprocess_run(cmd, *_args, **_kwargs):
+    """Kwarg-tolerant stand-in for ``subprocess.run`` on the transport path.
+
+    The production prompts are assembled from the offline ``runner`` fixture,
+    but scope validation and same-repository probes call ``subprocess.run``
+    directly. Pinning it to :func:`offline_runner` keeps every git probe
+    hermetic, so the ``Popen`` transport mock below is never re-entered from
+    inside ``subprocess.run`` (a ``ValueError`` unpacking the mocked
+    ``communicate``).
+    """
+    return offline_runner(cmd)
 
 
 def _run_call_pi(prompt: str, *, stream: str, max_retries: int = 0) -> dict:
@@ -187,7 +182,6 @@ class TestLargeParentFixtureShape:
 
 
 class TestPromptSizeCapturedOnSuccess:
-    @RED_UNTIL_C3
     def test_call_result_carries_measured_prompt_size(self, captured_prompt):
         result = _run_call_pi(captured_prompt, stream=_valid_stream())
 
@@ -197,7 +191,6 @@ class TestPromptSizeCapturedOnSuccess:
         # The existing stream-derived measurement is untouched.
         assert result["input_tokens"] == 8517
 
-    @RED_UNTIL_C3
     def test_timing_line_reports_measured_prompt_size(self, captured_prompt, capsys):
         process = mock.MagicMock()
         process.communicate.return_value = (_valid_stream(), "")
@@ -221,7 +214,6 @@ class TestPromptSizeCapturedOnSuccess:
             f"prompt_tokens_est={estimate_prompt_tokens(prompt_bytes)}" in timing
         )
 
-    @RED_UNTIL_C3
     def test_debug_entry_carries_measured_prompt_size(self, captured_prompt):
         process = mock.MagicMock()
         process.communicate.return_value = (_valid_stream(), "")
@@ -250,7 +242,6 @@ class TestPromptSizeCapturedOnSuccess:
 
 
 class TestPromptSizeCapturedOnProviderError:
-    @RED_UNTIL_C3
     def test_call_result_carries_measured_prompt_size_on_provider_error(
         self, captured_prompt,
     ):
@@ -267,13 +258,21 @@ class TestPromptSizeCapturedOnProviderError:
         assert result["prompt_bytes"] == prompt_bytes
         assert result["prompt_tokens_est"] == estimate_prompt_tokens(prompt_bytes)
 
-    @RED_UNTIL_C3
     def test_failing_phase2_call_keeps_prompt_size_in_timing_and_debug_log(
         self, large_parent_fixture, capsys,
     ):
         process = mock.MagicMock()
         process.communicate.return_value = (_provider_error_stream(), "")
+        # The per-call transport mock patches ``subprocess.Popen`` globally, so
+        # it also intercepts the ``subprocess.run`` used by FILE SCOPE
+        # validation when a leaked ``_ACTIVE_AUDIT_ROOT`` makes the run look
+        # like an in-progress audit. A direct caller is outside a run, so pin
+        # that contract (``None``) and keep this test deterministic.
         with mock.patch.object(
+            audit_runner, "_ACTIVE_AUDIT_ROOT", None,
+        ), mock.patch.object(
+            audit_runner.subprocess, "run", _offline_subprocess_run
+        ), mock.patch.object(
             audit_runner.subprocess, "Popen", return_value=process
         ), mock.patch.object(
             audit_runner.time, "sleep"
