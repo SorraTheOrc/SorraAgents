@@ -1,17 +1,10 @@
 """Finish placement gate vs a dirty main checkout (SA-0MWRSD7D9007SU4V).
 
-Test-first slice for SA-0MWRCSJK8000H9HA. A driven child's session writes into
-the **main checkout** (e.g. an absolute path: ``cd <main-checkout> && printf …
-> /abs/path``) and then runs ``implement.py finish`` from inside its own
-worktree. The finish placement gate must refuse that run, naming the offending
-paths and the worktree, even though ``cwd`` is inside the worktree.
-
-Today :func:`implement._worktree_placement_violation` returns ``None``
-immediately when ``cwd`` is the worktree or below it (condition 1), and again
-when the worktree itself holds changes (condition 3) — the normal driven-child
-shape — so the incident is silently finalised. This module pins the contract
-the fix (the parent item) must satisfy; the new expectations are
-``xfail(strict=True)`` and must be un-marked when the fix lands.
+Refuses a driven child's write into the **main checkout** — for example an
+absolute path: ``cd <main-checkout> && printf … > /abs/path`` — even when
+``cwd`` is inside the worktree and the worktree also holds committed work.
+The refusal names the offending paths and the worktree. This is the landed
+contract for SA-0MWRCSJK8000H9HA (implemented by SA-0MWRSDBXS00131J5).
 
 Covered here:
 
@@ -55,13 +48,6 @@ from skill.implement.tests.test_implement_push_from_worktree import (
 PARENT_BRANCH = "dev"
 WORK_ITEM = "WL-TESTPLACE"
 CHILD_BRANCH = f"wl-{WORK_ITEM}"
-
-#: The parent item whose implementation removes these ``xfail`` markers.
-PARENT_ITEM = "SA-0MWRCSJK8000H9HA"
-_FIX_PENDING = (
-    f"test-first slice for {PARENT_ITEM}: the finish placement gate must "
-    "refuse main-checkout work when cwd is inside the child worktree"
-)
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +143,6 @@ def _assert_recovery_contract(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_committed_worktree_with_modified_main_tracked_file_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -173,7 +158,6 @@ def test_committed_worktree_with_modified_main_tracked_file_is_refused(
     assert violation is not None
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_uncommitted_worktree_with_modified_main_tracked_file_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -220,7 +204,6 @@ def test_committed_worktree_with_worklog_and_declared_dirt_is_allowed(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_fake_child_writing_an_absolute_path_under_main_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -240,7 +223,6 @@ def test_fake_child_writing_an_absolute_path_under_main_is_refused(
     assert str(target) in violation
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_violation_message_pins_recovery_instruction_and_cwd_rule(
     tmp_path: Path,
 ) -> None:
@@ -449,7 +431,6 @@ def _run_finish_from_worktree(sandbox: dict, monkeypatch: pytest.MonkeyPatch):
     return report, mocks
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_finish_refuses_a_child_that_left_the_main_checkout_dirty(
     sandbox: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -476,7 +457,6 @@ def test_finish_refuses_a_child_that_left_the_main_checkout_dirty(
     assert "src/app.ts" in comment.args[1]
 
 
-@pytest.mark.xfail(strict=True, reason=_FIX_PENDING)
 def test_finish_refuses_a_fake_child_absolute_path_write_under_main(
     sandbox: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

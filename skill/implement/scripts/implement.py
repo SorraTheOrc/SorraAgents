@@ -3179,6 +3179,38 @@ def _surface_postfix_prose(
     return _surface_extension_prose(extension, "postfix", json_output, report)
 
 
+def _expand_untracked_directory(repo_root: str, directory: str) -> list[str]:
+    """Expand a wholly-untracked directory entry into its individual files.
+
+    ``git status --porcelain`` collapses an untracked directory to a single
+    ``dir/`` entry. A placement-violation message must name the file that was
+    actually written — the incident shape wrote
+    ``tests/helpers/fake-tools.ts`` and the operator needs that path, not its
+    parent — so the entry is expanded with
+    ``git ls-files --others --exclude-standard``. Falls back to the directory
+    entry itself when the expansion cannot be read or yields nothing, so a
+    change surface is never silently dropped.
+
+    Args:
+        repo_root: The checkout the entry belongs to.
+        directory: The untracked directory entry (with a trailing ``/``).
+
+    Returns:
+        The git-reported untracked file paths under *directory*, or
+        ``[directory]`` when none can be resolved.
+    """
+    result = run_cmd(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", directory],
+        cwd=repo_root,
+        capture=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return [directory]
+    files = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return files or [directory]
+
+
 def _main_checkout_offending_paths(
     repo_root: str, expected_dirty: tuple[str, ...] = ()
 ) -> list[str]:
@@ -3218,8 +3250,18 @@ def _main_checkout_offending_paths(
         is_surface, reported = _dirty_entry_is_change_surface(
             repo_root, file_path, expected_dirty
         )
-        if is_surface:
-            paths.extend(reported)
+        if not is_surface:
+            continue
+        for reported_path in reported:
+            if reported_path.endswith("/"):
+                # An untracked directory is collapsed by git; name the files.
+                for expanded in _expand_untracked_directory(
+                    repo_root, reported_path
+                ):
+                    if not _path_is_expected_dirty(expanded, expected_dirty):
+                        paths.append(expanded)
+            else:
+                paths.append(reported_path)
     return sorted(set(paths))
 
 
@@ -17871,6 +17913,20 @@ def phase_parent(
                         cid, title, child.get("status", ""), worktree_path
                     )
                     continue
+                # The worktree holding work does NOT exempt the main checkout
+                # (parent SA-0MWRCSJK8000H9HA): a child that left an abandoned
+                # edit in the main checkout while committing a slice in its
+                # worktree must fail closed before finish is ever run.
+                violation = _child_main_checkout_violation(
+                    cid,
+                    worktree_path,
+                    parent_branch,
+                    baseline=_resolve_child_baseline(
+                        cid, worktree_path, parent_branch
+                    ),
+                )
+                if violation:
+                    return _fail_placement(cid, violation)
                 if _run_finish(cid, title) is None:
                     return report
             elif worktree_path:
@@ -17935,6 +17991,19 @@ def phase_parent(
                     cid, title, child.get("status", ""), worktree_path
                 )
                 continue
+            # Same tightened rule as the skip-in-progress branch: the worktree
+            # holding work never suppresses the main-checkout scan, so a
+            # stray write is reported fail-closed before finish runs.
+            violation = _child_main_checkout_violation(
+                cid,
+                worktree_path,
+                parent_branch,
+                baseline=_resolve_child_baseline(
+                    cid, worktree_path, parent_branch
+                ),
+            )
+            if violation:
+                return _fail_placement(cid, violation)
             if _run_finish(cid, title) is None:
                 return report
             continue
@@ -23117,6 +23186,22 @@ def _printable_path_listing(paths: list[str], limit: int = 20) -> str:
     return listing
 
 
+def _absolute_path_listing(
+    root: str | Path, paths: list[str], limit: int = 20
+) -> str:
+    """Render repo-relative offending paths as absolute paths.
+
+    A placement-violation message must name the file a stray write actually
+    touched. The incident wrote an **absolute** path under the main checkout
+    (``cd <main-checkout> && printf … > /abs/path``), so naming the absolute
+    path is the unambiguous recovery evidence. The repo-relative form remains
+    a substring of it, so either form is recognisable in the message.
+    """
+    return _printable_path_listing(
+        [str((Path(root) / p).resolve()) for p in paths], limit=limit
+    )
+
+
 def _placement_path_listing(paths: list[str], parent_branch: str) -> str:
     """Render the evidence for one placement-violation change surface.
 
@@ -23203,7 +23288,8 @@ def _split_offending_by_baseline(
 
     With no baseline — or a baseline that does not cover the surface — every
     path is treated as post-baseline, so the message is byte-identical to the
-    legacy wording and detection is never weakened.
+    legacy wording and detection is never weakened. Attribution itself is
+    delegated to the single seam :func:`_attributable_foreign_paths`.
 
     Args:
         baseline: The session-baseline record (or raw surface mapping), or
@@ -23215,15 +23301,9 @@ def _split_offending_by_baseline(
         A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
         union is exactly *offending* (no path is dropped or duplicated).
     """
-    surfaces = _baseline_surfaces(baseline)
-    entry = surfaces.get(str(surface.resolve())) or {}
-    if not isinstance(entry, dict):
-        return list(offending), []
-    base_dirty = set(entry.get("dirty") or [])
-    if not base_dirty:
-        return list(offending), []
-    post = sorted(p for p in offending if p not in base_dirty)
-    pre = sorted(p for p in offending if p in base_dirty)
+    post = _attributable_foreign_paths(surface, offending, baseline=baseline)
+    post_set = set(post)
+    pre = sorted(p for p in offending if p not in post_set)
     return post, pre
 
 
@@ -23237,6 +23317,65 @@ def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
     # A raw surface mapping (surface abs-path keys → entries) is also
     # accepted, mirroring :func:`_foreign_surface_offenders_since`.
     return baseline if all(isinstance(k, str) for k in baseline) else {}
+
+
+def _attributable_foreign_paths(
+    surface_root: str | Path,
+    dirty_paths: list[str],
+    *,
+    baseline: dict[str, Any] | None = None,
+) -> list[str]:
+    """Single attribution seam for foreign dirty paths in the placement guards.
+
+    Both placement guards — :func:`_child_main_checkout_violation` and
+    :func:`_worktree_placement_violation` — route **every** foreign dirty
+    path through this one predicate, so the decision "is this path evidence
+    of a stray write?" lives in exactly one place.
+
+    With ``baseline is None`` every supplied path is a change surface: this is
+    today's fail-closed classification. With a baseline record, only paths
+    that **appeared or changed** since the baseline are attributable — a path
+    absent from the surface's recorded dirty set, or one whose porcelain
+    status differs from the recorded status. Pre-existing ambient dirt is
+    therefore never attributed to a session.
+
+    The blocked baseline items (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS)
+    plug in **here**: they refine how the baseline is captured and compared
+    without restructuring either guard.
+
+    Args:
+        surface_root: The change surface the paths belong to (the main
+            checkout or a registered sibling worktree).
+        dirty_paths: The surface's non-excluded dirty paths, as classified by
+            :func:`_main_checkout_offending_paths`.
+        baseline: Optional session-baseline record (or raw surface mapping).
+            ``None`` treats every path as a change surface.
+
+    Returns:
+        The subset of *dirty_paths* attributable to the session, sorted.
+    """
+    if baseline is None:
+        return list(dirty_paths)
+    surfaces = _baseline_surfaces(baseline)
+    surface = Path(surface_root).resolve()
+    entry = surfaces.get(str(surface))
+    if not isinstance(entry, dict):
+        # The surface is absent from the baseline: it is entirely new, so
+        # every dirty path on it appeared since the baseline.
+        return list(dirty_paths)
+    base_dirty = set(entry.get("dirty") or [])
+    base_status = entry.get("status") or {}
+    if not base_dirty and not base_status:
+        return list(dirty_paths)
+    current_status = _surface_status_map(
+        surface, expected_dirty_paths(str(surface))
+    )
+    attributable: list[str] = []
+    for path in dirty_paths:
+        status_changed = current_status.get(path) != base_status.get(path)
+        if path not in base_dirty or status_changed:
+            attributable.append(path)
+    return sorted(attributable)
 
 
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
@@ -23517,22 +23656,35 @@ def _worktree_placement_violation(
     """Return an error message when implementation work landed outside the worktree.
 
     All implementation work must happen inside the worktree created by
-    ``implement.py start``. A violation exists only when ALL of:
+    ``implement.py start``. A violation exists when:
 
-    1. the current directory is not the worktree (or a subdirectory of it),
-    2. another change surface holds the work — the main checkout holds
-       uncommitted changes outside ``.worklog/``, or the cwd resolves into a
-       **registered sibling worktree** of the same repository that holds
-       changes (SA-0MW5FIJNQ002Z24I). Each surface is classified with its own
+    1. another change surface holds attributable work — the main checkout
+       holds uncommitted changes outside ``.worklog/``, or (when the cwd
+       resolves into a **registered sibling worktree** of the same repository
+       and the child's own worktree holds no work) that sibling holds changes
+       (SA-0MW5FIJNQ002Z24I). Each surface is classified with its own
        ``ignoreDirtyPaths`` declaration and a dirty submodule is expanded
        into its inner changes (RISE-0MWOIAXAG008HMK3), and
-    3. the worktree itself holds NO changes (no dirty files and no commits
-       ahead of the parent branch) — i.e. the work was done in the main
-       checkout or a sibling worktree, not the worktree.
+    2. the changes are **attributable**: with no baseline every non-excluded
+       dirty path counts (fail closed); with a session baseline only paths
+       that appeared since it count.
 
-    Condition 3 keeps the gate precise: pre-existing/unrelated dirt in the
-    main checkout (or in a sibling item's tree) does not block a legitimate
-    finish when the work actually lives in the worktree.
+    The cwd condition no longer short-circuits the guard: a cwd inside the
+    worktree (the normal driven-child shape) still lets the main-checkout
+    scan run, because a child can write through an absolute path under the
+    main checkout while its cwd is the worktree. cwd is retained only to
+    resolve *which* surface it sits in — the sibling determination — which
+    keeps the sibling exemption unchanged (a dirty sibling is not evidence
+    while the child's own worktree holds work).
+
+    The worktree's own state decides only *which* of the two messages is
+    produced: one when the worktree holds no work, and one when the worktree
+    holds work AND the main checkout also holds changes.
+
+    Every foreign dirty path is classified through the single attribution
+    seam :func:`_attributable_foreign_paths`; the blocked baseline items
+    (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS) plug in there without
+    restructuring this guard.
 
     Args:
         worktree_path: Absolute path to the worktree.
@@ -23540,35 +23692,38 @@ def _worktree_placement_violation(
             ``os.getcwd()``).
         repo_root: Main repo root (defaults to discovery from *cwd*).
         parent_branch: Branch the worktree forked from (default: ``dev``).
-        baseline: Optional session-baseline record. When supplied, the
-            sibling-branch message splits its dirty paths into post-baseline
-            offenders and pre-existing dirt, adding the pre-dates clause
-            (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged: a dirty live
-            sibling containing cwd is still a violation.
+        baseline: Optional session-baseline record. When supplied, only paths
+            that appeared since the baseline are attributable (on both the
+            sibling and main-checkout surfaces), so pre-existing ambient
+            dirt never blocks a finish (RISE-0MWOIAXAG008HMK3 AC3).
 
     Returns:
         An actionable error message string (naming both roots when the work
-        landed in a sibling worktree) if placement is violated, otherwise
-        ``None``.
+        landed in a sibling worktree and naming every offending path) if
+        placement is violated, otherwise ``None``.
     """
     wt = Path(worktree_path).resolve()
     cur = Path(cwd or os.getcwd()).resolve()
-    if cur == wt or wt in cur.parents:
-        return None  # already inside the worktree
 
     root = Path(repo_root or _get_repo_root(cur) or cur).resolve()
     root_expected = expected_dirty_paths(str(root))
+    wt_expected = expected_dirty_paths(str(wt))
+
+    # The worktree's state decides only *which* message is produced below —
+    # it never suppresses the main-checkout scan.
+    worktree_has_changes = _git_path_has_changes(
+        wt, parent_branch, expected_dirty=wt_expected
+    )
 
     # A cwd inside a *sibling* worktree is a foreign write surface: the main
     # checkout scan below would miss changes written into another item's
     # linked worktree entirely, so a registered sibling that contains cwd is
-    # checked explicitly as its own surface (SA-0MW5FIJNQ002Z24I).
+    # checked explicitly as its own surface (SA-0MW5FIJNQ002Z24I). The sibling
+    # exemption is unchanged: when the child's own worktree holds work, a
+    # dirty sibling is not evidence and the scan falls through to the main
+    # checkout.
     sibling = _sibling_worktree_containing(cur, root, wt)
-    if sibling is not None:
-        if _git_path_has_changes(
-            wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-        ):
-            return None  # work lives in the worktree; sibling dirt is unrelated
+    if sibling is not None and not worktree_has_changes:
         # Resolve the *sibling's own* expected-dirty declaration, not the
         # root repo's: a linked worktree is a checkout of the project and may
         # carry its own ``ignoreDirtyPaths`` (RISE-0MWOIAXAG008HMK3 AC1).
@@ -23582,7 +23737,8 @@ def _worktree_placement_violation(
             # Split the full dirty set into post-baseline offenders and
             # pre-existing dirt when a baseline was supplied, so the clause
             # names only what pre-dates the session and no path is listed
-            # twice (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged.
+            # twice (RISE-0MWOIAXAG008HMK3 AC3). Both sides go through the
+            # single attribution seam.
             post, pre = _split_offending_by_baseline(
                 baseline, sibling, offending
             )
@@ -23604,25 +23760,41 @@ def _worktree_placement_violation(
                 f"Move these changes into {wt} (or discard them), then "
                 f"re-run `implement.py finish`."
             )
-        # A clean sibling is not evidence; fall through to the main-checkout
-        # scan, which still applies when the work landed there instead.
+        # A clean (or exempt) sibling is not evidence; fall through to the
+        # main-checkout scan, which still applies when the work landed there.
 
-    if not git_has_dirty_files(
-        git_status(cwd=str(root)), expected_dirty=root_expected, repo_root=root
-    ):
-        return None  # main checkout clean; work must be in the worktree
+    # The main-checkout scan runs for every cwd — including the normal
+    # driven-child shape where cwd is the worktree. Every non-excluded path
+    # is attributed through the single seam (baseline-aware when supplied).
+    main_offending = _attributable_foreign_paths(
+        root,
+        _main_checkout_offending_paths(str(root), expected_dirty=root_expected),
+        baseline=baseline,
+    )
+    if not main_offending:
+        return None  # main checkout clean, or only pre-existing/ambient dirt
 
-    if _git_path_has_changes(
-        wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-    ):
-        return None  # work lives in the worktree; main-checkout dirt is unrelated
-
+    evidence = _absolute_path_listing(root, main_offending)
+    if worktree_has_changes:
+        return (
+            f"Work found in the main checkout at {root} as well as in the "
+            f"worktree {wt}: the worktree holds changes, but the main "
+            f"checkout also holds uncommitted changes that were not moved "
+            f"into it. Every implementation write must resolve inside the "
+            f"worktree — `cwd` alone is not sufficient. Offending "
+            f"main-checkout paths:\n{evidence}\n"
+            f"Move these changes into {wt} (or discard them), then re-run "
+            f"`implement.py finish`."
+        )
     return (
         f"Work done outside the worktree: uncommitted changes were found in "
         f"the main checkout at {root} while the worktree {wt} contains no "
         f"changes. All implementation work MUST be done in the worktree "
-        f"created by `implement.py start`. Move your changes into the "
-        f"worktree and re-run `implement.py finish`."
+        f"created by `implement.py start`, so every write path must resolve "
+        f"inside the worktree — `cwd` alone is not sufficient. Offending "
+        f"main-checkout paths:\n{evidence}\n"
+        f"Move your changes into the worktree ({wt}) and re-run "
+        f"`implement.py finish`."
     )
 
 
@@ -23793,23 +23965,17 @@ def _foreign_surface_offenders_since(
     offenders: list[dict[str, Any]] = []
     for surface, cur in current.items():
         base = surfaces.get(surface)
-        cur_dirty = set(cur.get("dirty", []))
+        cur_dirty = sorted(cur.get("dirty", []))
+        # Every foreign dirty path goes through the single attribution seam,
+        # so a later baseline refinement (SA-0MWM88CIH0026QXI /
+        # SA-0MWM88J2D001HFMS) needs no change here.
+        offending = _attributable_foreign_paths(
+            surface, cur_dirty, baseline=baseline
+        )
         if base is None:
-            new_paths = sorted(cur_dirty)
-            status_changed: list[str] = []
             ahead_added = bool(cur.get("ahead", 0))
         else:
-            base_dirty = set(base.get("dirty", []))
-            new_paths = sorted(cur_dirty - base_dirty)
-            base_status = base.get("status", {}) or {}
-            cur_status = cur.get("status", {}) or {}
-            status_changed = sorted(
-                p
-                for p in cur_dirty & base_dirty
-                if cur_status.get(p) != base_status.get(p)
-            )
             ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
-        offending = sorted(set(new_paths) | set(status_changed))
         if offending or ahead_added:
             offenders.append(
                 {
@@ -23962,6 +24128,8 @@ def _format_baseline_violation(
     offenders: list[dict[str, Any]],
     parent_branch: str,
     baseline: dict[str, Any] | None = None,
+    *,
+    worktree_has_changes: bool = False,
 ) -> str:
     """Render a post-baseline placement violation naming paths and roots.
 
@@ -23972,6 +24140,10 @@ def _format_baseline_violation(
     surface, the message adds a labelled pre-dates clause naming those paths
     (RISE-0MWOIAXAG008HMK3 AC3), so the operator can tell "this child wrote
     here" from "this was already dirty".
+
+    *worktree_has_changes* selects between the two distinct main-checkout
+    messages (AC5): when the worktree also holds work, the message states that
+    both surfaces changed; otherwise it states the worktree holds no work.
     """
     surfaces: dict[str, Any] = {}
     if isinstance(baseline, dict):
@@ -23984,14 +24156,30 @@ def _format_baseline_violation(
         paths = list(offender.get("paths") or [])
         pre_clause = _preexisting_dirt_clause(surfaces, offender, paths)
         if surface.resolve() == root.resolve():
-            parts.append(
-                f"Child {child_id} produced changes in the main checkout at "
-                f"{root} instead of its worktree {wt} since its session "
-                f"baseline. The worktree has no changes (no dirty files and "
-                f"no commits ahead of {parent_branch}). Offending "
-                f"main-checkout paths:\n{_printable_path_listing(paths)}"
-                f"{pre_clause}"
-            )
+            if worktree_has_changes:
+                parts.append(
+                    f"Child {child_id} produced changes in the main checkout "
+                    f"at {root} as well as in its worktree {wt} since its "
+                    f"session baseline. The worktree holds changes, but the "
+                    f"main checkout also holds changes that appeared after "
+                    f"the baseline and must be moved into the worktree — "
+                    f"`cwd` alone is not sufficient, every write path must "
+                    f"resolve inside the worktree. Offending main-checkout "
+                    f"paths:\n{_absolute_path_listing(root, paths)}"
+                    f"{pre_clause}"
+                )
+            else:
+                parts.append(
+                    f"Child {child_id} produced changes in the main checkout "
+                    f"at {root} instead of its worktree {wt} since its "
+                    f"session baseline. The worktree has no changes (no "
+                    f"dirty files and no commits ahead of {parent_branch}), "
+                    f"so the work did not land in its own worktree — `cwd` "
+                    f"is not sufficient, every write path must resolve "
+                    f"inside the worktree. Offending main-checkout "
+                    f"paths:\n{_absolute_path_listing(root, paths)}"
+                    f"{pre_clause}"
+                )
             continue
         ahead_note = (
             f" The sibling gained commits ahead of {parent_branch} after "
@@ -24033,25 +24221,36 @@ def _child_main_checkout_violation(
     even ``cd`` into **another item's linked worktree** and write there
     (SA-0MW5FIJNQ002Z24I). This guard detects that failure after the fact so
     ``phase_parent``/``phase_drive`` fail closed instead of silently
-    proceeding. A violation exists only when ALL of:
+    proceeding. A violation exists when:
 
-    1. the child is non-terminal (the caller enforces this),
-    2. another change surface holds the work — the main checkout holds
-       uncommitted changes outside ``.worklog/``, or a **registered sibling
-       worktree** of the same repository holds changes and is a *live*
-       surface (:func:`_is_live_foreign_surface` — stale debris from stale
-       scratch trees and terminal items is never evidence). Each surface is
+    1. the child is non-terminal (the caller enforces this), and
+    2. another change surface holds attributable work — the main checkout
+       holds uncommitted changes outside ``.worklog/``, or (when the child's
+       own worktree holds no work) a **registered sibling worktree** of the
+       same repository holds changes and is a *live* surface
+       (:func:`_is_live_foreign_surface` — stale debris from stale scratch
+       trees and terminal items is never evidence). Each surface is
        classified with **its own** ``ignoreDirtyPaths`` declaration, and a
        dirty submodule is expanded into its inner changes
-       (:func:`_dirty_entry_is_change_surface`, RISE-0MWOIAXAG008HMK3), and
-    3. the child's worktree holds NO changes (no dirty files and no commits
-       ahead of the parent branch) — so the work did not land in the worktree.
+       (:func:`_dirty_entry_is_change_surface`, RISE-0MWOIAXAG008HMK3).
 
-    Condition 3 keeps the guard precise: pre-existing/unrelated dirt in the
-    main checkout (or in a sibling item's tree) does not block a child whose
-    work legitimately lives in its worktree. This mirrors
-    :func:`_worktree_placement_violation`, minus the cwd-sensitive check that
-    only applies to ``phase_finish``.
+    The child's own worktree deciding *whether* the main checkout is
+    inspected is the logic gap this guard closes (parent
+    SA-0MWRCSJK8000H9HA): a non-terminal child's non-excluded main-checkout
+    dirt is a violation **even when the worktree also holds work** — the
+    2026-11-22 incident shape (an abandoned main-checkout edit plus a
+    committed slice in the worktree). The worktree's state decides only
+    *which* message is produced. Pre-existing ambient dirt is exempted by the
+    **session baseline**, not by the worktree's state. The sibling-surface
+    exemption is unchanged: a dirty sibling is not evidence while the
+    child's own worktree holds work (parent constraint).
+
+    Every foreign dirty path is classified through the single attribution
+    seam :func:`_attributable_foreign_paths`; with no baseline it treats each
+    non-excluded path as a change surface (fail closed), and with a baseline
+    it keeps only paths that appeared since it. The blocked baseline items
+    (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS) plug in at that seam without
+    restructuring this guard.
 
     A child with recorded **spawn-failure evidence**
     (:func:`record_spawn_failure`) is exempt: its session died before writing
@@ -24066,8 +24265,8 @@ def _child_main_checkout_violation(
     against it and only paths/commits that are new or changed since the
     baseline are reported. Pre-existing ambient dirt is therefore never a
     violation; a genuine post-baseline write still fails closed. With no
-    baseline the legacy full scan runs unchanged, so existing callers keep
-    their behaviour.
+    baseline every non-excluded dirty path is reported (the tightened
+    fail-closed classification).
 
     Args:
         child_id: The child work item ID (named in the message).
@@ -24093,14 +24292,7 @@ def _child_main_checkout_violation(
         return None
     root = Path(repo_root_str).resolve()
     root_expected = expected_dirty_paths(str(root))
-
-    # The worktree holding the child's own work makes every other change
-    # surface unrelated (precise-guard rule) — check it first so a
-    # legitimate child never pays for the foreign-surface scans below.
-    if _git_path_has_changes(
-        wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-    ):
-        return None
+    wt_expected = expected_dirty_paths(str(wt))
 
     # A child whose session failed before producing any work cannot have
     # written the surfaces scanned below: the driver recorded that evidence
@@ -24116,6 +24308,15 @@ def _child_main_checkout_violation(
             child_id,
         )
         return None
+
+    # Whether the child's own worktree holds work now decides only *which*
+    # message is produced — never whether the foreign surfaces are inspected.
+    # That is the tightened rule (parent SA-0MWRCSJK8000H9HA): an abandoned
+    # edit left in the main checkout is a violation even when the committed
+    # slice landed in the worktree.
+    worktree_has_changes = _git_path_has_changes(
+        wt, parent_branch, expected_dirty=wt_expected
+    )
 
     # Baseline-aware comparison: only dirt that appeared *after* the child's
     # session started is attributable to it. A never-spawned child's ambient
@@ -24140,6 +24341,10 @@ def _child_main_checkout_violation(
             if surface == root.resolve():
                 reportable.append(offender)
                 continue
+            # Sibling-surface exemption (parent constraint): a dirty sibling
+            # is not evidence while the child's own worktree holds work.
+            if worktree_has_changes:
+                continue
             # Keep the debris filter: a new surface only counts when it is a
             # live in-scope sibling (never out-of-root scratch or terminal
             # debris, WL-0MWQLHDOS006CAIH).
@@ -24148,55 +24353,85 @@ def _child_main_checkout_violation(
         if not reportable:
             return None
         return _format_baseline_violation(
-            child_id, wt, root, reportable, parent_branch, baseline
+            child_id,
+            wt,
+            root,
+            reportable,
+            parent_branch,
+            baseline,
+            worktree_has_changes=worktree_has_changes,
         )
 
-    offending = _main_checkout_offending_paths(str(root), expected_dirty=root_expected)
+    # Legacy (no baseline) path: every non-excluded dirty path is a change
+    # surface, routed through the single attribution seam.
+    offending = _attributable_foreign_paths(
+        root,
+        _main_checkout_offending_paths(str(root), expected_dirty=root_expected),
+        baseline=None,
+    )
     sibling_offending: list[tuple[Path, list[str]]] = []
-    for sibling in _registered_sibling_worktree_paths(wt, root):
-        # Resolve the *sibling's own* expected-dirty declaration per surface —
-        # not the root repo's list. A linked worktree is a checkout of the
-        # project and may declare its own framework noise
-        # (RISE-0MWOIAXAG008HMK3 AC1).
-        sibling_expected = expected_dirty_paths(str(sibling))
-        # Cheap first (dirty scan), then the debris filter (path scope, then
-        # at most one worklog lookup), then the evidence listing: the fast
-        # paths never reach the worklog (WL-0MWQLHDOS006CAIH).
-        if not _git_path_has_changes(
-            sibling, parent_branch, expected_dirty=sibling_expected
-        ):
-            continue
-        if not _is_live_foreign_surface(sibling, wt, root):
-            continue
-        sibling_offending.append(
-            (
-                sibling,
-                _main_checkout_offending_paths(
-                    str(sibling), expected_dirty=sibling_expected
-                ),
+    if not worktree_has_changes:
+        for sibling in _registered_sibling_worktree_paths(wt, root):
+            # Resolve the *sibling's own* expected-dirty declaration per
+            # surface — not the root repo's list. A linked worktree is a
+            # checkout of the project and may declare its own framework noise
+            # (RISE-0MWOIAXAG008HMK3 AC1).
+            sibling_expected = expected_dirty_paths(str(sibling))
+            # Cheap first (dirty scan), then the debris filter (path scope,
+            # then at most one worklog lookup), then the evidence listing: the
+            # fast paths never reach the worklog (WL-0MWQLHDOS006CAIH).
+            if not _git_path_has_changes(
+                sibling, parent_branch, expected_dirty=sibling_expected
+            ):
+                continue
+            if not _is_live_foreign_surface(sibling, wt, root):
+                continue
+            sibling_offending.append(
+                (
+                    sibling,
+                    _attributable_foreign_paths(
+                        sibling,
+                        _main_checkout_offending_paths(
+                            str(sibling), expected_dirty=sibling_expected
+                        ),
+                        baseline=None,
+                    ),
+                )
             )
-        )
     if not offending and not sibling_offending:
         return None  # no foreign change surface
 
     parts: list[str] = []
     if offending:
-        parts.append(
-            f"Child {child_id} produced changes in the main checkout at "
-            f"{root} instead of its worktree {wt}. The worktree has no "
-            f"changes (no dirty files and no commits ahead of "
-            f"{parent_branch}), so the child's work did not land in its own "
-            f"worktree — `cwd` is not sufficient. Offending main-checkout "
-            f"paths:\n{_printable_path_listing(offending)}"
-        )
+        if worktree_has_changes:
+            parts.append(
+                f"Child {child_id} produced changes in the main checkout at "
+                f"{root} as well as in its worktree {wt}. The worktree "
+                f"holds changes, but the main checkout also holds "
+                f"uncommitted changes that were not moved into the worktree "
+                f"— `cwd` alone is not sufficient and every write path must "
+                f"resolve inside the worktree. Offending main-checkout "
+                f"paths:\n{_absolute_path_listing(root, offending)}"
+            )
+        else:
+            parts.append(
+                f"Child {child_id} produced changes in the main checkout at "
+                f"{root} instead of its worktree {wt}. The worktree has no "
+                f"changes (no dirty files and no commits ahead of "
+                f"{parent_branch}), so the child's work did not land in its "
+                f"own worktree — `cwd` is not sufficient and every write "
+                f"path must resolve inside the worktree. Offending "
+                f"main-checkout paths:\n{_absolute_path_listing(root, offending)}"
+            )
     for sibling, sibling_paths in sibling_offending:
         parts.append(
             f"Child {child_id} produced changes in the sibling worktree "
             f"{sibling} instead of its worktree {wt}. The worktree has no "
             f"changes (no dirty files and no commits ahead of "
             f"{parent_branch}), so the child's work did not land in its own "
-            f"worktree — `cwd` is not sufficient and a sibling worktree "
-            f"belongs to another work item. "
+            f"worktree — `cwd` is not sufficient and every write path must "
+            f"resolve inside the worktree; a sibling worktree belongs to "
+            f"another work item. "
             f"{_placement_path_listing(sibling_paths, parent_branch)}"
         )
     return (

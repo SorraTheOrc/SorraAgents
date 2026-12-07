@@ -17,11 +17,9 @@ re-implemented here. The convention mirrors
 
 ## The eight-row matrix
 
-Rows 1, 2 and the ``phase_parent`` end-to-end case encode the **new**
-behaviour and are ``pytest.mark.xfail(strict=True)`` on this pre-fix tree; the
-sibling fix (SA-0MWRSDBXS00131J5) lands it and removes the markers. The
-remaining rows are regression guards for the exemptions the fix must preserve,
-so they are green before *and* after the fix:
+Rows 1, 2 and the ``phase_parent`` end-to-end case encode the tightened
+behaviour landed by the sibling fix (SA-0MWRSDBXS00131J5). The remaining rows
+are regression guards for the exemptions the fix must preserve.
 
 | # | Child worktree        | Main checkout                     | Expected      |
 |---|-----------------------|-----------------------------------|---------------|
@@ -71,13 +69,6 @@ TRACKED = "tracked-main.txt"
 SPAWN_FAILURE_REASON = (
     f"Child session for {CHILD_ID} exited with code 1: "
     "ModuleNotFoundError: No module named 'nonexistent_module'"
-)
-
-_XFAIL_REASON = (
-    "Pre-fix, _child_main_checkout_violation returns None as soon as the "
-    "child's worktree holds work, so the main checkout is never inspected. "
-    "The fix item SA-0MWRSDBXS00131J5 lands the behaviour and removes this "
-    "marker."
 )
 
 
@@ -173,7 +164,6 @@ def _violation(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_committed_worktree_with_dirty_main_checkout_is_a_violation(
     repo: Path, child_worktree: Path
 ) -> None:
@@ -197,7 +187,6 @@ def test_committed_worktree_with_dirty_main_checkout_is_a_violation(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_uncommitted_worktree_with_dirty_main_checkout_is_a_violation(
     repo: Path, child_worktree: Path
 ) -> None:
@@ -414,7 +403,6 @@ def _run_phase_parent(worktree_path: Path, status: str = "open"):
     return report, status_calls, invoked
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_phase_parent_fails_closed_on_dirty_main_checkout_with_committed_child(
     repo: Path, child_worktree: Path
 ) -> None:

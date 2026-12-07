@@ -125,14 +125,23 @@ class TestChildMainCheckoutViolation:
 
     def test_legitimate_in_worktree_child_unaffected(self, implement_mod,
                                                      worktree_env, scrubbed_env):
-        """AC4: work in the worktree → no violation even with main dirt."""
+        """AC4: ambient main dirt captured in the session baseline is exempt.
+
+        Under the tightened rule a dirty main checkout is inspected even when
+        the worktree holds work, so the exemption for pre-existing dirt is
+        carried by the session baseline recorded *before* the child could
+        write (parent SA-0MWRCSJK8000H9HA).
+        """
         repo_root = worktree_env["repo_root"]
         worktree_dir = worktree_env["worktree_dir"]
         (repo_root / "unrelated.py").write_text("x = 1\n", encoding="utf-8")
         (worktree_dir / "child_code.py").write_text("y = 2\n", encoding="utf-8")
+        baseline = implement_mod.record_session_baseline(
+            repo_root, str(worktree_dir), CHILD, "dev"
+        )
 
         violation = implement_mod._child_main_checkout_violation(
-            CHILD, str(worktree_dir)
+            CHILD, str(worktree_dir), baseline=baseline
         )
 
         assert violation is None

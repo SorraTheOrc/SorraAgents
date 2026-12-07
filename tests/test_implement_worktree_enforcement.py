@@ -10,11 +10,12 @@ main checkout).
 This test suite exercises `_worktree_placement_violation()` directly:
 
 1. Violation detected: cwd outside worktree + dirty main checkout + empty worktree.
-2. No violation: cwd inside the worktree (even if main checkout is dirty).
+2. Violation detected: cwd inside the worktree but the main checkout is dirty
+   (a stray absolute-path write is invisible to cwd).
 3. No violation: cwd outside worktree but main checkout is clean.
 4. No violation: main checkout dirty only inside .worklog/.
-5. No violation: main checkout dirty with unrelated changes but the work
-   lives in the worktree (the gate must not block legitimate finishes).
+5. No violation: ambient main-checkout dirt captured in the session baseline
+   while the work lives in the worktree (pre-existing dirt is exempt).
 
 Related work item: SA-0MSGKAWXQ009VVG2.
 
@@ -51,6 +52,8 @@ def _run_violation_check(
     cwd: Path,
     repo_root: Path,
     runner_dir: Path,
+    *,
+    use_baseline: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run _worktree_placement_violation() in a subprocess.
 
@@ -60,11 +63,32 @@ def _run_violation_check(
         repo_root: Absolute path to the main repo root.
         runner_dir: Scratch directory OUTSIDE the repos for the runner
             script (so it never dirties the checkout under test).
+        use_baseline: Record a session baseline (capturing the current dirt as
+            pre-existing) and pass it to the guard, exercising the
+            baseline-aware ambient-dirt exemption.
 
     Returns:
         subprocess.CompletedProcess whose stdout contains a RESULT: line
         (either ``RESULT:None`` or ``RESULT:<message>``).
     """
+    if use_baseline:
+        invoke = (
+            "baseline = mod.record_session_baseline(\n"
+            f"    {str(repo_root)!r}, {str(worktree_path)!r}, "
+            "'SA-TESTENFORCE', 'dev'\n"
+            ")\n"
+            "result = mod._worktree_placement_violation(\n"
+            f"    {str(worktree_path)!r}, cwd={str(cwd)!r}, "
+            f"repo_root={str(repo_root)!r}, baseline=baseline\n"
+            ")"
+        )
+    else:
+        invoke = (
+            "result = mod._worktree_placement_violation(\n"
+            f"    {str(worktree_path)!r}, cwd={str(cwd)!r}, "
+            f"repo_root={str(repo_root)!r}\n"
+            ")"
+        )
     runner_source = f"""\
 import sys
 sys.path.insert(0, {str(_REPO_ROOT)!r})
@@ -78,9 +102,7 @@ mod.__package__ = "implement_scripts"
 sys.modules["implement_under_test"] = mod
 spec.loader.exec_module(mod)
 
-result = mod._worktree_placement_violation(
-    {str(worktree_path)!r}, cwd={str(cwd)!r}, repo_root={str(repo_root)!r}
-)
+{invoke}
 if result is None:
     print("RESULT:None")
 else:
@@ -177,22 +199,30 @@ def test_gate_detects_work_done_in_main_checkout(worktree_env, tmp_path):
     )
     assert "worktree" in result.lower()
     assert "main checkout" in result.lower()
-    assert "implement.py finish" in result
+    # The recovery instruction is on the message's final line; assert
+    # against the full stdout because ``_result_of`` only extracts the
+    # first (RESULT:) line of a multi-line message.
+    assert "implement.py finish" in proc.stdout
 
 
 # ---------------------------------------------------------------------------
-# Test 2: No violation — cwd inside the worktree
+# Test 2: Violation detected — dirty main checkout even with cwd in worktree
 # ---------------------------------------------------------------------------
 
 
-def test_gate_allows_finish_from_inside_worktree(worktree_env, tmp_path):
-    """finish run from inside the worktree must pass even when the main
-    checkout is dirty (work may be unrelated).
+def test_gate_detects_dirty_main_even_from_inside_worktree(
+    worktree_env, tmp_path
+):
+    """The tightened rule: cwd inside the worktree no longer hides main dirt.
+
+    A child can write through an absolute path under the main checkout while
+    its cwd is the worktree, so the main-checkout scan runs regardless of cwd
+    (parent SA-0MWRCSJK8000H9HA).
     """
     repo_root = worktree_env["repo_root"]
     worktree_dir = worktree_env["worktree_dir"]
 
-    # Dirty main checkout, but finish is run from inside the worktree
+    # Dirty main checkout; finish runs from inside a worktree that holds work.
     (repo_root / "README.md").write_text("# Test\n# dirty change\n")
     (worktree_dir / "code.py").write_text("x = 1\n")
 
@@ -201,10 +231,14 @@ def test_gate_allows_finish_from_inside_worktree(worktree_env, tmp_path):
     assert proc.returncode == 0, (
         f"Script failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     )
-    assert _result_of(proc) == "None", (
-        "Expected no violation when running from inside the worktree.\n"
+    result = _result_of(proc)
+    assert result != "None", (
+        "Expected a placement violation even when cwd is the worktree.\n"
         f"STDOUT:{proc.stdout}"
     )
+    assert "main checkout" in result.lower()
+    assert str(worktree_dir) in result
+    assert "README.md" in proc.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -259,30 +293,38 @@ def test_gate_ignores_worklog_changes_in_main_checkout(worktree_env, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Test 5: No violation — work lives in the worktree despite dirty main checkout
+# Test 5: No violation — ambient dirt captured in the session baseline
 # ---------------------------------------------------------------------------
 
 
-def test_gate_allows_finish_when_work_is_in_worktree_despite_dirty_main(
+def test_gate_exempts_ambient_main_dirt_with_work_in_worktree(
     worktree_env, tmp_path
 ):
-    """Unrelated pre-existing dirt in the main checkout must not block a
-    legitimate finish when the implementation work is in the worktree.
+    """Pre-existing (ambient) main dirt in the session baseline is exempt.
+
+    The tightened rule inspects the main checkout even when the worktree holds
+    work; the exemption for unrelated dirt that pre-dates the session is
+    carried by the session baseline, not by the worktree's state
+    (parent SA-0MWRCSJK8000H9HA).
     """
     repo_root = worktree_env["repo_root"]
     worktree_dir = worktree_env["worktree_dir"]
 
     # Main checkout has unrelated uncommitted changes; the work is in the
-    # worktree (uncommitted file there).
+    # worktree (uncommitted file there). The baseline snapshot is recorded
+    # when the guard runs, so the dirt is captured as pre-existing.
     (repo_root / "README.md").write_text("# Test\n# unrelated dirt\n")
     (worktree_dir / "code.py").write_text("x = 1\n")
 
-    proc = _run_violation_check(worktree_dir, repo_root, repo_root, tmp_path)
+    proc = _run_violation_check(
+        worktree_dir, worktree_dir, repo_root, tmp_path, use_baseline=True
+    )
 
     assert proc.returncode == 0, (
         f"Script failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     )
     assert _result_of(proc) == "None", (
-        "Expected no violation when the work is in the worktree.\n"
+        "Expected ambient main dirt to be exempt when the work is in the "
+        "worktree and captured in the session baseline.\n"
         f"STDOUT:{proc.stdout}"
     )
