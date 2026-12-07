@@ -788,3 +788,60 @@ class TestPhaseGatePublishesCleanupContext:
         assert recorded["path"] == str(broken)
         assert recorded["issue_id"] == "WL-SIG2"
         assert recorded["host_root"] == str(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 7. End-to-end residual sweep from a real ``git worktree list``
+#    (SA-0MWZAU4LS007OPSQ, parent AC4)
+#
+# The unit tests above mock the runner. This one uses real git (the shared
+# ``git_sandbox`` fixture) to prove the property the parent AC actually cares
+# about: after a crashed run leaves an ``audit-exec-<id>`` *registration* with
+# no working directory, teardown leaves no such entry in ``git worktree list``.
+# ---------------------------------------------------------------------------
+
+class TestResidualSweepRealGit:
+    def test_crashed_registration_is_pruned_from_git_worktree_list(self, tmp_path):
+        import shutil
+        import subprocess
+
+        from audit.tests.fixtures.contaminated_launch import (
+            build_contaminated_launch_scenario,
+        )
+        from shared.git_sandbox import fixture_git_env
+
+        scenario = build_contaminated_launch_scenario(tmp_path / "scenario")
+        owning = scenario.dirty
+
+        def real_git_runner(cmd):
+            proc = subprocess.run(
+                list(cmd), cwd=str(owning), check=False, text=True,
+                capture_output=True, env=fixture_git_env(),
+            )
+            return SimpleNamespace(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        issue_id = "WL-LEAK-RESIDUAL"
+        worktree, evidence = audit_runner._create_execution_worktree(
+            owning, real_git_runner, issue_id,
+        )
+        assert worktree is not None, evidence
+
+        # Simulate a crashed/interrupted run: the working directory vanishes
+        # (SIGKILL skips ``finally``) but git's registration remains.
+        shutil.rmtree(worktree)
+        assert not worktree.exists()
+
+        # Teardown runs with no retained path but the item id: the canonical
+        # registration is swept and ``git worktree prune`` clears it.
+        audit_runner._remove_execution_worktree(
+            owning, real_git_runner, "", issue_id=issue_id,
+        )
+
+        listing = real_git_runner(["git", "worktree", "list", "--porcelain"])
+        assert f"audit-exec-{issue_id}" not in listing.stdout, (
+            "a residual audit-exec-* registration leaked into git worktree list"
+        )
