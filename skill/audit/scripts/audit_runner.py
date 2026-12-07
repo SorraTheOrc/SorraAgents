@@ -7268,6 +7268,10 @@ well above ordinary prompts, so the incident is classified ``context_overflow``
 while an ordinary prompt keeps the legacy capacity/slot remediation. The
 threshold is a *diagnostic* boundary: it never truncates a prompt or an
 acceptance criterion, and it does not change the bounded retry policy.
+
+Operator-facing contract (fields, timing line, debug-log fields and remediation
+selection): ``docs/dev/audit-skill-reference.md``, *Size-aware provider-error
+diagnosis* (SA-0MWXYCICF0088O41).
 """
 
 #: Provider-error causes reported by the diagnosis (SA-0MWXYCG1R003ZWVT).
@@ -7346,6 +7350,10 @@ def _classify_provider_error_cause(
        in under :data:`_PROMPT_SHAPE_FAST_FAIL_SECONDS` is ``prompt_shape``
        (instant rejection of the request shape, not contention);
     6. otherwise ``capacity``.
+
+    The precedence and the per-cause remediation are documented for operators
+    in ``docs/dev/audit-skill-reference.md`` (*Size-aware provider-error
+    diagnosis*, SA-0MWXYCICF0088O41).
     """
     tokens = prompt_tokens_est
     if tokens is None and prompt_bytes is not None:

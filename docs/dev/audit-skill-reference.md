@@ -1577,6 +1577,8 @@ The `Pi provider error: <message>` prefix is preserved for downstream consumers 
 - `prompt_shape` — the message names a malformed/unparseable request or response, or an otherwise-unrecognised error exhausted more than one attempt in under `_PROMPT_SHAPE_FAST_FAIL_SECONDS` (1 s), which is an instant rejection of the request shape, not contention.
 - `capacity` — a proxy/slot/transient message (`connection`, `rate limit`, `429`/`502`/`503`/`504`, `unavailable`, `overloaded`, `timeout`, `capacity`) or any unrecognised ordinary-size failure keeps the existing slot/concurrency remediation verbatim.
 
+Classification (`_classify_provider_error_cause`) applies a fixed precedence: (1) a known prompt size at/above `_PROMPT_SIZE_OVERFLOW_TOKENS_EST` → `context_overflow`; (2) a message naming a context/size limit → `context_overflow`; (3) a message naming a malformed/unparseable request or response → `prompt_shape`; (4) a proxy/slot/transient message → `capacity`; (5) an otherwise-unrecognised failure that exhausted more than one attempt in under `_PROMPT_SHAPE_FAST_FAIL_SECONDS` (1 s) → `prompt_shape`; (6) otherwise → `capacity`. The code comments on `_PROMPT_SIZE_OVERFLOW_TOKENS_EST` (the measured limit and its incident provenance) and `_classify_provider_error_cause` (the precedence) in `audit_runner.py` are the authoritative in-code description.
+
 The measured size is threaded from the `_call_pi` result through every evidence site (`phase2_deep`, `phase2_child`, the Phase 1 screens and the batch fallback, which prints its own measured-size warning before deferring to the per-call path). The diagnosis is evidence-only: no prompt or acceptance criterion is truncated, the bounded retry policy (`_PHASE2_MAX_RETRIES = 1`, slot-aware backoff) is unchanged, and verdict semantics/report format are untouched.
 
 **Bounded JSON re-ask (SA-0MU32TCFM003B78I / SA-0MVI6VNDF001VE1S):** the Phase 1 parent/child screens and Phase 2 parent/child deep-analysis prompts are JSON-first — a strict **JSON contract** instruction is carried on the **first** call of every JSON-expecting phase: ``Return ONLY a single valid JSON array and nothing else: no prose before or after it, no Markdown code fences, and no trailing comma before a closing ']' or '}'``, with the ``index``/``verdict``/``evidence`` schema restated. Historically the strict schema was only on the re-ask, so a first response that used a fence or a trailing comma paid for a second full-length call (p50 461 s). The extractor tolerates leading/trailing prose, complete Markdown code fences, and — new — **trailing commas outside string literals** (a common model formatting slip; repaired in-place without reinterpreting values). When a response still cannot be parsed into an index-bearing verdict array, the runner issues **exactly one** bounded "[JSON RE-ASK] return only the JSON array" call, observable under the `verdict_reask` context, counted in the reliability summary as `verdict_reasks`, and bounded by the per-call timeout, before falling back to the conservative `partial` verdict. A persistent failure therefore never becomes `met`/`Yes`; the re-ask only recovers a usable array when the model can re-emit it. Genuine parse failures in the 48-day SorraAgents corpus were 7/272 (2.6%), dominated by empty/narrative/truncated responses that the re-ask targets.
@@ -1591,10 +1593,21 @@ Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds>
 
 where `<context>` is the call type (e.g. `parent`, `phase2_deep`, `phase2_child:<i>`, `child:<id>`, `project`). This establishes a performance baseline for Phase 2 deep analysis (N+1 sequential agent-mode calls: one parent + one per active child) and makes regressions visible. **The committed measurement harness** [`scripts/measure_audit_performance.py`](../../scripts/measure_audit_performance.py) parses these lines across the `~/.audit_debug` corpus and prints the per-context latency table (calls, total, p50, p90, max, count-at-budget); the pinned snapshot, the single-item **audit wall-clock regression gate (≤ 10 minutes on a healthy, idle proxy)** and the reproduction command are recorded in [`audit-performance-baseline.md`](audit-performance-baseline.md) (SA-0MVI6VET100337TW). The same `elapsed_seconds` value is written into `--debug-log` JSONL entries alongside `issue_id`, `context`, `provider_error`, and the parse-outcome fields `reason` / `parse_ok` (see the reason taxonomy below).
 
+**Prompt-size measurement (SA-0MWXYCEU800148UB):** `_measure_prompt` measures the outgoing prompt **before** the pi subprocess is launched, so the size is known even on a provider-error return whose stream carries no `agent_end` usage block (where the stream-derived `input_tokens` is necessarily absent). The measured fields are:
+
+- `prompt_bytes = len(prompt.encode("utf-8"))` — exact UTF-8 byte length;
+- `prompt_tokens_est = ceil(prompt_bytes / _PROMPT_BYTES_PER_TOKEN_EST)` with `_PROMPT_BYTES_PER_TOKEN_EST = 4` — a deterministic size *signal*, not a billed token count (it matches the C1 fixture's `estimate_prompt_tokens` contract).
+
+The fields are threaded through every path from the `_call_pi` result:
+
+- **Timing line** — appended after `input_tokens` (when present), so a full Phase-2 line reads `… elapsed_seconds=<s> input_tokens=<n> prompt_bytes=<b> prompt_tokens_est=<t> ac_count=<N> avg_ac_elapsed_seconds=<s/N> model=<m>`, while a failing call that emitted no usage block still carries `prompt_bytes`/`prompt_tokens_est` (with no `input_tokens`). An operator can compare a failing prompt's size with a succeeding one from the timing line alone.
+- **Debug-log JSONL** (`--debug-log`) — each entry carries `prompt_bytes` and `prompt_tokens_est` alongside `elapsed_seconds`, `input_tokens`, `issue_id`, `context`, `provider_error`, `reason` and `parse_ok`.
+- **Provider-error evidence** — the `Prompt size: <bytes> bytes (~<tokens> estimated tokens).` line, documented under *Size-aware provider-error diagnosis* below.
+
 **Per-AC latency (Phase 2, LP-0MSQ32WM5000NCB7):** Phase-2 call sites pass the AC count to `_call_pi_and_maybe_log`, so the timing line additionally surfaces per-AC latency for the deep-analysis contexts (`phase2_deep`, `phase2_child:<i>`, `phase2_batch`):
 
 ```text
-Per-call timing: issue_id=<id> context=phase2_deep elapsed_seconds=<seconds> input_tokens=<tokens> ac_count=<N> avg_ac_elapsed_seconds=<seconds/N>
+Per-call timing: issue_id=<id> context=phase2_deep elapsed_seconds=<seconds> input_tokens=<tokens> prompt_bytes=<b> prompt_tokens_est=<t> ac_count=<N> avg_ac_elapsed_seconds=<seconds/N>
 ```
 
 - `ac_count=<N>` — number of acceptance criteria covered by the call (`len(ac_results)` for the parent, `len(child_acs)` per child, total indexed AC count for the batch).
@@ -2006,17 +2019,22 @@ this skill.
 
 ### Per-call timing & token capture
 
-Every pi call records wall-clock duration (`elapsed_seconds`, all return paths)
-and, when the pi stream reports provider usage, the initial input-token count
-(`input_tokens`, from the `agent_end` message's usage block).
-`_call_pi_and_maybe_log` emits one line per call to stderr:
+Every pi call records wall-clock duration (`elapsed_seconds`, all return paths),
+the measured prompt size (`prompt_bytes` + `prompt_tokens_est`, captured before
+launch so it survives a provider error with no usage block) and, when the pi
+stream reports provider usage, the initial input-token count (`input_tokens`,
+from the `agent_end` message's usage block). `_call_pi_and_maybe_log` emits one
+line per call to stderr:
 
 ```text
-Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds> input_tokens=<n>
+Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds> input_tokens=<n> prompt_bytes=<b> prompt_tokens_est=<t>
 ```
 
 `input_tokens` makes the context-reduction bound (<10K initial input tokens per
-audit session) verifiable from the timing line alone.
+audit session) verifiable from the timing line alone; `prompt_bytes` /
+`prompt_tokens_est` make a failing prompt's size comparable with a succeeding
+one even when the failing stream carries no usage block (SA-0MWXYCEU800148UB,
+SA-0MWXYCG1R003ZWVT).
 
 ### Verification script
 
