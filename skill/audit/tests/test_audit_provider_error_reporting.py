@@ -15,11 +15,18 @@ import sys
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from audit.scripts import audit_runner
+from audit.tests.fixtures.large_parent_phase2 import (
+    AC_TEXTS,
+    build_large_parent_phase2_fixture,
+    capture_parent_phase2_prompt,
+)
 
 
 def _provider_error_stream(message: str = "boom") -> str:
@@ -306,3 +313,244 @@ class TestSummaryPerAttemptIdentity:
         assert keys == list(audit_runner.RELIABILITY_SUMMARY_KEYS) + [
             "elapsed_seconds", "run_id", "started_at",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Size-aware provider-error diagnosis (SA-0MWXYCDQI0089EOA, C2)
+#
+# Red-first pin of the diagnosis contract landed by C4
+# (SA-0MWXYCG1R003ZWVT). ``_provider_error_evidence`` gains the measured
+# prompt-size inputs (``prompt_bytes`` / ``prompt_tokens_est``, the keys C3
+# attaches to every ``_call_pi`` result) and classifies the failure so the
+# evidence names the cause and selects a cause-specific remediation:
+#
+# * the measured size (bytes and estimated tokens) is always reported;
+# * a prompt whose ``prompt_tokens_est`` exceeds the documented
+#   ``_PROMPT_SIZE_OVERFLOW_TOKENS_EST`` threshold is classified
+#   ``context_overflow`` and never falls back to the capacity-only
+#   remediation;
+# * an ordinary-size prompt keeps the existing ``capacity`` / slot guidance
+#   so ``SA-0MW0LROWQ000JVTM`` does not regress;
+# * the stable ``Pi provider error: <message>`` prefix plus the provider,
+#   phase, attempts and elapsed fields are preserved on both paths.
+#
+# The C1 fixture (``large_parent_phase2``) supplies the incident-sized
+# prompt; passing its ``recorded_prompt_size`` explicitly keeps these tests
+# independent of C3's measurement implementation (the diagnosis is the unit
+# under test here).
+# ---------------------------------------------------------------------------
+
+C4_WORK_ITEM = "SA-0MWXYCG1R003ZWVT"
+
+RED_UNTIL_C4 = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Size-aware provider-error diagnosis is landed by C4 "
+        f"({C4_WORK_ITEM}); this test is the red-first contract and C4 removes "
+        "the marker."
+    ),
+)
+
+#: Ordinary-size prompt (well under any documented overflow threshold).
+_ORDINARY_PROMPT_BYTES = 2_000
+_ORDINARY_PROMPT_TOKENS_EST = 500
+
+#: The incident's observed provider signal and retry provenance.
+_INCIDENT_MESSAGE = "finish_reason: error"
+_INCIDENT_ATTEMPTS = 2
+_INCIDENT_ELAPSED_SECONDS = 91.0
+
+#: The capacity-only remediation clause that an oversized prompt must never
+#: fall back to (C4 AC3).
+_CAPACITY_ONLY_CLAUSE = "set AUDIT_MAX_CONCURRENCY=1 to serialize concurrent audits"
+
+
+@pytest.fixture(scope="module")
+def large_parent_fixture() -> dict:
+    """The C1 large-parent fixture, with its measured oversized-prompt size."""
+    return build_large_parent_phase2_fixture()
+
+
+def _sized_evidence(provider_error: str, context: str, model: str, *,
+                    prompt_bytes: int, prompt_tokens_est: int,
+                    attempts: int | None = None,
+                    elapsed_seconds: float | None = None) -> str:
+    """Call ``_provider_error_evidence`` with the C4 measured-size contract."""
+    return audit_runner._provider_error_evidence(
+        provider_error, context, model,
+        attempts=attempts,
+        elapsed_seconds=elapsed_seconds,
+        prompt_bytes=prompt_bytes,
+        prompt_tokens_est=prompt_tokens_est,
+    )
+
+
+class TestSizeAwareProviderErrorDiagnosis:
+    """AC1: an oversized prompt names its measured size and selects a
+    size/context-overflow remediation instead of a capacity-only one."""
+
+    @RED_UNTIL_C4
+    def test_oversized_prompt_reports_measured_size_and_context_cause(
+        self, large_parent_fixture,
+    ):
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        evidence = _sized_evidence(
+            _INCIDENT_MESSAGE, "phase2_deep", "plan",
+            prompt_bytes=recorded["prompt_bytes"],
+            prompt_tokens_est=recorded["prompt_tokens_est"],
+            attempts=_INCIDENT_ATTEMPTS,
+            elapsed_seconds=_INCIDENT_ELAPSED_SECONDS,
+        )
+        # The measured size is surfaced in both units.
+        assert str(recorded["prompt_bytes"]) in evidence
+        assert str(recorded["prompt_tokens_est"]) in evidence
+        # The diagnosed cause is context overflow, not provider capacity.
+        assert "context_overflow" in evidence
+        # The oversized path never falls back to the capacity-only clause.
+        assert _CAPACITY_ONLY_CLAUSE not in evidence
+
+    @RED_UNTIL_C4
+    def test_oversized_and_ordinary_remediation_differ_by_cause(
+        self, large_parent_fixture,
+    ):
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        oversized = _sized_evidence(
+            _INCIDENT_MESSAGE, "phase2_deep", "plan",
+            prompt_bytes=recorded["prompt_bytes"],
+            prompt_tokens_est=recorded["prompt_tokens_est"],
+            attempts=_INCIDENT_ATTEMPTS,
+            elapsed_seconds=_INCIDENT_ELAPSED_SECONDS,
+        )
+        ordinary = _sized_evidence(
+            _INCIDENT_MESSAGE, "phase2_deep", "plan",
+            prompt_bytes=_ORDINARY_PROMPT_BYTES,
+            prompt_tokens_est=_ORDINARY_PROMPT_TOKENS_EST,
+            attempts=_INCIDENT_ATTEMPTS,
+            elapsed_seconds=_INCIDENT_ELAPSED_SECONDS,
+        )
+        # Cause-specific remediation: same signal, different size, different
+        # diagnosis. The oversized path drops the capacity-only clause while
+        # the ordinary path keeps it.
+        assert "context_overflow" in oversized
+        assert _CAPACITY_ONLY_CLAUSE not in oversized
+        assert "context_overflow" not in ordinary
+        assert _CAPACITY_ONLY_CLAUSE in ordinary
+
+
+class TestOrdinaryPromptKeepsCapacityRemediation:
+    """AC2: an ordinary-size prompt preserves the capacity/transient
+    remediation so SA-0MW0LROWQ000JVTM behaviour does not regress."""
+
+    @RED_UNTIL_C4
+    def test_ordinary_prompt_keeps_capacity_guidance(self):
+        evidence = _sized_evidence(
+            "Connection error.", "phase2_deep", "plan",
+            prompt_bytes=_ORDINARY_PROMPT_BYTES,
+            prompt_tokens_est=_ORDINARY_PROMPT_TOKENS_EST,
+            attempts=2,
+            elapsed_seconds=3.25,
+        )
+        # The measured size is still reported for a small prompt.
+        assert str(_ORDINARY_PROMPT_BYTES) in evidence
+        assert str(_ORDINARY_PROMPT_TOKENS_EST) in evidence
+        # The existing slot/concurrency remediation is preserved verbatim.
+        assert _CAPACITY_ONLY_CLAUSE in evidence
+        assert "--force" in evidence
+        # An ordinary prompt is never misdiagnosed as context overflow.
+        assert "context_overflow" not in evidence
+
+    def test_unsized_evidence_keeps_capacity_guidance(self):
+        """The legacy no-size path keeps the capacity remediation unchanged."""
+        evidence = audit_runner._provider_error_evidence(
+            "Connection error.", "phase2_deep", "plan",
+            attempts=2,
+            elapsed_seconds=3.25,
+        )
+        assert _CAPACITY_ONLY_CLAUSE in evidence
+        assert "--force" in evidence
+        assert "context_overflow" not in evidence
+
+
+class TestEvidenceFieldsPreserved:
+    """AC3: the stable prefix plus provider, phase, attempts and elapsed
+    seconds survive on both the unsized and the sized paths."""
+
+    def test_unsized_evidence_keeps_stable_prefix_and_fields(self):
+        evidence = audit_runner._provider_error_evidence(
+            "Connection error.", "phase2_deep", "plan",
+            attempts=2,
+            elapsed_seconds=3.25,
+        )
+        assert evidence.startswith("Pi provider error: Connection error.")
+        assert "Provider: plan" in evidence
+        assert "Phase: Phase 2 deep analysis" in evidence
+        assert "Attempts: 2" in evidence
+        assert "Elapsed: 3.2s" in evidence
+
+    @RED_UNTIL_C4
+    def test_sized_evidence_keeps_stable_prefix_and_fields(
+        self, large_parent_fixture,
+    ):
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        evidence = _sized_evidence(
+            _INCIDENT_MESSAGE, "phase2_deep", "plan",
+            prompt_bytes=recorded["prompt_bytes"],
+            prompt_tokens_est=recorded["prompt_tokens_est"],
+            attempts=_INCIDENT_ATTEMPTS,
+            elapsed_seconds=_INCIDENT_ELAPSED_SECONDS,
+        )
+        assert evidence.startswith("Pi provider error: finish_reason: error.")
+        assert "Provider: plan" in evidence
+        assert "Phase: Phase 2 deep analysis" in evidence
+        assert "Attempts: 2" in evidence
+        assert "Elapsed: 91.0s" in evidence
+
+
+class TestOversizedPromptKeepsAcceptanceCriteria:
+    """AC4: an oversized prompt never silences or truncates the acceptance
+    criteria sent to the model; the full AC list reaches the prompt."""
+
+    def test_full_ac_list_survives_the_oversized_prompt(
+        self, large_parent_fixture,
+    ):
+        prompt = capture_parent_phase2_prompt(large_parent_fixture)
+
+        # The production prompt is materially oversized (the C4 overflow
+        # threshold is documented against this measured value) ...
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        assert recorded["prompt_tokens_est"] >= 3_000
+        # ... yet no acceptance criterion is silenced or truncated. Production
+        # prompt assembly JSON-encodes the AC list, so compare the escaped form
+        # (mirrors test_audit_runner_phase2_prompt_size.py).
+        for ac in AC_TEXTS:
+            assert json.dumps(ac)[1:-1] in prompt, (
+                f"AC truncated from the oversized prompt: {ac[:60]!r}"
+            )
+
+
+class TestIncidentDiagnosisNamesSignalSizeAndCause:
+    """AC6: the diagnosis names the observed signal (finish_reason: error,
+    ~90 s, 2 attempts), reports the prompt's measured size and identifies the
+    likely cause among context overflow, provider capacity or prompt-shape."""
+
+    @RED_UNTIL_C4
+    def test_incident_diagnosis_names_signal_size_and_cause(
+        self, large_parent_fixture,
+    ):
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        evidence = _sized_evidence(
+            _INCIDENT_MESSAGE, "phase2_deep", "plan",
+            prompt_bytes=recorded["prompt_bytes"],
+            prompt_tokens_est=recorded["prompt_tokens_est"],
+            attempts=_INCIDENT_ATTEMPTS,
+            elapsed_seconds=_INCIDENT_ELAPSED_SECONDS,
+        )
+        # The observed signal and its retry provenance are named.
+        assert "finish_reason: error" in evidence
+        assert "Attempts: 2" in evidence
+        assert "Elapsed: 91.0s" in evidence
+        # The measured prompt size is reported.
+        assert str(recorded["prompt_bytes"]) in evidence
+        assert str(recorded["prompt_tokens_est"]) in evidence
+        # A likely cause among the documented categories is identified.
+        assert "context_overflow" in evidence
