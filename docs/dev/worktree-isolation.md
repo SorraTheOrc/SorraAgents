@@ -349,40 +349,62 @@ never record a self-upstream.
 
 ## The placement guard
 
-`phase_parent`/`phase_drive` fail closed when a **non-terminal** child's
-worktree holds no work — no dirty files and **no commits ahead of** the parent
-HEAD (`dev`), however far *behind* it is — while another change surface holds
-changes: the main checkout (uncommitted changes outside `.worklog/`) **or a
-registered sibling worktree** of the same repository (another item's linked
-tree, which the stray child wrote into instead of its own). Both are evidence
-the child wrote outside its worktree. The failure names the offending
-surface(s) — the main-checkout paths, or the sibling root with both roots and
-the offending sibling paths — and does **not** advance the parent
-(SA-0MW5FIJNQ002Z24I). A fail-closed refusal mutates neither item's status: it
+`phase_parent`/`phase_drive` fail closed when a **non-terminal** child has
+written outside its own worktree. The tightened rule (parent
+SA-0MWRCSJK8000H9HA) is that **non-excluded main-checkout dirt is a violation
+even when the child's worktree also holds work** — dirty files *or* commits
+ahead of the parent HEAD (`dev`), however far *behind* the worktree is. That
+is the 2026-11-22 incident shape: an abandoned main-checkout edit plus a
+committed slice in the worktree. The worktree's own state no longer exempts
+the main checkout; it decides only *which* message is produced (one when the
+worktree holds work, one when it holds none).
+
+A **registered sibling worktree** of the same repository is the second
+surface (another item's linked tree, which the stray child wrote into instead
+of its own). The sibling branch keeps its original exemption: a dirty sibling
+is not evidence while the child's own worktree holds work, because sibling
+trees are legitimately mid-session dirty for other live items.
+
+The failure names the offending surface(s) — the main-checkout paths, or the
+sibling root with both roots and the offending sibling paths — does **not**
+advance the parent (SA-0MW5FIJNQ002Z24I), and tells the agent to move the edit
+into the worktree. A fail-closed refusal mutates neither item's status: it
 reports (comment + structured `placement_violation` fields) and stops the
 chain.
 
-The guard is deliberately precise: a legitimate child whose work is already in
-its worktree, a clean main checkout, `.worklog/`-only dirt, or a clean sibling
-tree never trigger it — the child's own worktree holding the work makes every
-other change surface unrelated (unrelated dirt never blocks). A child whose
-session died before writing anything is exempt too: `phase_drive` records the
-failure in `<worktree>/.worklog/spawn-failure.json`, so the foreign dirt is
-pre-existing and unrelated and the child is reported startable again (the next
-`drive` re-spawns it) rather than failing the chain closed
-(SA-0MWGZ8NWP009QD8G). The record is written on the budget-exhausted failure
-**and** immediately before an `infrastructure`-classified child is re-spawned
-on the retry budget, so the exemption applies from the moment of that
-classification: a transient provider failure never lets the re-run parent phase
-attribute a live sibling worktree's mid-flight work to the failed child
-(WL-0MWWBJJBD008TBPB). A **foreign
-repository checkout** — even one reachable by path — is never a sibling: only
-paths `git worktree list` registers for the child's own repository count
-(cross-checkout attribution). The ahead-count (rather than a HEAD comparison)
-is what keeps a behind-only worktree — a long-running drive whose branch fell
-behind after unrelated commits landed on `dev` — on the "no work" side of the
-guard and on the "implement next" side of `phase_parent`
-(SA-0MVRN5Q67005H3M5).
+### Preserved exemptions
+
+The tightened rule exempts only dirt that is genuinely not the child's. Each
+class below is pinned by a test and must survive any future tightening:
+
+| Exemption | Why it is not evidence |
+|---|---|
+| **Clean main checkout** | there is no foreign change surface at all |
+| **`.worklog/`-only dirt** | the worklog store's own bookkeeping, never source: `_classify_child_worktree` / `_has_worktree_changes` stay clean |
+| **Declared `ignoreDirtyPaths`** (per surface, `.pi/skills_extensions/implement/extension.json`) | read-only background state the project explicitly declares; additive, so undeclared dirt in the same tree still counts |
+| **Submodule noise** (e.g. the `core/node_modules` link farm) | a dirty gitlink whose only inner changes are expected-dirty paths is not a surface; a genuine inner edit still fails closed |
+| **Spawn-failure evidence** (`<worktree>/.worklog/spawn-failure.json`) | the session died before writing, so the dirt pre-dates it; the child is reported startable again (SA-0MWGZ8NWP009QD8G) |
+| **Behind-only worktree** (no dirty files, no commits ahead, however far behind) | still "no work" on the child's side; the ahead-count, not a HEAD comparison, keeps a long-running drive correct (SA-0MVRN5Q67005H3M5) |
+| **Sibling-surface exemption** | a dirty sibling is not evidence while the child's own worktree holds work; only a sibling holding the work *instead of* an empty child worktree triggers the sibling branch |
+
+Pre-existing **ambient** dirt is a time-based exemption on top of these: the
+session baseline (below) exempts what was already dirty before the child's
+session, while a baseline-less run reports every non-excluded path (fail
+closed).
+
+**Spawn-failure evidence** is the one exemption with a moving capture point:
+`phase_drive` records the failure in `<worktree>/.worklog/spawn-failure.json`
+so the foreign dirt is pre-existing and unrelated and the child is reported
+startable again (the next `drive` re-spawns it). The record is written on the
+budget-exhausted failure **and** immediately before an
+`infrastructure`-classified child is re-spawned on the retry budget, so the
+exemption applies from the moment of that classification: a transient provider
+failure never lets the re-run parent phase attribute a live sibling worktree's
+mid-flight work to the failed child (WL-0MWWBJJBD008TBPB).
+
+A **foreign repository checkout** — even one reachable by path — is never a
+sibling: only paths `git worktree list` registers for the child's own
+repository count (cross-checkout attribution).
 
 The guard only counts **live foreign surfaces**. A dirty sibling is evidence
 only when it could belong to a live session, so two classes are filtered out
@@ -413,13 +435,36 @@ drive` runs can therefore share one checkout without aborting each other's
 children with a false-positive placement violation
 (MS-0MX65PZJN008S1BM).
 
-The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive and
-symmetric: when `finish` runs from a cwd that resolves into a registered
-sibling worktree, that sibling's changes are checked as its own write surface
-(own worktree with no work + dirty sibling ⇒ refusal naming both roots), with
-the main-checkout scan unchanged for every other cwd — and the same live-surface
-filter applies, after the child's own worktree and the sibling's dirt have been
-checked.
+### The `cwd`/sibling asymmetry
+
+The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive in
+one direction only. `cwd` never short-circuits the guard: the main-checkout
+scan runs for **every** cwd, including the normal driven-child shape where
+`cwd` is the child's worktree — a child can write through an absolute path
+under the main checkout while its `cwd` looks correct. `cwd` only resolves
+*which* surface a **sibling** check targets: when it sits inside a registered
+sibling worktree, that sibling is checked as its own write surface (own
+worktree with no work + dirty sibling ⇒ refusal naming both roots) and the
+same live-surface filter applies, after the child's own worktree and the
+sibling's dirt have been checked.
+
+### Recovery
+
+A refusal names every offending path and both roots where they differ. Clear
+it without touching another session's work:
+
+- **Move the edit into the worktree** — copy the named paths in, then restore
+  the main checkout (`git -C <main> checkout -- <path>` for a tracked path,
+  or remove the untracked path). Re-run `implement.py finish` from the
+  worktree.
+- **Commit or stash it in the main checkout** — acceptable only for your own
+  work and only with operator permission; a committed or stashed path is no
+  longer uncommitted dirt, so the gate clears. Never stash, commit or revert
+  another session's changes (see [Recovery: the main checkout was
+  mutated](#recovery-the-main-checkout-was-mutated)).
+- **A sibling offender is that item's work** — never copy it into your
+  worktree. Let its session finish (or ask the operator to prune a stale
+  tree), then re-run.
 
 ### Ambient-dirt baselines: pre-existing dirt is never a placement violation
 

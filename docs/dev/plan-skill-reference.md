@@ -242,6 +242,30 @@ Behavior:
 - Q: "Should feature X be behind a feature flag?" Answer (product): "Yes, gradual rollout". Final: yes.
 - Q: "Can we reuse library Y?" Answer (eng): "Partially; requires adapter." Research: reviewed `libs/y` and PR #88.
 
+## Plan record: name the documentation surfaces
+
+The intake template always adds the boilerplate criterion *"All related
+documentation is updated to reflect the changes, including code comments,
+README, and any relevant wiki or docs site entries."* (see
+[intake-skill-reference.md](intake-skill-reference.md#finishing-output-template-full)).
+Most repositories have no wiki vault and no published docs site, so that
+wording is vacuous unless the plan record says what *does* count.
+
+When a plan (or a downstream docs child) inherits that criterion, the plan
+record must name the actual documentation surfaces explicitly. In this
+repository they are:
+
+- `docs/` — including `docs/dev/` — for developer and maintainer references;
+- `README.md` for user-facing orientation;
+- `AGENTS_GLOBAL.md` (installed as `~/.pi/agent/AGENTS.md`) for agent
+  guidance.
+
+There is **no** published docs site and **no** wiki vault, so the sweep for
+remaining references runs over `docs/`, `README.md` and `AGENTS_GLOBAL.md`.
+Recording this in the plan (the item's `## Plan` section, or a plan-record
+comment on the parent) prevents a later audit from reading the boilerplate as
+an unaddressed requirement (SA-0MWRSDFRL001MBVT).
+
 ## Status lifecycle detail
 
 The claim-first and release-on-terminal discipline relocated from

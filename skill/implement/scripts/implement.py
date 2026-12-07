@@ -14441,9 +14441,16 @@ def phase_finish(
 
     # ── Step 0.5: Worktree placement gate ──────────────────────────
     # All implementation work must happen inside the worktree created by
-    # `implement.py start`. If changes were made in the main checkout
-    # instead, refuse rather than silently build/test/commit an empty
-    # worktree and mark the item in_review.
+    # `implement.py start`. The main checkout is scanned from *inside* the
+    # worktree (cwd never short-circuits it): non-excluded main-checkout dirt
+    # is a placement violation **even when this worktree also holds work** —
+    # dirty files or commits ahead, the 2026-11-22 abandoned-edit shape
+    # (parent SA-0MWRCSJK8000H9HA). The worktree's own state only selects the
+    # message. Pre-existing ambient dirt is exempted at the single baseline
+    # seam `_attributable_foreign_paths` (fed by `read_session_baseline`);
+    # without a baseline every non-excluded path fails closed. Refuse rather
+    # than silently build/test/commit a dirty main checkout and mark the item
+    # in_review.
     violation = _worktree_placement_violation(
         worktree_path,
         parent_branch=state.parent_branch if state else DEFAULT_PARENT_BRANCH,

@@ -2664,6 +2664,24 @@ window on the success path **and** on every pre-push abort path
   mutation that appeared while the push ran (e.g. a concurrent actor) must
   still abort loudly.
 
+### Step 0.5: the placement gate scans the main checkout from inside the worktree
+
+Before the build, `phase_finish` runs the placement gate
+(`_worktree_placement_violation`). It scans the **main checkout** from
+*inside the worktree*: `cwd` never short-circuits the scan, so a child that
+writes through an absolute path under the main checkout is caught even while
+its `cwd` is the worktree. The tightened rule (parent SA-0MWRCSJK8000H9HA) is
+that non-excluded main-checkout dirt is a placement violation **even when the
+worktree also holds work** — dirty files *or* commits ahead. The worktree's
+own state only selects the message. Pre-existing ambient dirt is exempted at
+the single baseline seam `_attributable_foreign_paths`, fed by
+`read_session_baseline(worktree_path, work_item_id)`; without a baseline every
+non-excluded path fails closed. A violation records
+`report["steps"]["worktree_placement"]` with `success: False` and
+`reason: "placement_violation"`, and leaves the item `open`. The preserved exemptions,
+the cwd/sibling asymmetry and the recovery are enumerated in
+[worktree isolation](worktree-isolation.md#the-placement-guard).
+
 ### Verify stages
 
 Every verify calls `_verify_main_checkout`, which appends
@@ -5263,12 +5281,18 @@ Guards (deterministic, in `phase_parent`):
 - **No orphaned `in_progress`** — a child start failure or abort leaves no
   in-progress state behind; re-run the parent phase after resolving the
   blocker to continue the chain.
-- **Worktree placement guard** — a non-terminal child whose worktree holds no
-  work (no dirty files, no commits ahead of the parent branch) while the main
-  checkout is dirty outside `.worklog/` — **or a registered, live sibling
-  worktree of the same repository holds changes** (SA-0MW5FIJNQ002Z24I) — has
-  written outside its own worktree; the phase fails closed with the offending
-  surfaces (and does not advance the parent) instead of silently proceeding.
+- **Worktree placement guard** — a non-terminal child that wrote outside its
+  own worktree fails closed. Non-excluded main-checkout dirt outside
+  `.worklog/` is a violation **even when the worktree also holds work** (dirty
+  files or commits ahead) — the tightened rule (parent SA-0MWRCSJK8000H9HA); a
+  **registered, live sibling worktree** of the same repository is the second
+  surface (SA-0MW5FIJNQ002Z24I). The worktree's own state only selects the
+  message. The guard is invoked in both branches — an in-progress child whose
+  worktree holds work, and one whose worktree holds none — and
+  `_resolve_child_baseline` resolves (and, for a never-spawned child, records)
+  the baseline **before** the guard scans, so the baseline always applies.
+  The phase fails closed with the offending surfaces (and does not advance the
+  parent) instead of silently proceeding.
   A sibling only counts as a **live foreign surface**
   (`_is_live_foreign_surface`, WL-0MWQLHDOS006CAIH): stale debris — a tree
   outside the repository's worktree root, or one whose owning work item is
@@ -5284,8 +5308,9 @@ Guards (deterministic, in `phase_parent`):
   the next `drive` re-spawns it (SA-0MWGZ8NWP009QD8G). Pre-existing ambient
   dirt is exempt too: a session baseline
   (`<worktree>/.worklog/session-baseline.json`) recorded before the child's
-  session compares every foreign surface, so only a post-baseline write
-  fails closed (a never-spawned child gets an ambient baseline; see
+  session compares every foreign surface through the single baseline seam
+  `_attributable_foreign_paths`, so only a post-baseline write fails closed
+  (a never-spawned child gets an ambient baseline; see
   [ambient-dirt baselines](#ambient-dirt-baselines-sa-0mwl0xx88000e38k)).
 - A parent with no children or all-terminal children behaves as today.
 
