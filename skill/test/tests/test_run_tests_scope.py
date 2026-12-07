@@ -12,8 +12,8 @@ Tests cover:
 - Specific (not generic) fallback reasons
 - Repo-declared ``vitestCommandTemplate`` runner (byte-identical default,
   ``--project`` unit/browser split)
-- Repo-declared ``fileCommands`` per-file-pattern routing (contract tests;
-  ``xfail(strict=True)`` until the owning children land)
+- Repo-declared ``fileCommands`` per-file-pattern routing (declared
+  precedence, quoting, sorting, group precedence and fail-closed behaviour)
 - CLI flag parsing
 """
 
@@ -44,6 +44,7 @@ _REPO_ROOT = _SCRIPT_DIR.parents[2]
 
 import run_tests
 from run_tests import (
+    CHANGED_SCOPE_DECLARATION_NO_RUNNABLE,
     CHANGED_SCOPE_GROUP_INCOMPLETE,
     CHANGED_SCOPE_NO_CHANGES,
     CHANGED_SCOPE_NO_GROUP,
@@ -793,15 +794,6 @@ _FILECOMMANDS_GROUP_CONFIG = {
     },
 }
 
-#: Cases whose feature is missing: the routing child removes these markers.
-_XFAIL_ROUTING = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SA-0MX6RO3YJ009ABYU routes selected files via the declared "
-        "fileCommands (red evidence recorded on SA-0MX6RO17F00546HE)"
-    ),
-)
-
 
 def _write_filecommands(repo: Path, declaration: object) -> Path:
     """Write the test skill's ``fileCommands`` declaration into *repo*."""
@@ -840,13 +832,15 @@ class TestFileCommandsRouting:
     the shell-quoted, sorted selected paths; group commands stay first and are
     never duplicated; an undeclared repo stays byte-identical.
 
-    The routing and validation cases are ``xfail(strict=True)`` until their
-    owning children land, so the module is green mid-flight while the red run
-    (recorded on the work item) proves each case fails for the missing
-    feature, never for a broken fixture.
+    The routing and validation cases below pin the active surface: a matched
+    file runs exactly the declared template with shell-quoted, sorted files,
+    the earliest declaration wins, unmatched files keep their convention
+    command, and a malformed declaration fails closed. The
+    ``*_requires_directory_segment`` case pins the inherited
+    ``fnmatch.fnmatchcase`` semantics so a consumer cannot silently expect a
+    different glob dialect.
     """
 
-    @_XFAIL_ROUTING
     def test_matched_file_uses_declared_template(self, tmp_path: Path) -> None:
         """A matched changed file runs exactly the declared template."""
         repo = _make_filecommands_repo(
@@ -860,7 +854,6 @@ class TestFileCommandsRouting:
 
         assert cmds == [_BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"]
 
-    @_XFAIL_ROUTING
     def test_routes_file_outside_matched_group(self, tmp_path: Path) -> None:
         """The outside-a-group union path also applies the declaration."""
         repo = _make_filecommands_repo(
@@ -869,19 +862,21 @@ class TestFileCommandsRouting:
             config=_FILECOMMANDS_GROUP_CONFIG,
         )
 
-        cmds = changed_scope_commands(
+        selection = changed_scope_selection(
             repo,
             base_ref="dev",
             changed_files={"tests/unit/utils.test.ts", "tests/cli/foo.test.ts"},
         )
 
         # Group commands first, then the routed file-level command.
-        assert cmds == [
+        assert selection.commands == [
             "npm --silent test -- tests/unit",
             _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts",
         ]
+        # The reason names the declaration when it contributed a command.
+        assert "declared fileCommands" in selection.reason
+        assert "routed 1 file(s)" in selection.reason
 
-    @_XFAIL_ROUTING
     def test_template_quotes_and_sorts_files(self, tmp_path: Path) -> None:
         """``{files}`` is shell-quoted per path and sorted deterministically."""
         repo = _make_filecommands_repo(
@@ -906,7 +901,6 @@ class TestFileCommandsRouting:
             _BROWSER_RUNNER_PREFIX + "'tests/cli/a b.test.ts' tests/cli/b.test.ts"
         ]
 
-    @_XFAIL_ROUTING
     def test_group_command_is_not_duplicated(self, tmp_path: Path) -> None:
         """An identical group and declared command string is emitted once."""
         resolved = _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"
@@ -931,7 +925,6 @@ class TestFileCommandsRouting:
 
         assert cmds == [resolved]
 
-    @_XFAIL_ROUTING
     def test_first_matching_pattern_wins(self, tmp_path: Path) -> None:
         """The earliest declaration entry wins; the file is emitted once."""
         repo = _make_filecommands_repo(
@@ -947,6 +940,84 @@ class TestFileCommandsRouting:
         )
 
         assert cmds == ["npx tsx first.ts tests/cli/foo.test.ts"]
+
+    def test_double_star_requires_a_directory_segment(
+        self, tmp_path: Path
+    ) -> None:
+        """``tests/**/`` needs a directory segment; a top-level file falls through.
+
+        The declaration matches with the same ``fnmatch.fnmatchcase``
+        semantics as a group's ``paths``, so ``tests/**/*.test.ts`` routes a
+        nested file but **not** ``tests/top.test.ts``. Pinning this keeps a
+        consumer from silently expecting shell-style recursive globbing and
+        mis-routing (or skipping) a top-level file (SA-0MX6RO3YJ009ABYU AC6).
+        """
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [
+                {
+                    "pattern": "tests/**/*.test.ts",
+                    "command": _BROWSER_RUNNER_TEMPLATE,
+                }
+            ],
+        )
+        (repo / "tests" / "top.test.ts").write_text(
+            "import { test } from 'vitest';\n", encoding="utf-8"
+        )
+
+        # A nested file matches ``**/`` and is routed through the template.
+        assert changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        ) == [_BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"]
+
+        # A top-level file has no directory segment for ``**/``, so it keeps
+        # the bare convention command rather than being mis-routed.
+        assert changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/top.test.ts"}
+        ) == ["npx --no-install vitest run tests/top.test.ts"]
+
+    def test_reason_names_declared_routing(self, tmp_path: Path) -> None:
+        """When a declaration routes a file the reason names the routing."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        )
+
+        assert selection.commands == [
+            _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"
+        ]
+        assert "declared fileCommands" in selection.reason
+        assert "routed 1 file(s)" in selection.reason
+
+    def test_matched_pattern_without_runnable_command_falls_back(
+        self, tmp_path: Path
+    ) -> None:
+        """A pattern matching a changed file that yields no command fails closed.
+
+        ``src/orphan.ts`` is a selectable changed file matched by the declared
+        pattern, but it maps to no test file, so the declaration yields no
+        runnable command. The selector falls back to the full suite with the
+        declaration-specific reason instead of silently dropping the file
+        (SA-0MX6RO3YJ009ABYU AC7).
+        """
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "src/*.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+        (repo / "src" / "orphan.ts").write_text(
+            "export const orphan = 1;\n", encoding="utf-8"
+        )
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"src/orphan.ts"}
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_DECLARATION_NO_RUNNABLE
 
     def test_unmatched_file_keeps_convention_command(self, tmp_path: Path) -> None:
         """A file matching no declared pattern keeps today's command."""

@@ -119,6 +119,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import contextvars
+import fnmatch
 import json
 import logging
 import os
@@ -1064,6 +1065,14 @@ CHANGED_SCOPE_NO_SOURCE = "no changed source or test files"
 CHANGED_SCOPE_NO_GROUP = "no matching group and no convention-matched test files"
 CHANGED_SCOPE_NO_TESTS = "no convention-matched test files"
 CHANGED_SCOPE_NO_TOOLING = "selected test files have no runnable suite tooling"
+#: A repo-declared ``fileCommands`` pattern matched a selectable changed file
+#: but produced no runnable command: the matched file was not selected as a
+#: test (no convention mapping) and no other declaration routed it. The
+#: selection fails closed to the full suite naming the declaration, so a
+#: mis-routed file is never silently skipped (SA-0MX6RO3YJ009ABYU).
+CHANGED_SCOPE_DECLARATION_NO_RUNNABLE = (
+    "declared fileCommands matched changed files but yielded no runnable command"
+)
 #: A group matched, but the change set also touches files its ``paths`` spec
 #: does not cover and no file-level command could be resolved for them, so a
 #: group-only command set would silently skip them (SA-0MWA7OD8O001945I).
@@ -1283,6 +1292,73 @@ def _vitest_test_commands(root: Path, files: list[str]) -> list[str]:
     return commands
 
 
+def _first_matching_declaration(
+    path: str, declarations: list[FileCommandDeclaration]
+) -> int | None:
+    """Return the index of the earliest declaration whose pattern matches *path*.
+
+    ``fnmatch.fnmatchcase`` is the same matcher :func:`_paths_match_spec`
+    uses for group ``paths``, so a ``**/`` declaration keeps the existing
+    semantics (it requires at least one directory segment) and a consumer
+    cannot silently expect a different glob dialect. Declaration order is
+    precedence: the earliest match wins and the file is routed exactly once.
+
+    Returns:
+        The matching declaration's index, or ``None`` when none matches.
+    """
+    for index, declaration in enumerate(declarations):
+        if fnmatch.fnmatchcase(path, declaration.pattern):
+            return index
+    return None
+
+
+def _route_declared_files(
+    selected: set[str], declarations: list[FileCommandDeclaration]
+) -> tuple[list[str], set[str]]:
+    """Build the repo-declared commands for *selected* and the files they route.
+
+    A selected file is grouped under the **earliest** declaration whose
+    pattern matches it (see :func:`_first_matching_declaration`); each
+    declaration then contributes one command, in declaration order, with its
+    ``{files}`` placeholder replaced by the shell-quoted, sorted file list.
+    Because a file is assigned to exactly one declaration and removed from the
+    convention candidate set by the caller, it is never emitted twice.
+
+    Returns:
+        ``(commands, routed_files)`` — the declared commands and the set of
+        selected files they cover. A file matched by no declaration is absent
+        from ``routed_files`` so the caller emits its convention command.
+    """
+    by_declaration: dict[int, list[str]] = {}
+    routed: set[str] = set()
+    for path in sorted(selected):
+        index = _first_matching_declaration(path, declarations)
+        if index is None:
+            continue
+        by_declaration.setdefault(index, []).append(path)
+        routed.add(path)
+
+    commands: list[str] = []
+    for index in sorted(by_declaration):
+        declaration = declarations[index]
+        file_args = " ".join(shlex.quote(f) for f in by_declaration[index])
+        commands.append(
+            declaration.command.replace(FILES_PLACEHOLDER, file_args)
+        )
+    return commands, routed
+
+
+def _declared_route_count(
+    files: Iterable[str], declarations: list[FileCommandDeclaration]
+) -> int:
+    """Count how many *files* a declared ``fileCommands`` pattern routes."""
+    return sum(
+        1
+        for f in files
+        if _first_matching_declaration(f, declarations) is not None
+    )
+
+
 def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
     """Build runnable commands for *selected* test files, grouped by tooling.
 
@@ -1293,21 +1369,30 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
     Files are always passed explicitly so a scoped run is deterministic and
     cache-keyed distinctly from the full suite.
 
-    A malformed repo-declared ``fileCommands`` declaration fails closed here,
-    before any command is produced (SA-0MX6RO32A003DQQE). Routing the selected
-    files through the returned entries is SA-0MX6RO3YJ009ABYU's work.
+    A repo-declared ``fileCommands`` declaration is applied first: a selected
+    file matching a pattern is routed through that declaration's command
+    (``{files}`` replaced by the shell-quoted, sorted matches) instead of the
+    convention command, with the earliest declaration winning and the file
+    emitted exactly once. Unmatched files keep their convention command. The
+    declaration is validated once per call, so a malformed declaration fails
+    closed here before any command is produced (SA-0MX6RO32A003DQQE,
+    SA-0MX6RO3YJ009ABYU).
     """
-    file_commands_declaration(root)
+    declarations = file_commands_declaration(root)
     commands: list[str] = []
 
+    declared_commands, routed = _route_declared_files(selected, declarations)
+    commands.extend(declared_commands)
+    remaining = selected - routed
+
     pytest_files = sorted(
-        f for f in selected if f.endswith(".py") and (root / f).is_file()
+        f for f in remaining if f.endswith(".py") and (root / f).is_file()
     )
     if pytest_files and repo_has_pytest_suite(root):
         file_args = " ".join(shlex.quote(f) for f in pytest_files)
         commands.append(canonicalize_quiet_test_command(f"pytest {file_args}"))
 
-    node_files = sorted(f for f in selected if f.endswith(".mjs"))
+    node_files = sorted(f for f in remaining if f.endswith(".mjs"))
     if node_files:
         # Group by node suite dir (tests/node, tests/cli, tests/unit) so we
         # emit one node --test command per dir, mirroring full_suite_commands.
@@ -1323,7 +1408,7 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
 
     js_ts_files = sorted(
         f
-        for f in selected
+        for f in remaining
         if f.endswith((".ts", ".tsx", ".js")) and not f.endswith(".mjs")
     )
     commands.extend(_vitest_test_commands(root, js_ts_files))
@@ -1422,6 +1507,13 @@ def changed_scope_selection(
                     f" + {len(uncovered_selected)} changed test file(s) "
                     "outside the matched group(s)"
                 )
+                routed = _declared_route_count(
+                    uncovered_selected, file_commands_declaration(root)
+                )
+                if routed:
+                    reason += (
+                        f"; declared fileCommands routed {routed} file(s)"
+                    )
             return ChangedScopeSelection(commands, reason, group_names)
 
     groups_declared = _read_groups(root) is not None
@@ -1433,12 +1525,27 @@ def changed_scope_selection(
     selected = {f for f in map_changed_to_tests(root, changed) if (root / f).exists()}
     commands = _commands_for_selected_tests(root, selected)
     if commands:
-        return ChangedScopeSelection(
-            commands, f"selected {len(selected)} affected test file(s)"
+        reason = f"selected {len(selected)} affected test file(s)"
+        routed = _declared_route_count(
+            selected, file_commands_declaration(root)
         )
+        if routed:
+            reason += f"; declared fileCommands routed {routed} file(s)"
+        return ChangedScopeSelection(commands, reason)
 
     if selected:
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_TOOLING)
+
+    # A declaration may match a selectable changed file that resolves to no
+    # selected test (so no command was produced). Fail closed to the full
+    # suite naming the declared routing rather than the generic "no tests"
+    # cause, so the file is never silently skipped (SA-0MX6RO3YJ009ABYU).
+    declarations = file_commands_declaration(root)
+    if declarations and _declared_route_count(
+        _selectable_changed(changed), declarations
+    ):
+        return ChangedScopeSelection(None, CHANGED_SCOPE_DECLARATION_NO_RUNNABLE)
+
     if groups_declared:
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_GROUP)
     return ChangedScopeSelection(None, CHANGED_SCOPE_NO_TESTS)
@@ -1934,8 +2041,6 @@ def _paths_match_spec(changed_file: str, paths_spec: list[str]) -> bool:
 
     Uses :func:`fnmatch.fnmatchcase` for the matching.
     """
-    import fnmatch
-
     for pattern in paths_spec:
         if fnmatch.fnmatchcase(changed_file, pattern):
             return True
