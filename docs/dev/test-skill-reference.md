@@ -1274,6 +1274,64 @@ python3 ./scripts/run_tests.py --type unit --json    # fast implementation feedb
 python3 ./scripts/run_tests.py --type full --json    # release/audit evidence
 ```
 
+#### Per-file command routing (`fileCommands`) (SA-0MX6ONPCU004U5TI)
+
+Changed-scope selection can route each matching selected test file through a
+repo-declared command instead of the convention command. The declaration is an
+ordered array of `{pattern, command}` objects in the same
+`.pi/skills_extensions/test/extension.json` (read through the shared
+`load_extension`, so unknown sibling keys stay additive, exactly as the `types`
+read already tolerates them):
+
+```json
+{
+  "fileCommands": [
+    {
+      "pattern": "tests/**/*.test.ts",
+      "command": "npx my-runner run {files}"
+    }
+  ]
+}
+```
+
+**Routing decision.** `file_commands_declaration()` reads and validates the
+declaration once per selection; `_route_declared_files()` then assigns each
+selected path to the **earliest** declaration whose `pattern` matches it
+(`_first_matching_declaration()`, `fnmatch.fnmatchcase` — the same matcher a
+group's `paths` uses, so `tests/**/*.test.ts` needs a directory segment and
+does not match `tests/top.test.ts`). Declaration order is therefore
+precedence, and a file is routed **exactly once**. Every declaration that
+matched contributes one command, in declaration order, with each `{files}`
+placeholder replaced by its matched paths **sorted** and individually
+**shell-quoted** (`shlex.quote`), so a path containing a space is emitted as a
+single quoted argument. A file matched by no declaration keeps its convention
+command, and a declaration whose pattern matches nothing contributes no
+command.
+
+**Precedence with groups.** Declared group `commands` are emitted first (the
+group union of §2), then the file-level commands (declaration order, followed
+by convention commands). `_union_commands()` de-duplicates the concatenation,
+so a declared command identical to a matched group command appears once. When
+the declaration contributes a command, the changed-scope reason names it
+(`; declared fileCommands routed N file(s)`).
+
+**Validation and error behaviour.** A present declaration is validated in full
+before any command is produced; every malformed form raises
+`SkillExtensionError` naming `extension.json` (never a silent no-op and never a
+partially applied route). The rejected shapes are:
+
+- `fileCommands` is not a JSON array (for example a single string or object);
+- an entry is not a JSON object;
+- `pattern` or `command` is missing, not a string, or blank;
+- `command` omits the `{files}` placeholder (it would route nothing).
+
+An absent extension, an absent `fileCommands` key and an empty array are all
+no-ops: selection is byte-for-byte the undeclared result. If a declaration
+matches a *selectable* changed file but yields no runnable command (for example
+a source path that maps to no test), the selection fails closed to the full
+suite with `CHANGED_SCOPE_DECLARATION_NO_RUNNABLE` rather than silently
+skipping the file.
+
 ### 2. Scope-aware execution (SA-0MT6BYQHB008DOGC)
 
 `run_tests.py` supports execution **scope** so full-suite evidence is only

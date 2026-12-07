@@ -2331,6 +2331,12 @@ def file_commands_declaration(
     extension. An absent extension, an absent ``fileCommands`` key or an empty
     list is a no-op returning ``[]``.
 
+    The returned order is precedence: the routing decision in
+    :func:`_route_declared_files` assigns each selected path to the earliest
+    declaration whose ``pattern`` matches it, and replaces that declaration's
+    ``{files}`` placeholder with the path list (sorted and shell-quoted).
+    Entry order therefore changes which declaration runs a file.
+
     A present declaration is validated in full before anything is returned:
     every malformed form raises :class:`SkillExtensionError` naming the
     extension file, so a declaration typo can never become a silent no-op or

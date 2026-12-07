@@ -117,6 +117,34 @@ The implement skill defines one machine-readable key in its extension:
   refuses with an actionable message and releases the work item rather than
   silently changing the gate.
 
+### Consumer schema: test `fileCommands`
+
+The test skill defines one machine-readable key in its extension for per-file
+command routing (SA-0MX6ONPCU004U5TI):
+
+```json
+{
+  "fileCommands": [
+    {
+      "pattern": "tests/**/*.test.ts",
+      "command": "npx my-runner run {files}"
+    }
+  ]
+}
+```
+
+- The value is an ordered array of `{pattern, command}` objects. Matching uses
+  `fnmatch.fnmatchcase` (the same semantics as a group's `paths`), the earliest
+  matching entry wins, and `{files}` is replaced by the matched paths sorted
+  and shell-quoted.
+- A malformed declaration (a non-array value, a non-object entry, a blank
+  `pattern`/`command`, or a `command` without `{files}`) raises
+  `SkillExtensionError` naming the file; it is never a silent no-op and never a
+  partially applied route.
+- This key only changes how changed-scope selection runs matching files; the
+  full suite and an undeclared project are byte-for-byte unchanged. The full
+  contract is in `docs/dev/test-skill-reference.md`.
+
 ### Loader API (`skill/shared/skill_extensions.py`)
 
 ```python
@@ -178,6 +206,8 @@ commands without any change to the installed skill.
 
 - Loader unit tests: `skill/shared/tests/test_skill_extensions.py`.
 - Consumer tests: `skill/test/tests/test_run_tests_type.py`.
+- `fileCommands` selector tests: `skill/test/tests/test_run_tests_scope.py`,
+  with the doc contract pinned by `tests/test_filecommands_routing_docs.py`.
 - Implement consumer tests: `skill/implement/tests/test_implement_extension.py`
   (absent/present/exempt/non-exempt, prose surfacing, placement gate).
 

@@ -121,6 +121,39 @@ requested minimum type fails naming the type and file (never silently runs the
 full suite); an omitted `full` type falls back to the suite commands. Full
 contract: [skill-extensions.md](../../docs/dev/skill-extensions.md).
 
+**Per-file command routing (`fileCommands`).** Changed-scope selection can
+route each matching changed file through a repo-declared command instead of the
+convention command. Declare an ordered list in the same extension file:
+
+```json
+{
+  "fileCommands": [
+    {
+      "pattern": "tests/**/*.test.ts",
+      "command": "npx my-runner run {files}"
+    }
+  ]
+}
+```
+
+- `pattern` is matched against the selected path with the same
+  `fnmatch.fnmatchcase` semantics as a group's `paths` (a `**/` pattern needs a
+  directory segment, so `tests/**/*.test.ts` does not match
+  `tests/top.test.ts`). **Declaration order is precedence:** the earliest
+  matching entry wins and each file is routed exactly once.
+- `command` must contain `{files}`, which is replaced by the matched paths
+  **sorted** and individually **shell-quoted**; each matched entry contributes
+  one command, in declaration order, and an unmatched file keeps its
+  convention command.
+- Group precedence: declared group `commands` stay first, then the file-level
+  commands, de-duplicated, so a group command identical to a declared command
+  is emitted once.
+- Fail closed: a malformed `fileCommands` value (not a list, a non-object
+  entry, a blank `pattern`/`command`, or a `command` without `{files}`) raises
+  `SkillExtensionError` naming `extension.json` instead of routing partially;
+  a matched selectable file that yields no runnable command falls back to the
+  full suite with a specific reason rather than being silently skipped.
+
 ```bash
 python3 $(skill_path test)/scripts/run_tests.py --type unit --json   # fast feedback
 python3 $(skill_path test)/scripts/run_tests.py --type full --json   # release evidence
