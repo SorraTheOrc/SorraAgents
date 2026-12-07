@@ -328,3 +328,98 @@ class TestRecordedFailingPromptSize:
         # prompt-shrink regression is visible without a live provider.
         assert recorded["prompt_bytes"] >= 12_000
         assert recorded["prompt_tokens_est"] >= 3_000
+
+
+# ---------------------------------------------------------------------------
+# AC1/AC2 — end-to-end prompt + evidence contract on the large-parent fixture
+# ---------------------------------------------------------------------------
+
+
+class TestEndToEndPromptEvidenceContract:
+    """Pin the whole failing path, not just its isolated pieces.
+
+    A provider error on the large-parent Phase 2 call must (a) record the
+    measured prompt size **and** (b) surface a size-aware ``context_overflow``
+    diagnosis in the degraded AC evidence — never the capacity-only
+    remediation. This is the CI regression guard for the 2026-11-24 incident:
+    reverting the size-aware diagnostic to capacity-only, or dropping the
+    prompt-size measurement, fails these tests.
+    """
+
+    #: The capacity-only clause an oversized prompt must never receive.
+    _CAPACITY_ONLY_CLAUSE = "set AUDIT_MAX_CONCURRENCY=1"
+
+    def _run_failing_phase2(self, large_parent_fixture):
+        """Drive the production Phase 2 path against a provider-error stream."""
+        process = mock.MagicMock()
+        process.communicate.return_value = (_provider_error_stream(), "")
+        # The per-call transport mock patches ``subprocess.Popen`` globally, so
+        # it also intercepts the ``subprocess.run`` used by FILE SCOPE
+        # validation when a leaked ``_ACTIVE_AUDIT_ROOT`` makes the run look
+        # like an in-progress audit. A direct caller is outside a run, so pin
+        # that contract (``None``) and keep this test deterministic.
+        with mock.patch.object(
+            audit_runner, "_ACTIVE_AUDIT_ROOT", None,
+        ), mock.patch.object(
+            audit_runner.subprocess, "run", _offline_subprocess_run
+        ), mock.patch.object(
+            audit_runner.subprocess, "Popen", return_value=process
+        ), mock.patch.object(
+            audit_runner.time, "sleep"
+        ), mock.patch.object(
+            audit_runner, "_write_debug_log"
+        ), mock.patch.object(
+            audit_runner, "_default_debug_log_path",
+            return_value=Path("/tmp/audit_debug_LGP.jsonl"),
+        ):
+            return audit_runner._run_phase2_deep_analysis(
+                large_parent_fixture["issue"],
+                large_parent_fixture["ac_results"],
+                large_parent_fixture["children"],
+                "test-model",
+                runner=offline_runner,
+                comments=large_parent_fixture["comments"],
+            )
+
+    def test_failing_phase2_degrades_every_ac_to_partial(self, large_parent_fixture):
+        """The chosen behaviour: explicit degradation, never stale verdicts."""
+        ac_results, _children, completed = self._run_failing_phase2(
+            large_parent_fixture,
+        )
+
+        assert completed is False
+        assert len(ac_results) == AC_COUNT
+        for ac in ac_results:
+            assert ac["verdict"] == "partial"
+
+    def test_failing_phase2_evidence_records_the_measured_prompt_size(
+        self, large_parent_fixture,
+    ):
+        """The evidence carries the size measured from the production prompt."""
+        recorded = large_parent_fixture["recorded_prompt_size"]
+        ac_results, _children, _completed = self._run_failing_phase2(
+            large_parent_fixture,
+        )
+
+        evidence = ac_results[0]["evidence"]
+        assert (
+            f"Prompt size: {recorded['prompt_bytes']} bytes "
+            f"(~{recorded['prompt_tokens_est']} estimated tokens)."
+            in evidence
+        )
+
+    def test_failing_phase2_evidence_is_size_aware_not_capacity_only(
+        self, large_parent_fixture,
+    ):
+        """Reverting the diagnostic to capacity-only must break this test."""
+        ac_results, _children, _completed = self._run_failing_phase2(
+            large_parent_fixture,
+        )
+
+        evidence = ac_results[0]["evidence"]
+        # The diagnosis names the size cause ...
+        assert "context_overflow" in evidence
+        # ... and gives size-reduction recovery guidance ...
+        assert "reduce the request size" in evidence
+        # ... never the capacity-only clause that a size problem cannot fix.
+        assert self._CAPACITY_ONLY_CLAUSE not in evidence
