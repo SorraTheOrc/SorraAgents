@@ -7250,18 +7250,153 @@ def _measure_prompt(prompt: str) -> dict:
     }
 
 
+_PROMPT_SIZE_OVERFLOW_TOKENS_EST = 4_000
+"""Estimated-prompt-token size at which a provider error is diagnosed as a
+context/size problem rather than proxy capacity (SA-0MWXYCG1R003ZWVT).
+
+The value is documented against measured prompts, not guessed:
+
+* the 2026-11-24 failing large-parent Phase 2 prompt measured 19,478 bytes
+  ≈ 4,870 estimated tokens (the C1 ``large_parent_phase2`` fixture records
+  exactly that measurement), and its failures took ~90–108 s over 2
+  attempts;
+* ordinary Phase 2 prompts used by the same suite measure 2,000 bytes ≈ 500
+  estimated tokens.
+
+4,000 estimated tokens (≈16 KB) sits below the measured incident prompt and
+well above ordinary prompts, so the incident is classified ``context_overflow``
+while an ordinary prompt keeps the legacy capacity/slot remediation. The
+threshold is a *diagnostic* boundary: it never truncates a prompt or an
+acceptance criterion, and it does not change the bounded retry policy.
+"""
+
+#: Provider-error causes reported by the diagnosis (SA-0MWXYCG1R003ZWVT).
+_PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW = "context_overflow"
+_PROVIDER_ERROR_CAUSE_CAPACITY = "capacity"
+_PROVIDER_ERROR_CAUSE_PROMPT_SHAPE = "prompt_shape"
+
+#: A provider error that exhausts its retry budget faster than this, with an
+#: unrecognised (neither size- nor capacity-flavoured) message, cannot be
+#: capacity contention — a capacity stall takes tens of seconds, as the
+#: incident's ~90 s attempts show — so it points at the request shape.
+_PROMPT_SHAPE_FAST_FAIL_SECONDS = 1.0
+
+#: Message fragments that name proxy/slot/transient capacity trouble. They
+#: keep the existing capacity diagnosis and remediation (SA-0MW0LROWQ000JVTM).
+_CAPACITY_ERROR_MARKERS = (
+    "connection",
+    "rate limit",
+    "429",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "overloaded",
+    "timeout",
+    "capacity",
+)
+
+#: Message fragments that name a context/size limit even when no prompt-size
+#: measurement is available (e.g. a proxy 400).
+_CONTEXT_OVERFLOW_ERROR_MARKERS = (
+    "context length",
+    "context window",
+    "context_length_exceeded",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "request too large",
+    "request entity too large",
+)
+
+#: Message fragments that name a malformed/unparseable request or response.
+_PROMPT_SHAPE_ERROR_MARKERS = (
+    "malformed",
+    "invalid json",
+    "unexpected end",
+    "unparseable",
+    "empty response",
+    "empty completion",
+    "no choices",
+)
+
+
+def _classify_provider_error_cause(
+    provider_error: str,
+    *,
+    prompt_bytes: int | None = None,
+    prompt_tokens_est: int | None = None,
+    attempts: int | None = None,
+    elapsed_seconds: float | None = None,
+) -> str:
+    """Classify a provider error into a cause (SA-0MWXYCG1R003ZWVT AC1).
+
+    Maps the measured prompt size, the retry provenance (``attempts`` /
+    ``elapsed_seconds``) and the provider message onto one of
+    ``context_overflow`` / ``capacity`` / ``prompt_shape``. Precedence:
+
+    1. a known prompt size at/above :data:`_PROMPT_SIZE_OVERFLOW_TOKENS_EST`
+       is ``context_overflow`` (never misreported as capacity);
+    2. a message naming a context/size limit is ``context_overflow``;
+    3. a message naming a malformed/unparseable request or response is
+       ``prompt_shape``;
+    4. a message naming proxy/slot capacity trouble is ``capacity``;
+    5. an otherwise-unrecognised failure that exhausted more than one attempt
+       in under :data:`_PROMPT_SHAPE_FAST_FAIL_SECONDS` is ``prompt_shape``
+       (instant rejection of the request shape, not contention);
+    6. otherwise ``capacity``.
+    """
+    tokens = prompt_tokens_est
+    if tokens is None and prompt_bytes is not None:
+        divisor = _PROMPT_BYTES_PER_TOKEN_EST
+        tokens = (int(prompt_bytes) + divisor - 1) // divisor
+    if tokens is not None and tokens >= _PROMPT_SIZE_OVERFLOW_TOKENS_EST:
+        return _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW
+    message = (provider_error or "").lower()
+    if any(marker in message for marker in _CONTEXT_OVERFLOW_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW
+    if any(marker in message for marker in _PROMPT_SHAPE_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE
+    if any(marker in message for marker in _CAPACITY_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_CAPACITY
+    if (
+        attempts is not None
+        and attempts > 1
+        and elapsed_seconds is not None
+        and float(elapsed_seconds) < _PROMPT_SHAPE_FAST_FAIL_SECONDS
+    ):
+        return _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE
+    return _PROVIDER_ERROR_CAUSE_CAPACITY
+
+
 def _provider_error_evidence(provider_error: str, context: str, model: str,
                              attempts: int | None = None,
-                             elapsed_seconds: float | None = None) -> str:
+                             elapsed_seconds: float | None = None,
+                             prompt_bytes: int | None = None,
+                             prompt_tokens_est: int | None = None) -> str:
     """Build actionable provider-error evidence (SA-0MW0LROWQ000JVTM AC2).
 
     Names the observed error, the model/provider, the phase, the attempt
-    count and the elapsed seconds, then states the concrete remediation so an
-    exhausted provider-error path is never a bare ``"Connection error."``
-    line. The stable ``Pi provider error: <message>`` prefix is preserved for
-    downstream consumers (the report's provider-error count greps it — see
+    count, the elapsed seconds and — when measured — the prompt size, then
+    states the remediation that matches the classified cause
+    (SA-0MWXYCG1R003ZWVT): an oversized/context-limited prompt yields
+    size-aware recovery guidance and never the capacity-only clause, while an
+    ordinary-size capacity/transient failure keeps the existing slot
+    guidance. The stable ``Pi provider error: <message>`` prefix is preserved
+    for downstream consumers (the report's provider-error count greps it — see
     :func:`_build_issue_json`).
+
+    The legacy no-size capacity path emits exactly the pre-existing text, so
+    consumers and tests of that shape are unaffected.
     """
+    cause = _classify_provider_error_cause(
+        provider_error,
+        prompt_bytes=prompt_bytes,
+        prompt_tokens_est=prompt_tokens_est,
+        attempts=attempts,
+        elapsed_seconds=elapsed_seconds,
+    )
     parts = [f"Pi provider error: {provider_error.rstrip('.')}."]
     parts.append(f"Provider: {model}.")
     parts.append(f"Phase: {_phase_label(context)}.")
@@ -7269,11 +7404,37 @@ def _provider_error_evidence(provider_error: str, context: str, model: str,
         parts.append(f"Attempts: {attempts}.")
     if elapsed_seconds is not None:
         parts.append(f"Elapsed: {float(elapsed_seconds):.1f}s.")
-    parts.append(
+    if prompt_bytes is not None and prompt_tokens_est is not None:
+        parts.append(
+            f"Prompt size: {int(prompt_bytes)} bytes "
+            f"(~{int(prompt_tokens_est)} estimated tokens)."
+        )
+    capacity_remediation = (
         "Manual review required. Remediation: re-run when the proxy pool has "
         "capacity, or set AUDIT_MAX_CONCURRENCY=1 to serialize concurrent "
         "audits, or re-run with --force."
     )
+    if cause == _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW:
+        parts.append(f"Cause: {cause}.")
+        parts.append(
+            "Manual review required. Remediation: the prompt is at or beyond "
+            "the context-size boundary, so serializing concurrency will not "
+            "help; reduce the request size — deep-analyse children "
+            "individually (or in smaller batches) instead of the whole parent "
+            "in one call, trim the parent description / persisted audit-report "
+            "evidence block, or re-run against a model with a larger context "
+            "window — or re-run with --force once the request fits."
+        )
+    elif cause == _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE:
+        parts.append(f"Cause: {cause}.")
+        parts.append(
+            "Manual review required. Remediation: the failure is neither "
+            "capacity nor size — the request shape is suspect. Inspect the "
+            "assembled prompt (malformed or unparseable payload) and re-run "
+            "with --force after fixing it."
+        )
+    else:
+        parts.append(capacity_remediation)
     return " ".join(parts)
 
 
@@ -7520,6 +7681,8 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             "evidence": _provider_error_evidence(
                 provider_error, context, model,
                 attempts=attempt, elapsed_seconds=elapsed_seconds,
+                prompt_bytes=prompt_size["prompt_bytes"],
+                prompt_tokens_est=prompt_size["prompt_tokens_est"],
             ),
             "raw_stdout": stdout,
             "raw_stderr": stderr,
@@ -11399,6 +11562,8 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     provider_error, f"child:{child.get('id', '')}", screen_model,
                     attempts=result.get("_provider_error_attempts"),
                     elapsed_seconds=result.get("elapsed_seconds"),
+                    prompt_bytes=result.get("prompt_bytes"),
+                    prompt_tokens_est=result.get("prompt_tokens_est"),
                 )
             else:
                 outer_evidence = _evidence_text(result.get("evidence"))
@@ -11984,6 +12149,8 @@ def _deep_analyze_child(
             provider_error, "phase2_child", resolved_model,
             attempts=child_result.get("_provider_error_attempts"),
             elapsed_seconds=child_result.get("elapsed_seconds"),
+            prompt_bytes=child_result.get("prompt_bytes"),
+            prompt_tokens_est=child_result.get("prompt_tokens_est"),
         )
         print(
             f"Warning: Child deep analysis provider error for {child.get('id', '')}: "
@@ -12242,6 +12409,26 @@ def _run_batch_phase2(
     if result.get("_timeout") or result.get("_provider_error"):
         if ac_fallback_used is not None:
             ac_fallback_used.set()
+        if result.get("_provider_error"):
+            # The batch call is abandoned for the per-call fallback, but the
+            # failure it observed is still reported with its measured size and
+            # classified cause so an oversized batch prompt is not silent
+            # (SA-0MWXYCG1R003ZWVT AC4/AC6).
+            cause = _classify_provider_error_cause(
+                result.get("_provider_error_message", "unknown"),
+                prompt_bytes=result.get("prompt_bytes"),
+                prompt_tokens_est=result.get("prompt_tokens_est"),
+                attempts=result.get("_provider_error_attempts"),
+                elapsed_seconds=result.get("elapsed_seconds"),
+            )
+            print(
+                "Warning: Phase 2 batched deep analysis provider error: "
+                f"{result.get('_provider_error_message', 'unknown')}. "
+                f"Prompt size: {result.get('prompt_bytes')} bytes "
+                f"(~{result.get('prompt_tokens_est')} estimated tokens). "
+                f"Cause: {cause}. Falling back to per-call deep analysis.",
+                file=sys.stderr,
+            )
         return None
 
     raw = (
@@ -12575,6 +12762,8 @@ def _run_phase2_deep_analysis(
                 provider_error, "phase2_deep", resolved_model,
                 attempts=result.get("_provider_error_attempts"),
                 elapsed_seconds=result.get("elapsed_seconds"),
+                prompt_bytes=result.get("prompt_bytes"),
+                prompt_tokens_est=result.get("prompt_tokens_est"),
             )
             print(
                 f"Warning: Phase 2 deep analysis provider error: {provider_error}",
@@ -17225,6 +17414,8 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
                     provider_error, "parent", screen_model,
                     attempts=result.get("_provider_error_attempts"),
                     elapsed_seconds=result.get("elapsed_seconds"),
+                    prompt_bytes=result.get("prompt_bytes"),
+                    prompt_tokens_est=result.get("prompt_tokens_est"),
                 )
             else:
                 outer_evidence = _evidence_text(result.get("evidence"))
