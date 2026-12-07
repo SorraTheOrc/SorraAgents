@@ -646,6 +646,36 @@ classifier and by `implement.py`'s finish gate. A non-zero result served
 **from cache** is classified too — its stored exit code and output are enough,
 and its elapsed time is reported as `null` (see below).
 
+#### Execution-environment suppression (SA-0MWZAUA3G002CRAF)
+
+A suite run that executed nothing has no verdict to triage. Two explicit
+signals identify it — a `command_not_found` notice (the suite binary could not
+be spawned) or an empty command set (`commands=0`, `no_commands_executed`) —
+and both are treated as **execution-environment** conditions, never as test
+failures:
+
+* `_run_tests_via_test_skill` records the signal on the run's
+  `execution_environment` field (`notice_code` + `reason`) and skips triage
+  entirely — no critical `test-failure` item is created or linked, and the
+execution-dependent ACs stay partial.
+* The triage helper `check_or_create` suppresses the same payloads before any
+  `wl` lookup or mutation: `detect_phantom` recognises a `notice_code` in
+  `EXECUTION_ENVIRONMENT_NOTICE_CODES` (`command_not_found`,
+  `no_commands_executed`, `no_suites_detected`) or an explicit
+  `execution_environment: true` flag and returns `suppressed: True` with
+  `created: False`. Because suppression fires before creation, an
+  execution-environment failure is **never parented to the item under audit**
+  and never adds a blocking dependency to it — it is surfaced as an audit
+  diagnostic only.
+
+Suppression is deliberately conservative: it keys on the explicit runner
+notice, never on inferred output similarity. A genuine red suite — parsed
+test failures with no execution-environment signal — still triages exactly as
+before (`test-failure` items, `parent_work_item_id` parenting and blocking
+dependency inclusive), so a real regression on a stable checkout is never
+swallowed. `tests/test_triage_phantom_suppression.py` pins the
+suppressed-without-any-wl-call and no-parenting behaviour.
+
 #### Diagnostic fact fields
 
 Every `run_suite` result (and therefore every `run_all` per-suite entry)
