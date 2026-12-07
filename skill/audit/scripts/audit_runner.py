@@ -5368,6 +5368,29 @@ def _format_test_failure_mode_section(evaluation: dict | None, *, strict: bool,
     return "\n".join(header) + ""
 
 
+def _execution_environment_diagnostic(test_run: dict) -> str:
+    """Render an execution-environment failure as an audit diagnostic.
+
+    A suite that could not be executed at all (a missing command, an empty
+    command set, a timeout, or a runner error) has no verdict to triage, so it
+    is surfaced as a diagnostic only — never a ``test-failure`` item, and never
+    a child of the item under audit (SA-0MWZAUA3G002CRAF).
+
+    Returns the diagnostic text, or ``""`` when ``test_run`` carries no
+    execution-environment failure.
+    """
+    detail = test_run.get("execution_environment")
+    if not detail:
+        return ""
+    reason = detail.get("reason") or "the suite could not be executed"
+    code = detail.get("notice_code") or "execution_environment"
+    return (
+        f"Test suite execution environment failure [{code}]: {reason}. "
+        "No tests executed, so no test-failure triage was performed — this is "
+        "a diagnostic only, not a product failure."
+    )
+
+
 def _run_tests_via_test_skill(
     cwd: str | Path,
     timeout: int = AUDIT_TEST_SKILL_RUN_TIMEOUT,
@@ -5413,6 +5436,12 @@ def _run_tests_via_test_skill(
       triaged   — triage helper results per failure
       suppressed_phantoms — mixed-tree verdicts that were NOT triaged, each
                   with the notice code and the suppression reason
+      execution_environment — a diagnostic dict when the suite could not be
+                  executed at all (a missing command, an empty command set, a
+                  timeout, or a runner error). Such a run yields no verdict to
+                  triage, so triage is skipped and the caller surfaces this as
+                  an audit diagnostic only (SA-0MWZAUA3G002CRAF). ``None`` for
+                  an executed run.
       notice    — error string when the suite could not be executed at all
     """
     project_root = Path(cwd or TARGET_PROJECT_ROOT).resolve()
@@ -5447,6 +5476,14 @@ def _run_tests_via_test_skill(
     #: triaged, so they cannot mint a phantom ``test-failure`` child
     #: (SA-0MWQZGZ83001RSO6).
     suppressed_infrastructure: list[dict] = []
+    #: Execution-environment diagnostic (SA-0MWZAUA3G002CRAF): set when the
+    #: suite could not be executed at all — a command was not found, the
+    #: command set resolved to nothing (commands=0), a command timed out, or
+    #: the runner raised. Such a run has no verdict to triage, so triage is
+    #: skipped entirely and the failure is surfaced as a diagnostic only.
+    #: Deliberately distinct from ``state_changed`` (a mixed-tree verdict),
+    #: which has its own suppression contract.
+    execution_environment: dict | None = None
     notice = ""
     for command in full_suite_commands(project_root):
         try:
@@ -5468,12 +5505,27 @@ def _run_tests_via_test_skill(
             )
         except FileNotFoundError as exc:
             notice = f"command not found: {exc.filename}"
+            execution_environment = {
+                "notice_code": "command_not_found",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         except subprocess.TimeoutExpired:
             notice = f"suite command timed out after {timeout}s: {command}"
+            execution_environment = {
+                "notice_code": "suite_timeout",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         except Exception as exc:  # noqa: BLE001 -- fail-closed: never crash the audit
             notice = f"suite execution error: {exc}"
+            execution_environment = {
+                "notice_code": "suite_execution_error",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         results.append(run)
         output = f"{run.get('stdout', '')}\n{run.get('stderr', '')}"
@@ -5523,11 +5575,25 @@ def _run_tests_via_test_skill(
         and not state_changed
     )
 
+    # Nothing executed and no earlier error: an empty command set (e.g. the
+    # suite resolver found nothing) is itself an execution-environment failure,
+    # never a green run and never a verdict to triage (SA-0MWZAUA3G002CRAF).
+    if not results and not notice:
+        notice = "no suite commands executed (suite resolution returned no command)"
+        execution_environment = {
+            "notice_code": "no_commands_executed",
+            "reason": notice,
+        }
+
     # Triage failures per the test skill (AC4) — never silently ignored.
+    # An execution-environment failure yields no trustworthy verdict: skip
+    # triage entirely (the diagnostic is surfaced by the caller) so a broken
+    # runner can never mint a phantom ``test-failure`` item
+    # (SA-0MWZAUA3G002CRAF).
     # Deduplicate by test_name and enforce a hard cap to prevent runaway
     # triage loops when parse_pytest_failures over-produces records
     # (SA-0MUMC6LGE005UQNS).
-    if failures:
+    if failures and execution_environment is None:
         # Partition infrastructure failures BEFORE any triage (and therefore
         # before any ``wl`` mutation): a failure whose evidence proves it is an
         # artefact of the isolated execution worktree (a dependency present in
@@ -5639,6 +5705,7 @@ def _run_tests_via_test_skill(
         f"suppressed_infrastructure={len(suppressed_infrastructure)} "
         f"state_changed={len(state_changed)} "
         f"suppressed_phantoms={len(suppressed_phantoms)} "
+        f"execution_environment={(execution_environment or {}).get('notice_code') or 'none'} "
         f"notice={notice or 'none'}",
         file=sys.stderr,
     )
@@ -5672,6 +5739,9 @@ def _run_tests_via_test_skill(
         # Infrastructure verdicts suppressed from triage (SA-0MWQZGZ83001RSO6):
         # present-in-checkout dependencies missing from the isolated worktree.
         "suppressed_infrastructure": suppressed_infrastructure,
+        # Execution-environment diagnostic (SA-0MWZAUA3G002CRAF): the caller
+        # surfaces this in the audit report as a diagnostic only.
+        "execution_environment": execution_environment,
         "notice": notice,
     }
 
@@ -14617,7 +14687,9 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 # origin/dev execution worktree — never the launch checkout.
                 test_run = _run_tests_via_test_skill(
                     cwd=ctx.execution_root,
-                    parent_work_item_id=issue_id,
+                    # Never parent a test-failure item to the item under audit
+                    # (SA-0MWZAUA3G002CRAF): a repo-level regression is not a
+                    # child of the audited item and must not block its closure.
                     head_sha=head_sha,
                     strict=ctx.strict,
                     touched_files=f3_touched,
@@ -14630,6 +14702,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 )
                 if test_run.get("red_evaluation") is not None:
                     ctx.test_failure_evaluation = test_run["red_evaluation"]
+                exec_diag = _execution_environment_diagnostic(test_run)
+                if exec_diag:
+                    ctx.merge_gate_evidence += "\n" + exec_diag
+                    print(exec_diag, file=sys.stderr)
                 if test_run["success"] and head_sha is not None:
                     green_run_block = _test_skill_run_prompt_block(head_sha)
                     test_skill_run_sha = head_sha
@@ -14689,7 +14765,8 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 # execution worktree, never the launch checkout.
                 test_run = _run_tests_via_test_skill(
                     cwd=ctx.execution_root,
-                    parent_work_item_id=issue_id,
+                    # Never parent a test-failure item to the item under audit
+                    # (SA-0MWZAUA3G002CRAF).
                     head_sha=head_sha,
                     strict=ctx.strict,
                     touched_files=cached_touched,
@@ -14702,6 +14779,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 )
                 if test_run.get("red_evaluation") is not None:
                     ctx.test_failure_evaluation = test_run["red_evaluation"]
+                exec_diag = _execution_environment_diagnostic(test_run)
+                if exec_diag:
+                    ctx.merge_gate_evidence += "\n" + exec_diag
+                    print(exec_diag, file=sys.stderr)
                 if test_run["success"] and head_sha is not None:
                     green_run_block = _test_skill_run_prompt_block(head_sha)
                     test_skill_run_sha = head_sha

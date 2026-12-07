@@ -65,6 +65,17 @@ from test_runner import canonicalize_quiet_pytest_command
 #: noise (WL-0MVSPZ1FH000RWET AC3).
 PHANTOM_NOTICE_CODES = frozenset({"state_changed_during_run"})
 
+#: Runner notice codes that identify an **execution-environment** failure: the
+#: suite could not be executed at all (a missing command, an empty command set,
+#: or no detectable suite), so there is no verdict to triage. Minting (or
+#: enhancing) a ``test-failure`` item — let alone a child of the item under
+#: audit — from such a run is noise (SA-0MWZAUA3G002CRAF). Deliberately narrow:
+#: codes such as ``suite_timeout`` and ``unparsed_failure`` are handled
+#: elsewhere and must not be swallowed here.
+EXECUTION_ENVIRONMENT_NOTICE_CODES = frozenset(
+    {"command_not_found", "no_commands_executed", "no_suites_detected"}
+)
+
 
 def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Return suppression facts when *payload* is a known phantom verdict.
@@ -76,7 +87,10 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
 
     * ``phantom: true`` — an explicit flag from a caller that already proved
       the verdict is mixed-tree (``phantom_reason`` is optional detail);
+    * ``execution_environment: true`` — an explicit flag that the suite could
+      not be executed at all (no verdict to triage, SA-0MWZAUA3G002CRAF);
     * ``notice_code`` in :data:`PHANTOM_NOTICE_CODES`;
+    * ``notice_code`` in :data:`EXECUTION_ENVIRONMENT_NOTICE_CODES`;
     * a truthy ``state_changed_during_run`` notice emitted by
       :func:`test_cache.run_cached` / the test skill's aggregate.
 
@@ -93,10 +107,24 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
             or "explicit phantom flag supplied by the caller",
             "notice_code": payload.get("notice_code") or "explicit_phantom",
         }
+    if payload.get("execution_environment") is True:
+        return {
+            "reason": payload.get("execution_environment_reason")
+            or "execution-environment failure (the suite could not be executed)",
+            "notice_code": payload.get("notice_code") or "execution_environment",
+        }
     notice_code = payload.get("notice_code")
     if notice_code in PHANTOM_NOTICE_CODES:
         return {
             "reason": f"runner notice {notice_code} (mixed-tree verdict)",
+            "notice_code": notice_code,
+        }
+    if notice_code in EXECUTION_ENVIRONMENT_NOTICE_CODES:
+        return {
+            "reason": (
+                f"runner notice {notice_code} (execution-environment failure; "
+                "no verdict to triage)"
+            ),
             "notice_code": notice_code,
         }
     if payload.get("state_changed_during_run"):
@@ -602,10 +630,11 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
 
     Supports parent_work_item_id to create child work items for test failures.
     """
-    # Phantom suppression runs before any lookup or creation: a mixed-tree
-    # verdict must never mint (or enhance) a critical test-failure item, and
-    # the suppression reason is returned so the caller can record it
-    # (WL-0MVSPZ1FH000RWET AC3).
+    # Suppression runs before any lookup or creation: a mixed-tree verdict or
+    # an execution-environment failure must never mint (or enhance) a critical
+    # test-failure item, and the suppression reason is returned so the caller
+    # can record it (WL-0MVSPZ1FH000RWET AC3, SA-0MWZAUA3G002CRAF). A
+    # ``test-failure`` item is never parented to the item under audit.
     phantom = detect_phantom(payload)
     if phantom is not None:
         emit_event(

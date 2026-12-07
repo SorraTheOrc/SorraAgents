@@ -2350,7 +2350,10 @@ class TestRunTestsPromptInjection:
         )
         assert "parent" in prompts
         assert mock_run_tests.call_count == 1
-        assert mock_run_tests.call_args.kwargs["parent_work_item_id"] == "TEST-1"
+        # A test-failure item is never parented to the item under audit
+        # (SA-0MWZAUA3G002CRAF): a repo-level regression must not block the
+        # audited item's closure.
+        assert mock_run_tests.call_args.kwargs.get("parent_work_item_id") is None
         assert "TEST-SKILL GREEN RUN" in prompts["parent"]
         assert _GREEN_RUN_HEAD in prompts["parent"]
         assert "AUTO-VERIFIED GREEN RUN" not in prompts["parent"]
