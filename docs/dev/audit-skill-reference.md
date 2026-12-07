@@ -304,7 +304,7 @@ The item's integration evidence is derived from the item itself:
 
 - **Verify:** `git fetch origin dev` (best-effort), then `git merge-base --is-ancestor <candidate> origin/dev` for each candidate (branch first). Command + result are recorded; ANY positive ancestor check makes the item merged.
 - **No baseline:** an owning repo with neither `origin/dev` nor a local `dev` has no integration target — recorded as non-blocking (never an integration trigger).
-- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); symlink the owning repo's `node_modules` (implement-skill convention — never npm-install inside a worktree); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
+- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); provision the owning repo's root **and** vendored `node_modules` (`_provision_worktree_dependencies` — link-only, never npm-install inside a worktree; see *Vendored dependency provisioning + infrastructure classification* below); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
 - **Integration-worktree submodules (SA-0MW7Z6WRO00242Z3):** `git worktree add` never populates a tracked gitlink, so a repo that vendors a submodule (e.g. tce-the-rising's `core/`) built against an **empty** directory and the gate reported a false-negative `Integration failed: build failed` on a tree that builds green in the populated checkout. `_integrate_into_dev` now calls the shared `_ensure_worktree_submodules` — the same fail-open helper the F3 execution worktree uses (SA-0MW4ZRLSI005PHL6) — after the commits are integrated and **before** the `node_modules` symlink/build (ordering hazard SA-0MVTOR53E003IIEQ). It runs `git -c protocol.file.allow=always submodule update --init --recursive` (600 s timeout, repository-overriding git env scrubbed) and appends `submodules initialised in integration worktree` (or `submodule initialisation skipped/failed (best-effort)`) to the integration evidence. **Fail-open is mandatory:** a repo without `.gitmodules` is unaffected (the helper is a no-op) and any init failure logs the best-effort note without aborting the audit.
 - **Conditional build (SA-0MT9607Q5009JA2V):** `_has_build_script()` reads the root `package.json` directly (no npm needed) and skips the build step when the file is missing or has no `scripts.build` entry, recording "No build script … — skipped" as a non-blocking evidence note. Malformed JSON or a non-object `scripts` value counts as "no build script" (fail-open — a broken manifest never blocks the gate). A repo WITH a build script runs `npm run build` unchanged and still fails the gate on a non-zero exit. Mirrors the implement skill's `run_build()` / `_has_build_script()` convention (SA-0MSM6JHG9002CZA1).
 - **Fail closed (AC3):** when integration cannot complete (fetch/ref failure, conflicts, build/test failure, push failure, or any unexpected error after evidence resolution) the gate emits "Ready to close: No" (+ `--needs-producer-review yes` via the independent no-verdict branch — a cascade-demotion-suppressed `No` leaves the flag untouched, see *Producer-review flag lifecycle*) — the pipeline never proceeds past Phase 1 with unmerged work. No rest of Phase 1 screening and no Phase 2 run (assessment would be misleading against unmerged code).
@@ -329,7 +329,7 @@ The stale-audit-base guard above only flags the **behind** case (delivered on `o
 
 Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 
-1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules *before* symlinking the shared `node_modules` (via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. The worktree is removed by `cmd_issue`'s finally block (`_remove_execution_worktree`). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
+1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3 — *before* provisioning the shared **root and vendored** `node_modules` (`_provision_worktree_dependencies`; see *Vendored dependency provisioning + infrastructure classification* below; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. The worktree is removed by `cmd_issue`'s finally block (`_remove_execution_worktree`). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
 2. **Ahead/divergent guard (AC2)** — `_launch_checkout_divergence(owning_root, runner, launch_root)` returns divergent when `git rev-list origin/dev..HEAD` is non-empty, i.e. local `HEAD` contains commits absent from `origin/dev`. `_phase_gate` evaluates it **right after owning-root resolution and before F3 auto-execution**, so a contaminated suite never runs (and never triages spurious `test-failure` children). It is also applied belt-and-braces inside `_audit_base_freshness` (the merge-gate evidence), marking the base stale. **Scope (AC5):** only fires when the launch checkout IS the owning repo's main checkout (`launch_root.resolve() == owning_root.resolve()`); a feature-worktree launch legitimately sits ahead of `origin/dev` and is unaffected. Fail-open on any git error or an unresolvable `origin/dev`.
 
 **Pre-flight validation (SA-0MWZAU93A0076S3D).** Immediately after `_create_execution_worktree` — and before any F3 suite execution — `_phase_gate` calls `_validate_execution_worktree(path, runner)`, which fails open with a diagnostic when: the worktree path is missing, its `.git` file is missing, `git -C <path> ls-files` is empty (a registered-but-unpopulated tree), or `full_suite_commands(path)` yields no command (a zero-command run). A broken tree is never executed against and never triaged: `ctx.execution_worktree` stays set (so `cmd_issue`'s finally still removes it), but `ctx.execution_worktree_invalid` is `True`, so `ctx.execution_root` falls back to `per_audit_root` and both F3 `_run_tests_via_test_skill` call sites are skipped. The diagnostic names the path and the failed check in the merge-gate evidence (and on stderr); the audit continues to a fail-open partial verdict. This closes the 2026-11-27T15:45–16:10Z incident where a partially populated `audit-exec-SA-0MWI3MT6L004K1L7` worktree made pytest import its `tests/` but not the package under test, and that execution-environment failure was triaged into a phantom critical `test-failure` child.
@@ -352,6 +352,70 @@ runs in — passes in an audit worktree instead of failing on `core/node_modules
 and having triage file a spurious blocking `test-failure` child. A missing host
 path, an uninitialised submodule and an existing worktree entry are all left
 alone: the link is best-effort and never overwrites.
+
+**Vendored dependency provisioning + infrastructure classification (SA-0MWQZGZ83001RSO6).**
+Both audit worktrees are fresh `origin/dev` checkouts and `node_modules` is
+gitignored, so a repo that vendors a pi package under `.pi/packages/<pkg>/` with
+its own gitignored `node_modules` resolves its dependency graph in the populated
+checkout but not in either worktree. The provisioning contract is therefore
+**all** dependency trees, in this order:
+
+1. **Submodules** (`_ensure_worktree_submodules`) — never before this point.
+2. **Root and vendored `node_modules`** (`_provision_worktree_dependencies(worktree,
+   host)`), called by both `_create_execution_worktree` and `_integrate_into_dev`.
+   It symlinks the host's root `node_modules` **and** every nested
+   `.pi/packages/*/node_modules` the host checkout materialises. The nested
+   discovery/symlink logic lives once in `skill/shared/worktree_deps.py`
+   (`iter_nested_node_modules`, `ensure_nested_node_modules_symlinks`) and is
+   re-exported by `implement.py`, so the implement and audit skills share a
+   single provisioner.
+3. **Build → test** — the suite now sees the same dependency graph as the
+   populated checkout.
+
+The provisioner is **link-only and fail-open**: it never copies, never installs,
+never invokes a package manager inside a worktree (SA-0MSGS763C006SM1B), only
+links what the host already has, never fabricates a package directory the branch
+removed, and skips a candidate inside a declared-but-unpopulated submodule (a
+symlink there would block `git submodule update --init`, SA-0MVTOR53E003IIEQ). A
+dependency absent from the host is not bootstrapped — the audit stays fail-open
+and the failure is not classified as infrastructure (see below).
+
+Even with provisioning, a residual environment failure must never mint a
+`test-failure` child. `_run_tests_via_test_skill` therefore partitions failures
+**before any triage** (and before any `wl` mutation): `skill/shared/test_infra.py
+::classify_infrastructure_failure` classifies a failure as infrastructure only
+when the text names a missing module/package (Node `MODULE_NOT_FOUND` /
+`ERR_MODULE_NOT_FOUND` / `Cannot find module|package`, Python
+`ModuleNotFoundError`, TypeScript `TS2307`), an importer/test path in the text
+resolves **inside** the isolated worktree, **and** the named dependency
+**exists** in the populated checkout. Suppressed failures are reported in the
+`Test skill run completed:` summary and the returned `suppressed_infrastructure`
+record, and the run stays red (an infrastructure failure yields **no** green
+evidence). The triage helper's own `detect_infrastructure` mirrors the
+`detect_phantom` contract — an explicit `infrastructure` flag or the
+`missing_dependency_in_worktree` notice code suppresses creation, so no caller
+can mint an item from it.
+
+*Rationale.* ContentCreator vendors the pi package `pi-llm-wiki-manual`, whose
+gitignored `node_modules` holds `mdast-util-from-markdown`. The audit of
+`WL-0MVYZ458V004GRF8` ran its suite in `audit-exec-WL-0MVYZ458V004GRF8`, which
+had no vendored tree: three tests in `tests/test_rebuild_wiki_meta.py` failed with
+`Cannot find package 'mdast-util-from-markdown'` while passing in the populated
+checkout. The failure was correctly excused as unrelated in permissive mode but
+still triaged into a high-priority `test-failure` child
+(`WL-0MWQXIR2J0001E1A`) whose own "passes on `dev`" AC was unmet, so the audited
+epic read "Ready to close: No" and needed producer review to delete the phantom
+blocker.
+
+**Tests.** `skill/audit/tests/fixtures/vendored_node_modules_repo.py` builds the
+offline ContentCreator shape (bare remote + clone with a gitignored vendored
+dependency), and `skill/audit/tests/test_audit_runner_worktree_dependencies.py`
+drives the real `_create_execution_worktree` / `_integrate_into_dev` to assert the
+dependency resolves inside both worktrees and that an infrastructure failure is
+never triaged. `skill/shared/tests/test_worktree_deps.py` and
+`skill/shared/tests/test_test_infra.py` pin the provisioner and the detector;
+`skill/triage/tests/test_check_or_create_infrastructure.py` pins the triage
+suppression.
 
 **Tests (AC4).** `skill/audit/tests/fixtures/contaminated_launch.py` builds an offline, `tmp_path`-only bare-remote fixture: a clean clone at `origin/dev`, and a **dirty** clone carrying one un-pushed commit touching a harness file and six commits behind `origin/dev`, with a tracked git submodule and no `node_modules`. `skill/audit/tests/test_audit_runner_contaminated_launch.py` exercises the production helpers and the `_phase_gate` F3 path: clean is fresh/proceeds, the dirty main checkout is refused before F3, and F3 runs in the execution worktree on a cache miss.
 
