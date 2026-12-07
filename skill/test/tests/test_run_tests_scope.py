@@ -801,14 +801,6 @@ _XFAIL_ROUTING = pytest.mark.xfail(
         "fileCommands (red evidence recorded on SA-0MX6RO17F00546HE)"
     ),
 )
-#: Cases whose feature is missing: the declaration-loader child removes these.
-_XFAIL_LOADER = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SA-0MX6RO32A003DQQE loads and validates the fileCommands "
-        "declaration (red evidence recorded on SA-0MX6RO17F00546HE)"
-    ),
-)
 
 
 def _write_filecommands(repo: Path, declaration: object) -> Path:
@@ -997,7 +989,6 @@ class TestFileCommandsRouting:
 
         assert cmds == ["npx --no-install vitest run tests/cli/foo.test.ts"]
 
-    @_XFAIL_LOADER
     @pytest.mark.parametrize(
         "declaration",
         [
@@ -1019,7 +1010,6 @@ class TestFileCommandsRouting:
 
         assert "extension.json" in str(excinfo.value)
 
-    @_XFAIL_LOADER
     @pytest.mark.parametrize(
         "entry",
         [

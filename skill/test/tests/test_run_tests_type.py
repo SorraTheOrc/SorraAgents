@@ -34,11 +34,13 @@ import run_tests
 from run_tests import (
     DEFAULT_TEST_TYPE,
     MINIMUM_TEST_TYPES,
+    FileCommandDeclaration,
     TypeResolutionError,
     UnknownTestTypeError,
     allowed_test_types,
     build_parser,
     convention_type_commands,
+    file_commands_declaration,
     local_test_types,
     resolve_type_commands,
     run_all,
@@ -64,13 +66,23 @@ def _make_project(tmp_path: Path, *, pytest_suite: bool = True) -> Path:
     return repo
 
 
-def _write_types(repo: Path, types: object) -> Path:
-    """Write the local test extension's ``types`` map (may be malformed)."""
+def _write_extension_data(repo: Path, data: object) -> Path:
+    """Write the local test extension's JSON data (may be malformed)."""
     directory = repo / ".pi" / "skills_extensions" / "test"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "extension.json"
-    path.write_text(json.dumps({"types": types}), encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8")
     return path
+
+
+def _write_types(repo: Path, types: object) -> Path:
+    """Write the local test extension's ``types`` map (may be malformed)."""
+    return _write_extension_data(repo, {"types": types})
+
+
+def _write_file_commands(repo: Path, declaration: object) -> Path:
+    """Write the local test extension's ``fileCommands`` list (may be malformed)."""
+    return _write_extension_data(repo, {"fileCommands": declaration})
 
 
 def _fake_runner(calls: list[str] | None = None):
@@ -145,6 +157,114 @@ class TestLocalTestTypes:
         assert allowed_test_types(repo) == sorted(MINIMUM_TEST_TYPES)
         _write_types(repo, {"dev": ["echo dev"]})
         assert allowed_test_types(repo) == sorted([*MINIMUM_TEST_TYPES, "dev"])
+
+
+class TestFileCommandsDeclaration:
+    """The repo-declared ``fileCommands`` list is read and validated here.
+
+    Contract (SA-0MX6RO32A003DQQE): an ordered list of ``pattern`` →
+    ``command`` entries in ``.pi/skills_extensions/test/extension.json``.
+    Absent or empty is a no-op; anything malformed fails closed with a
+    :class:`SkillExtensionError` naming the file, never a partial read.
+    """
+
+    def test_no_extension_returns_empty(self, tmp_path: Path) -> None:
+        assert file_commands_declaration(tmp_path) == []
+
+    def test_absent_key_is_noop(self, tmp_path: Path) -> None:
+        repo = _make_project(tmp_path)
+        _write_types(repo, {"unit": ["pytest tests/unit -q"]})
+        assert file_commands_declaration(repo) == []
+
+    def test_empty_list_is_noop(self, tmp_path: Path) -> None:
+        repo = _make_project(tmp_path)
+        _write_file_commands(repo, [])
+        assert file_commands_declaration(repo) == []
+
+    def test_entries_are_returned_in_order(self, tmp_path: Path) -> None:
+        repo = _make_project(tmp_path)
+        _write_file_commands(
+            repo,
+            [
+                {"pattern": "tests/cli/*.test.ts", "command": "npx tsx bro {files}"},
+                {"pattern": "tests/**.test.ts", "command": "npx tsx all {files}"},
+            ],
+        )
+        assert file_commands_declaration(repo) == [
+            FileCommandDeclaration("tests/cli/*.test.ts", "npx tsx bro {files}"),
+            FileCommandDeclaration("tests/**.test.ts", "npx tsx all {files}"),
+        ]
+
+    def test_unknown_sibling_keys_are_tolerated(self, tmp_path: Path) -> None:
+        repo = _make_project(tmp_path)
+        _write_extension_data(
+            repo,
+            {
+                "types": {"unit": ["pytest tests/unit -q"]},
+                "somethingElse": True,
+                "fileCommands": [
+                    {
+                        "pattern": "tests/cli/*.test.ts",
+                        "command": "npx tsx bro {files}",
+                        "note": "extra entry keys stay additive",
+                    }
+                ],
+            },
+        )
+        assert file_commands_declaration(repo) == [
+            FileCommandDeclaration("tests/cli/*.test.ts", "npx tsx bro {files}")
+        ]
+        # The ``types`` reader is unchanged by the new key.
+        assert local_test_types(repo) == {"unit": ["pytest tests/unit -q"]}
+
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            "npx tsx runner.ts {files}",
+            {"pattern": "tests/**", "command": "npx tsx runner.ts {files}"},
+            42,
+            True,
+        ],
+    )
+    def test_non_list_declaration_raises(
+        self, tmp_path: Path, declaration: object
+    ) -> None:
+        repo = _make_project(tmp_path)
+        _write_file_commands(repo, declaration)
+        with pytest.raises(run_tests.SkillExtensionError) as excinfo:
+            file_commands_declaration(repo)
+        assert "extension.json" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "npx tsx runner.ts {files}",  # not an entry object
+            {"pattern": "tests/cli/*.test.ts"},  # no command
+            {"command": "npx tsx runner.ts {files}"},  # no pattern
+            {"pattern": "", "command": "npx tsx runner.ts {files}"},
+            {"pattern": "   ", "command": "npx tsx runner.ts {files}"},
+            {"pattern": 7, "command": "npx tsx runner.ts {files}"},
+            {"pattern": "tests/cli/*.test.ts", "command": ""},
+            {"pattern": "tests/cli/*.test.ts", "command": 7},
+            # No {files} placeholder: would silently route nothing.
+            {"pattern": "tests/cli/*.test.ts", "command": "npx tsx runner.ts"},
+        ],
+    )
+    def test_malformed_entry_raises(self, tmp_path: Path, entry: object) -> None:
+        repo = _make_project(tmp_path)
+        _write_file_commands(repo, [entry])
+        with pytest.raises(run_tests.SkillExtensionError) as excinfo:
+            file_commands_declaration(repo)
+        assert "extension.json" in str(excinfo.value)
+
+    def test_unparseable_extension_naming_file(self, tmp_path: Path) -> None:
+        repo = _make_project(tmp_path)
+        path = repo / ".pi" / "skills_extensions" / "test" / "extension.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("[\"not\", \"an\", \"object\"]", encoding="utf-8")
+        with pytest.raises(run_tests.SkillExtensionError) as excinfo:
+            file_commands_declaration(repo)
+        assert "extension.json" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

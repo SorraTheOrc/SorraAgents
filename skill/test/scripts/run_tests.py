@@ -129,12 +129,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
+
+import tomllib
 
 _SKILLS_ROOT = Path(__file__).resolve().parents[2]
 _SKILLS_ROOT_STR = str(_SKILLS_ROOT)
@@ -1291,7 +1292,12 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
 
     Files are always passed explicitly so a scoped run is deterministic and
     cache-keyed distinctly from the full suite.
+
+    A malformed repo-declared ``fileCommands`` declaration fails closed here,
+    before any command is produced (SA-0MX6RO32A003DQQE). Routing the selected
+    files through the returned entries is SA-0MX6RO3YJ009ABYU's work.
     """
+    file_commands_declaration(root)
     commands: list[str] = []
 
     pytest_files = sorted(
@@ -2190,6 +2196,88 @@ def local_test_types(project_root: Path | None = None) -> dict[str, list[str]] |
             )
         normalized[key] = commands
     return normalized
+
+
+#: Placeholder in a repo-declared ``fileCommands`` command template, replaced
+#: by the shell-quoted, sorted file list the pattern matched.
+FILES_PLACEHOLDER = "{files}"
+
+
+class FileCommandDeclaration(NamedTuple):
+    """One repo-declared per-file-pattern command template.
+
+    ``pattern`` is matched against changed test paths with the group-``paths``
+    semantics (``fnmatch.fnmatchcase``); ``command`` is the command template
+    whose ``{files}`` placeholder is replaced by the matching files.
+    """
+
+    pattern: str
+    command: str
+
+
+def file_commands_declaration(
+    project_root: Path | None = None,
+) -> list[FileCommandDeclaration]:
+    """Return the repo-declared ordered ``fileCommands`` entries, or ``[]``.
+
+    Reads ``<project_root>/.pi/skills_extensions/test/extension.json`` through
+    the shared loader (SA-0MX6RO32A003DQQE). Unknown keys are tolerated,
+    exactly as the ``types`` read is, so a new key never breaks an existing
+    extension. An absent extension, an absent ``fileCommands`` key or an empty
+    list is a no-op returning ``[]``.
+
+    A present declaration is validated in full before anything is returned:
+    every malformed form raises :class:`SkillExtensionError` naming the
+    extension file, so a declaration typo can never become a silent no-op or
+    a partially applied route.
+
+    Raises:
+        SkillExtensionError: the declaration is not a list, an entry is not an
+            object, ``pattern``/``command`` is missing, non-string or blank,
+            or ``command`` omits the ``{files}`` placeholder.
+    """
+    root = Path(project_root or REPO_ROOT).resolve()
+    ext = load_extension(TEST_SKILL_NAME, root)
+    if not ext.present:
+        return []
+    data_path = ext.data_path or (ext.directory / DATA_FILENAME)
+    raw_commands = ext.data.get("fileCommands")
+    if raw_commands is None:
+        # Extension present but no file-level routing declared.
+        return []
+    if not isinstance(raw_commands, list):
+        raise SkillExtensionError(
+            f"Invalid fileCommands declaration in {data_path}: 'fileCommands' "
+            "must be a JSON array of {pattern, command} objects."
+        )
+    declarations: list[FileCommandDeclaration] = []
+    for index, entry in enumerate(raw_commands):
+        if not isinstance(entry, dict):
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: expected "
+                f"a JSON object with 'pattern' and 'command', got "
+                f"{type(entry).__name__}."
+            )
+        pattern = entry.get("pattern")
+        command = entry.get("command")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'pattern' "
+                "must be a non-empty string."
+            )
+        if not isinstance(command, str) or not command.strip():
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'command' "
+                "must be a non-empty string."
+            )
+        if FILES_PLACEHOLDER not in command:
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'command' "
+                f"must contain the {FILES_PLACEHOLDER} placeholder, otherwise "
+                "the declaration would route nothing."
+            )
+        declarations.append(FileCommandDeclaration(pattern, command))
+    return declarations
 
 
 def extension_file(project_root: Path | None = None) -> Path:
