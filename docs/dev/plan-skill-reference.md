@@ -93,6 +93,29 @@ human checkpoint is never silently skipped. The returned `reason` names both
 the effort scale and the risk level that triggered the gate
 (SA-0MUYG0HE6001YTEM, SA-0MUIUTJJS008W06Y).
 
+## Pre-completion effort/risk guard (step 8.1)
+
+The plan skill includes a mandatory **pre-completion guard** (SKILL.md step 8.1)
+that runs before the **Finishing** step. It verifies that effort and risk
+estimates are present on the work item, catching accidental skips of the
+mandatory "Calculate Effort and Risk" step (SKILL.md step 8).
+
+- **Invocation:**
+  ```bash
+  python3 ./plan_helpers.py check-effort-risk <work-item-id>
+  ```
+  This CLI entry point calls `check_effort_risk()` which in turn invokes
+  `run_effort_and_risk()` to produce or retrieve the estimate.
+- **Validation:** the output must contain valid `effort.tshirt` and
+  `risk.level` values. An `error` key or missing values means the guard
+  has failed — the plan is **not complete** and the agent must return to
+  step 8.
+- **Rationale:** without effort/risk estimates, the plan-approval-gate
+  defaults to requesting producer approval (conservative), and downstream
+  dispatch logic cannot prioritise or schedule the item correctly.
+  This guard was added to prevent the common defect of agents skipping
+  step 8 (SA-0MXD6MDZ80052IT4).
+
 ## Autoplan effort/risk derivation and unknown fallback
 
 The autoplan pre-check (`run_effort_and_risk` / `make_autoplan_decision`)

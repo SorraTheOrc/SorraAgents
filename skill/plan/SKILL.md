@@ -230,9 +230,48 @@ on `false`, proceed to steps 5-6. Semantics:
    - Idempotent: reuse a child with the same canonical name.
    - `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`; then `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
 
-8. Calculate Effort and Risk (agent responsibility; must follow)
+8. Calculate Effort and Risk (agent responsibility; **mandatory — cannot skip**)
 
-   - Call the `effort_and_risk` skill with the new or updated work item to produce an effort and risk estimate.
+   This step is **mandatory** — every planning session **must** produce effort
+   and risk estimates before the plan is marked complete. **Skipping this step
+   is a defect.**
+
+   **Why this step matters:** the plan-approval-gate (step 4) and downstream
+   dispatch logic rely on effort and risk values being present. Without them,
+   producers receive unnecessary approval requests for small/low-risk items,
+   creating workflow friction.
+
+   - **Run the effort-and-risk evaluation**:
+     ```bash
+     python3 ./plan_helpers.py check-effort-risk <work-item-id>
+     ```
+     This calls the `effort_and_risk` skill and writes the result to the work
+     item. Confirm the output contains valid `effort.tshirt` and `risk.level`
+     values.
+   - **Verify the estimates** are reasonable for the scope of work planned.
+     If they seem wrong, re-run the check or manually set via `wl update
+     --effort <value> --risk <value>` with a comment explaining the override.
+   - **Consequence of skipping:** if you omit this step, the work item will
+     lack effort/risk estimates. The plan-approval-gate will default to
+     requesting producer approval (conservative default), and downstream
+     dispatch logic cannot prioritise or schedule the item correctly.
+
+8.1. Pre-completion guard (mandatory — verify before finishing)
+
+   Before running the **Finishing** step, verify that effort and risk are
+   present on the work item. This guard catches accidental skips of step 8.
+
+   - Run:
+     ```bash
+     python3 ./plan_helpers.py check-effort-risk <work-item-id>
+     ```
+   - **If the output contains an `error` key** or is missing both `effort.tshirt`
+     and `risk.level` → step 8 was not completed successfully. **Do not
+     finish.** Return to step 8, run the check again, and resolve the failure.
+   - **Only when the output contains valid `effort.tshirt` and `risk.level`**
+     may you proceed to the Finishing step.
+   - This guard is non-negotiable: a plan without effort/risk estimates is
+     incomplete regardless of how well-received the feature decomposition was.
 
 ## Traceability & idempotence
 
