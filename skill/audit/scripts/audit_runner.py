@@ -1975,6 +1975,19 @@ fallback** for residual consumers: the per-audit target root published in
 """
 
 
+_ACTIVE_EXECUTION_WORKTREE: dict | None = None
+"""Cleanup context for the in-flight F3 execution worktree
+(SA-0MWZAUB14008EOZQ).
+
+Set by ``_phase_gate`` as soon as the execution worktree is created (even a
+worktree whose pre-flight validation fails is retained), and cleared by
+``cmd_issue``'s finally. The SIGTERM/SIGINT abort handler — which skips
+``finally`` blocks because it re-raises the signal — and the residual
+registration sweep read it so an interrupted or crashed run never leaks an
+``audit-exec-*`` worktree. Holds ``host_root`` (str), ``runner``, ``path``
+(str, may be empty when creation failed) and ``issue_id``.
+"""
+
 _ACTIVE_AUDIT_ROOT: Path | None = None
 """Per-audit target project root, published for deep helpers.
 
@@ -2131,7 +2144,9 @@ def _restore_work_item_status(issue_id: str, original_status: str,
 
 def _register_abort_signal_handlers(
         issue_id: str, original_status: str, original_stage: str,
-        state_path: str, worklog_dir: str | None = None) -> Callable[[], None]:
+        state_path: str, worklog_dir: str | None = None,
+        execution_worktree_cleanup: Callable[[], None] | None = None,
+        ) -> Callable[[], None]:
     """Register signal handlers for SIGTERM and SIGINT.
 
     The handlers restore the pre-audit status and then re-raise the
@@ -2169,6 +2184,13 @@ def _register_abort_signal_handlers(
             )
         with contextlib.suppress(Exception):
             _remove_audit_state_file(state_path)
+        # Remove the F3 execution worktree on the abort-signal path
+        # (SA-0MWZAUB14008EOZQ): SIGTERM does not run ``finally`` blocks, so
+        # the audit's normal teardown would otherwise leak it. Best-effort —
+        # a cleanup failure must never stop the signal re-raise.
+        if execution_worktree_cleanup is not None:
+            with contextlib.suppress(Exception):
+                execution_worktree_cleanup()
         # Restore the default disposition BEFORE re-signalling so the
         # re-raised signal terminates the process instead of recursing
         # into this handler.
@@ -13873,23 +13895,72 @@ def _validate_execution_worktree(worktree_path: Path | str | None,
 
 
 def _remove_execution_worktree(owning_root: Path | None, runner: Runner,
-                               worktree_path: str | None) -> None:
+                               worktree_path: str | None,
+                               issue_id: str | None = None) -> None:
     """Remove the fresh origin/dev execution worktree (best-effort).
 
     AC1 (SA-0MW4ZRLSI005PHL6): the execution worktree is removed after the
     audit so it never accumulates under ``.worklog/worktrees``. Removing a
     worktree never touches the main checkout's tracked content.
+
+    SA-0MWZAUB14008EOZQ: teardown must cover **every** exit path. When
+    *issue_id* is supplied the canonical ``<host>/.worklog/worktrees/
+    audit-exec-<id>`` path is removed too, even when *worktree_path* is empty
+    (a run whose creation/validation discarded the path), and a final
+    ``git worktree prune`` clears any registration whose directory is gone
+    (a crashed ``worktree add`` or a prior run's leak) so ``git worktree
+    list`` is clean afterwards. Every step stays best-effort and fail-open.
     """
-    if not worktree_path:
+    targets: list[str] = []
+    if worktree_path:
+        targets.append(str(worktree_path))
+    if issue_id and owning_root is not None:
+        canonical = (
+            Path(owning_root) / ".worklog" / "worktrees"
+            / f"{_EXECUTION_WORKTREE_PREFIX}-{issue_id}"
+        )
+        if str(canonical) not in targets:
+            targets.append(str(canonical))
+    if not targets and issue_id is None:
         return
+    for target in targets:
+        try:
+            runner(["git", "worktree", "remove", "--force", str(target)])
+        except Exception as exc:  # noqa: BLE001 -- cleanup best-effort
+            # S110 (SA-0MWQKFSUR0041FXV): surface the failure instead of a
+            # silent ``pass``; the audit still fails open and never aborts on
+            # cleanup.
+            print(
+                f"Execution worktree cleanup failed for {target}: {exc}",
+                file=sys.stderr,
+            )
+    # Clear registrations whose directories no longer exist (SA-0MWZAUB14008EOZQ)
+    # so `git worktree list` contains no residual `audit-exec-*` entry.
     try:
-        runner(["git", "worktree", "remove", "--force", str(worktree_path)])
+        runner(["git", "worktree", "prune"])
     except Exception as exc:  # noqa: BLE001 -- cleanup best-effort
-        # S110 (SA-0MWQKFSUR0041FXV): surface the failure instead of a silent
-        # ``pass``; the audit still fails open and never aborts on cleanup.
         print(
-            f"Execution worktree cleanup failed for {worktree_path}: {exc}",
+            f"Execution worktree prune failed: {exc}",
             file=sys.stderr,
+        )
+
+
+def _cleanup_active_execution_worktree() -> None:
+    """Remove the run's execution worktree from the abort-signal path.
+
+    SA-0MWZAUB14008EOZQ: reads :data:`_ACTIVE_EXECUTION_WORKTREE` and never
+    raises — the signal handler must always re-raise and terminate, so a
+    cleanup failure is swallowed here rather than aborting the handler.
+    """
+    context = _ACTIVE_EXECUTION_WORKTREE
+    if not context:
+        return
+    with contextlib.suppress(Exception):
+        _remove_execution_worktree(
+            Path(context["host_root"]) if context.get("host_root") else None,
+            context.get("runner") or _default_runner,
+            context.get("path") or "",
+            issue_id=context.get("issue_id"),
         )
 
 
@@ -14363,6 +14434,7 @@ def _claim_audit_lifecycle(ctx: _AuditContext) -> None:
     ctx.abort_deactivate = _register_abort_signal_handlers(
         ctx.issue_id, ctx.original_status, ctx.original_stage,
         state_path, worklog_dir=ctx.worklog_dir,
+        execution_worktree_cleanup=_cleanup_active_execution_worktree,
     )
 
 
@@ -14605,6 +14677,24 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
             "\nExecution worktree (fresh origin/dev): "
             + execution_worktree_evidence
         )
+
+    # SA-0MWZAUB14008EOZQ: publish the cleanup context so the SIGTERM/SIGINT
+    # abort handler (which skips ``finally``) and the residual sweep can
+    # remove the worktree even if this run is interrupted or crashes before
+    # ``cmd_issue``'s finally runs. A creation failure still records the
+    # canonical path so a partially-created registration is swept.
+    global _ACTIVE_EXECUTION_WORKTREE
+    _ACTIVE_EXECUTION_WORKTREE = {
+        "host_root": str(_execution_worktree_host(
+            ctx.code_root or None, owning_root,
+        )),
+        "runner": runner,
+        "path": (
+            str(execution_worktree_path)
+            if execution_worktree_path is not None else ""
+        ),
+        "issue_id": issue_id,
+    }
 
     # Resolve the operator-attested green test run (if any). The attestation
     # is external evidence: the runner NEVER executes the test suite itself
@@ -20059,7 +20149,13 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     Path(ctx.owning_root) if ctx.owning_root else Path("."),
                 ),
                 ctx.runner, ctx.execution_worktree,
+                issue_id=ctx.issue_id,
             )
+            # Drop the signal-path cleanup context now the worktree is gone
+            # (SA-0MWZAUB14008EOZQ) so a later audit in this process never
+            # removes a stale path.
+            global _ACTIVE_EXECUTION_WORKTREE
+            _ACTIVE_EXECUTION_WORKTREE = None
             # Release the cross-host audit lease (LP-0MW96A9GW009KVF7,
             # parent AC1/AC2) now that the run is complete — every exit path
             # (success, scope error, abort, crashed-pi cleanup) frees the

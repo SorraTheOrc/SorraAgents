@@ -576,3 +576,215 @@ class TestPhaseGateWorktreeValidation:
         self._phase_gate(ctx, tmp_path, (broken, "created"))
 
         assert ctx.execution_root == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# 6. Teardown on every exit path (SA-0MWZAUB14008EOZQ)
+#
+# The F3 execution worktree must never leak: teardown runs on the success,
+# red-suite, validation-abort and abort-signal paths, and a residual
+# ``audit-exec-<id>`` registration (a crashed ``worktree add`` or an earlier
+# run's leak) is swept so ``git worktree list`` is clean afterwards.
+# ---------------------------------------------------------------------------
+
+class TestTeardownEveryExitPath:
+    """``_remove_execution_worktree`` removes known + residual worktrees."""
+
+    @staticmethod
+    def _recording_runner(calls: list[list[str]]):
+        def runner(cmd):
+            calls.append(list(cmd))
+            return _ok("")
+        return runner
+
+    def test_empty_path_with_issue_id_sweeps_residual_registration(self, tmp_path):
+        """A creation/validation failure (no retained path) still removes the
+        canonical ``audit-exec-<id>`` registration and prunes (AC4)."""
+        calls: list[list[str]] = []
+        audit_runner._remove_execution_worktree(
+            tmp_path, self._recording_runner(calls), "",
+            issue_id="WL-LEAK",
+        )
+        canonical = (
+            tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-LEAK"
+        )
+        assert ["git", "worktree", "remove", "--force", str(canonical)] in calls
+        assert ["git", "worktree", "prune"] in calls
+
+    def test_known_path_and_issue_id_both_removed_then_pruned(self, tmp_path):
+        """The known path and the residual canonical path are both removed."""
+        calls: list[list[str]] = []
+        known = tmp_path / "elsewhere" / "audit-exec-WL-LEAK2"
+        audit_runner._remove_execution_worktree(
+            tmp_path, self._recording_runner(calls), str(known),
+            issue_id="WL-LEAK2",
+        )
+        canonical = (
+            tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-LEAK2"
+        )
+        assert ["git", "worktree", "remove", "--force", str(known)] in calls
+        assert ["git", "worktree", "remove", "--force", str(canonical)] in calls
+        # prune runs last, so `git worktree list` is clean.
+        assert calls[-1] == ["git", "worktree", "prune"]
+
+    def test_cleanup_active_execution_worktree_uses_the_published_context(
+        self, tmp_path, monkeypatch,
+    ):
+        """The signal-path helper removes the worktree recorded by
+        ``_phase_gate`` (AC4: abort-signal path)."""
+        calls: list[list[str]] = []
+        worktree = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-SIG"
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE",
+            {
+                "host_root": str(tmp_path),
+                "runner": self._recording_runner(calls),
+                "path": str(worktree),
+                "issue_id": "WL-SIG",
+            },
+        )
+        audit_runner._cleanup_active_execution_worktree()
+        assert ["git", "worktree", "remove", "--force", str(worktree)] in calls
+        assert ["git", "worktree", "prune"] in calls
+
+    def test_cleanup_active_execution_worktree_is_a_noop_without_context(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+        )
+        # Must never raise (the signal handler relies on it).
+        audit_runner._cleanup_active_execution_worktree()
+
+
+class TestAbortSignalTeardown:
+    """The SIGTERM/SIGINT handler removes the execution worktree before it
+    re-raises and terminates (SIGTERM skips ``finally``)."""
+
+    def test_abort_handler_invokes_the_worktree_cleanup(self, monkeypatch):
+        registered: dict = {}
+
+        def fake_signal(sig, handler):
+            registered[sig] = handler
+
+        killed: list = []
+        cleanup_calls: list = []
+        monkeypatch.setattr(audit_runner.signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            audit_runner.os, "kill", lambda pid, sig: killed.append(sig),
+        )
+        monkeypatch.setattr(
+            audit_runner, "_restore_work_item_status", lambda *a, **k: 0,
+        )
+        monkeypatch.setattr(
+            audit_runner, "_remove_audit_state_file", lambda *a, **k: None,
+        )
+
+        audit_runner._register_abort_signal_handlers(
+            "WL-ABORT", "open", "intake_complete", "/tmp/state.json",
+            execution_worktree_cleanup=lambda: cleanup_calls.append(True),
+        )
+        handler = registered[audit_runner.signal.SIGTERM]
+        handler(audit_runner.signal.SIGTERM, None)
+
+        assert cleanup_calls == [True], (
+            "the abort-signal path must remove the execution worktree"
+        )
+        assert killed, "the handler must re-raise the signal to terminate"
+
+    def test_abort_handler_swallows_a_cleanup_failure(self, monkeypatch):
+        registered: dict = {}
+
+        def fake_signal(sig, handler):
+            registered[sig] = handler
+
+        monkeypatch.setattr(audit_runner.signal, "signal", fake_signal)
+        monkeypatch.setattr(audit_runner.os, "kill", lambda pid, sig: None)
+        monkeypatch.setattr(
+            audit_runner, "_restore_work_item_status", lambda *a, **k: 0,
+        )
+        monkeypatch.setattr(
+            audit_runner, "_remove_audit_state_file", lambda *a, **k: None,
+        )
+
+        def boom():
+            raise RuntimeError("cleanup exploded")
+
+        audit_runner._register_abort_signal_handlers(
+            "WL-ABORT", "open", "intake_complete", "/tmp/state.json",
+            execution_worktree_cleanup=boom,
+        )
+        # A failing cleanup must never stop the handler re-raising.
+        handler = registered[audit_runner.signal.SIGTERM]
+        handler(audit_runner.signal.SIGTERM, None)
+
+
+class TestPhaseGatePublishesCleanupContext:
+    """``_phase_gate`` publishes the cleanup context before F3 runs."""
+
+    def test_phase_gate_records_the_worktree_for_signal_cleanup(
+        self, tmp_path, monkeypatch,
+    ):
+        ctx = audit_runner._AuditContext(
+            issue_id="WL-SIG2", persist=False, timeout=None,
+            parent_timeout=None, pi_bin="pi", model=None, model_source="local",
+            runner=lambda cmd: _ok(""), json_mode=False, debug_log=None,
+            force=True, worklog_dir=None, batch_phase2=False, green_run=None,
+            audit_children=False, max_child_audits=None, run_tests=True,
+            owning_root=str(tmp_path), description="", work_item={},
+        )
+        ctx.per_audit_project_root = str(tmp_path)
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-SIG2"
+        broken.mkdir(parents=True)
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+        )
+        with (
+            mock.patch.object(
+                audit_runner, "_verify_launch_context", return_value=None,
+            ),
+            mock.patch.object(
+                audit_runner, "_resolve_owning_project_root",
+                return_value=tmp_path,
+            ),
+            mock.patch.object(
+                audit_runner, "TARGET_PROJECT_ROOT", tmp_path,
+            ),
+            mock.patch.object(
+                audit_runner, "_launch_checkout_divergence",
+                return_value=(False, [], ""),
+            ),
+            mock.patch.object(
+                audit_runner, "_create_execution_worktree",
+                return_value=(broken, "created"),
+            ),
+            mock.patch.object(
+                audit_runner, "_auto_green_run_outcome",
+                return_value=(
+                    None, None, audit_runner._FULL_SUITE_CACHE_EMPTY,
+                ),
+            ),
+            mock.patch.object(
+                audit_runner, "_write_audit_state_file",
+                return_value=str(tmp_path / "state.json"),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_wl",
+                return_value={"workItem": {"status": "open", "stage": "open"}},
+            ),
+            mock.patch.object(
+                audit_runner, "_check_audit_freshness", return_value=None,
+            ),
+        ):
+            try:
+                audit_runner._phase_gate(ctx)
+                recorded = audit_runner._ACTIVE_EXECUTION_WORKTREE
+            finally:
+                monkeypatch.setattr(
+                    audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+                )
+
+        assert recorded is not None
+        assert recorded["path"] == str(broken)
+        assert recorded["issue_id"] == "WL-SIG2"
+        assert recorded["host_root"] == str(tmp_path)
