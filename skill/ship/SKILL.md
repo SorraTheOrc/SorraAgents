@@ -202,7 +202,9 @@ Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.m
 1. **Unmerged branches** — pending feature branches abort; exit 3.
 2. **Audit readiness** — top-level `in_review` items (`parentId == null`) must
    pass audits; exit 6. Missing/stale/transient audits are auto-remediated
-   (`audit_runner.py issue <id>` then re-check); genuine verdicts block
+   (`audit_runner.py issue <id>` then re-check; each `issue` remediation is a
+   single-item audit and never drains the shared queue — use
+   `audit_runner.py batch` for a backlog refresh); genuine verdicts block
    immediately. Bounded by `SHIP_AUDIT_REMEDIATION_TIMEOUT_MS` (29 min, clamped),
    `SHIP_AUDIT_REMEDIATION_BUDGET_MS` (30 min), `SHIP_AUDIT_REMEDIATION_MAX_ITEMS`
    (5); exhaustion blocks with `audit_runner.py batch`. A time-stale item is

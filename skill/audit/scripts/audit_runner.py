@@ -20209,7 +20209,11 @@ def cmd_issue(issue_id: str, persist: bool = True,
     ``False`` (``--no-batch-drain``) keeps the drain off and nested drained
     audits pass ``False`` so the drain never recurses. (The env var is
     never a trigger — any value other than ``0`` still cannot enable a
-    drain on its own.)
+    drain on its own.) An explicit drain is also **scoped**: only entries
+    stamped with this item's owning project root are dequeued — foreign and
+    rootless legacy entries stay queued (reported as ``skipped_foreign`` /
+    ``skipped_unattributed``), so a single-item audit never processes
+    another project's backlog (SA-0MWY4MDMY004DPMT).
 
     *child_in_main_slot* (SA-0MT2XRGEU0009QRE) is the config gate between
     the two child-audit execution modes: ``True`` (default → in-main-slot
@@ -21210,9 +21214,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "this flag, when the batch queue holds >= 2 "
                              "pending work items the runner continues "
                              "draining queued items (priority order, "
-                             "wall-clock budget) after this one. Blocked by "
+                             "wall-clock budget) after this one. The drain is "
+                             "scoped to this item's owning project: foreign "
+                             "and rootless entries stay queued (skipped) — "
+                             "use the `batch` subcommand to drain across "
+                             "projects. Blocked by "
                              "AUDIT_BATCH_DRAIN=0. "
-                             "(SA-0MWY4MA1G0079P5S)"
+                             "(SA-0MWY4MA1G0079P5S, SA-0MWY4MDMY004DPMT)"
                          ))
     p_issue.add_argument("--no-batch-drain", dest="batch_drain",
                          action="store_false",

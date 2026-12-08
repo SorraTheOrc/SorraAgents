@@ -1004,12 +1004,21 @@ item while the backlog grows.
 ### Activation trigger
 
 Batch mode activates when the `audit-batch` priority queue holds at least
-2 pending work items (`AUDIT_BATCH_MIN_QUEUE_DEPTH`); below that the
-runner is backward compatible — it processes only its own single item.
-The automatic post-audit drain (a successful `issue` run drains the
-backlog) is opt-outable with `AUDIT_BATCH_DRAIN=0` or the `--no-batch-drain`
-flag (`--batch-drain` forces it on); drained items always run with
+2 pending work items (`AUDIT_BATCH_MIN_QUEUE_DEPTH`); below that it is a
+no-op. The **`batch` subcommand** is the explicit cross-project drain entry
+point. `issue <id>` is **single-item by default**: it audits only `<id>`
+(and, unchanged, its children) and never drains the shared queue.
+
+The post-audit drain from `issue` is an **explicit opt-in** (`--batch-drain`)
+and is project-scoped (see *Drain loop*); drained items always run with
 `batch_drain=False` so the drain cannot recurse.
+
+**Behaviour change (SA-0MWWE4OI1006OC42).** A plain `issue` run no longer
+drains the host-wide queue after the primary audit. Operators who relied on
+the implicit drain must run `audit_runner.py batch` to drain across
+projects. `AUDIT_BATCH_DRAIN=0` is a **hard disable** of an explicitly
+requested drain: it has no "auto-on" meaning and the environment variable
+never triggers a drain by itself.
 
 ### Queueing model
 
@@ -1021,11 +1030,16 @@ flag (`--batch-drain` forces it on); drained items always run with
 - **Cross-project entries** (LP-0MW96A9GW009KVF7, parent
   LP-0MW0KZUJP0019SLS AC2): every entry carries an owning **project root**
   (the checkout root whose `.worklog` holds the item). The queue is
-  physically host-wide, so a repo-A drain can dequeue an item enqueued by
-  repo B; the per-entry root makes that safe — each item drains against its
+  physically host-wide, so a repo-A `batch` drain can dequeue an item enqueued
+  by repo B; the per-entry root makes that safe — each item drains against its
   own worklog. Legacy entries (written before the field, or by a producer
-  that cannot resolve ownership) carry no root and keep today's
-  single-root routing (AC5).
+  that cannot resolve ownership) carry no root and keep today's single-root
+  routing (AC5). A **`batch`** run is unscoped and may take any entry
+  (cross-project window). An **`issue --batch-drain`** run is scoped to the
+  audited item's owning root: foreign-rooted entries and rootless legacy
+  entries are left queued untouched (never dropped) and counted as
+  `skipped_foreign` / `skipped_unattributed`, so a single-item remediation
+  cannot be hijacked by another project's backlog (SA-0MWWE4OI1006OC42).
 - A producer (operator/herdr dispatch) enqueues items, or the `batch`
   subcommand **primes** the queue from `wl list --stage in_review --json`
   when it is below the depth threshold: candidates are ordered by queue
@@ -1052,6 +1066,17 @@ elapses — whichever comes first; remaining items stay queued for the next
 window. A single item's audit failure is logged and does not abort the
 window.
 
+**Project scoping for `issue --batch-drain` (SA-0MWY4MDMY004DPMT).** A drain
+requested from an `issue` run is scoped with
+`PriorityQueue.dequeue_matching`: only entries whose stamped owning root
+matches the audited item's owning root are dequeued, and only the matching
+entry file is unlinked. Foreign and rootless legacy entries are never
+rewritten or dropped (repeated runs leave the queue byte-for-byte
+equivalent) and remain available to their own project's drain or to the
+unscoped `batch` window. When the audited item's owning root cannot be
+determined, the scoped drain audits nothing and reports every entry as a
+skip. The unscoped `batch` drain is unchanged.
+
 ### Configuration
 
 | Setting | Env var | Default |
@@ -1059,11 +1084,13 @@ window.
 | Items per window | `AUDIT_BATCH_MAX_ITEMS` | 5 |
 | Wall-clock budget | `AUDIT_BATCH_TIMEOUT` (seconds) | 1800 (30 min) |
 | Activation depth | `AUDIT_BATCH_MIN_QUEUE_DEPTH` | 2 |
-| Auto-drain opt-out | `AUDIT_BATCH_DRAIN=0` | enabled |
+| Explicit-drain hard disable | `AUDIT_BATCH_DRAIN=0` | enabled (never auto-on) |
 
 CLI: `audit_runner.py batch [--max-items N] [--timeout S]` (standalone
-window; `--json` emits a machine-readable summary), and
-`audit_runner.py issue <id> [--batch-drain | --no-batch-drain]`.
+cross-project window; `--json` emits a machine-readable summary), and
+`audit_runner.py issue <id> [--batch-drain | --no-batch-drain]`
+(`issue` is single-item by default; `--batch-drain` opts in for that run and
+is scoped to the audited item's owning project).
 
 ### Observability (AC5)
 
@@ -1073,7 +1100,11 @@ Every window emits exactly one stderr line with
 cross-project windows the additive per-project map
 `projects_included={project_root: [item_ids...]}` is appended, so the
 report shows which repositories contributed to the window (AC4); a
-single-project window emits an empty map (backward compatible).
+single-project window emits an empty map (backward compatible). A **scoped**
+`issue --batch-drain` window also appends `skipped_foreign` (entries left
+queued because they belong to another project) and `skipped_unattributed`
+(legacy entries with no stamped owning root), both `0` for an unscoped
+`batch` window (SA-0MWY4MDMY004DPMT AC3).
 
 ## Cross-host audit lease (LP-0MW96A9GW009KVF7)
 
