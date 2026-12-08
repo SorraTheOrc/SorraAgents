@@ -381,16 +381,26 @@ values are ignored with a warning.
 AUDIT_BATCH_TIMEOUT_DEFAULT = 1800.0
 """Default wall-clock budget (seconds) for one batch-drain window (AC3)."""
 AUDIT_BATCH_MIN_QUEUE_DEPTH = 2
-"""Queue-depth threshold that activates batch mode.
+"""Queue-depth threshold for an explicitly requested batch drain.
 
-When the batch queue holds at least this many pending work items, an
-``issue`` audit that completes successfully drains additional queued
-items within the same dispatch window instead of stopping after a
-single item. Below this threshold the runner is backward compatible:
-it processes only its own single item (AC1 trigger).
+When a drain has been explicitly requested (``--batch-drain`` on an
+``issue`` run, or the standalone ``batch`` subcommand) and the batch
+queue holds at least this many pending work items, the drain processes
+multiple items within the same dispatch window. Below this threshold a
+drain processes at most the single queued item (backward compatible
+single-item behaviour, AC1 trigger).
+
+This threshold is NEVER a trigger on its own: a plain ``issue <id>`` run
+audits only that item (and its children) regardless of how backlogged
+the shared queue is (SA-0MWY4MA1G0079P5S).
 """
 AUDIT_BATCH_DISABLE_ENV = "AUDIT_BATCH_DRAIN"
-"""Opt-out env var: set to ``0`` to disable automatic post-audit drain.
+"""Hard-disable env var for an explicitly requested post-audit drain.
+
+Set to ``0`` to block a ``--batch-drain`` request (or any other explicit
+drain request). This is ONLY an opt-out for an already-requested drain
+— it is never a trigger, and any other value (including ``1``) does not
+enable an implicit drain (SA-0MWY4MA1G0079P5S).
 """
 
 # ---------------------------------------------------------------------------
@@ -6252,22 +6262,28 @@ def _resolve_batch_timeout() -> float:
 
 
 def _batch_drain_should_run(depth: int) -> bool:
-    """Decide whether batch drain activates for a given pending depth.
+    """Decide whether an explicitly requested batch drain runs at this depth.
 
-    Batch mode activates when the batch queue holds at least
+    A drain runs when the batch queue holds at least
     ``AUDIT_BATCH_MIN_QUEUE_DEPTH`` (2) pending work items; below that the
-    runner processes only its own single item (backward compatible).
+    drain processes only its own single item (backward compatible).
     (SA-0MTG5TP5Z008QBL5 AC1 trigger).
+
+    This predicate is consulted ONLY for an explicitly requested drain
+    (``--batch-drain`` or the ``batch`` subcommand); a plain ``issue`` run
+    never reaches it (SA-0MWY4MA1G0079P5S).
     """
     return depth >= AUDIT_BATCH_MIN_QUEUE_DEPTH
 
 
 def _batch_drain_enabled() -> bool:
-    """Opt-out check for the automatic post-audit batch drain.
+    """Hard-disable check for an explicitly requested post-audit drain.
 
-    Automatic drain is ON by default (trigger = queue depth)
-    (SA-0MTG5TP5Z008QBL5 AC1); ``AUDIT_BATCH_DRAIN=0`` disables it so
-    operators/CI can keep strict single-item behavior.
+    Returns False only when ``AUDIT_BATCH_DRAIN=0``; any other value keeps
+    an explicitly requested drain available. This is NEVER a trigger: an
+    ``issue`` run drains only when the operator passed ``--batch-drain``
+    (``batch_drain is True``), so the env var alone cannot enable a drain
+    (SA-0MWY4MA1G0079P5S).
     """
     return os.environ.get(AUDIT_BATCH_DISABLE_ENV, "1") != "0"
 
@@ -20102,13 +20118,15 @@ def cmd_issue(issue_id: str, persist: bool = True,
               code_root: str | None = None) -> int:
     """Audit a single work item.
 
-    *batch_drain* (SA-0MTG5TP5Z008QBL5) controls the post-audit batch
-    drain: ``None`` (default) resolves to ON unless ``AUDIT_BATCH_DRAIN=0``
-    — when the batch queue holds >= 2 pending work items, the runner
-    continues draining additional queued items (priority order, wall-clock
-    budget) within the same dispatch window instead of stopping after this
-    item; ``False`` disables the drain for this run (nested drained audits
-    pass ``False`` so the drain never recurses).
+    *batch_drain* (SA-0MWY4MA1G0079P5S) controls the post-audit batch
+    drain. It is OPT-IN: the default (``None``) audits only this item (and
+    its children) and stops, leaving the shared queue untouched. Only an
+    explicit ``True`` (``--batch-drain``) requests the drain, which then
+    runs only if it is not hard-disabled via ``AUDIT_BATCH_DRAIN=0``;
+    ``False`` (``--no-batch-drain``) keeps the drain off and nested drained
+    audits pass ``False`` so the drain never recurses. (The env var is
+    never a trigger — any value other than ``0`` still cannot enable a
+    drain on its own.)
 
     *child_in_main_slot* (SA-0MT2XRGEU0009QRE) is the config gate between
     the two child-audit execution modes: ``True`` (default → in-main-slot
@@ -20465,11 +20483,15 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     f"Warning: could not clear audit checkpoint after success: {exc}",
                     file=sys.stderr,
                 )
-    # Batch drain (SA-0MTG5TP5Z008QBL5): after a successful primary audit,
-    # drain additional queued work items within the same dispatch window.
-    # Never changes the primary's exit code — drained items persist and
-    # lifecycle-transition independently via their own cmd_issue calls.
-    if rc == 0 and batch_drain is not False:
+    # Batch drain (SA-0MTG5TP5Z008QBL5, made explicit by
+    # SA-0MWY4MA1G0079P5S): a plain ``issue <id>`` run audits ONLY that item
+    # (and its children) and leaves the shared queue untouched. The drain
+    # runs only when the operator explicitly requested it (``--batch-drain``
+    # → ``batch_drain is True``) and it is not hard-disabled via
+    # ``AUDIT_BATCH_DRAIN=0``. The env var is never a trigger. Never changes
+    # the primary's exit code — drained items persist and lifecycle-transition
+    # independently via their own cmd_issue calls.
+    if rc == 0 and batch_drain is True:
         try:
             if _batch_drain_enabled():
                 _maybe_run_batch_drain(ctx)
@@ -20481,7 +20503,10 @@ def cmd_issue(issue_id: str, persist: bool = True,
 def _maybe_run_batch_drain(ctx: _AuditContext) -> None:
     """Post-audit batch drain: drain queued work items if backlogged.
 
-    Called at the tail of a successful ``cmd_issue`` run. When the batch
+    Called at the tail of a successful ``cmd_issue`` run ONLY when the
+    operator explicitly requested the drain (``--batch-drain``) and it is
+    not hard-disabled via ``AUDIT_BATCH_DRAIN=0`` (SA-0MWY4MA1G0079P5S); a
+    plain ``issue <id>`` run never reaches this function. When the batch
     queue holds at least ``AUDIT_BATCH_MIN_QUEUE_DEPTH`` (2) pending work
     items, the drain processes up to ``AUDIT_BATCH_MAX_ITEMS`` (5) in
     priority order within ``AUDIT_BATCH_TIMEOUT`` (30 min), releasing the
@@ -21080,20 +21105,22 @@ def build_parser() -> argparse.ArgumentParser:
                          action="store_true",
                          default=None,
                          help=(
-                             "Force batch drain on after a successful audit: "
-                             "when the batch queue holds >= 2 pending work items, "
-                             "the runner continues draining additional queued items "
-                             "(priority order, wall-clock budget) within the same "
-                             "dispatch window instead of stopping after this item. "
-                             "Default: automatic when batch queue is backlogged, "
-                             "opt-out via AUDIT_BATCH_DRAIN=0. "
-                             "(SA-0MTG5TP5Z008QBL5)"
+                             "Explicitly request the post-audit batch drain. "
+                             "OPT-IN and OFF by default: a plain `issue <id>` "
+                             "audits only that item (and its children). With "
+                             "this flag, when the batch queue holds >= 2 "
+                             "pending work items the runner continues "
+                             "draining queued items (priority order, "
+                             "wall-clock budget) after this one. Blocked by "
+                             "AUDIT_BATCH_DRAIN=0. "
+                             "(SA-0MWY4MA1G0079P5S)"
                          ))
     p_issue.add_argument("--no-batch-drain", dest="batch_drain",
                          action="store_false",
                          help=(
-                             "Disable automatic batch drain for this run. "
-                             "(SA-0MTG5TP5Z008QBL5)"
+                             "Keep the post-audit batch drain off for this "
+                             "run (the default; redundant with it). "
+                             "(SA-0MWY4MA1G0079P5S)"
                          ))
     p_issue.add_argument("--session-retention-days", type=int, default=None,
                          help=(

@@ -18,10 +18,12 @@ work-item ids — never ``audit:`` admission tickets — so it cannot disturb
 a live launch's admission protocol (SA-0MTG5RYH8005RQNM).
 """
 
+import contextlib
 import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -34,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from audit.scripts import audit_runner
+from audit.tests.wl_helpers import stateful_wl_side_effect
 from shared.process_semaphore import ENV_LOCK_DIR, ENV_MAX_WORKERS
 from shared.queue import Priority, PriorityQueue
 
@@ -440,9 +443,19 @@ def test_maybe_run_batch_drain_noop_when_queue_shallow():
         assert cycle.call_count == 0
 
 
-def test_batch_drain_enabled_optout_via_env(monkeypatch):
-    """AUDIT_BATCH_DRAIN=0 disables the automatic drain (opt-out)."""
+def test_batch_drain_enabled_only_reports_hard_disable(monkeypatch):
+    """``_batch_drain_enabled`` is a hard-disable check, never a trigger
+    (SA-0MWY4MA1G0079P5S): it only says whether an explicitly requested
+    drain is allowed to run; ``AUDIT_BATCH_DRAIN=0`` blocks every request.
+    """
+    # Unset / any non-"0" value = hard-disable NOT active (does not mean
+    # "drain automatically" — the caller must request the drain).
     assert audit_runner._batch_drain_enabled() is True
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, "1")
+    assert audit_runner._batch_drain_enabled() is True
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, "true")
+    assert audit_runner._batch_drain_enabled() is True
+    # "0" is the one value that disables an explicitly requested drain.
     monkeypatch.setenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, "0")
     assert audit_runner._batch_drain_enabled() is False
 
@@ -580,3 +593,271 @@ def _wl_runner_returning(stdout_payloads):
         )
 
     return _runner
+
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4MA1G0079P5S: `issue <id>` audits only its own item by default.
+# The post-audit drain is an explicit opt-in (`--batch-drain`); the
+# `AUDIT_BATCH_DRAIN` env var is only ever a hard disable of an already
+# requested drain, never a trigger.
+# ---------------------------------------------------------------------------
+
+_SELF_ID = "SA-SELF"
+
+
+def _single_item_worklog_runner(state):
+    """Deterministic Runner serving one childless ``cmd_issue`` pipeline.
+
+    The worklog mock is stateful so the post-update lifecycle readback sees
+    the state a real ``wl update`` would have applied. ``state`` carries the
+    persisted-audit flag so the post-persist readback can return an audit
+    object referencing the audited item.
+    """
+    def _side_effect(cmd):
+        cmd_str = " ".join(cmd)
+        work_item = {
+            "id": _SELF_ID,
+            "description": "## Acceptance Criteria\n- AC1: criterion",
+            "status": "open",
+            "stage": "plan_complete",
+            "updatedAt": "2026-08-01T00:00:00.000Z",
+        }
+        if "audit-show" in cmd_str:
+            audit = None
+            if state.get("persisted"):
+                audit = {
+                    "auditedAt": "2026-08-02T00:00:00.000Z",
+                    "rawOutput": (
+                        f"Ready to close: Yes\n\n## Summary\n"
+                        f"Audit report for work item {_SELF_ID}\nall met"
+                    ),
+                }
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"success": True, "audit": audit}),
+                stderr="",
+            )
+        if "update" in cmd_str:
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps({"success": True}), stderr="",
+            )
+        if "show" in cmd_str and "--children" in cmd_str:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "success": True, "workItem": work_item, "children": [],
+                }),
+                stderr="",
+            )
+        if "show" in cmd_str:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"success": True, "workItem": work_item}),
+                stderr="",
+            )
+        if cmd_str.startswith("git rev-parse"):
+            return SimpleNamespace(
+                returncode=0, stdout=("a" * 40) + "\n", stderr="",
+            )
+        if cmd_str.startswith("git "):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps({"success": True}), stderr="",
+        )
+
+    return mock.Mock(side_effect=stateful_wl_side_effect(_side_effect))
+
+
+def _run_single_item_audit(*, persist, batch_drain=None, extra_patches=()):
+    """Run the real ``cmd_issue`` pipeline once with model calls mocked.
+
+    The unrelated merge gate is stubbed (it has its own suite); every other
+    phase runs for real so the tail trigger is exercised end-to-end. The
+    default ``batch_drain=None`` mirrors the CLI default.
+
+    Returns ``(rc, persisted_reports)``.
+    """
+    state = {"persisted": False}
+    persisted = []
+
+    def _fake_persist(item_id, report, **kwargs):
+        persisted.append((item_id, report))
+        state["persisted"] = True
+        return 0
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(
+            audit_runner, "_phase_merge_gate", return_value=None))
+        stack.enter_context(mock.patch.object(
+            audit_runner,
+            "_call_pi_and_maybe_log",
+            return_value={
+                "extracted_text": (
+                    '[{"index": 0, "verdict": "met", "evidence": "ok"}]'
+                ),
+                "verdict": "met",
+                "evidence": "ok",
+            },
+        ))
+        stack.enter_context(mock.patch(
+            "code_review.scripts.code_quality.run_code_quality",
+            return_value={"success": True, "findings": [], "fixes_applied": 0},
+        ))
+        stack.enter_context(mock.patch.object(
+            audit_runner, "persist_audit", side_effect=_fake_persist))
+        for patcher in extra_patches:
+            stack.enter_context(patcher)
+        rc = audit_runner.cmd_issue(
+            _SELF_ID,
+            persist=persist,
+            batch_drain=batch_drain,
+            no_checkpoint=True,
+            runner=_single_item_worklog_runner(state),
+        )
+    return rc, persisted
+
+
+def _drain_spy():
+    """Patch the drain entry points so a test can assert they are unused."""
+    drain_calls: list[str] = []
+    cycle_calls: list[dict] = []
+    patches = [
+        mock.patch.object(
+            audit_runner,
+            "_maybe_run_batch_drain",
+            side_effect=lambda ctx: drain_calls.append(ctx.issue_id),
+        ),
+        mock.patch.object(
+            audit_runner,
+            "_batch_drain_cycle",
+            side_effect=lambda **kwargs: cycle_calls.append(kwargs),
+        ),
+    ]
+    return drain_calls, cycle_calls, patches
+
+
+def test_cmd_issue_default_audits_only_itself_and_leaves_queue():
+    """AC1: with two foreign entries queued, a default invocation drains
+    nothing — it neither calls ``_maybe_run_batch_drain`` nor
+    ``_batch_drain_cycle``, audits none of them and leaves them queued."""
+    _enqueue("LP-FOREIGN1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
+    _enqueue("WL-FOREIGN2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    drain_calls, cycle_calls, patches = _drain_spy()
+    rc, persisted = _run_single_item_audit(persist=False, extra_patches=patches)
+
+    assert rc == 0
+    assert drain_calls == []
+    assert cycle_calls == []
+    assert persisted == []
+    # Every foreign entry is still queued (untouched, not audited).
+    assert len(_batch_queue()) == 2
+
+
+def _settled_report(report):
+    """Drop the per-run reliability telemetry line from a persisted report.
+
+    ``AUDIT_RELIABILITY_SUMMARY`` carries volatile fields (``run_id``,
+    ``started_at``, ``elapsed_seconds``) and is not part of the verdict; the
+    remaining report text is deterministic for a fixed work item.
+    """
+    return "\n".join(
+        line for line in report.splitlines()
+        if not line.startswith("AUDIT_RELIABILITY_SUMMARY")
+    )
+
+
+def test_cmd_issue_default_verdict_identical_with_foreign_entries(monkeypatch):
+    """AC1: queue contents never change a default run's exit code or the
+    verdict it persists — the foreign-queue run is identical to the
+    empty-queue run."""
+    rc_empty, persisted_empty = _run_single_item_audit(persist=True)
+
+    # Even if the depth predicate would activate, the default must not drain.
+    monkeypatch.setattr(
+        audit_runner, "_batch_drain_should_run", lambda depth: True
+    )
+    _enqueue("LP-FOREIGN1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
+    _enqueue("WL-FOREIGN2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    rc_foreign, persisted_foreign = _run_single_item_audit(persist=True)
+
+    assert rc_foreign == rc_empty == 0
+    assert [item_id for item_id, _ in persisted_empty] == [_SELF_ID]
+    assert [item_id for item_id, _ in persisted_foreign] == [_SELF_ID]
+    assert (
+        [(item_id, _settled_report(report)) for item_id, report in persisted_foreign]
+        == [(item_id, _settled_report(report)) for item_id, report in persisted_empty]
+    )
+    assert len(_batch_queue()) == 2
+
+
+@pytest.mark.parametrize("env_value", [None, "1"])
+def test_cmd_issue_default_never_drains_even_when_env_not_zero(
+        monkeypatch, env_value):
+    """AC2: neither the default invocation (``batch_drain=None``) nor any
+    ``AUDIT_BATCH_DRAIN`` value other than ``0`` can trigger the drain."""
+    if env_value is None:
+        monkeypatch.delenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, env_value)
+    _enqueue("LP-FOREIGN1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
+    _enqueue("WL-FOREIGN2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    drain_calls, cycle_calls, patches = _drain_spy()
+    rc, _ = _run_single_item_audit(persist=False, extra_patches=patches)
+
+    assert rc == 0
+    assert drain_calls == []
+    assert cycle_calls == []
+    assert len(_batch_queue()) == 2
+
+
+def test_cmd_issue_explicit_batch_drain_runs(monkeypatch):
+    """AC2: an explicit ``--batch-drain`` (batch_drain=True) requests the
+    post-audit drain and it runs when not hard-disabled."""
+    monkeypatch.delenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, raising=False)
+
+    drain_calls, _cycle_calls, patches = _drain_spy()
+    rc, _ = _run_single_item_audit(
+        persist=False, batch_drain=True, extra_patches=patches,
+    )
+
+    assert rc == 0
+    assert drain_calls == [_SELF_ID]
+
+
+def test_cmd_issue_no_batch_drain_flag_stays_off():
+    """AC2/AC3: ``--no-batch-drain`` (batch_drain=False) keeps the drain off
+    even when the queue is backlogged."""
+    _enqueue("LP-FOREIGN1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
+    _enqueue("WL-FOREIGN2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    drain_calls, cycle_calls, patches = _drain_spy()
+    rc, _ = _run_single_item_audit(
+        persist=False, batch_drain=False, extra_patches=patches,
+    )
+
+    assert rc == 0
+    assert drain_calls == []
+    assert cycle_calls == []
+    assert len(_batch_queue()) == 2
+
+
+def test_cmd_issue_explicit_batch_drain_hard_disabled_by_env_zero(monkeypatch):
+    """AC3: ``AUDIT_BATCH_DRAIN=0`` still blocks an explicitly requested
+    ``--batch-drain`` run (hard disable preserved)."""
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, "0")
+    _enqueue("LP-FOREIGN1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
+    _enqueue("WL-FOREIGN2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    drain_calls, cycle_calls, patches = _drain_spy()
+    rc, _ = _run_single_item_audit(
+        persist=False, batch_drain=True, extra_patches=patches,
+    )
+
+    assert rc == 0
+    assert drain_calls == []
+    assert cycle_calls == []
+    assert len(_batch_queue()) == 2
