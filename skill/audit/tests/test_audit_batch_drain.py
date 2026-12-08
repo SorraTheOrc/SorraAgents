@@ -1212,3 +1212,83 @@ def test_report_isolation_explicit_batch_drain_skips_foreign_entries(
     assert {e.item_id for e in _batch_queue()._list_entries()} == {
         _FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2",
     }
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4M6EM000GCE9: `batch` remains the single explicit cross-project drain
+# entry point. These command-level tests pin its priming, per-item worklog
+# routing, priority/FIFO order and multi-project window so the single-item
+# `issue` fix cannot regress the dispatcher path.
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_batch_primes_routes_and_drains_multi_project(monkeypatch):
+    """AC1/AC2: a bare ``batch`` primes from ``wl list``, audits each item
+    against its own project's ``.worklog`` in priority + FIFO order, and
+    drains multiple projects in one window — the queue is neither
+    partitioned nor renamed."""
+    items = [
+        _in_review_item("SA-A", "high", "2026-08-18T00:00:00Z"),
+        _in_review_item("LP-B", "critical", "2026-08-19T00:00:00Z"),
+        _in_review_item("WL-C", "medium", "2026-08-20T00:00:00Z"),
+    ]
+    runner = mock.Mock()
+    runner.return_value = _FakeCompletedProcess(
+        {"success": True, "count": len(items), "workItems": items}
+    )
+    roots = {"SA-A": "/proj/a", "LP-B": "/proj/b", "WL-C": "/proj/c"}
+    monkeypatch.setattr(
+        audit_runner, "_discovered_project_root",
+        lambda item_id, worklog_dir=None: roots.get(item_id),
+    )
+    calls = []
+
+    def _fake_cmd_issue(item_id, **kwargs):
+        calls.append((item_id, kwargs.get("worklog_dir")))
+        return 0
+
+    monkeypatch.setattr(audit_runner, "cmd_issue", _fake_cmd_issue)
+
+    rc = audit_runner.cmd_batch(max_items=5, timeout=60, runner=runner)
+
+    assert rc == 0
+    # Priority order: critical (LP-B) before high (SA-A) before medium (WL-C).
+    assert [item_id for item_id, _ in calls] == ["LP-B", "SA-A", "WL-C"]
+    # Each item routed to ITS OWN project's ``.worklog`` (cross-project window).
+    assert dict(calls) == {
+        "LP-B": "/proj/b/.worklog",
+        "SA-A": "/proj/a/.worklog",
+        "WL-C": "/proj/c/.worklog",
+    }
+    # The queue is a single shared, unpartitioned queue drained empty.
+    assert audit_runner.AUDIT_BATCH_QUEUE_NAME == "audit-batch"
+    assert len(_batch_queue()) == 0
+
+
+def test_cmd_batch_skips_priming_when_queue_backlogged(monkeypatch):
+    """AC1: priming is a fallback only — a ``batch`` run over an existing
+    backlog does not re-query ``wl list``; it drains the queued entries in
+    priority/FIFO order, routing each to its own project."""
+    _enqueue_with_root("SA-A", Priority.HIGH, "/proj/a",
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("LP-B", Priority.MEDIUM, "/proj/b",
+                       timestamp=time.monotonic() + 2.0)
+    runner = mock.Mock(side_effect=AssertionError("priming must not run"))
+    calls = []
+
+    def _fake_cmd_issue(item_id, **kwargs):
+        calls.append((item_id, kwargs.get("worklog_dir")))
+        return 0
+
+    monkeypatch.setattr(audit_runner, "cmd_issue", _fake_cmd_issue)
+
+    rc = audit_runner.cmd_batch(max_items=5, timeout=60, runner=runner)
+
+    assert rc == 0
+    assert [item_id for item_id, _ in calls] == ["SA-A", "LP-B"]
+    assert dict(calls) == {
+        "SA-A": "/proj/a/.worklog",
+        "LP-B": "/proj/b/.worklog",
+    }
+    runner.assert_not_called()  # no re-priming wl query
+    assert len(_batch_queue()) == 0
