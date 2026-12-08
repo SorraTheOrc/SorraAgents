@@ -674,12 +674,17 @@ def _single_item_worklog_runner(state):
     return mock.Mock(side_effect=stateful_wl_side_effect(_side_effect))
 
 
-def _run_single_item_audit(*, persist, batch_drain=None, extra_patches=()):
+def _run_single_item_audit(*, persist, batch_drain=None, extra_patches=(),
+                          command_recorder=None):
     """Run the real ``cmd_issue`` pipeline once with model calls mocked.
 
     The unrelated merge gate is stubbed (it has its own suite); every other
     phase runs for real so the tail trigger is exercised end-to-end. The
     default ``batch_drain=None`` mirrors the CLI default.
+
+    When *command_recorder* is a list, every ``wl`` command issued through the
+    injected Runner is appended to it as a space-joined string, so a test can
+    assert that no command for a foreign work item is ever issued.
 
     Returns ``(rc, persisted_reports)``.
     """
@@ -713,12 +718,19 @@ def _run_single_item_audit(*, persist, batch_drain=None, extra_patches=()):
             audit_runner, "persist_audit", side_effect=_fake_persist))
         for patcher in extra_patches:
             stack.enter_context(patcher)
+        base_runner = _single_item_worklog_runner(state)
+        if command_recorder is None:
+            runner = base_runner
+        else:
+            def runner(cmd):
+                command_recorder.append(" ".join(cmd))
+                return base_runner(cmd)
         rc = audit_runner.cmd_issue(
             _SELF_ID,
             persist=persist,
             batch_drain=batch_drain,
             no_checkpoint=True,
-            runner=_single_item_worklog_runner(state),
+            runner=runner,
         )
     return rc, persisted
 
@@ -1064,3 +1076,139 @@ def test_maybe_run_batch_drain_undeterminable_ownership_audits_nothing(monkeypat
     assert metrics["skipped_foreign"] == 1
     assert metrics["skipped_unattributed"] == 1
     assert len(_batch_queue()) == 2
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4M2RE002UM2A: report isolation. A single-item run started for a
+# SorraAgents item that observes a foreign queued entry never audits it, never
+# writes `wl` state for it, and persists a report whose acceptance-criteria
+# rows derive only from the audited item's own worklog data.
+#
+# Mechanism this regression pins (the parent AC5 completion comment): before
+# the fix ``cmd_issue`` drained the host-wide ``audit-batch`` queue after a
+# successful primary audit, and ``_batch_audit_one`` re-ran the full
+# ``cmd_issue`` pipeline for every dequeued entry — including entries stamped
+# with another project's ``project_root``. Each foreign entry then wrote its
+# own ``wl update`` / ``audit-show`` / persisted audit against the shared
+# worklog store while the origin run was still in flight, which is how another
+# project's acceptance criteria and variance rows could surface under this
+# item's persisted Phase-2 report. The fix makes the ``issue`` drain opt-in and
+# project-scoped, so a single-item run can never call the pipeline for a
+# foreign id.
+# ---------------------------------------------------------------------------
+
+_FOREIGN_QUEUE_ID = "OTHER-FOREIGN1"
+_FOREIGN_QUEUE_ROOT = "/home/rgardler/projects/other"
+
+
+def _foreign_drain_side_effects(foreign_id=_FOREIGN_QUEUE_ID):
+    """Patch the foreign-item pipeline entry points to record any call.
+
+    If the drain ever tried to audit the foreign entry it would route through
+    ``_batch_audit_one`` -> ``cmd_issue``; recording those calls is how the
+    test proves the foreign id is never processed.
+    """
+    foreign_calls: list[str] = []
+    return foreign_calls, [
+        mock.patch.object(
+            audit_runner,
+            "_batch_audit_one",
+            side_effect=lambda ctx: (
+                lambda item_id, priority, worklog_root=None: (
+                    foreign_calls.append(item_id) or 0
+                )
+            ),
+        ),
+    ]
+
+
+def test_report_isolation_foreign_entry_left_queued_and_unwritten():
+    """AC1: with a foreign-rooted (and a rootless legacy) queued entry, a
+    default ``issue`` run audits none of them, issues no ``wl`` command that
+    names the foreign id, and persists no audit for it."""
+    _enqueue_with_root(_FOREIGN_QUEUE_ID, Priority.HIGH,
+                       _FOREIGN_QUEUE_ROOT, timestamp=time.monotonic() + 1.0)
+    _enqueue("LEGACY-FOREIGN2", Priority.MEDIUM,
+             timestamp=time.monotonic() + 2.0)
+
+    commands: list[str] = []
+    foreign_calls, patches = _foreign_drain_side_effects()
+    rc, persisted = _run_single_item_audit(
+        persist=True, extra_patches=patches, command_recorder=commands,
+    )
+
+    assert rc == 0
+    # No `wl` write/read for the foreign id or its legacy sibling.
+    for foreign_id in (_FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2"):
+        assert not any(foreign_id in cmd for cmd in commands), (
+            f"foreign id {foreign_id} appeared in a wl command: {commands}"
+        )
+    # No audit for anything but the audited item.
+    assert [item_id for item_id, _ in persisted] == [_SELF_ID]
+    # The foreign drain callback never ran for the queued entries.
+    assert foreign_calls == []
+    # Both foreign entries are still queued for their own project's drain.
+    queued = {e.item_id for e in _batch_queue()._list_entries()}
+    assert queued == {_FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2"}
+
+
+def test_report_isolation_persisted_rows_derive_only_from_audited_item(
+        monkeypatch):
+    """AC2: the persisted report's acceptance-criteria rows come only from
+    the audited item and its own children — no foreign id, AC text or
+    variance row leaks in from a queued foreign entry."""
+    monkeypatch.setattr(
+        audit_runner, "_resolve_owning_project_root",
+        lambda *a, **k: Path(_SA_ROOT),
+    )
+    _enqueue_with_root(_FOREIGN_QUEUE_ID, Priority.HIGH,
+                       _FOREIGN_QUEUE_ROOT, timestamp=time.monotonic() + 1.0)
+    _enqueue("LEGACY-FOREIGN2", Priority.MEDIUM,
+             timestamp=time.monotonic() + 2.0)
+
+    foreign_calls, patches = _foreign_drain_side_effects()
+    rc, persisted = _run_single_item_audit(persist=True, extra_patches=patches)
+
+    assert rc == 0
+    assert [item_id for item_id, _ in persisted] == [_SELF_ID]
+    _item_id, report = persisted[0]
+    # The audited item's own AC text is present…
+    assert "AC1: criterion" in report
+    # …and nothing from the foreign queued entries is.
+    for foreign_id in (_FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2"):
+        assert foreign_id not in report
+    assert _FOREIGN_QUEUE_ROOT not in report
+    assert foreign_calls == []
+
+
+def test_report_isolation_explicit_batch_drain_skips_foreign_entries(
+        monkeypatch):
+    """AC3: an explicit ``--batch-drain`` scoped to the audited project skips
+    the foreign (and rootless legacy) entries instead of auditing them."""
+    monkeypatch.setattr(
+        audit_runner, "_resolve_owning_project_root",
+        lambda *a, **k: Path(_SA_ROOT),
+    )
+    _enqueue_with_root(_FOREIGN_QUEUE_ID, Priority.HIGH,
+                       _FOREIGN_QUEUE_ROOT, timestamp=time.monotonic() + 1.0)
+    _enqueue("LEGACY-FOREIGN2", Priority.MEDIUM,
+             timestamp=time.monotonic() + 2.0)
+
+    foreign_calls, patches = _foreign_drain_side_effects()
+    commands: list[str] = []
+    rc, persisted = _run_single_item_audit(
+        persist=True, batch_drain=True, extra_patches=patches,
+        command_recorder=commands,
+    )
+
+    assert rc == 0
+    # The audited item was still persisted exactly once.
+    assert [item_id for item_id, _ in persisted] == [_SELF_ID]
+    # Scoped to the audited project, the drain skips both foreign entries —
+    # no foreign pipeline call, no wl command naming them.
+    assert foreign_calls == []
+    for foreign_id in (_FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2"):
+        assert not any(foreign_id in cmd for cmd in commands)
+    assert {e.item_id for e in _batch_queue()._list_entries()} == {
+        _FOREIGN_QUEUE_ID, "LEGACY-FOREIGN2",
+    }
