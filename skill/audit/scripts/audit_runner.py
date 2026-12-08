@@ -3470,6 +3470,46 @@ def _extract_content_fingerprint(report_text: str) -> tuple[int, str] | None:
     return None
 
 
+def _resolve_stored_content_fingerprint(
+    raw_output: str, audit: dict | None,
+) -> tuple[int, str] | None:
+    """Resolve a stored audit's content fingerprint for the reuse gates.
+
+    Two storage shapes must both be honoured (SA-0MWWE4XQ8005WM3C):
+
+    * **Runner-persisted** reports embed an authoritative versioned line
+      (``Audit content fingerprint (vN): <digest>``); that embedded line is
+      always used first and keeps the strict v2/v3 content gate unchanged.
+    * **Session-persisted** reports written with the documented
+      ``wl audit-set <child> --ready-to-close <yes|no> --audit-file <report>``
+      command carry **no** embedded line, but ``wl`` stores the item's
+      schema-2 content digest over its own title + description in the audit
+      RECORD (``audit-show --json`` → ``audit.fingerprint``). Read that as an
+      **additive fallback** so a serviced in-main-slot child verdict is
+      reused instead of being re-screened and clobbered.
+
+    A report with neither an embedded line nor a record digest stays
+    fingerprint-less, preserving the legacy time-gate floor exactly as
+    before. Returns ``(schema, digest)`` or ``None``.
+    """
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        return declared
+    if not isinstance(audit, dict):
+        return None
+    record_fp = audit.get("fingerprint")
+    if not isinstance(record_fp, str) or not record_fp:
+        return None
+    # ``wl audit-set`` computes its digest from the item's title + description
+    # only — the schema-2 formula. Honour an explicit schema if a future
+    # ``wl`` records one, but default to schema 2 (the documented formula).
+    record_schema = audit.get("fingerprintSchema")
+    if (not isinstance(record_schema, int)
+            or record_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS):
+        record_schema = 2
+    return record_schema, record_fp
+
+
 def cmd_check_freshness(issue_id: str,
                         worklog_dir: str | None = None) -> int:
     """Report whether a work item's stored audit is still fresh — read-only.
@@ -7152,6 +7192,23 @@ def _resolve_child_in_main_slot(cli_value: bool | None = None) -> bool:
     return True
 
 
+def _child_persist_command(child_id: str) -> str:
+    """The exact command a session runs to persist a serviced child screen.
+
+    The documented in-main-slot resume cycle is: perform the emitted
+    ``[AUDIT_IN_MAIN_SLOT_WORK]`` screen, persist the child audit with this
+    command, then re-run the parent to collect the verdict. ``wl audit-set``
+    stores the item's schema-2 content fingerprint in the audit RECORD (not
+    the report text), which the reuse gates read as an additive fallback —
+    so following this command alone converges the cycle
+    (SA-0MWWE4XQ8005WM3C).
+    """
+    return (
+        f"wl audit-set {child_id} --ready-to-close <yes|no> "
+        "--audit-file <path-to-report>"
+    )
+
+
 def _emit_in_main_slot_work(phase_label: str, child_id: str, payload: dict) -> None:
     """Emit one in-main-slot child-audit work item to stderr.
 
@@ -9377,8 +9434,11 @@ def _write_pending_screens_signal(
             "pending_child_screens": list(pending_ids),
             "instructions": (
                 "Perform each emitted [AUDIT_IN_MAIN_SLOT_WORK] child screen, "
-                "persist the child audit, then re-run the parent audit; the "
-                "signal is cleared automatically when no screens remain."
+                "persist the child audit with "
+                "`wl audit-set <child> --ready-to-close <yes|no> "
+                "--audit-file <path-to-report>`, then re-run the parent "
+                "audit; the signal is cleared automatically when no screens "
+                "remain."
             ),
         }
         tmp = signal.with_name(signal.name + ".tmp")
@@ -9831,7 +9891,9 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
             f"Child screens pending: {len(pending_child_screens)} (main-slot) — "
             + ", ".join(pending_child_screens)
             + ". Perform each emitted [AUDIT_IN_MAIN_SLOT_WORK] screen, persist "
-            "the child audit, then re-run the parent to collect the verdicts.",
+            "the child audit with `wl audit-set <child> --ready-to-close "
+            "<yes|no> --audit-file <path-to-report>`, then re-run the parent "
+            "to collect the verdicts.",
         ]
 
     # Build model line (only when model/model_source was explicitly provided)
@@ -11058,13 +11120,17 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
     # ── Content-fingerprint gate (primary, LP-0MSQ32MF200675AR) ─────────
     # Same freshness logic as the item-level gate: when the stored report
     # carries a versioned content fingerprint (v2 or v3), freshness is
-    # decided by content match (unchanged = fresh). The digest is re-derived
-    # with the stored audit's DECLARED schema (SA-0MX1TWA02003XA6F); an
-    # out-of-set declaration is never accepted. This is what lets a parent
+    # decided by content match (unchanged = fresh). A SESSION-persisted
+    # report (``wl audit-set --audit-file``) carries no embedded line but the
+    # audit RECORD stores the item's schema-2 digest; that is honoured as an
+    # additive fallback (SA-0MWWE4XQ8005WM3C) so a serviced in-main-slot
+    # child verdict is reused. The digest is re-derived with the stored
+    # audit's DECLARED schema (SA-0MX1TWA02003XA6F); an out-of-set
+    # declaration is never accepted. This is what lets a parent
     # reuse children that were individually audited (in_review, all ACs
     # acceptable) instead of re-running Phase 1 + Phase 2 for them — the
     # child-audit cost driver.
-    declared = _extract_content_fingerprint(raw_output)
+    declared = _resolve_stored_content_fingerprint(raw_output, audit)
     if declared is not None:
         stored_schema, stored_fingerprint = declared
         if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
@@ -11146,6 +11212,10 @@ def _get_child_content_fresh_verdict(
     child's current content under the STORED schema — title + description +,
     for schema 3, its ordered AC rows (SA-0MX1TWA02003XA6F) — AND parse a
     ``Ready to close:`` verdict.
+    A SESSION-persisted ``wl audit-set --audit-file`` report carries no
+    embedded line but the audit RECORD stores the item's schema-2 digest;
+    :func:`_resolve_stored_content_fingerprint` reads that as an additive
+    fallback (SA-0MWWE4XQ8005WM3C) so a serviced verdict is accepted.
     Unlike :func:`_get_child_audit_verdict` this never trusts a legacy
     fingerprint-less report through the fail-open time-gate floor — such a
     report is not provably content-fresh, so callers fall back to a real
@@ -11171,9 +11241,9 @@ def _get_child_content_fresh_verdict(
     audited_at = audit.get("auditedAt")
     if not raw_output or not audited_at:
         return None, None
-    declared = _extract_content_fingerprint(raw_output)
+    declared = _resolve_stored_content_fingerprint(raw_output, audit)
     if declared is None:
-        return None, None  # legacy / unversioned → not provably content-fresh
+        return None, None  # not provably content-fresh → re-screen
     stored_schema, stored_fingerprint = declared
     if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
         # Out-of-set declaration → never accepted → not content-fresh.
@@ -11581,6 +11651,9 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     "child_id": child.get("id", ""),
                     "title": child.get("title", ""),
                     "prompt": prompt,
+                    "persist_command": _child_persist_command(
+                        child.get("id", "")
+                    ),
                 },
             )
             _emit_in_main_slot_compact(child.get("id", ""))
@@ -11592,8 +11665,10 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                         "In-main-slot child Phase-1 AC screen emitted to the "
                         "main LLM slot (no pi subprocess); verdict pending "
                         "main-session review — perform the emitted screen, "
-                        "persist the child audit, and re-run the parent to "
-                        "collect the verdict (SA-0MT2XRGEU0009QRE)."
+                        "persist the child audit with "
+                        f"`{_child_persist_command(child.get('id', ''))}`, "
+                        "and re-run the parent to collect the verdict "
+                        "(SA-0MT2XRGEU0009QRE)."
                     ),
                 }
                 for ac in child_acs
@@ -18645,13 +18720,17 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
                     # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching content fingerprint, either
-                    # accepted schema) and carries real, non-pending verdicts. This is the loop-breaking
-                    # guard: a serviced child's authoritative audit must
+                    # content-fresh (matching content fingerprint — embedded
+                    # v2/v3 line OR the audit RECORD's schema-2 digest a
+                    # session-persisted ``wl audit-set`` report carries) and
+                    # carries real, non-pending verdicts. This is the
+                    # loop-breaking guard: a serviced child's authoritative
+                    # audit — persisted by the runner or by a session — must
                     # survive a parent re-run that merely re-emitted its
-                    # screens. A genuine (non-pending) re-audit result still
-                    # persists, and legacy fingerprint-less audits keep their
-                    # pre-existing behaviour.
+                    # screens (SA-0MWWE4XQ8005WM3C). A genuine (non-pending)
+                    # re-audit result still persists, and legacy
+                    # fingerprint-less audits keep their pre-existing
+                    # behaviour.
                     if (not force
                             and _pending_main_slot_child_ids([child])
                             and _get_child_content_fresh_verdict(
