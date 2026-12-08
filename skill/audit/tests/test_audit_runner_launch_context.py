@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MXEJZA77000AQI2
+# smell: ruff_specific
+# severity: medium
+# description: Unpacked variable `repo_b` is never used
+# -->
 """Tests for the audit runner launch-context guard (LP-0MSQ32HNR007AI6B).
 
 Covers the launch-context contract. SA-0MSRLECW2001AA15 inverted the
@@ -1694,13 +1699,17 @@ class TestCrossRepoDetectionFailsClosed:
     item is refused loudly — naming the sibling repo — before any model call.
     """
 
-    def _run(self, tmp_path, *, description, recorded=None):
+    def _run(self, tmp_path, *, description, recorded=None,
+             code_root_sibling=False):
         worklog_a, repo_a, repo_b, patcher = (
             _make_cross_repo_detection_fixture(tmp_path)
         )
         recorded = [] if recorded is None else recorded
         pi_mock = mock.MagicMock(side_effect=_fake_pi_met)
         persist_mock = mock.MagicMock(return_value=0)
+        # ``code_root_sibling`` scopes the audit to the sibling code repo
+        # (repo B) that actually holds the item's touched files.
+        code_root = str(repo_b) if code_root_sibling else None
         with (
             patcher,
             # Launch from the owning project (repo A), no --code-root.
@@ -1721,6 +1730,7 @@ class TestCrossRepoDetectionFailsClosed:
                     recorded=recorded, description=description, git_cwd=repo_a,
                 ),
                 worklog_dir=str(worklog_a),
+                code_root=code_root,
             )
         return rc, pi_mock, persist_mock, repo_b
 
@@ -1784,6 +1794,32 @@ class TestCrossRepoDetectionFailsClosed:
         err = capsys.readouterr().err
         assert rc == 0, err
         assert pi_mock.called, "undeterminable scope must not fail closed"
+
+    # -- Defect 2 (SA-0MWVZYS4S0006OCN): an explicit code root skips the guard --
+
+    def test_cross_repo_item_with_explicit_code_root_proceeds(
+        self, tmp_path, capsys,
+    ):
+        """Defect 2: a cross-repo item launched from the worklog owner WITH
+        ``--code-root`` pointing at the sibling code repo must NOT raise
+        ``Audit scope error`` — it proceeds to Phase 1 (pi is called), because
+        the operator already scoped the audit to the right repository.
+        """
+        rc, pi_mock, _persist, repo_b = self._run(
+            tmp_path,
+            description=_CROSS_REPO_DETECTION_DESCRIPTION,
+            code_root_sibling=True,
+        )
+        err = capsys.readouterr().err
+        assert rc == 0, (
+            f"a cross-repo item with an explicit --code-root must proceed, "
+            f"not fail closed: {err}"
+        )
+        assert "No explicit code root was given" not in err, err
+        assert pi_mock.called, (
+            "with --code-root the cross-repo guard must be skipped so Phase 1 "
+            "runs"
+        )
 
 
 # ===========================================================================

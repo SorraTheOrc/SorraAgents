@@ -456,3 +456,54 @@ def test_resolve_scope_same_repo_keeps_relative_paths(tmp_path, monkeypatch):
     )
 
     assert scope == ["src/app.py"]
+
+
+# ===========================================================================
+# AC3 (SA-0MWVZYS4S0006OCN): the audit runner chain forwards ``cwd`` so the
+# linter's pinned-cwd invocation is honoured. Before this fix ``_default_runner``
+# and the ``_cwd_aware_runner`` wrapper accepted only ``cmd``, so
+# ``_invoke_pinned`` raised ``TypeError``, retried without ``cwd``, and ruff
+# ran in the launch checkout — fabricating ``E902`` ghosts for a cross-repo
+# audit launched from the worklog owner.
+# ===========================================================================
+
+
+def test_cwd_aware_runner_forwards_cwd(tmp_path):
+    """The wrapper must pass ``cwd=`` through to the base runner so the linter
+    pin (``_invoke_pinned``) reaches the subprocess instead of being dropped."""
+    launch = tmp_path / "launch"
+    code_root = tmp_path / "code"
+    launch.mkdir()
+    code_root.mkdir()
+    seen: list[dict] = []
+
+    def base(cmd, **kwargs):
+        seen.append({"cmd": list(cmd), "kwargs": kwargs})
+        return __import__("subprocess").CompletedProcess(cmd, 0, "", "")
+
+    wrapped = audit_runner._cwd_aware_runner(
+        code_root, base_runner=base,
+    )
+    wrapped(["ruff", "check", "src/feature.py"], cwd=str(code_root))
+
+    assert seen, "base runner should have been invoked"
+    assert seen[0]["kwargs"].get("cwd") == str(code_root), (
+        "cwd= must be forwarded through the cwd-aware wrapper"
+    )
+
+
+def test_default_runner_forwards_cwd(monkeypatch):
+    """``_default_runner`` must pass ``cwd=`` to ``subprocess.run`` so a pinned
+    linter invocation runs in the code root, not the launch checkout."""
+    import subprocess
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(audit_runner.subprocess, "run", fake_run)
+    audit_runner._default_runner(["ruff", "check"], cwd="/tmp/code-root")
+
+    assert captured["kwargs"].get("cwd") == "/tmp/code-root"

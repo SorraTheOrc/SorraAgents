@@ -1277,11 +1277,26 @@ content from the worklog by supplying an explicit **code-repository root**:
 
 - **Scoped by the option** — the Phase 1 merge gate, the file-scope manifest
   (changed files + repo index) **and its validation root**, the audited HEAD
-  attestation, `--green-run` evidence, the code-quality scan and the Phase 2
-  cwd all resolve against `DIR`. Internally the value becomes `per_audit_root`
-  (`git_root`), is wrapped into the runner via `git -C <DIR>`, and is published
-  as `_AuditContext.per_audit_project_root` so every residual consumer follows
-  it.
+  attestation, `--green-run` evidence, the code-quality scan, the **Phase 1/2
+  model-session cwd** and the **cross-repo pre-flight** all resolve against
+  `DIR`. Internally the value becomes `per_audit_root` (`git_root`), is
+  wrapped into the runner via `git -C <DIR>`, and is published as
+  `_AuditContext.per_audit_project_root` (and `_AuditContext.code_root`) so
+  every residual consumer follows it.
+- **Model-session cwd (SA-0MWVZYS4S0006OCN Defect 1).** Every Phase 1/Phase 2
+  `pi` model session is spawned with its `cwd` pinned to the per-audit root
+  (`_ACTIVE_AUDIT_ROOT`, which is `DIR` when `--code-root` is supplied) rather
+  than the runner's launch directory. Relative Key File / touched-file / FILE
+  SCOPE manifest paths in the prompt, and the session's own `read`/`ls` tool
+  calls, therefore resolve in the **code repository** even when the runner is
+  launched from the worklog owner. Outside a run `_ACTIVE_AUDIT_ROOT` is
+  `None` and the spawn inherits the launch cwd (the historic behaviour for
+  direct/unit callers).
+- **Launching from the worklog owner is supported.** Because the model-session
+  cwd and the cross-repo pre-flight both honour `DIR`, a cross-repo audit no
+  longer has to be launched from the code repository: launching from the
+  worklog owner's checkout with `--code-root <sibling>` yields the same
+  evidence as launching from the sibling itself.
 - **Default — owning project.** With neither the flag nor the env var the
   behaviour is today's: the worklog-derived owning root (or a worktree of
   it). Precedence is `--code-root` flag > `AUDIT_CODE_ROOT` env > owning
@@ -1294,6 +1309,14 @@ content from the worklog by supplying an explicit **code-repository root**:
 - **Fail closed on a bad value.** A non-existent directory or a non-git
   directory is a hard `Error: Audit scope error: ...` with a non-zero exit
   and **zero** `pi` calls, matching the other scope errors.
+- **Cross-repo pre-flight is skipped when a code root is supplied
+  (SA-0MWVZYS4S0006OCN Defect 2).** The cross-repo detection below is only
+  correct for the *no-explicit-code-root* case, so it is skipped entirely
+  when `--code-root` / `AUDIT_CODE_ROOT` is present — the operator has
+  already scoped the audit to the correct repository. This lets a
+  cross-repo **child** item (whose Key Files are all code-root-relative)
+  proceed instead of aborting with `… No explicit code root was given`
+  despite `--code-root` being passed.
 - **Fail closed without the option (cross-repo detection).** When no code
   root is supplied and the item's resolved touched-file set is **entirely
   absent** from the owning repo while present in a sibling project, the run

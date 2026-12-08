@@ -1827,8 +1827,18 @@ def _evidence_has_infra_failure_markers(ac_results: list[dict],
     return False
 
 
-def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=False, text=True, capture_output=True)
+def _default_runner(cmd: Sequence[str],
+                    **kwargs: object) -> subprocess.CompletedProcess:
+    # ``**kwargs`` (notably ``cwd=``) is forwarded so a caller that pins the
+    # subprocess cwd — the linter runner's ``_invoke_pinned`` — is honoured
+    # instead of silently falling back to the inherited launch directory.
+    # Without this, a cross-repo audit launched from the worklog owner ran
+    # ruff in the launch checkout and fabricated ``E902`` ghost findings
+    # (SA-0MWVZYS4S0006OCN AC3; the pin added by SA-0MWQZGQVH003JWG1 was
+    # defeated by a runner that dropped ``cwd``).
+    return subprocess.run(
+        cmd, check=False, text=True, capture_output=True, **kwargs,
+    )
 
 
 def _cwd_aware_runner(git_root: Path,
@@ -1851,10 +1861,14 @@ def _cwd_aware_runner(git_root: Path,
     if git_root == launch_root:
         return base
 
-    def _run(cmd: Sequence[str]) -> subprocess.CompletedProcess:
+    def _run(cmd: Sequence[str],
+             **kwargs: object) -> subprocess.CompletedProcess:
         if cmd and cmd[0] == "git":
             cmd = ["git", "-C", str(git_root)] + list(cmd[1:])
-        return base(cmd)
+        # Forward ``cwd=``/other kwargs so the linter's pinned-cwd invocation
+        # (``_invoke_pinned``) reaches the base runner instead of being
+        # dropped here (SA-0MWVZYS4S0006OCN AC3).
+        return base(cmd, **kwargs)
 
     return _run
 
@@ -2533,6 +2547,7 @@ def _detect_cross_repo_scope_error(
     work_item: dict,
     owning_root: Path,
     comments: Sequence[dict] | None = None,
+    code_root: str | Path | None = None,
 ) -> str | None:
     """Cross-repo detection (AC2, LP-0MWDDRU1P0067SUV; implementation
     LP-0MWDDRWBG0013CS1): an item whose resolved touched-file set is
@@ -2542,16 +2557,18 @@ def _detect_cross_repo_scope_error(
     Returns an ``Audit scope error``-style message naming the sibling
     candidate(s), or ``None`` to fail open / skip:
 
+    - ``code_root`` is supplied (explicit ``--code-root`` or ``AUDIT_CODE_ROOT``
+      — the caller has already scoped the audit to the correct repo, so the
+      cross-repo *abort* must not fire); the touched set is still resolved
+      (identical git probes) so a same-repo audit's git command stream stays
+      byte-for-byte unchanged with and without the flag
+      (LP-0MWDDRUMH002LRZR);
     - touched set empty/undeterminable (``_resolve_touched_files`` returned
       nothing) — the detection is skipped entirely and the existing
       ``_validate_file_scope_manifest`` coverage check stays the backstop;
     - ANY touched path exists in the owning repo (same-repo launch — zero
       cost, the check only runs when the touched set is entirely absent);
     - git/IO failures (never a false abort).
-
-    Once the ``--code-root`` option lands (LP-0MWDDRVQ7005KOHN), callers
-    must skip this detection when an explicit code root is supplied — it is
-    only correct for the no-explicit-code-root case.
     """
     touched = _resolve_touched_files(
         runner, issue_id, work_item=work_item, comments=comments,
@@ -2563,6 +2580,17 @@ def _detect_cross_repo_scope_error(
         if any((owning / p).exists() for p in touched):
             return None
     except OSError:
+        return None
+    # Skip the cross-repo ABORT when an explicit code root is supplied: the
+    # caller has already scoped the audit to the correct repository
+    # (LP-0MWDDRVQ7005KOHN / SA-0MWVZYS4S0006OCN Defect 2). This sits AFTER
+    # the touched-file resolution and the owning-repo existence check so a
+    # same-repo audit — whose touched files all exist in the owning repo —
+    # issues the identical git probes with and without the flag, keeping the
+    # git command stream byte-for-byte unchanged (LP-0MWDDRUMH002LRZR). An
+    # empty string is treated as "no code root" so a caller forwarding
+    # ``ctx.code_root`` verbatim still fails closed.
+    if code_root:
         return None
     holders: list[Path] = []
     for candidate in _sibling_project_roots():
@@ -16649,6 +16677,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
         cross_repo_error = _detect_cross_repo_scope_error(
             runner, issue_id, work_item=work_item,
             owning_root=Path(ctx.owning_root), comments=ctx.comments,
+            code_root=ctx.code_root or None,
         )
         if cross_repo_error:
             raise AuditScopeError(cross_repo_error)
