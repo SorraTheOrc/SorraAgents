@@ -21,9 +21,13 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys as _sys
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _RUNNER_DIR = _SCRIPT_DIR.parent / "scripts"
@@ -32,12 +36,18 @@ if str(_RUNNER_DIR) not in _sys.path:
 
 import run_tests
 from run_tests import (
+    CHANGED_SCOPE_GROUP_INCOMPLETE,
+    CHANGED_SCOPE_NO_GROUP,
+    CHANGED_SCOPE_NO_SOURCE,
+    TRACKED_SOURCE_EXTENSIONS,
     _paths_match_spec,
     _read_groups,
     _read_groups_with_full,
+    changed_scope_selection,
     group_commands,
     group_scope_commands,
     select_group_from_changed_files,
+    selectable_source_extensions,
 )
 
 # ---------------------------------------------------------------------------
@@ -633,3 +643,218 @@ class TestHiddenSkillGroupParity:
         assert result is not None
         assert result["full"] == {"commands": [], "paths": ["**"]}
         assert result["audit"]["commands"] == ["pytest skill/audit/tests/"]
+
+
+# ---------------------------------------------------------------------------
+# Repo-declared source extensions (`sourceExtensions`, SA-0MX25CSFW0046M3M)
+# ---------------------------------------------------------------------------
+
+#: A Rust layout mirroring the observed blind spot: the ``rust`` group covers
+#: ``rust/**`` while ``build.rs`` sits at the repo root, outside its ``paths``.
+_RUST_GROUP_CONFIG = {
+    "groups": {
+        "rust": {
+            "commands": ["cargo test --manifest-path rust/Cargo.toml"],
+            "paths": ["rust/**"],
+        },
+    },
+}
+
+
+def _make_rust_project(tmp_path: Path, config: dict | None = None) -> Path:
+    """Create a throwaway Rust-shaped project with the ``rust`` group declared."""
+    repo = tmp_path / "rust_proj"
+    (repo / "rust" / "src" / "graph").mkdir(parents=True)
+    (repo / "rust" / "src" / "graph" / "foo.rs").write_text(
+        "pub fn f() {}\n", encoding="utf-8"
+    )
+    (repo / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (repo / ".pi").mkdir()
+    merged: dict = dict(config) if config is not None else {}
+    merged.setdefault("groups", _RUST_GROUP_CONFIG["groups"])
+    (repo / ".pi" / "test-config.json").write_text(
+        json.dumps(merged), encoding="utf-8"
+    )
+    return repo
+
+
+#: Runs one selection in a fresh interpreter so PYTHONHASHSEED actually varies
+#: (a seed can only be chosen when the process starts).
+_HASH_SEED_PROBE = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import run_tests
+selection = run_tests.changed_scope_selection(
+    sys.argv[2],
+    base_ref="dev",
+    changed_files={"rust/src/graph/foo.rs", "build.rs"},
+)
+print(json.dumps({
+    "commands": selection.commands,
+    "reason": selection.reason,
+    "group": sorted(selection.group) if selection.group else None,
+}))
+"""
+
+
+class TestSourceExtensionsConfig:
+    """``sourceExtensions`` extends the changed-scope selectable vocabulary."""
+
+    def test_absent_key_keeps_the_default_vocabulary(self, tmp_path: Path) -> None:
+        """AC2: no key → exactly ``TRACKED_SOURCE_EXTENSIONS``, in order."""
+        repo = _make_rust_project(tmp_path)
+
+        assert selectable_source_extensions(repo) == TRACKED_SOURCE_EXTENSIONS
+
+    def test_declared_suffix_is_added(self, tmp_path: Path) -> None:
+        """AC1/AC3: a declared ``.rs`` joins the tracked vocabulary."""
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": [".rs"]})
+
+        assert selectable_source_extensions(repo) == (
+            *TRACKED_SOURCE_EXTENSIONS,
+            ".rs",
+        )
+
+    def test_suffix_accepted_without_leading_dot(self, tmp_path: Path) -> None:
+        """AC3: ``"rs"`` normalises to ``".rs"`` — same effective set."""
+        dotted = _make_rust_project(tmp_path, {"sourceExtensions": [".rs"]})
+        plain = _make_rust_project(tmp_path / "plain", {"sourceExtensions": ["rs"]})
+
+        assert (
+            selectable_source_extensions(plain)
+            == selectable_source_extensions(dotted)
+            == (*TRACKED_SOURCE_EXTENSIONS, ".rs")
+        )
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "rs",
+            {"rs": True},
+            42,
+            None,
+            [],
+            [None, 3, True, "", "   ", ".", "..", "a/b"],
+        ],
+    )
+    def test_malformed_values_are_ignored_never_raised(
+        self, tmp_path: Path, raw: object
+    ) -> None:
+        """AC3: non-list values, non-strings and junk entries are dropped."""
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": raw})
+
+        assert selectable_source_extensions(repo) == TRACKED_SOURCE_EXTENSIONS
+
+    def test_junk_entries_do_not_discard_valid_ones(self, tmp_path: Path) -> None:
+        """AC3: a malformed entry never suppresses a well-formed neighbour."""
+        repo = _make_rust_project(
+            tmp_path, {"sourceExtensions": [None, "rs", "a/b", 7]}
+        )
+
+        assert selectable_source_extensions(repo) == (
+            *TRACKED_SOURCE_EXTENSIONS,
+            ".rs",
+        )
+
+    def test_surrounding_whitespace_is_tolerated(self, tmp_path: Path) -> None:
+        """AC3: a padded but well-formed suffix is still accepted."""
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": ["  rs  "]})
+
+        assert selectable_source_extensions(repo) == (
+            *TRACKED_SOURCE_EXTENSIONS,
+            ".rs",
+        )
+
+    def test_declared_extension_fails_closed_for_uncovered_build_rs(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1: the observed case — group match + uncovered ``build.rs``.
+
+        ``rust/src/graph/foo.rs`` matches the ``rust`` group; ``build.rs`` lies
+        outside it and maps to no test, so with ``.rs`` declared the selection
+        must fail closed rather than run only ``cargo test``.
+        """
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": [".rs"]})
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={"rust/src/graph/foo.rs", "build.rs"},
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_GROUP_INCOMPLETE
+        assert selection.group == frozenset({"rust"})
+
+    def test_without_the_key_the_same_change_set_is_silently_narrowed(
+        self, tmp_path: Path
+    ) -> None:
+        """AC2: the historical behaviour is preserved when the key is absent.
+
+        ``build.rs`` is invisible to the selectable vocabulary, so the group
+        command alone is returned (this is the defect the key closes).
+        """
+        repo = _make_rust_project(tmp_path)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={"rust/src/graph/foo.rs", "build.rs"},
+        )
+
+        assert selection.commands == ["cargo test --manifest-path rust/Cargo.toml"]
+        assert selection.group == frozenset({"rust"})
+
+    def test_rs_only_change_without_key_reports_no_source(self, tmp_path: Path) -> None:
+        """AC2: a ``.rs``-only change set still reports no-source without the key."""
+        repo = _make_rust_project(tmp_path)
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"build.rs"}
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_NO_SOURCE
+
+    def test_whole_change_set_branch_uses_the_declared_vocabulary(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1/AC2: the no-group branch is selectable-aware too.
+
+        With ``.rs`` declared, a ``.rs``-only change is no longer "no source":
+        it advances to the group fallback (``CHANGED_SCOPE_NO_GROUP``), proving
+        the whole-change-set check uses the effective vocabulary.
+        """
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": [".rs"]})
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"build.rs"}
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_NO_GROUP
+
+    def test_fail_closed_reason_is_hash_seed_independent(self, tmp_path: Path) -> None:
+        """AC1: the same change set selects identically under seeds 1–5."""
+        repo = _make_rust_project(tmp_path, {"sourceExtensions": [".rs"]})
+
+        outputs: list[str] = []
+        for seed in range(1, 6):
+            completed = subprocess.run(
+                [_sys.executable, "-c", _HASH_SEED_PROBE, str(_RUNNER_DIR), str(repo)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+                env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            )
+            outputs.append(completed.stdout.strip())
+
+        expected = json.dumps(
+            {
+                "commands": None,
+                "reason": CHANGED_SCOPE_GROUP_INCOMPLETE,
+                "group": ["rust"],
+            }
+        )
+        assert outputs == [expected] * 5, outputs

@@ -943,7 +943,10 @@ runner's auto-execution path, and its read-only cache classification):
    Use it for bespoke suites (e.g. a monorepo package command) that
    conventions would miss. The same file accepts an optional
    `vitestCommandTemplate` used only by changed-scope vitest selection (see
-   *Changed-file → test selection*); it never affects the full suite.
+   *Changed-file → test selection*); it never affects the full suite. An
+   optional `sourceExtensions` list extends the changed-scope **selectable
+   source vocabulary** only (see *Repo-declared source extensions* below); it
+   never affects the full suite.
    `timeoutPerCommand` overrides the audit runner's
    default per-command timeout (600s, `AUDIT_TEST_SKILL_RUN_TIMEOUT` code
    constant — not an env var). A pinned `suiteCommands` list is returned
@@ -1436,6 +1439,46 @@ non-string, blank or `{args}`-less values are ignored and the historical
 single `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`)
 command is emitted byte-identically. `suiteCommands`, `timeoutPerCommand` and
 `groups` are unchanged and independent of this key.
+
+**Repo-declared source extensions (`sourceExtensions`, SA-0MX25CSFW0046M3M).**
+The changed-scope selectable vocabulary is `TRACKED_SOURCE_EXTENSIONS` —
+`.py`, `.mjs`, `.js`, `.ts`, `.tsx` — plus any suffixes a repo declares:
+
+```json
+{
+  "sourceExtensions": [".rs"],
+  "groups": {
+    "rust": {
+      "commands": ["cargo test --manifest-path rust/Cargo.toml"],
+      "paths": ["rust/**"]
+    }
+  }
+}
+```
+
+Selectability is what the fail-closed guard keys on: when a group matches but a
+changed file lies **outside** every matched group's `paths` and maps to no
+test, `_selectable_changed()` decides whether the run fails closed
+(`CHANGED_SCOPE_GROUP_INCOMPLETE`) or drops the file. In the example above a
+change touching `rust/src/graph/foo.rs` **and** the root `build.rs` matches the
+`rust` group; `build.rs` is outside `rust/**`, so without `.rs` in the
+vocabulary it is not selectable and no fallback fires — the Cargo build-script
+edit never reaches the changed-scope run. Declaring `.rs` makes it selectable
+and the selection fails closed to the full suite instead. The same vocabulary
+gates the whole-change-set branch, so a `.rs`-only change set stops reporting
+`CHANGED_SCOPE_NO_SOURCE` and reaches the group fallback reasons.
+
+Suffixes are accepted with or without a leading dot (`"rs"` and `".rs"` are
+equivalent, normalised to `.rs`; surrounding whitespace is stripped). The
+vocabulary is resolved per `project_root`
+(`selectable_source_extensions(project_root)`), never from a global, so a
+monorepo package's declaration applies to that package's run. An absent key, a
+non-list value and malformed entries (non-strings, blank strings, path
+fragments such as `a/b`, or a bare `.`) are ignored rather than raising, and a
+malformed entry never suppresses a well-formed neighbour. With the key absent
+the vocabulary is exactly the historical default, so selection is byte-for-byte
+unchanged. Duplicates and already-tracked suffixes are harmless — the
+effective set is de-duplicated in declaration order.
 
 **Deleted / non-existent paths (LP-0MTZYRTNF0092JKW).** A deleted or
 renamed-away test file still appears in `git diff` even though it is absent

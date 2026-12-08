@@ -21,7 +21,9 @@ source of truth, F2 AC4):
      script, no pytest config, no node suite dirs — F2 AC2)
 
 The optional ``timeoutPerCommand`` in ``.pi/test-config.json`` overrides the
-per-command timeout (F2 AC1).
+per-command timeout (F2 AC1). The optional ``sourceExtensions`` list extends
+the changed-scope source vocabulary beyond ``.py``/``.mjs``/``.js``/``.ts``/
+``.tsx`` (SA-0MX25CSFW0046M3M).
 
 Results are cached per-repo (see skill/test_cache.py) by default so repeated
 verification at the same git state is served without re-executing the suite.
@@ -445,6 +447,9 @@ _NODE_NOT_OK_RE = re.compile(r"^not ok\s+\d+\s*-\s*(.+)$", re.MULTILINE)
 # Scope-aware test selection
 # ---------------------------------------------------------------------------
 
+#: Default changed-scope source vocabulary. A repo may extend it with the
+#: optional ``sourceExtensions`` key in ``.pi/test-config.json`` — see
+#: :func:`selectable_source_extensions` (SA-0MX25CSFW0046M3M).
 TRACKED_SOURCE_EXTENSIONS = (".py", ".mjs", ".js", ".ts", ".tsx")
 
 #: TypeScript/TSX source extensions scanned by the import-graph expansion
@@ -1153,17 +1158,20 @@ def _union_commands(*command_lists: list[str]) -> list[str]:
     return merged
 
 
-def _selectable_changed(changed: set[str]) -> set[str]:
+def _selectable_changed(changed: set[str], project_root: Path) -> set[str]:
     """Return changed paths that can drive test selection.
 
-    A path is selectable when it is itself a recognised test file or a
-    tracked source extension. Documentation/config-only change sets return
-    an empty set (nothing to map to tests).
+    A path is selectable when it is itself a recognised test file or its
+    suffix is in :func:`selectable_source_extensions` — the tracked vocabulary
+    plus any repo-declared ``sourceExtensions`` resolved from *project_root*.
+    Documentation/config-only change sets return an empty set (nothing to map
+    to tests).
     """
+    extensions = selectable_source_extensions(project_root)
     return {
         path
         for path in changed
-        if _is_test_file(Path(path)) or Path(path).suffix in TRACKED_SOURCE_EXTENSIONS
+        if _is_test_file(Path(path)) or Path(path).suffix in extensions
     }
 
 
@@ -1484,7 +1492,7 @@ def changed_scope_selection(
                     if (root / f).exists()
                 }
                 extra_cmds = _commands_for_selected_tests(root, uncovered_selected)
-                if not extra_cmds and _selectable_changed(uncovered):
+                if not extra_cmds and _selectable_changed(uncovered, root):
                     # The matched groups cannot prove coverage of those files
                     # and no file-level command exists for them: fail closed
                     # to the full suite instead of silently dropping a changed
@@ -1517,7 +1525,7 @@ def changed_scope_selection(
             return ChangedScopeSelection(commands, reason, group_names)
 
     groups_declared = _read_groups(root) is not None
-    if not _selectable_changed(changed):
+    if not _selectable_changed(changed, root):
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_SOURCE)
 
     # 2. Convention mapping. The existence filter never emits a command that
@@ -1542,7 +1550,7 @@ def changed_scope_selection(
     # cause, so the file is never silently skipped (SA-0MX6RO3YJ009ABYU).
     declarations = file_commands_declaration(root)
     if declarations and _declared_route_count(
-        _selectable_changed(changed), declarations
+        _selectable_changed(changed, root), declarations
     ):
         return ChangedScopeSelection(None, CHANGED_SCOPE_DECLARATION_NO_RUNNABLE)
 
@@ -1902,6 +1910,48 @@ def _read_test_config(project_root: Path) -> dict | None:
     except (OSError, json.JSONDecodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+#: Optional repo-declared source suffixes in ``.pi/test-config.json``.
+#: ``TRACKED_SOURCE_EXTENSIONS`` is the default vocabulary; a repo whose
+#: sources use other suffixes (``.rs``, ``.go``, ``.kt`` …) declares them here
+#: so a changed file outside every test group still fails the changed-scope
+#: selection closed instead of being silently dropped
+#: (SA-0MX25CSFW0046M3M).
+SOURCE_EXTENSIONS_KEY = "sourceExtensions"
+
+#: A declared suffix must look like one after normalisation: a leading dot
+#: followed by extension characters. Junk entries are ignored, never raised.
+_SOURCE_EXTENSION_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+
+
+def selectable_source_extensions(project_root: Path | None = None) -> tuple[str, ...]:
+    """Return the effective changed-scope source suffix vocabulary.
+
+    ``TRACKED_SOURCE_EXTENSIONS`` plus any repo-declared ``sourceExtensions``
+    suffixes from ``.pi/test-config.json``. Declared suffixes are accepted with
+    or without a leading dot and normalised to ``.<suffix>``; an absent key, a
+    non-list value or a malformed entry (non-string, blank, path fragment) is
+    ignored, so a project without the key keeps the historical vocabulary byte
+    for byte (SA-0MX25CSFW0046M3M).
+    """
+    root = Path(project_root or REPO_ROOT).resolve()
+    declared: list[str] = []
+    config = _read_test_config(root)
+    if config is not None:
+        raw = config.get(SOURCE_EXTENSIONS_KEY)
+        if isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, str):
+                    continue
+                suffix = entry.strip()
+                if suffix and not suffix.startswith("."):
+                    suffix = f".{suffix}"
+                if _SOURCE_EXTENSION_RE.match(suffix):
+                    declared.append(suffix)
+    if not declared:
+        return TRACKED_SOURCE_EXTENSIONS
+    return tuple(dict.fromkeys((*TRACKED_SOURCE_EXTENSIONS, *declared)))
 
 
 def extension_suite_commands(project_root: Path | None = None) -> list[str] | None:
