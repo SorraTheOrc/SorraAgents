@@ -70,6 +70,14 @@ released item is never left on a scheduling hold — see the
 [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)
 (canonical wording; cross-referenced, not restated).
 
+**`startOn` is not a parking mechanism.** A session must not set `startOn`
+except for a real, time-based dependency (an external dated event, a
+release/maintenance window, or a dependent system's availability), and must
+record its clearing condition (`startOn clearing condition: <text>`) in a
+comment when it does; clear it the moment the condition is met. For a
+sequencing dependency use `wl dep` / `--parent`, not `startOn`. See
+[startOn: real time-based dependencies only](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only).
+
 **Invariant: actively worked => `in_progress`.** No `wl` mutation while
 `status: open`. Guard with `StatusLifecycle.require_claimed(<id>)`; on in-session
 resume re-claim idempotently via `StatusLifecycle.ensure_claimed(<id>)`. Release

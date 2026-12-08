@@ -48,6 +48,13 @@ claims **with no assignee**, so it never sets a scheduling hold; terminal
 transitions release any pre-existing claim (the agent's step-1 pre-claim) per the
 [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant).
 
+**`startOn` is not a parking mechanism.** A session must not set `startOn`
+except for a real, time-based dependency, and must record its clearing condition
+(`startOn clearing condition: <text>`) in a comment when it does; clear it the
+moment the condition is met. Sequencing dependencies belong in `wl dep` /
+`--parent`. See
+[startOn: real time-based dependencies only](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only).
+
 **Invariant: actively worked ⇒ `in_progress`; release to `open` only at true
 handoff.** Guard mutations with `StatusLifecycle.require_claimed(<id>)`; re-claim
 on resume with `StatusLifecycle.ensure_claimed(<id>)`.

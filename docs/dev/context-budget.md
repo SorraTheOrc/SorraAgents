@@ -153,13 +153,25 @@ SA-0MT4DFE8Y004J8SP):
 
 ```json
 {
-  "global_agents": 16268,
-  "project_agents": 3875,
-  "skills_prose": 2339,
-  "skill_implement_md": 13223,
-  "total": 22482
+  "global_agents": 18039,
+  "project_agents": 4271,
+  "skills_prose": 2580,
+  "skill_implement_md": 13486,
+  "total": 24801
 }
 ```
+
+> **startOn hold policy (2026-12-08, SA-0MWW2NW5A000LO4E):** the mandatory
+> [`startOn` policy](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only)
+> section (definition, dispatch exclusion, legitimate uses, anti-patterns,
+> clearing obligation) added 1,648 B to `AGENTS_GLOBAL.md`
+> (`global_agents 16391` → `18039`; `total 23242` → `24801`), and the
+> implement brief's cross-reference added 263 B (`skill_implement_md 13223` →
+> `13486`). Both are mandatory always-read brief content for a rule whose
+> absence already hid a live item for ~6 months, so the thresholds were
+> regenerated to the accepted surface after moving the RCA depth to
+> `docs/dev/assignee-release.md`. `project_agents` and `skills_prose` are
+> unchanged. Conscious, recorded revision — the ratchet stays.
 
 ### Implement SKILL.md body gate (SA-0MVYDCUWA001Z8K0)
 

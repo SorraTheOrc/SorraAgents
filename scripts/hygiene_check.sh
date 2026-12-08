@@ -686,6 +686,52 @@ PY
     return 1
 }
 
+# ── Check 8: Stale future startOn holds (SA-0MWW2NW5A000LO4E) ─────────────
+#
+# A future `startOn` is a scheduling hold: `wl list` / `wl next` exclude the
+# item by default, so an abandoned hold hides work until its date arrives.
+# `scripts/check_start_on_holds.py` reports a future hold that either exceeds
+# a horizon (default 90 days) or records no clearing condition
+# (`startOn clearing condition:` marker).
+#
+# FAIL-OPEN: an empty, missing or unreadable worklog store reports `skipped`
+# inside the script and exits 0, so this never fails a build whose store is
+# unavailable. A finding exits 1 and raises `overall_exit`, matching the
+# other warning checks. Reporting only — no hold is ever corrected here.
+
+check_start_on_holds() {
+    local check_script
+    check_script="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)/scripts/check_start_on_holds.py"
+    if [[ ! -f "$check_script" ]]; then
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"start_on_holds","status":"skipped","reason":"check script not present"}'
+        else
+            echo "– startOn-hold check skipped (check script not present)."
+        fi
+        return 0
+    fi
+
+    local json_flag=()
+    [[ "$JSON_OUTPUT" == "true" ]] && json_flag=(--json)
+
+    if python3 "$check_script" --repo-root "$REPO_ROOT" "${json_flag[@]}"; then
+        return 0
+    else
+        local rc=$?
+        # 1 = stale holds reported (a warning); anything else is an execution
+        # failure, which stays a fail-open skip so hygiene never hard-fails.
+        if [[ "$rc" -eq 1 ]]; then
+            return 1
+        fi
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"start_on_holds","status":"skipped","reason":"check execution failed"}'
+        else
+            echo "– startOn-hold check skipped (execution failed)."
+        fi
+        return 0
+    fi
+}
+
 # ── Main ──────────────────────────────────────────────────────────
 
 cd "$REPO_ROOT"
@@ -705,6 +751,7 @@ check_debris_worktrees || overall_exit=1
 check_main_checkout_lock || overall_exit=1
 check_tracked_deletions || overall_exit=1
 check_self_referential_upstream || overall_exit=1
+check_start_on_holds || overall_exit=1
 
 if [[ "$overall_exit" -ne 0 ]]; then
     if [[ "$JSON_OUTPUT" == "true" ]]; then

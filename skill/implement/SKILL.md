@@ -53,6 +53,8 @@ resets `open` with `assignee=""`, and `finish` releases its claim on the
 terminal write — `needsProducerReview` is the only persistent hold
 ([invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)).
 
+**`startOn` is not a parking mechanism:** set it only for a real, time-based dependency, record `startOn clearing condition: <text>` when you do, and clear it when met — see the [startOn rule](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only).
+
 > **Code Freeze gate:** `implement.py start <id>` checks the Code Freeze marker
 > (`.worklog/code-freeze.json`) **before** claiming; an in-progress release
 > refuses the run without changing the item (no `--force`; fail-open when the
