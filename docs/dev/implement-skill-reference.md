@@ -3157,17 +3157,41 @@ worktree until the foreign commits are reconciled. Three cooperating guards
 close that path, sharing one policy and one operator override:
 
 1. **The skill commit helpers refuse.** `audit`'s
-   `_commit_config_remediation` (and its `_run_remediation_loop` caller, which
-   returns before touching the tree) and `code-review`/`code_review`'s
-   `_commit_changes` call
+   `_commit_config_remediation` and its `_run_remediation_loop` caller, plus
+   `code-review`/`code_review`'s `_commit_changes`, call
    `skill/shared/main_checkout_guard.py::main_checkout_dev_commit_refusal`.
    They create **no commit** when the target is the main checkout on `dev`.
+   In the remediation loop the refusal skips **only** the ruff config edit and
+   the commit that would follow it: the `while` loop that would apply the edit
+   never starts (`remediation_allowed` is false), so the working tree stays
+   untouched — but the function does **not** return early, so the
+   non-committing bookkeeping described below still runs.
 2. **`.githooks/pre-commit` refuses at commit time.** A zero-width window —
    the commit is never created — for any `git commit` (including an ad-hoc
    agent commit the helpers never saw). Installed/refreshed idempotently by
    `scripts/install_pi.sh` beside the pre-push hook; carry the
    `# worklog:pre-commit-hook:vN` marker.
 3. **`scripts/reconcile-unpushed-dev.sh` makes recovery one step.**
+
+**A remediation refusal suppresses the commit, not the remediation phase**
+(SA-0MX36XCJE0088IGL). Only the parts that would mutate the working tree are
+skipped — the `apply_ruff_remediation` config edit, `_commit_config_remediation`
+and `git add`/`git commit`. Everything that only writes worklog state still
+runs: the audit runner's tracked-work-items block (which reuses an existing
+candidate-false-positive chore or mints one), the waiver marking
+(`_apply_audit_waivers`), the fail-safe demotion of untrackable findings and the
+post-loop fingerprint. The consequence is the invariant of
+SA-0MVZNECSD005XB42 AC2, here holding **regardless of the checkout the audit was
+launched from**: a passing audit reuses the existing CFP chores instead of
+minting duplicates and does **not** re-arm `needsProducerReview`. The refusal
+is recorded in the remediation results as `remediation_refused` and printed to
+stderr, so the skip is visible without being mistaken for a skipped phase. The
+invariant is covered executably by
+`skill/audit/tests/test_audit_runner_cfp_dedup_waiver.py::TestPassingAuditFlagGatingEndToEnd`
+(`test_refused_remediation_tracked_cfp_writes_no_producer_flag`,
+`test_refused_remediation_untracked_cfp_creates_one_chore_and_flags_once`) and
+by
+`skill/audit/tests/test_audit_runner_remediation.py::TestRemediationLoop::test_refusal_skips_config_edit_and_commit_but_keeps_chore_tracking`.
 
 Both the Python guard and the hook detect the **main checkout** with
 `git rev-parse --git-dir` = `--git-common-dir` (a linked worktree has a

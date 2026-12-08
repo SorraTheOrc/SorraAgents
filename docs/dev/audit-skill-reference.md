@@ -1964,7 +1964,13 @@ surgical ruff config change, then re-scanned:
    flagged file+rule pairs only — no sweeping rule changes, no inline source
    suppressions, no `_RUFF_SEVERITY_MAP` / `_classify_ruff` edits.
 3. **Local commit** (`_commit_config_remediation`): `git add <config>` +
-   `git commit` (never `git push`), message referencing the work item.
+   `git commit` (never `git push`), message referencing the work item. A
+   refusal from `main_checkout_dev_commit_refusal` (audit launched from the
+   main checkout on `dev`) skips **only** this config edit and its commit — the
+   chore-tracking and waiver bookkeeping after the loop still runs, so a
+   passing audit reuses the CFP chores and never re-arms
+   `needsProducerReview` (`SA-0MX36XCJE0088IGL`) — see the
+   [main-checkout dev-commit guard](implement-skill-reference.md#main-checkout-dev-commit-guard-sa-0mwm8xzni0028sru).
 4. **Fingerprint re-hash** AFTER the commit (the item-data-only fingerprint is unaffected by the config commit, but the report's Remediation loop still records the re-hashed value for auditability — see ``fingerprint_after``).
 5. **Code-quality-only re-run**: `run_code_quality(fix=False, files=<the same
    resolved scope as the Phase 1 scan>)` — the pipeline is never restarted;
