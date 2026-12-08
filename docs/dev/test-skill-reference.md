@@ -120,6 +120,18 @@ hit the same entries because both resolve the same project root.
   audit runner whose PATH lacks the user-local bin directory). The path stays
   clean for callers that already have the directory configured (no duplicate
   entry).
+- **Bytecode isolation for spawned suite runs (SA-0MXES24RM009A26A)**: the
+  same runner (`_default_runner`) spawns every suite command with
+  `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPYCACHEPREFIX` pointed at a per-run
+  directory under the system temp dir (`bytecode_isolated_env`), removing that
+  directory when the run returns. A suite subprocess therefore never reads or
+  writes `__pycache__` inside the checkout it is testing: stale in-tree
+  bytecode left by an earlier run — of this worktree or of another one whose
+  test modules share a basename (e.g. `skill/shared/tests/test_queue.py` in
+  every worktree) — can no longer be consulted by the child interpreter and
+  surface as pytest's `import file mismatch` / `ImportError` during
+  collection. A `PYTHONPYCACHEPREFIX` the caller configured itself is
+  preserved.
 - **`node_modules/.bin` PATH augmentation for suite commands
   (SA-0MWWKLY8M009PD78)**: every suite command `run_tests.py` spawns through
   `_run_cmd` gets the checkout's absolute `<repo>/node_modules/.bin`

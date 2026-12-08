@@ -138,7 +138,9 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1440,6 +1442,32 @@ def store(
 # ---------------------------------------------------------------------------
 
 
+def bytecode_isolated_env(
+    env: dict[str, str], pycache_prefix: str | Path
+) -> dict[str, str]:
+    """Return *env* with bytecode kept out of the tested checkout.
+
+    A suite subprocess must neither read nor write ``__pycache__`` inside the
+    checkout it is testing (SA-0MXES24RM009A26A). A stale in-tree cache left
+    by an earlier run — of this worktree or of another one whose test modules
+    share a basename, such as ``skill/shared/tests/test_queue.py`` — is
+    consulted by the child interpreter and makes pytest collection fail with
+    ``import file mismatch`` / ``ImportError`` for byte-identical paths.
+
+    ``PYTHONDONTWRITEBYTECODE=1`` stops the child writing bytecode at all;
+    ``PYTHONPYCACHEPREFIX`` points the cache (both reads and writes) at
+    *pycache_prefix*, which the caller owns and keeps outside the checkout, so
+    an in-tree cache is never consulted even when one is present. A
+    ``PYTHONPYCACHEPREFIX`` the caller already configured is preserved — the
+    caller's explicit choice of cache location wins. The input mapping is
+    never mutated.
+    """
+    isolated = dict(env)
+    isolated["PYTHONDONTWRITEBYTECODE"] = "1"
+    isolated.setdefault("PYTHONPYCACHEPREFIX", str(pycache_prefix))
+    return isolated
+
+
 def _default_runner(command: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
     """Execute a normalized command string, capturing stdout/stderr.
 
@@ -1460,18 +1488,31 @@ def _default_runner(command: str, cwd: str, timeout: int) -> subprocess.Complete
     executables (e.g. pytest at ``~/.local/bin/pytest``) are found when the
     audit runner spawns suite commands in a restricted environment
     (SA-0MSUZAJPC003BS66).
+
+    Bytecode is isolated from the tested checkout (SA-0MXES24RM009A26A): the
+    child runs with :func:`bytecode_isolated_env`, so it neither writes into a
+    worktree's ``__pycache__`` nor consults a stale one left there by an
+    earlier run — the source of ``import file mismatch`` / ``ImportError``
+    during pytest collection. The per-run ``PYTHONPYCACHEPREFIX`` directory
+    lives under the system temp dir and is removed once the run returns.
     """
     log_repository_override_scrub()
-    env = subprocess_env_with_scrubbed_overrides()
-    return subprocess.run(
-        shlex.split(executable_test_command(command)),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        env=env,
+    pycache_prefix = tempfile.mkdtemp(prefix="test-cache-pycache-")
+    env = bytecode_isolated_env(
+        subprocess_env_with_scrubbed_overrides(), pycache_prefix
     )
+    try:
+        return subprocess.run(
+            shlex.split(executable_test_command(command)),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    finally:
+        shutil.rmtree(pycache_prefix, ignore_errors=True)
 
 
 def run_cached(

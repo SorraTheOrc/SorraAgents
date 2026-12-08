@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1105,6 +1107,79 @@ def test_default_runner_skips_dup_when_local_bin_already_on_path(git_repo: Path)
             sp.run = orig_run  # type: ignore[assignment]
     finally:
         os.environ["PATH"] = original_path
+
+
+# ---------------------------------------------------------------------------
+# Bytecode isolation for spawned suite runs (SA-0MXES24RM009A26A)
+#
+# A suite subprocess must never read or write bytecode inside the checkout it
+# is testing. Stale in-tree ``__pycache__`` left by an earlier run (of this or
+# another worktree) is consulted by the child interpreter, and pytest
+# collection then reports ``import file mismatch`` / ``ImportError`` for
+# identically-named test modules. The runner therefore disables bytecode
+# writing (``PYTHONDONTWRITEBYTECODE``) and points the bytecode cache
+# (``PYTHONPYCACHEPREFIX``) at a per-run directory outside the checkout.
+# ---------------------------------------------------------------------------
+
+
+def test_default_runner_isolates_bytecode_from_checkout(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spawned environment must disable writes and rehome the cache."""
+    captured_env: dict[str, str] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured_env.update(kwargs.get("env", {}))
+        return SimpleNamespace(stdout="ok\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+
+    _default_runner("npm test", str(git_repo), 60)
+
+    assert captured_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+    prefix = captured_env.get("PYTHONPYCACHEPREFIX")
+    assert prefix, "PYTHONPYCACHEPREFIX must be set for the suite subprocess"
+    prefix_path = Path(prefix)
+    assert prefix_path.is_absolute(), f"prefix must be absolute: {prefix}"
+    assert not prefix_path.is_relative_to(git_repo.resolve()), (
+        f"bytecode cache must live outside the tested checkout: {prefix}"
+    )
+    # The per-run prefix directory is removed when the run returns.
+    assert not prefix_path.exists(), f"per-run prefix left behind: {prefix}"
+
+
+def test_default_runner_keeps_caller_pycache_prefix(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicitly configured ``PYTHONPYCACHEPREFIX`` is respected."""
+    captured_env: dict[str, str] = {}
+    caller_prefix = str(git_repo.parent / "caller-pycache")
+
+    def fake_run(cmd, **kwargs):
+        captured_env.update(kwargs.get("env", {}))
+        return SimpleNamespace(stdout="ok\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", caller_prefix)
+
+    _default_runner("npm test", str(git_repo), 60)
+
+    assert captured_env.get("PYTHONPYCACHEPREFIX") == caller_prefix
+    assert captured_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+
+def test_default_runner_writes_no_bytecode_into_checkout(tmp_path: Path) -> None:
+    """A real child process must leave the tested checkout bytecode-free."""
+    (tmp_path / "bytecode_probe.py").write_text("VALUE = 42\n")
+    command = shlex.join([sys.executable, "-c", "import bytecode_probe"])
+
+    proc = _default_runner(command, str(tmp_path), 120)
+
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "__pycache__").exists(), (
+        "suite subprocess wrote bytecode into the tested checkout"
+    )
 
 
 # ---------------------------------------------------------------------------
