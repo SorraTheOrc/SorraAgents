@@ -25,6 +25,7 @@ automatic" and "never edit the installed copy" statements (AC4).
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -592,3 +593,183 @@ class TestDriveModelResolutionDocumentation:
         ), "the pane spawner argv shape must be documented"
         assert "glob" in section.lower() and "never" in section.lower()
         assert "forwarded" in section.lower()
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWLDZIS500136UK (F5): the spawn-time provider-failure recovery path is
+# documented for the operator whose drive run stopped
+# ---------------------------------------------------------------------------
+
+
+def _children_driven_rows() -> dict[str, str]:
+    """Parse the ``children_driven`` ``result`` table into ``{result: text}``."""
+    text = _read(_REFERENCE_MD)
+    start = text.find("### Per-child outcomes (`children_driven`)")
+    assert start != -1, (
+        "the reference must carry the per-child outcomes table"
+    )
+    rows: dict[str, str] = {}
+    in_table = False
+    for line in text[start:].splitlines():
+        if line.startswith("| `result` | Meaning |"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.startswith("|"):
+            break
+        if "|---" in line:
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        match = re.fullmatch(r"`([a-z-]+)`", cells[0])
+        if match:
+            rows[match.group(1)] = cells[1]
+    return rows
+
+
+class TestSpawnTimeProviderRecoveryDocumentation:
+    """F5: a stopped drive run is diagnosable from the docs and the report.
+
+    The documented signatures are read from the code constant
+    (``SPAWN_INFRA_REASONS``), so shrinking or renaming the classification
+    fails here instead of leaving the operator with a stale instruction.
+    """
+
+    def test_every_classified_spawn_signature_is_documented(self) -> None:
+        section = _normalised_section("### The recovery tiers")
+        fragments = [fragment for fragment, _ in implement_mod.SPAWN_INFRA_REASONS]
+        assert fragments, "the classifier must carry at least one signature"
+        for fragment in fragments:
+            assert fragment in section, (
+                f"spawn-failure signature {fragment!r} is classified "
+                "`infrastructure` by the code but the spawn-retry tier "
+                "does not state it"
+            )
+        assert "`timed out`" in section, (
+            "the docs must state a timeout is never reclassified as provider "
+            "infrastructure"
+        )
+        assert "fail-safe `unknown`" in section or "fail-safe" in section
+
+    def test_spawn_retry_reuses_the_budget_inside_one_invocation(self) -> None:
+        section = _normalised_section("### The recovery tiers")
+
+        assert "spawn-time" in section
+        assert "--infra-retry-limit" in section
+        assert "default `5`" in section, (
+            "the docs must state the infra-retry default the spawn retry "
+            "reuses"
+        )
+        assert "backoff" in section
+        assert "same `drive` invocation" in section, (
+            "the docs must state the re-spawn happens inside the same "
+            "drive invocation, not on an operator re-run"
+        )
+        assert "same** worktree" in section or "same worktree" in section, (
+            "the docs must state the same child is re-spawned in its same "
+            "worktree"
+        )
+
+    def test_infra_retry_row_documents_the_spawn_verdict(self) -> None:
+        row = _children_driven_rows()["infra-retry"]
+
+        for field in ("`step`", "`reason`", "`attempt`", "`provider`", "`message`"):
+            assert field in row, (
+                f"the infra-retry row must document the {field} field"
+            )
+        assert '"spawn"' in row, (
+            'the infra-retry row must state step is "spawn" for the '
+            "spawn-time retry"
+        )
+        assert "provider and model" in row, (
+            "the infra-retry row must state the message names the provider "
+            "and model"
+        )
+
+    def test_failed_row_states_when_the_retry_is_not_taken(self) -> None:
+        row = _children_driven_rows()["failed"]
+
+        assert "unclassified" in row.lower(), (
+            "the failed row must state an unclassified reason is not retried"
+        )
+        assert "completed-late" in row, (
+            "the failed row must state a child already reconciled terminal "
+            "is not retried"
+        )
+
+    def test_release_semantics_are_documented_and_match_the_code(self) -> None:
+        section = _normalised_section("### Two release semantics")
+
+        # Killed session: status preserved so finish/finalise still apply.
+        assert "in-progress" in section
+        assert "--finalise-stranded" in section
+        assert "finish" in section
+        # Never-started session: released to open with no assignee.
+        assert "`open`" in section
+        assert "empty assignee" in section
+        assert "never started" in section.lower()
+        # The two are told apart in the report.
+        assert "`child_release`" in section
+        assert "`claim_release`" in section
+        assert "needsProducerReview" in section
+
+        # Cross-check both writes against the shipped source: a doc that
+        # claims a status the helper never writes is an over-claim.
+        source = _read(
+            _REPO_ROOT / "skill" / "implement" / "scripts" / "implement.py"
+        )
+        for helper in (
+            "_release_orphaned_child_claim",
+            "_release_provider_failed_child",
+        ):
+            assert f"def {helper}(" in source, (
+                f"the documented release helper {helper!r} is not shipped"
+            )
+        provider_helper = source[
+            source.find("def _release_provider_failed_child(") :
+        ]
+        provider_helper = provider_helper[
+            : provider_helper.find("\ndef ", 10)
+        ]
+        assert 'update_status(child_id, "open", assignee="")' in provider_helper, (
+            "the docs promise a provider-failed child is written open with an "
+            "empty assignee"
+        )
+        orphan_helper = source[source.find("def _release_orphaned_child_claim(") :]
+        orphan_helper = orphan_helper[: orphan_helper.find("\ndef ", 10)]
+        assert 'assignee=""' in orphan_helper, (
+            "the docs promise a killed session's claim is cleared"
+        )
+        assert '"in-progress"' in orphan_helper, (
+            "the docs promise a killed session's status is preserved"
+        )
+
+    def test_config_remedy_names_the_tracked_source_and_its_reversal(self) -> None:
+        section = _normalised_section("### Model resolution fails fast")
+
+        assert "`.pi-config/agent/settings.json`" in section, (
+            "the durable remedy must name the tracked settings file"
+        )
+        assert "~/.pi/agent/settings.json" in section, (
+            "the remedy must name the merged destination so the listener "
+            "knows why editing it alone is not durable"
+        )
+        assert "unions" in section.lower(), (
+            "the remedy must explain the merge unions tracked patterns"
+        )
+        assert "scripts/install_pi.sh" in section
+
+        # The reversal instruction is pinned to the tracked file it names,
+        # so a rename of the key fails here rather than in the operator's
+        # hands.
+        retired_path = _REPO_ROOT / ".pi-config" / "agent" / "retired-models.json"
+        assert retired_path.exists(), "the tracked retired-models file is gone"
+        retired = json.loads(retired_path.read_text(encoding="utf-8"))
+        assert "retiredEnabledModels" in retired
+        assert "`retiredEnabledModels`" in section
+        assert "`.pi-config/agent/retired-models.json`" in section
+        assert "reverse" in section.lower(), (
+            "the docs must state how to reverse the prune"
+        )

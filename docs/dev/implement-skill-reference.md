@@ -589,7 +589,33 @@ Regression coverage:
 `skill/implement/tests/test_drive_sibling_worktree_stray.py`
 (`TestSpawnFailureEvidence`, `TestSpawnFailedChildIsStartableAgain`,
 `TestDriveRecordsSpawnFailureEvidence`) — real git fixture repositories, both
-`phase_parent` call sites, and the end-to-end drive→parent hand-off.
+`phase_parent` call sites, and the end-to-end drive→parent handoff.
+
+### Two release semantics: killed session vs never-started session (SA-0MWLDZFL4006I9YY)
+
+A failed child session leaves a claim behind (the assignee is a scheduling
+hold, see the [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)),
+so the **surviving** driver releases it. *How* it is released depends on
+whether the session ever ran, because that decides which recovery still
+applies:
+
+| Spawn outcome | Classification | Durable write | Why |
+|---|---|---|---|
+| Session ran and was **killed/timed out** (or failed for any other unclassified reason — a traceback, a red gate) | `unknown` | status stays `in-progress`, assignee cleared (`_release_orphaned_child_claim`) | The session may have produced work in its worktree. Keeping `in-progress` is what makes `implement.py finish` and `drive --finalise-stranded` still apply; clearing the assignee is what lets the finaliser claim the item at all. |
+| Session **never started** — an `infrastructure`-classified provider/model failure (unservable `enabledModels` pattern, missing API key, transient `Provider finish_reason: error`) whose infra-retry budget is also spent | `infrastructure` | status `open` with an empty assignee (`_release_provider_failed_child`) | Nothing exists to finish or finalise: no session ever ran, so there is no worktree content of the child's own and no work in flight. `open` is the state `wl next` / the next `drive` reclaims without manual cleanup, whereas a lingering `in-progress` would need an `implement.py abort`. |
+
+The two helpers are both idempotent and both leave a durable comment on the
+child naming the provider/model and the remedy; the drive report carries
+them apart, under `child_release` (provider failure, released to `open`) and
+`claim_release` (killed session, claim cleared in place), so an operator can
+tell which recovery path the child is on. Neither helper sets
+`needsProducerReview` — that flag remains the only persistent hold. The
+release never masks the failure: the chain still stops with `failed_child`.
+
+Cross-reference: the classification vocabulary is
+`classify_spawn_failure` / `SPAWN_INFRA_REASONS` (`infrastructure` vs the
+fail-safe `unknown`); the killed-session release semantics are documented in
+[Assignee release when a kill cannot run an exit hook](#assignee-release-when-a-kill-cannot-run-an-exit-hook-sa-0mvvf75za007xnkb).
 
 ### Ambient-dirt baselines (SA-0MWL0XX88000E38K)
 
@@ -1281,10 +1307,17 @@ and fast fail*.)
    provider/model-resolution failure (SA-0MWLDZBTF004LJFP): when
    `_reconcile_spawn_failure` proves the child non-terminal and
    `classify_spawn_failure` classifies the spawn reason `infrastructure`
-   (an unservable `enabledModels` pattern, a missing API key, or a transient
-   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ), the driver
+   (`SPAWN_INFRA_REASONS` matches the spawner reason, case-insensitively,
+   against exactly three signatures — `No models match pattern` (an
+   unservable `enabledModels` pattern), `No API key found for` (a missing
+   provider credential) and `finish_reason: error` (a transient
+   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ); a reason
+   containing `timed out` is deliberately never reclassified, and every
+   other reason is the fail-safe `unknown`), the driver
    re-spawns the **same** child in its **same** worktree after the same
-   backoff. That retry records `result: "infra-retry"` with `step: "spawn"`,
+   exponential backoff, **inside the same `drive` invocation** — the operator
+   does not re-run `drive` to obtain the retry. That retry records
+   `result: "infra-retry"` with `step: "spawn"`,
    the spawner `reason`, the `attempt` number, the extracted `provider`
    (absent for the provider-stream signature, which names no provider) and
    a `message` naming the provider and model; it never creates a second
@@ -1414,6 +1447,22 @@ it is charged to the same bounded budget (tier 1 above) until it does.
   drive reads (the config-side fix is SA-0MWL5AL4B004X0FN), so the settings
   default resolves to exactly one catalogue entry, then re-run.
 
+**Remove the pattern from the tracked config, not only the installed copy.**
+`scripts/install_pi.sh` merges `.pi-config/agent/settings.json` into
+`~/.pi/agent/settings.json`, and that merge **unions** the tracked
+`enabledModels` patterns into the destination list — it preserves every
+local-only pattern rather than replacing the file. Editing
+`~/.pi/agent/settings.json` alone is therefore not durable: the next install
+appends the tracked pattern again and the warning returns. The durable edit is
+the tracked `.pi-config/agent/settings.json` (the prune that removed
+`MunitoAI/*` is recorded in `.pi-config/agent/retired-models.json` under
+`retiredEnabledModels`, and the merge helper prunes exactly the listed
+patterns), followed by `scripts/install_pi.sh`. **To reverse it**, drop the
+pattern from `retiredEnabledModels` in `.pi-config/agent/retired-models.json`
+(and add it back to the tracked `enabledModels` if that is the intent), then
+re-run `scripts/install_pi.sh` — the merge preserves local-only patterns, so a
+re-added tracked pattern is unioned into the installed list again.
+
 **Retrying the same command is futile.** The pattern has not changed, so the
 next `drive` invocation refuses again in the same way, without spawning
 anything — no number of retries makes an unservable `enabledModels` glob
@@ -1432,7 +1481,7 @@ values):
 | `reset-for-retry` | The child was non-terminal after the finish bound; its worktree was reset to the parent-branch HEAD and its status set back to `open` for a fresh session. Carries `reset: true`, `status`, `stage`, `evidence`, `finish_attempts` and `discarded_paths` (the uncommitted files the reset removed — never a commit). |
 | `completed-late` | Session timeout/exit after the child reached a terminal state (see the timeout section). |
 | `finalised` | A stranded child was finalised via `--finalise-stranded`. |
-| `failed` | The child is not terminal; the chain stops and `failed_child` is set. Carries `spawn_failure_recorded: true` when the driver recorded spawn-failure evidence in the child's worktree (see the spawn-failure section), so the next run recognises it as startable again. |
+| `failed` | The child is not terminal; the chain stops and `failed_child` is set. Carries `spawn_failure_recorded: true` when the driver recorded spawn-failure evidence in the child's worktree (see the spawn-failure section), so the next run recognises it as startable again. This row is reached **without** a spawn retry when the spawn reason is unclassified (`kind: "unknown"` — a traceback, a red gate, a timeout), or when `_reconcile_spawn_failure` already proved the child terminal (`completed-late`, never retried). Only an `infrastructure`-classified reason on a non-terminal child takes the `infra-retry` row. |
 
 Additional report fields:
 
