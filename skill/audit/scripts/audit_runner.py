@@ -403,6 +403,17 @@ drain request). This is ONLY an opt-out for an already-requested drain
 enable an implicit drain (SA-0MWY4MA1G0079P5S).
 """
 
+_UNSCOPED = object()
+"""Sentinel: ``_batch_drain_cycle`` was not given a project scope.
+
+The default value of the ``scope_root`` parameter. Passing it (or omitting
+``scope_root``) keeps the historical, cross-project drain used by the
+explicit ``batch`` subcommand. Passing a project root string scopes the
+drain to entries stamped with that root; passing ``None`` means the audited
+item's owning root could not be determined, so the drain audits nothing and
+reports every queued entry as a skip (SA-0MWY4MDMY004DPMT AC2/AC4).
+"""
+
 # ---------------------------------------------------------------------------
 # Proxy audit lease client (LP-0MW96A9GW009KVF7, parent AC1/AC2)
 # ---------------------------------------------------------------------------
@@ -6292,10 +6303,13 @@ def _log_batch_metrics(metrics: dict) -> None:
     """Emit the batch-drain metrics line to stderr (AC5).
 
     Fields: ``batch_start``, ``batch_end``, ``items_processed``,
-    ``queue_remaining``, ``items_included``, and the additive per-project map
+    ``queue_remaining``, ``items_included``, the additive per-project map
     ``projects_included`` (AC4 of LP-0MW96A9GW009KVF7: which repositories
-    contributed to this window). Every batch run (even a zero-item run)
-    emits exactly one line so the dispatcher can observe window utilization.
+    contributed to this window), and the project-scope skip counters
+    ``skipped_foreign`` / ``skipped_unattributed`` (SA-0MWY4MDMY004DPMT
+    AC3: entries left queued because they belong to another project or
+    carry no owning root). Every batch run (even a zero-item run) emits
+    exactly one line so the dispatcher can observe window utilization.
     """
     _projects = metrics.get("projects_included") or {}
     projects_summary = " ".join(
@@ -6308,7 +6322,9 @@ def _log_batch_metrics(metrics: dict) -> None:
         f"items_processed={metrics.get('items_processed', 0)} "
         f"queue_remaining={metrics.get('queue_remaining', 0)} "
         f"items_included={metrics.get('items_included', [])} "
-        f"projects_included={_projects}{' ' + projects_summary if projects_summary else ''}",
+        f"projects_included={_projects}{' ' + projects_summary if projects_summary else ''} "
+        f"skipped_foreign={metrics.get('skipped_foreign', 0)} "
+        f"skipped_unattributed={metrics.get('skipped_unattributed', 0)}",
         file=sys.stderr,
     )
 
@@ -6395,11 +6411,34 @@ def _discovered_project_root(item_id: str,
     return str(owning)
 
 
+def _project_roots_match(entry_root: str | None,
+                         scope_root: str | None) -> bool:
+    """True when *entry_root* and *scope_root* denote the same checkout.
+
+    Compares resolved paths so equivalent spellings (``/a/b`` vs
+    ``/a/./b``) match. A ``None`` on either side never matches: a rootless
+    legacy entry cannot be proven to belong to the audited item, and a
+    ``None`` scope means ownership itself is undeterminable. The queue
+    stamps the resolved root at enqueue time, so a plain resolved-path
+    comparison is expected to be exact; if a worktree/symlink divergence
+    ever surfaces, this is the single place to widen the comparison
+    (SA-0MWY4MDMY004DPMT AC2/AC4).
+    """
+    if not entry_root or not scope_root:
+        return False
+    try:
+        return Path(entry_root).resolve() == Path(scope_root).resolve()
+    except (OSError, ValueError):
+        # Defensive: never let an unparseable path break the drain.
+        return str(entry_root) == str(scope_root)
+
+
 def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
                        max_items: int | None = None,
                        timeout: float | None = None,
                        worklog_dir: str | None = None,
-                       skip_ids: frozenset[str] = frozenset()) -> dict:
+                       skip_ids: frozenset[str] = frozenset(),
+                       scope_root: object = _UNSCOPED) -> dict:
     """Drain up to N queued work items in priority order within a budget.
 
     The batch-drain loop (SA-0MTG5TP5Z008QBL5):
@@ -6422,10 +6461,27 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
          the wall-clock *timeout* (AC3) elapses — whichever comes first.
          Remaining items stay queued for the next window.
 
+    Project scoping (SA-0MWY4MDMY004DPMT AC2/AC4): *scope_root* is one of
+
+      * ``_UNSCOPED`` (the default) — the historical cross-project drain used
+        by the explicit ``batch`` subcommand: every entry is eligible.
+      * a project-root string — only entries stamped with that owning root
+        (``_project_roots_match``) are dequeued; foreign entries and rootless
+        legacy entries are left untouched for their own project's drain.
+      * ``None`` — ownership of the audited item could not be determined, so
+        nothing can be proven in scope and the drain audits nothing (every
+        remaining entry is reported as a skip).
+
+    Skipped entries are never dropped: the scoped dequeue
+    (:meth:`PriorityQueue.dequeue_matching`) removes only the matching entry
+    file, so repeated runs leave the queue byte-for-byte equivalent and a
+    skipped entry can still be drained later by its own project or by
+    ``audit_runner.py batch``.
+
     Returns a metrics dict ``{batch_start, batch_end, items_processed,
-    queue_remaining, items_included}`` plus the additive per-project map
-    ``projects_included`` (AC4: which repositories contributed to this
-    window) and emits the AC5 metrics line. Errors from a single item's audit
+    queue_remaining, items_included, projects_included, skipped_foreign,
+    skipped_unattributed}`` and emits the AC5 metrics line. The skip counters
+    are non-zero only for a scoped drain. Errors from a single item's audit
     are caught per-item (logged, item still counted as processed) so one bad
     item never aborts the window.
     """
@@ -6439,12 +6495,27 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
     projects_included: dict[str, list[str]] = {}
     seen: set[str] = set()
 
+    scoped = scope_root is not _UNSCOPED
+    scope_str = None if (not scoped or scope_root is None) else str(scope_root)
+
+    def _in_scope(entry) -> bool:
+        if not scoped:
+            return True
+        if scope_str is None:
+            # Ownership undeterminable: no entry can be proven to belong.
+            return False
+        return _project_roots_match(
+            getattr(entry, "project_root", None), scope_str)
+
     while items_processed < max_items:
         if time.time() - batch_start >= timeout:
             break
-        entry = queue.dequeue(timeout=0)
+        if scoped:
+            entry = queue.dequeue_matching(_in_scope, timeout=0)
+        else:
+            entry = queue.dequeue(timeout=0)
         if entry is None:
-            break  # queue empty — window done
+            break  # no (matching) entry left — window done
         item_id = entry.item_id
         # Defensive: only drain work-item ids, never admission tickets,
         # the caller's own primary item, or duplicates.
@@ -6465,7 +6536,17 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
             )
         items_processed += 1
 
-    queue_remaining = len(queue)
+    remaining_entries = queue._list_entries()
+    queue_remaining = len(remaining_entries)
+    skipped_foreign = 0
+    skipped_unattributed = 0
+    if scoped:
+        for entry in remaining_entries:
+            root = getattr(entry, "project_root", None)
+            if not root:
+                skipped_unattributed += 1
+            elif scope_str is None or not _project_roots_match(root, scope_str):
+                skipped_foreign += 1
     batch_end = time.time()
     metrics = {
         "batch_start": batch_start_ts,
@@ -6474,6 +6555,8 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
         "queue_remaining": queue_remaining,
         "items_included": items_included,
         "projects_included": projects_included,
+        "skipped_foreign": skipped_foreign,
+        "skipped_unattributed": skipped_unattributed,
     }
     _log_batch_metrics(metrics)
     return metrics
@@ -20500,8 +20583,8 @@ def cmd_issue(issue_id: str, persist: bool = True,
     return rc
 
 
-def _maybe_run_batch_drain(ctx: _AuditContext) -> None:
-    """Post-audit batch drain: drain queued work items if backlogged.
+def _maybe_run_batch_drain(ctx: _AuditContext) -> dict | None:
+    """Post-audit batch drain: drain the audited project's queued items.
 
     Called at the tail of a successful ``cmd_issue`` run ONLY when the
     operator explicitly requested the drain (``--batch-drain``) and it is
@@ -20514,16 +20597,30 @@ def _maybe_run_batch_drain(ctx: _AuditContext) -> None:
     drained audits run with ``batch_drain=False`` so the drain never
     recurses. The drain is best-effort: any failure is logged, never
     propagated (the primary audit's verdict and exit code stand).
+
+    Project scoping (SA-0MWY4MDMY004DPMT AC2/AC4): the drain is scoped to
+    the audited item's owning project root, resolved with
+    :func:`_resolve_owning_project_root`. Entries stamped with another
+    project's root, and legacy entries with no stamped root, stay queued and
+    are reported as ``skipped_foreign`` / ``skipped_unattributed``. When the
+    owning root is undeterminable the drain audits nothing and reports every
+    queued entry as a skip — no entry can be proven to belong to the item.
+
+    Returns the batch metrics dict (or ``None`` when the queue is below the
+    drain threshold) so a caller/test can observe the skip counts.
     """
     queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
     if not _batch_drain_should_run(len(queue)):
-        return
-    _batch_drain_cycle(
+        return None
+    owning_root = _resolve_owning_project_root(
+        ctx.issue_id, worklog_dir=ctx.worklog_dir)
+    return _batch_drain_cycle(
         audit_one=_batch_audit_one(ctx),
         max_items=_resolve_batch_max_items(),
         timeout=_resolve_batch_timeout(),
         worklog_dir=ctx.worklog_dir,
         skip_ids=frozenset({ctx.issue_id}),
+        scope_root=str(owning_root) if owning_root is not None else None,
     )
 
 
@@ -20822,6 +20919,8 @@ def cmd_batch(max_items: int | None = None,
                 "items_processed": 0,
                 "queue_remaining": 0,
                 "items_included": [],
+                "skipped_foreign": 0,
+                "skipped_unattributed": 0,
             }
             _log_batch_metrics(zero_metrics)
             if json_mode:

@@ -70,6 +70,7 @@ import sys
 import tempfile
 import time
 import types
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -600,6 +601,58 @@ class PriorityQueue:
                     except OSError:
                         pass  # race: already gone
                     return entry
+        return None
+
+    def dequeue_matching(
+        self,
+        predicate: Callable[[QueueEntry], bool],
+        timeout: float | None = None,
+    ) -> QueueEntry | None:
+        """Remove and return the first entry (in dequeue order) matching *predicate*.
+
+        Scans the queue in the standard ``(priority, timestamp)`` order under
+        a single directory lock and unlinks **only** the matching entry
+        file. Every non-matching entry is left untouched — nothing is
+        rewritten or dropped, so another project's queued work survives for
+        its own drain (SA-0MWY4MDMY004DPMT AC1).
+
+        Unlike :meth:`dequeue` this never blocks waiting for a match: a
+        matching entry is not guaranteed to ever arrive, so it performs one
+        scan and returns ``None`` when nothing matches (or when the
+        directory lock cannot be acquired within *timeout*). This makes it
+        the additive, backward-compatible primitive a project-scoped batch
+        drain needs without changing ``dequeue``/``remove``/``peek``.
+
+        Args:
+            predicate: Callable taking a :class:`QueueEntry` and returning
+                ``True`` for the entry to remove.
+            timeout: Optional bound (seconds) on directory-lock
+                acquisition. ``None`` = wait indefinitely (historical
+                behaviour); ``0`` = fail fast. Lock-contention timeout
+                returns ``None`` (never raises), mirroring :meth:`dequeue`.
+
+        Returns:
+            The removed ``QueueEntry``, or ``None`` when no entry matches.
+        """
+        effective_timeout = self.timeout if timeout is None else timeout
+        if effective_timeout is not None:
+            self._deadline = time.monotonic() + float(effective_timeout)
+        try:
+            with self._locked():
+                for entry in self._list_entries():
+                    if not predicate(entry):
+                        continue
+                    entry_file = self._queue_dir / _queue_file(entry.item_id)
+                    try:
+                        entry_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # race: another process grabbed it
+                    return entry
+        except TimeoutError:
+            # Lock contention — filtered dequeue returns None on timeout.
+            return None
+        finally:
+            self._deadline = None
         return None
 
     def rank(self, item_id: str, timeout: float | None = None) -> int | None:

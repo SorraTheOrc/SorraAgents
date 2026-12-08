@@ -38,7 +38,7 @@ if str(REPO_ROOT) not in sys.path:
 from audit.scripts import audit_runner
 from audit.tests.wl_helpers import stateful_wl_side_effect
 from shared.process_semaphore import ENV_LOCK_DIR, ENV_MAX_WORKERS
-from shared.queue import Priority, PriorityQueue
+from shared.queue import Priority, PriorityQueue, _queue_file
 
 
 @pytest.fixture(autouse=True)
@@ -409,11 +409,14 @@ def _fake_context(**overrides):
     return ctx
 
 
-def test_maybe_run_batch_drain_runs_when_backlogged(monkeypatch, capsys):
+def test_maybe_run_batch_drain_runs_when_backlogged(tmp_path, monkeypatch, capsys):
     """Queue depth >= 2 triggers a drain over the batch queue with the
-    primary item skipped."""
-    _enqueue("SA-Q1", Priority.HIGH, timestamp=time.monotonic() + 1.0)
-    _enqueue("SA-Q2", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+    primary item skipped, scoped to the audited item's owning root."""
+    root = str(tmp_path)
+    _enqueue_with_root("SA-Q1", Priority.HIGH, root,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("SA-Q2", Priority.MEDIUM, root,
+                       timestamp=time.monotonic() + 2.0)
 
     records = []
 
@@ -424,7 +427,9 @@ def test_maybe_run_batch_drain_runs_when_backlogged(monkeypatch, capsys):
     monkeypatch.setattr(
         audit_runner, "_batch_audit_one", lambda ctx: _audit_one
     )
-    audit_runner._maybe_run_batch_drain(_fake_context())
+    audit_runner._maybe_run_batch_drain(
+        _fake_context(worklog_dir=str(tmp_path / ".worklog"))
+    )
 
     assert records == ["SA-Q1", "SA-Q2"]
     line = next(
@@ -860,4 +865,202 @@ def test_cmd_issue_explicit_batch_drain_hard_disabled_by_env_zero(monkeypatch):
     assert rc == 0
     assert drain_calls == []
     assert cycle_calls == []
+    assert len(_batch_queue()) == 2
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4MDMY004DPMT: an explicit issue-run drain is scoped to the audited
+# item's owning project. Foreign and rootless legacy entries stay queued,
+# are never dropped, and are counted as skips in the metrics line.
+# ---------------------------------------------------------------------------
+
+_SA_ROOT = "/home/rgardler/projects/SorraAgents"
+_FOREIGN_ROOT = "/home/rgardler/projects/tce-the-rising"
+
+
+def test_scoped_drain_audits_only_matching_project_and_skips_others():
+    """AC2: only entries owned by the scope root are audited; foreign and
+    rootless legacy entries remain queued and are counted as skips."""
+    _enqueue_with_root("SA-A", Priority.HIGH, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.CRITICAL, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+    _enqueue("LEGACY-C", Priority.MEDIUM, timestamp=time.monotonic() + 3.0)
+
+    records, audit_one = _recording_audit_one()
+    metrics = audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=_SA_ROOT,
+    )
+
+    assert [item_id for item_id, _, _ in records] == ["SA-A"]
+    assert metrics["items_processed"] == 1
+    assert metrics["items_included"] == ["SA-A"]
+    assert metrics["skipped_foreign"] == 1
+    assert metrics["skipped_unattributed"] == 1
+    assert metrics["queue_remaining"] == 2
+    # Skipped entries are still queued for their own project's drain.
+    remaining = {e.item_id for e in _batch_queue()._list_entries()}
+    assert remaining == {"RISE-B", "LEGACY-C"}
+
+
+def test_scoped_drain_reports_skip_counts_in_metrics_line(capsys):
+    """AC3: the stderr metrics line carries skipped_foreign and
+    skipped_unattributed alongside the existing fields."""
+    _enqueue_with_root("SA-A", Priority.HIGH, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.HIGH, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+    _enqueue("LEGACY-C", Priority.HIGH, timestamp=time.monotonic() + 3.0)
+
+    _records, audit_one = _recording_audit_one()
+    audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=_SA_ROOT,
+    )
+
+    line = next(ln for ln in capsys.readouterr().err.splitlines()
+                if "Audit batch drain:" in ln)
+    assert "items_processed=1" in line
+    assert "skipped_foreign=1" in line
+    assert "skipped_unattributed=1" in line
+    assert "queue_remaining=2" in line
+    assert "items_included=['SA-A']" in line
+
+
+def test_scoped_drain_is_idempotent_and_preserves_skipped_entries():
+    """AC3 (parent): repeated scoped runs never drop or mutate skips.
+
+    The first run audits the in-scope entry; a second run audits nothing and
+    leaves the skipped entry files byte-for-byte equivalent for their own
+    project's drain.
+    """
+    _enqueue_with_root("SA-A", Priority.MEDIUM, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.MEDIUM, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+    _enqueue("LEGACY-C", Priority.MEDIUM, timestamp=time.monotonic() + 3.0)
+
+    queue = _batch_queue()
+
+    def _snapshot():
+        return {
+            e.item_id: (queue._queue_dir / _queue_file(e.item_id)).read_bytes()
+            for e in queue._list_entries()
+        }
+
+    records, audit_one = _recording_audit_one()
+    first = audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=_SA_ROOT,
+    )
+    assert [i for i, _, _ in records] == ["SA-A"]
+    assert first["skipped_foreign"] == 1
+    assert first["skipped_unattributed"] == 1
+    preserved = _snapshot()
+
+    second = audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=_SA_ROOT,
+    )
+    assert [i for i, _, _ in records] == ["SA-A"]  # nothing new audited
+    assert second["items_processed"] == 0
+    assert second["skipped_foreign"] == 1
+    assert second["skipped_unattributed"] == 1
+    # Skipped entry files are unchanged (never rewritten or dropped).
+    assert _snapshot() == preserved
+
+
+def test_scoped_drain_with_undeterminable_root_audits_nothing():
+    """AC4: when the audited item's owning root is undeterminable the
+    explicit drain audits nothing and reports every entry as a skip."""
+    _enqueue_with_root("SA-A", Priority.HIGH, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.MEDIUM, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+    _enqueue("LEGACY-C", Priority.LOW, timestamp=time.monotonic() + 3.0)
+
+    records, audit_one = _recording_audit_one()
+    metrics = audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=None,
+    )
+
+    assert records == []
+    assert metrics["items_processed"] == 0
+    # Every stamped entry is foreign when the scope cannot be proven;
+    # rootless entries are unattributed.
+    assert metrics["skipped_foreign"] == 2
+    assert metrics["skipped_unattributed"] == 1
+    assert len(_batch_queue()) == 3
+
+
+def test_scoped_drain_preserved_entry_still_drainable_later():
+    """AC3 (parent): a skipped entry can still be drained later by its own
+    project via the unscoped ``batch``-style cycle."""
+    _enqueue_with_root("SA-A", Priority.MEDIUM, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.MEDIUM, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+
+    records, audit_one = _recording_audit_one()
+    audit_runner._batch_drain_cycle(
+        audit_one, max_items=5, timeout=60, scope_root=_SA_ROOT,
+    )
+    assert [i for i, _, _ in records] == ["SA-A"]
+
+    # The explicit cross-project ``batch`` path is unscoped and takes RISE-B.
+    audit_runner._batch_drain_cycle(audit_one, max_items=5, timeout=60)
+    assert [i for i, _, _ in records] == ["SA-A", "RISE-B"]
+
+
+def test_maybe_run_batch_drain_resolves_owning_root_and_scopes(monkeypatch):
+    """AC4: ``_maybe_run_batch_drain`` scopes the explicit drain to the
+    audited item's resolved owning root."""
+    owning = Path("/home/rgardler/projects/SorraAgents")
+    monkeypatch.setattr(
+        audit_runner, "_resolve_owning_project_root", lambda *a, **k: owning
+    )
+    _enqueue_with_root("SA-A", Priority.HIGH, str(owning),
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue_with_root("RISE-B", Priority.MEDIUM, _FOREIGN_ROOT,
+                       timestamp=time.monotonic() + 2.0)
+
+    records = []
+
+    def _audit_one(item_id, priority, worklog_root=None):
+        records.append(item_id)
+        return 0
+
+    monkeypatch.setattr(
+        audit_runner, "_batch_audit_one", lambda ctx: _audit_one
+    )
+    metrics = audit_runner._maybe_run_batch_drain(_fake_context())
+
+    assert records == ["SA-A"]
+    assert metrics["items_processed"] == 1
+    assert metrics["skipped_foreign"] == 1
+    # AC2: the foreign entry stays queued for its own project.
+    assert {e.item_id for e in _batch_queue()._list_entries()} == {"RISE-B"}
+
+
+def test_maybe_run_batch_drain_undeterminable_ownership_audits_nothing(monkeypatch):
+    """AC4: undeterminable ownership drains nothing and reports the skips."""
+    monkeypatch.setattr(
+        audit_runner, "_resolve_owning_project_root", lambda *a, **k: None
+    )
+    _enqueue_with_root("SA-A", Priority.HIGH, _SA_ROOT,
+                       timestamp=time.monotonic() + 1.0)
+    _enqueue("LEGACY-B", Priority.MEDIUM, timestamp=time.monotonic() + 2.0)
+
+    records = []
+
+    def _audit_one(item_id, priority, worklog_root=None):
+        records.append(item_id)
+        return 0
+
+    monkeypatch.setattr(
+        audit_runner, "_batch_audit_one", lambda ctx: _audit_one
+    )
+    metrics = audit_runner._maybe_run_batch_drain(_fake_context())
+
+    assert records == []
+    assert metrics["items_processed"] == 0
+    assert metrics["skipped_foreign"] == 1
+    assert metrics["skipped_unattributed"] == 1
     assert len(_batch_queue()) == 2
