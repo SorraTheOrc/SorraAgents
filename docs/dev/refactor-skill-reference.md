@@ -109,6 +109,38 @@ The `--json` flag outputs a structured JSON dict instead of the
 human-readable report. The `--dry-run` flag renders the same
 `=== <project_name> Refactor Report ===` heading without making any changes.
 
+### Detection-pass reporting (PH-0MXHE41L4007F9T7)
+
+A zero-smell result is only evidence when a detector actually ran, so every
+pass records its state and the report surfaces it — a `Detectors:` line in the
+human report and an additive `detectors` section in `--json`:
+
+```json
+"detectors": {
+  "linter": {"ran": false, "reason": "linter_unavailable"},
+  "llm": {"ran": false, "reason": "no_client"}
+}
+```
+
+A pass that executed carries `{"ran": true, "findings": <count>}`; a pass
+that did not carries `{"ran": false, "reason": <code>}`. The reason codes are
+shared with the sibling linter-reporting work (`linter_disabled`,
+`linter_unavailable`, `no_matching_files`) plus the LLM pass's three
+(`no_llm`, `no_client`, `rules_disabled`), so `--no-llm` can never be read as
+"no LLM configured".
+
+`No code smells detected after auto-fix` is logged only when at least one
+detector executed. When none did, the run logs a `No detector executed …`
+warning carrying the rendered state (`0 of 2 detectors ran: linter —
+linter_unavailable; llm — no_client`) instead, and the human summary prints
+the same line. The existing report keys and their consumers are unchanged; the
+section is purely additive.
+
+The detection engine keeps `detect_smells()` returning a plain `list[dict]`;
+`detect_smells_with_state()` is the additive counterpart that also returns the
+per-pass state, and `run_smell_detection()` exposes it to the pipeline through
+an optional `detectors` out-parameter.
+
 ## Configuration
 
 ### Command-line flags

@@ -79,7 +79,17 @@ from refactor.session_boundary import (
     get_changed_files,
     get_untracked_files,
 )
-from refactor.smell_detection import detect_smells, load_rules
+from refactor.smell_detection import (
+    DETECTOR_LINTER,
+    DETECTOR_LLM,
+    SKIP_LINTER_DISABLED,
+    SKIP_NO_LLM,
+    SKIP_NO_MATCHING_FILES,
+    any_detector_ran,
+    detect_smells_with_state,
+    format_detector_status,
+    load_rules,
+)
 from refactor.workitem_creation import (
     build_finding_key,
     create_smell_work_items_mapped,
@@ -365,11 +375,30 @@ def detect_session_files(
     }
 
 
+def _skipped_detectors(
+    linter_reason: str, llm_reason: str
+) -> dict[str, dict[str, Any]]:
+    """Return per-pass state for a run in which neither pass executed.
+
+    Args:
+        linter_reason: Why the linter pass did not run.
+        llm_reason: Why the LLM pass did not run.
+
+    Returns:
+        A ``detectors`` mapping in the report's shape.
+    """
+    return {
+        DETECTOR_LINTER: {"ran": False, "reason": linter_reason},
+        DETECTOR_LLM: {"ran": False, "reason": llm_reason},
+    }
+
+
 def run_smell_detection(
     files: list[str],
     config: dict[str, Any] | None,
     no_linter: bool = False,
     no_llm: bool = False,
+    detectors: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run hybrid smell detection on a list of files.
 
@@ -378,11 +407,20 @@ def run_smell_detection(
         config: Optional configuration dict.
         no_linter: If True, skip linter detection.
         no_llm: If True, skip LLM detection.
+        detectors: Optional out-parameter.  When a dict is passed it is filled
+            with the state of each detection pass (``linter`` and ``llm``,
+            each ``ran`` or carrying a ``reason`` code), so the caller can
+            report which detectors executed.  The return value is unchanged
+            for callers that pass no dict.
 
     Returns:
         A list of smell finding dicts.
     """
     if not files:
+        if detectors is not None:
+            detectors.update(
+                _skipped_detectors(SKIP_NO_MATCHING_FILES, SKIP_NO_MATCHING_FILES)
+            )
         return []
 
     mode = "hybrid"
@@ -392,16 +430,25 @@ def run_smell_detection(
         mode = "linter"
     elif no_linter and no_llm:
         LOG.warning("Both linter and LLM disabled; no detection will run")
+        if detectors is not None:
+            detectors.update(
+                _skipped_detectors(SKIP_LINTER_DISABLED, SKIP_NO_LLM)
+            )
         return []
 
     rules = config or load_rules()
 
-    return detect_smells(
+    # No LLM client exists in the framework, so the pass is reported as
+    # skipped rather than silently dropped (PH-0MXHE41L4007F9T7).
+    smells, pass_state = detect_smells_with_state(
         files=files,
         mode=mode,
         rules=rules,
-        llm_client=None,  # Will be injected by the caller when available
+        llm_client=None,
     )
+    if detectors is not None:
+        detectors.update(pass_state)
+    return smells
 
 
 def remediate_pre_existing(
@@ -508,6 +555,7 @@ def refactor_pipeline(
             "fixed_findings": [],
         },
         "smells_detected": [],
+        "detectors": {},
         "pre_existing_smells": [],
         "session_introduced_smells": [],
         "remediation": {
@@ -538,6 +586,9 @@ def refactor_pipeline(
 
         if not session["all_files"]:
             report["summary"]["files_analyzed"] = 0
+            report["detectors"] = _skipped_detectors(
+                SKIP_NO_MATCHING_FILES, SKIP_NO_MATCHING_FILES
+            )
             LOG.info("No files to analyse; nothing to analyze")
             report["timing"] = _pipeline_timer.to_dict()
             return report
@@ -574,19 +625,30 @@ def refactor_pipeline(
             )
 
         # Step 3: Run smell detection (on auto-fixed files)
+        detectors: dict[str, Any] = {}
         with Timer("step_3_smell_detection"):
             smells = run_smell_detection(
                 files=session["all_files"],
                 config=config,
                 no_linter=no_linter,
                 no_llm=no_llm,
+                detectors=detectors,
             )
+        report["detectors"] = detectors
         report["smells_detected"] = smells
         report["summary"]["total_smells"] = len(smells)
 
         if not smells:
-            LOG.info("No code smells detected after auto-fix")
             report["timing"] = _pipeline_timer.to_dict()
+            if any_detector_ran(detectors):
+                LOG.info("No code smells detected after auto-fix")
+            else:
+                # A scan whose every detector was inert is not a clean scan.
+                LOG.warning(
+                    "No detector executed, so this zero-smell result is not "
+                    "evidence of a clean scan: %s",
+                    format_detector_status(detectors),
+                )
             return report
 
         # Step 4: Classify smells
@@ -836,6 +898,11 @@ def _main(argv: list[str] | None = None) -> int:
         project_name = resolve_project_name()
         print(f"=== {project_name} Refactor Report ===")
         print(f"Files analyzed: {summary['files_analyzed']}")
+        detectors = report.get("detectors")
+        if detectors is None:
+            print("Detectors:      not reported")
+        else:
+            print(f"Detectors:      {format_detector_status(detectors)}")
         print(f"Auto-fixed:     {summary['auto_fixed']}")
         print(f"Remaining smells: {summary['total_smells']}")
         print(f"Pre-existing:   {summary['pre_existing']}")

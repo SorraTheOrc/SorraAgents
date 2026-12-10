@@ -1147,3 +1147,284 @@ class TestEdgeCases:
             llm_client=None,
         )
         assert isinstance(findings, list)
+
+
+# ===================================================================
+# Per-pass detector state (PH-0MXHE41L4007F9T7)
+# ===================================================================
+
+
+class TestDetectorPassState:
+    """Every detection pass records whether it ran, and why it did not.
+
+    A skipped pass used to be dropped without a word, so a scan whose only
+    detector was inert reported as a clean scan (PH-0MXHE41L4007F9T7).
+    """
+
+    @staticmethod
+    def _unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+        """Make every linter probe report 'not available' (deterministic)."""
+        smell_mod = _import_smell_module()
+        monkeypatch.setattr(
+            smell_mod,
+            "probe_linter",
+            lambda name: {"name": name, "available": False},
+        )
+
+    def test_records_llm_pass_with_no_client(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A ``None`` client is recorded as ``no_client``, not dropped."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        findings, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert findings == []
+        assert detectors["llm"] == {"ran": False, "reason": "no_client"}
+
+    def test_three_llm_skip_reasons_are_distinguishable(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        default_rules: dict[str, Any],
+    ):
+        """``--no-llm``, no client and disabled rules are three values."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+        files = [str(mock_python_file)]
+
+        _, no_llm = smell_mod.detect_smells_with_state(
+            files=files, mode="linter", rules=default_rules
+        )
+        _, no_client = smell_mod.detect_smells_with_state(
+            files=files, mode="hybrid", rules=default_rules, llm_client=None
+        )
+        disabled_rules = json.loads(json.dumps(default_rules))
+        disabled_rules["llm"]["enabled"] = False
+        _, rules_disabled = smell_mod.detect_smells_with_state(
+            files=files, mode="hybrid", rules=disabled_rules, llm_client=None
+        )
+
+        reasons = {
+            no_llm["llm"]["reason"],
+            no_client["llm"]["reason"],
+            rules_disabled["llm"]["reason"],
+        }
+        assert reasons == {"no_llm", "no_client", "rules_disabled"}
+        assert all(state["ran"] is False for state in (
+            no_llm["llm"], no_client["llm"], rules_disabled["llm"]
+        ))
+
+    def test_rules_disabled_wins_over_a_supplied_client(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        default_rules: dict[str, Any],
+        mock_llm_client: MagicMock,
+    ):
+        """Disabled LLM rules are reported, and the client is never called."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+        disabled_rules = json.loads(json.dumps(default_rules))
+        disabled_rules["llm"]["enabled"] = False
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            rules=disabled_rules,
+            llm_client=mock_llm_client,
+        )
+
+        assert detectors["llm"] == {"ran": False, "reason": "rules_disabled"}
+        mock_llm_client.analyze.assert_not_called()
+
+    def test_records_llm_pass_as_ran(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_llm_client: MagicMock,
+    ):
+        """A supplied client makes the pass ``ran`` with its finding count."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        findings, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=mock_llm_client,
+        )
+
+        assert detectors["llm"]["ran"] is True
+        assert detectors["llm"]["findings"] == len(findings) > 0
+
+    def test_client_without_analyze_is_no_client(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """An unusable client object is a skip, never a vacuous ``ran``."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=object(),
+        )
+
+        assert detectors["llm"] == {"ran": False, "reason": "no_client"}
+
+    def test_linter_pass_reports_disabled(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """``--no-linter`` (mode ``llm``) records ``linter_disabled``."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="llm",
+            llm_client=None,
+        )
+
+        assert detectors["linter"] == {"ran": False, "reason": "linter_disabled"}
+
+    def test_linter_pass_reports_no_matching_files(
+        self,
+        temp_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A file no linter can read records ``no_matching_files``."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+        notes = temp_dir / "notes.md"
+        notes.write_text("# notes\n")
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(notes)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert detectors["linter"] == {"ran": False, "reason": "no_matching_files"}
+
+    def test_linter_pass_reports_unavailable(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A readable language with no linter records ``linter_unavailable``."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert detectors["linter"] == {"ran": False, "reason": "linter_unavailable"}
+
+    def test_linter_pass_reports_ran(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """An executed linter records ``ran`` even with zero findings."""
+        smell_mod = _import_smell_module()
+        monkeypatch.setattr(
+            smell_mod,
+            "probe_linter",
+            lambda name: {"name": name, "available": True},
+        )
+        monkeypatch.setattr(
+            smell_mod,
+            "_LINTER_RUNNERS",
+            {
+                name: (lambda root: {"findings": [], "fixes_applied": False})
+                for name in ("ruff", "eslint")
+            },
+        )
+
+        findings, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert findings == []
+        assert detectors["linter"] == {"ran": True, "findings": 0}
+        assert detectors["llm"] == {"ran": False, "reason": "no_client"}
+
+    def test_detectors_are_json_serialisable(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """The per-pass state travels in the ``--json`` report unchanged."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert json.loads(json.dumps(detectors)) == detectors
+
+    def test_detect_smells_keeps_its_plain_list_contract(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Existing callers still receive a plain ``list[dict]``."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        findings = smell_mod.detect_smells(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+
+        assert isinstance(findings, list)
+
+    def test_format_detector_status_names_every_pass(
+        self,
+        mock_python_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """The summary line counts the passes and names each reason."""
+        smell_mod = _import_smell_module()
+        self._unavailable(monkeypatch)
+
+        _, detectors = smell_mod.detect_smells_with_state(
+            files=[str(mock_python_file)],
+            mode="hybrid",
+            llm_client=None,
+        )
+        status = smell_mod.format_detector_status(detectors)
+
+        assert "0 of 2 detectors ran" in status
+        assert "linter — linter_unavailable" in status
+        assert "llm — no_client" in status
+
+    def test_any_detector_ran_helper(self):
+        """``any_detector_ran`` answers the zero-smell wording question."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod.any_detector_ran({"linter": {"ran": True, "findings": 0}}) is True
+        assert smell_mod.any_detector_ran(
+            {"llm": {"ran": False, "reason": "no_client"}}
+        ) is False
+        assert smell_mod.any_detector_ran({}) is False

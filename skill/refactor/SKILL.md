@@ -86,6 +86,22 @@ A `<work-item-id>` without `--dry-run` manages status via `StatusLifecycle`; oth
 
 Report titled `=== <project_name> Refactor Report ===` (`<project_name>` from `.worklog/config.yaml`'s `projectName`, falling back to the project directory name); includes files analyzed, smells detected, smells fixed, work items created, REFACTOR comments injected. `--json` emits a structured dict instead; `--dry-run` renders the same heading without making changes.
 
+### A zero-smell report says which detectors ran
+
+The report carries a `Detectors:` line (and a `detectors` section in `--json`) naming every detection pass and its state, because a scan whose detectors were all inert is **not** a clean scan:
+
+| State | Meaning |
+|---|---|
+| `ran (N findings)` | The pass executed over the scanned files. |
+| `no_llm` | `--no-llm` excluded the pass. |
+| `no_client` | No LLM client is configured (none ships with the framework). |
+| `rules_disabled` | The LLM pass is disabled in `.refactor.json`. |
+| `linter_disabled` | `--no-linter` (or `linter.enabled: false`) excluded the pass. |
+| `linter_unavailable` | A covered language was present but no linter executed. |
+| `no_matching_files` | No scanned file belongs to a language a linter covers. |
+
+`0 of 2 detectors ran: linter — linter_unavailable; llm — no_client` is the shape of the line. The wording `No code smells detected after auto-fix` is reserved for a run in which **at least one detector executed**; when none did, the run reports that no detector executed and names each reason, so a surviving zero is never mistaken for quality evidence. Project-local linter resolution is owned by `SA-0MX93LDD7002TGPO`; this contract only records what the probe already decides.
+
 ## Configuration
 
 | Flag | Description |
