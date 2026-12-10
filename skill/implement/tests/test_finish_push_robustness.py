@@ -654,6 +654,13 @@ def test_post_rebase_rebuild_runs_between_the_rebase_and_the_retry_push(sandbox)
     assert rebase_build is not None, push_step
     assert rebase_build["reason"] == "post_rebase", rebase_build
     assert rebase_build["success"] is True, rebase_build
+    # RISE-0MX62RNN4006XX1M AC2: the post-rebase submodule re-sync is recorded
+    # alongside the rebuild, so the composition the retry push was gated on is
+    # auditable (a no-op for this submodule-free fixture repo).
+    submodule_sync = push_step.get("submodule_sync")
+    assert submodule_sync is not None, push_step
+    assert submodule_sync["reason"] == "post_rebase", submodule_sync
+    assert submodule_sync["ok"] is True, submodule_sync
 
 
 def test_uncontended_push_pays_exactly_one_build(sandbox):

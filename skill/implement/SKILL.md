@@ -133,6 +133,16 @@ hint, not the completion test.
 > (failures are a **WARNING**, never fatal), and `start` builds a missing/stale
 > `packages/shared/dist`
 > ([reference](../../docs/dev/implement-skill-reference.md#relocated-step-5--create-a-worktree-from-dev-and-branch-inside-it)).
+>
+> **Submodules are re-synced to the gitlinks `HEAD` records** on a created
+> *and* a resumed worktree, and again after the `finish` recovery rebase
+> (`_sync_submodule_worktrees`): a rebase rewrites the tree but never the
+> submodule checkout, so without the re-sync the dev-push full suite measures
+> stale submodule code and false-reds. Fail-open, but a mismatch is posted as
+> a named work-item comment (submodule path, recorded gitlink, checked-out
+> HEAD); a submodule carrying its own uncommitted changes is reported as
+> unrestorable, never force-cleaned
+> ([reference](../../docs/dev/implement-skill-reference.md#worktree-submodule-re-sync-rise-0mx62rnn4006xx1m)).
 
 6. Implement
 

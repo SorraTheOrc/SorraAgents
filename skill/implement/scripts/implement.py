@@ -4979,6 +4979,11 @@ def _restore_build_churn_path(
     fails the checkout and is reported as unrestorable rather than cleaned —
     the local work may be the item's own.
 
+    This is the **single submodule checkout path**: :func:`_sync_submodule_worktrees`
+    reuses it to re-sync a worktree's submodule composition after a rebase or
+    on a resumed ``start`` (RISE-0MX62RNN4006XX1M), so there is no parallel
+    checkout mechanism.
+
     Args:
         cwd: Worktree root.
         path: Repository-relative path to restore.
@@ -8821,6 +8826,242 @@ def _ensure_submodules(worktree_path: str, repo_root: str | None = None) -> bool
             exc,
         )
         return False
+
+
+def _submodule_checkout_head(worktree_path: str, path: str) -> str | None:
+    """The commit a submodule checkout inside *worktree_path* is at.
+
+    Args:
+        worktree_path: Worktree (or checkout) root holding the gitlink.
+        path: Repository-relative submodule path.
+
+    Returns:
+        The submodule's ``HEAD`` sha, or ``None`` when the path holds no
+        readable repository (uninitialised, missing or corrupt).
+    """
+    try:
+        proc = _run_git_plumbing(
+            str(Path(worktree_path) / path), ["rev-parse", "HEAD"]
+        )
+    except OSError as exc:  # the path does not exist yet
+        LOG.debug("Cannot read the submodule HEAD at %s: %s", path, exc)
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout.strip()
+
+
+def _submodule_has_local_changes(worktree_path: str, path: str) -> bool:
+    """Whether a submodule checkout carries work of its own.
+
+    Uncommitted changes *inside* the submodule are the item's (or a sibling
+    session's) work, never framework noise, so a re-sync must report them and
+    never clean them. An unreadable inner repository is treated as "has local
+    changes" — the conservative answer when the tooling cannot prove
+    otherwise.
+
+    Args:
+        worktree_path: Worktree (or checkout) root holding the gitlink.
+        path: Repository-relative submodule path.
+
+    Returns:
+        ``True`` when the checkout is dirty or unreadable.
+    """
+    try:
+        proc = _run_git_plumbing(
+            str(Path(worktree_path) / path), ["status", "--porcelain=v1"]
+        )
+    except OSError:
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool(proc.stdout.strip())
+
+
+def _submodule_sync_diagnostic(entry: dict[str, Any]) -> str:
+    """The loud, named diagnostic for a submodule HEAD/gitlink mismatch.
+
+    Names the worktree, the reason, and every affected submodule path with the
+    commit ``HEAD`` records and the commit that was actually checked out — so
+    a stale-composition test failure is diagnosable from the work item instead
+    of surfacing as an unrelated suite red (RISE-0MX62RNN4006XX1M AC3).
+
+    Args:
+        entry: A :func:`_sync_submodule_worktrees` report.
+
+    Returns:
+        Multi-line, human-readable diagnostic text.
+    """
+    lines = [
+        "Submodule composition mismatch in worktree "
+        f"{entry.get('worktree_path')} (reason: {entry.get('reason')}).",
+        "A full-suite run measures the submodule *checkout*, not the gitlink, "
+        "so a mismatch reds the suite against code this tree does not "
+        "record. No local work is ever discarded by the re-sync.",
+    ]
+    for item in entry.get("resynced") or []:
+        lines.append(
+            f"- {item['path']}: checkout {item.get('head') or '<unreadable>'} "
+            f"did not match the gitlink HEAD records ({item['recorded']}) — "
+            f"re-synced to {item['recorded']}."
+        )
+    for item in entry.get("unrestorable") or []:
+        detail = " ".join(str(item.get("error") or "no detail").split())
+        if len(detail) > 300:
+            detail = detail[:297] + "..."
+        lines.append(
+            f"- {item['path']}: checkout {item.get('head') or '<unreadable>'} "
+            f"does not match the gitlink HEAD records ({item['recorded']}) "
+            f"and could NOT be re-synced ({item.get('reason')}): {detail}"
+        )
+    return "\n".join(lines)
+
+
+def _sync_submodule_worktrees(
+    worktree_path: str,
+    *,
+    work_item_id: str | None = None,
+    reason: str = "resume",
+) -> dict[str, Any]:
+    """Re-sync submodule checkouts to the gitlinks the worktree records.
+
+    The single re-sync entry point shared by ``start`` (a created *or*
+    resumed worktree) and the ``finish`` recovery rebase, so the tested
+    submodule composition equals the committed one (RISE-0MX62RNN4006XX1M).
+
+    Why this is needed: ``git rebase`` (and ``git worktree add`` for a fork
+    that later advances) rewrites the superproject tree but never touches a
+    submodule working tree. A worktree forked before ``dev`` advanced a
+    pointer therefore keeps the old submodule checkout while ``HEAD`` records
+    the new gitlink; the full suite then measures stale engine code and reds
+    deterministically — a false red, since the committed tree is correct.
+
+    Path selection is driven by the gitlinks recorded in ``HEAD`` (and the
+    current index), never by a hard-coded submodule path: the framework
+    serves several repositories. The move itself reuses
+    :func:`_restore_build_churn_path` — the one checkout path shared with the
+    build-churn restore — so no parallel checkout mechanism exists. It never
+    fetches by bare SHA (that fails against this project's ``file://``
+    remote); ``git submodule update --init --checkout`` resolves the recorded
+    commit from reachable refs.
+
+    Fail-open and loud: an unreachable or locally-modified submodule never
+    fails the calling phase (a start that currently succeeds must still
+    succeed, and a submodule carrying its own work is never force-cleaned),
+    but every mismatch is named in a work-item comment (and the log), so it
+    can never hide behind an opaque suite failure.
+
+    Args:
+        worktree_path: Worktree root whose composition is being re-synced.
+        work_item_id: Work item to comment the named diagnostic on, when
+            known. ``None`` keeps the diagnostic log-only.
+        reason: Stable token naming the calling path (``create``, ``resume``
+            or ``post_rebase``) for the report and the comment.
+
+    Returns:
+        Report dict: ``reason``, ``worktree_path``, ``applicable`` (the tree
+        records at least one gitlink), ``in_sync``, ``resynced``,
+        ``unrestorable``, ``unrecorded`` (index-only gitlinks, never touched),
+        ``ok`` (no mismatch left unresolved) and ``message`` (the diagnostic
+        text, empty when nothing mismatched).
+    """
+    entry: dict[str, Any] = {
+        "reason": reason,
+        "worktree_path": worktree_path,
+        "applicable": False,
+        "in_sync": [],
+        "resynced": [],
+        "unrestorable": [],
+        "unrecorded": [],
+        "ok": True,
+        "message": "",
+    }
+    if not Path(worktree_path).is_dir():
+        # No tree yet (a start that has not created it, or a stubbed
+        # ``git_worktree_add`` in a harness): there is no composition to
+        # re-sync, and the re-sync must never be the thing that raises.
+        LOG.info(
+            "No worktree at %s — nothing to re-sync (reason=%s).",
+            worktree_path,
+            reason,
+        )
+        return entry
+    try:
+        recorded = _head_gitlinks(worktree_path)
+        staged = _index_gitlinks(worktree_path)
+    except OSError as exc:  # pragma: no cover - defensive (see the guard above)
+        LOG.warning(
+            "Could not read the gitlinks recorded in %s (reason=%s): %s",
+            worktree_path,
+            reason,
+            exc,
+        )
+        return entry
+    entry["applicable"] = bool(recorded)
+    known = dict(staged)
+    known.update(recorded)
+    for path in sorted(known):
+        head = _submodule_checkout_head(worktree_path, path)
+        target = recorded.get(path)
+        if target is None:
+            # A gitlink the index stages but ``HEAD`` does not record (a build
+            # advanced it, or a staged bump) has no committed composition to
+            # re-sync to: report it, never move it.
+            entry["unrecorded"].append(
+                {"path": path, "head": head, "gitlink": staged.get(path)}
+            )
+            continue
+        if head == target:
+            entry["in_sync"].append({"path": path, "commit": target})
+            continue
+        try:
+            restored = _restore_build_churn_path(
+                worktree_path, path, {path: target}, set(known)
+            )
+        except OSError as exc:  # an unreadable/uninitialised checkout
+            restored = {"restored": False, "error": str(exc)}
+        detail: dict[str, Any] = {
+            "path": path,
+            "recorded": target,
+            "head": head,
+            "commit": restored.get("commit"),
+        }
+        if restored.get("restored"):
+            entry["resynced"].append(detail)
+            LOG.warning(
+                "Re-synced submodule %s in %s from %s to the gitlink HEAD "
+                "records (%s; reason=%s).",
+                path,
+                worktree_path,
+                head or "<unreadable>",
+                target,
+                reason,
+            )
+            continue
+        detail["error"] = restored.get("error") or restored.get("reason") or ""
+        detail["reason"] = (
+            "local_modifications"
+            if _submodule_has_local_changes(worktree_path, path)
+            else "unresolvable"
+        )
+        entry["unrestorable"].append(detail)
+        entry["ok"] = False
+        LOG.error(
+            "Submodule %s in %s is at %s but the gitlink HEAD records %s and "
+            "it could not be re-synced (%s; reason=%s). The full suite will "
+            "measure the checkout, not the committed composition.",
+            path,
+            worktree_path,
+            head or "<unreadable>",
+            target,
+            detail["error"] or "no detail",
+            detail["reason"],
+        )
+    if entry["resynced"] or entry["unrestorable"]:
+        entry["message"] = _submodule_sync_diagnostic(entry)
+        if work_item_id:
+            wl_add_comment(work_item_id, entry["message"])
+    return entry
 
 
 def _should_defer_worktree_removal(
@@ -13937,8 +14178,25 @@ def _phase_start_locked(
     # failure is fail-open the worktree would silently keep an uninitialised
     # submodule that cannot build. Best-effort: a warning on failure, never
     # fatal (SA-0MSN52GGN002B0AZ).
+    submodules_initialised = _ensure_submodules(abs_wt_path, _get_repo_root())
+    # Then re-sync every submodule checkout to the gitlink this worktree's
+    # ``HEAD`` records (RISE-0MX62RNN4006XX1M). ``start`` reuses a resumed
+    # worktree as-is and initialisation is best-effort and silent: it repairs
+    # only when the recorded commit is reachable from the submodule's refs, and
+    # a failure is a warning that names nothing — so a checkout a rebase or a
+    # fork left on an older pointer can silently survive into the session and
+    # the full suite then measures stale submodule code and false-reds. The
+    # re-sync is the guarantee and the reporter: fail-open by design (a start
+    # that succeeds today must not start failing), but a mismatch is named in
+    # a work-item comment instead of hiding behind an opaque suite failure.
+    submodule_sync = _sync_submodule_worktrees(
+        abs_wt_path,
+        work_item_id=work_item_id,
+        reason="resume" if resumed else "create",
+    )
     report["steps"]["submodules"] = {
-        "initialised": _ensure_submodules(abs_wt_path, _get_repo_root())
+        "initialised": submodules_initialised,
+        "sync": submodule_sync,
     }
 
     # Materialise the worktree-local node_modules link farm (or, for repos
@@ -14074,6 +14332,7 @@ def _recover_non_fast_forward_push(
     ff_retry_out: dict[str, Any] | None = None,
     rebase_round: int = 1,
     rebase_build_out: dict[str, Any] | None = None,
+    submodule_sync_out: dict[str, Any] | None = None,
 ) -> str:
     """Recover from a non-fast-forward push by rebasing and retrying.
 
@@ -14109,6 +14368,10 @@ def _recover_non_fast_forward_push(
             record (or the failure record). ``finish`` attaches it to
             ``report["steps"]["push"]`` so the rebuild is auditable
             (SA-0MWMRHW01009Q22Q AC1/AC5).
+        submodule_sync_out: Optional dict populated with the post-rebase
+            submodule re-sync record. ``finish`` attaches it to
+            ``report["steps"]["push"]`` so the composition the retry push was
+            gated on is auditable (RISE-0MX62RNN4006XX1M AC2).
 
     Returns:
         The (possibly rewritten) commit hash that was pushed.
@@ -14179,6 +14442,23 @@ def _recover_non_fast_forward_push(
         ff_retry.get("method"),
         ff_retry.get("advanced"),
     )
+
+    # 1a. Re-sync the submodule working trees to the gitlinks the *rebased*
+    #     tree records (RISE-0MX62RNN4006XX1M AC2). ``git rebase`` rewrites
+    #     the superproject tree but never touches a submodule checkout, so a
+    #     rebase onto a ``dev`` that advanced a pointer would leave the retry
+    #     push gated on stale engine code — a false red against a tree that is
+    #     actually correct. Runs *before* the rebuild so the build's churn
+    #     baseline already sees the committed composition (a stale checkout
+    #     would otherwise look like the item's own change and be preserved).
+    #     Fail-open and loud: an unreachable or locally-modified submodule is
+    #     named in a comment, never force-cleaned and never a hard stop.
+    sync_entry = _sync_submodule_worktrees(
+        worktree_path, work_item_id=work_item_id, reason="post_rebase"
+    )
+    if submodule_sync_out is not None:
+        submodule_sync_out.clear()
+        submodule_sync_out.update(sync_entry)
 
     # 1b. Rebuild the rebased tree BEFORE the retry push reaches the full-suite
     #     gate (SA-0MWMRHW01009Q22Q mechanism A, AC1). The rebase pulled in
@@ -15559,6 +15839,7 @@ def _phase_finish_locked(
                             pending_nff = None
                             ff_retry: dict[str, Any] = {}
                             rebase_build: dict[str, Any] = {}
+                            rebase_submodules: dict[str, Any] = {}
                             commit_hash = _recover_non_fast_forward_push(
                                 worktree_path=worktree_path,
                                 repo_root=repo_root,
@@ -15571,6 +15852,7 @@ def _phase_finish_locked(
                                 ff_retry_out=ff_retry,
                                 rebase_round=nff_retries,
                                 rebase_build_out=rebase_build,
+                                submodule_sync_out=rebase_submodules,
                             )
                             # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
                             # fast-forward retry, and treat its own churn as
@@ -15600,6 +15882,14 @@ def _phase_finish_locked(
                                 # and the retry.
                                 report["steps"]["push"]["rebase_build"] = (
                                     rebase_build
+                                )
+                            if rebase_submodules:
+                                # RISE-0MX62RNN4006XX1M AC2: record the
+                                # submodule composition the retry push was
+                                # gated on (which gitlinks moved, and whether
+                                # the checkouts were re-synced).
+                                report["steps"]["push"]["submodule_sync"] = (
+                                    rebase_submodules
                                 )
                             report["steps"]["push"].update(
                                 _push_retry_trail_fields(push_evidence)

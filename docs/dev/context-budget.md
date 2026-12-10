@@ -156,10 +156,20 @@ SA-0MT4DFE8Y004J8SP):
   "global_agents": 18039,
   "project_agents": 4271,
   "skills_prose": 2580,
-  "skill_implement_md": 13486,
+  "skill_implement_md": 14161,
   "total": 24801
 }
 ```
+
+> **Submodule re-sync brief note (2026-12-10, RISE-0MX62RNN4006XX1M):** the
+> implement brief now states that a created *and* resumed worktree re-syncs its
+> submodule checkouts to the gitlinks `HEAD` records (and again after the
+> finish recovery rebase), because a rebase rewrites the superproject tree but
+> never a submodule working tree — the false full-suite red that followed was
+> hand-diagnosed and hand-repaired. That added 675 B (`skill_implement_md`
+> `13486` → `14161`, a component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#worktree-submodule-re-sync-rise-0mx62rnn4006xx1m).
+> Conscious, recorded revision — the ratchet stays.
 
 > **startOn hold policy (2026-12-08, SA-0MWW2NW5A000LO4E):** the mandatory
 > [`startOn` policy](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only)

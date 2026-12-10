@@ -2209,6 +2209,48 @@ before. A build with no `engine:sync` output at all (Python-only repo, skipped
 build, a sync failing before it prints) is handled without error, because the
 lag is derived from git state rather than parsed output.
 
+### Worktree submodule re-sync (RISE-0MX62RNN4006XX1M)
+
+`git rebase` rewrites the superproject tree but never touches a submodule
+working tree, and `start` reuses a resumed worktree as-is. Submodule
+**initialisation** (`_ensure_submodules`) is best-effort and silent: it repairs
+an existing checkout only when the recorded commit is reachable from the
+submodule's refs, and a failure is a log warning that names nothing. A worktree
+forked from a `dev` where `core` was at `6457a8f5`, rebased onto a `dev` that
+records `core` at `8b8261c9`, therefore kept `core` at `6457a8f5` while `HEAD`
+recorded `8b8261c9`. The dev-push full suite then measured stale engine code
+and redded deterministically — a false red, since the committed tree was
+correct.
+
+One re-sync entry point serves both tree-rewriting paths
+(`_sync_submodule_worktrees`):
+
+- `phase_start` (through `_phase_start_locked`, after `_ensure_submodules`),
+  on a created **and** a resumed worktree — the resume path reuses the tree
+  without any refresh, which is exactly where a stale checkout survives;
+- `_recover_non_fast_forward_push`, immediately after the recovery rebase and
+  **before** the post-rebase rebuild, so the build's churn baseline already
+  sees the committed composition (a stale checkout read afterwards would look
+  like the item's own change and be preserved).
+
+Path selection comes from the gitlinks in `HEAD` (plus the current index),
+never from a hard-coded `core` path, so a repo may compose any number of
+submodules. The checkout move reuses `_restore_build_churn_path` — the same
+seam the build-churn stage uses — so there is no parallel checkout mechanism,
+and it never fetches by bare SHA (that fails against this project's `file://`
+core remote): `git submodule update --init --checkout` resolves the recorded
+commit from reachable refs.
+
+The re-sync is **fail-open and loud**: an unreachable submodule never fails a
+phase that would otherwise succeed (the initialisation contract), and a
+submodule carrying its own uncommitted changes is *never* force-cleaned. Every
+mismatch is posted as a work-item comment naming the submodule path, the
+gitlink `HEAD` records and the commit actually checked out (log `ERROR` when
+it could not be repaired, `WARNING` when it was), so the staleness can never
+hide behind an opaque suite failure again. The report records the same facts
+at `steps.submodules.sync` (start) and `steps.push.submodule_sync` (finish
+recovery rebase).
+
 ## Push timeout (SA-0MUH9R74O002MQDU)
 
 `implement.py finish` pushes to `dev` via `git_push_to_dev()`.  The push
