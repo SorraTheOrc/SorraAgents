@@ -138,6 +138,8 @@ def _expected_cmd(child_id: str, *, verbose: bool = False) -> list[str]:
         f"/skill:implement {child_id}",
         "--approve",
         "--no-extensions",
+        "-e",
+        str(impl_mod._confinement_extension_path()),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -350,6 +352,7 @@ class TestPaneSessionSpawner:
                 "agent", "start", PANE_AGENT_NAME, "--kind", "pi",
                 "--pane", "w1:p9", "--timeout", "300000",
                 "--", "--approve", "--no-extensions",
+                "-e", str(impl_mod._confinement_extension_path()),
             ],
             [
                 "agent", "prompt", PANE_AGENT_NAME,
@@ -1575,7 +1578,7 @@ class TestDriveHoldsChildLockForSessionLifetime:
 #
 #       [pi_bin, "-p", "/skill:implement <child>",
 #        "--provider", provider, "--model", model_id,
-#        "--approve", "--no-extensions"]
+#        "--approve", "--no-extensions", "-e", confinement_extension]
 #
 #   ``_pane_session_spawner(..., model: str | None = None)`` appends the same
 #   pair inside the ``herdr agent start … -- <args>`` argument list, again
@@ -1584,7 +1587,7 @@ class TestDriveHoldsChildLockForSessionLifetime:
 #       ["agent", "start", <agent>, "--kind", "pi", "--pane", <id>,
 #        "--timeout", <ms>, "--",
 #        "--provider", provider, "--model", model_id,
-#        "--approve", "--no-extensions"]
+#        "--approve", "--no-extensions", "-e", confinement_extension]
 #
 #   ``model`` is the resolved single ``"provider/model"`` string (F3's verdict
 #   shape). The spawner splits it at the **first** ``/`` so a model id that
@@ -1650,6 +1653,8 @@ class TestHeadlessSpawnerArgvModelPinning:
             _F2_MODEL_ID,
             "--approve",
             "--no-extensions",
+            "-e",
+            str(impl_mod._confinement_extension_path()),
         ]
 
     def test_model_id_containing_a_slash_is_not_truncated(self):
@@ -1725,6 +1730,7 @@ class TestPaneSpawnerArgvModelPinning:
             "--",
             "--provider", _F2_PROVIDER, "--model", _F2_MODEL_ID,
             "--approve", "--no-extensions",
+            "-e", str(impl_mod._confinement_extension_path()),
         ]
 
     def test_pane_argv_carries_a_concrete_pair_without_wildcards(self):
@@ -1932,5 +1938,6 @@ class TestPhaseDrivePinsTheResolvedPair:
             "--provider", _F2_PROVIDER,
             "--model", _F2_MODEL_ID,
             "--approve", "--no-extensions",
+            "-e", str(impl_mod._confinement_extension_path()),
         ]
         assert report["children_driven"][0]["resolved_model"] == _F2_MODEL

@@ -2882,7 +2882,11 @@ class TestDriveModelResolutionWiring:
         assert cmd[3:7] == [
             "--provider", "Local Proxy", "--model", "code",
         ]
-        assert cmd[-2:] == ["--approve", "--no-extensions"]
+        assert cmd[cmd.index("--no-extensions") - 1] == "--approve"
+        # The pre-edit confinement extension rides the explicit ``-e``
+        # (``--no-extensions`` disables discovery only), resolved relative to
+        # ``implement.py`` (SA-0MX0G2AL0007WKPX).
+        assert cmd[cmd.index("-e") + 1] == str(m._confinement_extension_path())
         assert report["children_driven"][0]["resolved_model"] == (
             "Local Proxy/code"
         )

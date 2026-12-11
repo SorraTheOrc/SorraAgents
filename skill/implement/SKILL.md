@@ -142,6 +142,14 @@ hint, not the completion test.
 > ```
 >
 > ([reference](../../docs/dev/implement-skill-reference.md#driven-child-confinement-enforcement-implement_worktree_path-sa-0mx0g26s4001v4vr))
+>
+> **The refusal is pre-edit, not only pre-command.** Driven children also load
+> a bundled pre-edit extension (an explicit `-e`, which `--no-extensions` does
+> not disable) that blocks a `write`/`edit` outside
+> `IMPLEMENT_WORKTREE_PATH` **before** it lands, naming the worktree and the
+> refused path. **Recovery:** re-target the edit inside your worktree and
+> continue; `bash` redirects stay covered by the placement scan and finish gate
+> ([reference](../../docs/dev/implement-skill-reference.md#pre-edit-confinement-extension-sa-0mx0g2al0007wkpx)).
 
 > **`node_modules` is a worktree-local link farm:** `start` materialises
 > per-package and nested symlinks (superseding the whole-directory symlink). **Do NOT run `npm install` inside a worktree** — it

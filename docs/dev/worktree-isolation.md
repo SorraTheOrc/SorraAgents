@@ -182,6 +182,47 @@ its nearest existing ancestor, so a write can be judged before it happens.
 alongside the preserved `main_checkout_pre_check`
 (`{"verdict": "skipped", "reason": "inside a linked worktree"}`).
 
+### Pre-edit confinement (the extension)
+
+A stray `write`/`edit` never passes through `implement.py`, so the chokepoint
+above cannot stop it — only the after-the-fact placement scan notices, by which
+point the shared checkout is dirty. Driven children therefore load a bundled Pi
+extension with an explicit `-e <path>` (which `--no-extensions` does not
+disable):
+
+- `skill/implement/extensions/worktree_confinement.ts` — the Pi entry point:
+  one `tool_call` handler, `isToolCallEventType` for `write`/`edit`.
+- `skill/implement/extensions/worktree_confinement.js` — the judgement, with no
+  Pi imports (the same split as `pi-client/proxy-sse-signals`, so the plain
+  Node harness can drive it).
+
+It holds no path policy of its own: the target is normalised the way the
+built-in tools resolve it (relative paths against the session cwd, `~`, `@`
+and `file://` inputs) and the verdict comes from
+`implement.py confinement-check --path <target>`, so the rule is implemented
+and tested once, in Python. Fail modes are deliberate:
+
+| State | Behaviour |
+|---|---|
+| `IMPLEMENT_WORKTREE_PATH` unset | no-op; the checker is never spawned |
+| allowed target | no block |
+| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree) | block, naming the declared worktree **and** the refused path |
+| set but unusable, or the checker cannot run | **block** (fail closed) |
+| `bash` tool call | not inspected — a shell redirect cannot be classified; the placement scan and finish gate are the backstop |
+
+**Recovery:** a refused driven child re-targets the edit inside its own
+worktree (`$IMPLEMENT_WORKTREE_PATH`) and continues. It must not retry the
+write against the main checkout, and must not stash, commit or revert files it
+did not author.
+
+Both spawners pass the extension (`_default_session_spawner` and
+`_pane_session_spawner`) and report its resolved path as
+`confinement_extension`; `phase_drive` copies that into the child's
+`children_driven` entry. The path is resolved from `implement.py` itself, so
+the installed `~/.pi/agent/skills/implement` symlink works. Tests:
+`skill/implement/tests/test_worktree_confinement_extension.py` (Node harness
+over a stub `confinement-check`, skipped when `node` is absent).
+
 ## The state file: `repo_root` is the main checkout
 
 `<worktree>/.implement_state.json` records the run's metadata. Its

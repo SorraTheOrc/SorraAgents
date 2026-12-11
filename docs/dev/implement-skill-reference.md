@@ -3059,7 +3059,59 @@ report a refusal) and is the entry point a follow-on pre-edit extension calls
 to judge a write target **before** the write: a not-yet-created path resolves
 through its nearest existing ancestor.
 
-### `phase_start` report key
+### Pre-edit confinement extension (SA-0MX0G2AL0007WKPX)
+
+The chokepoint above refuses a driven child at its next `implement.py` call,
+but a stray `write`/`edit` tool call never passes through `implement.py`. A
+bundled Pi extension closes that window: `phase_drive`'s spawners pass an
+explicit `-e <extension>` to every child, and Pi honours `-e` even together
+with `--no-extensions` (which disables extension *discovery* only — the
+`DefaultResourceLoader` keeps CLI-enabled extension paths).
+
+| File | Role |
+|---|---|
+| `skill/implement/extensions/worktree_confinement.ts` | Pi entry point: one `tool_call` handler, `isToolCallEventType` for `write`/`edit`, delegating to the JS module |
+| `skill/implement/extensions/worktree_confinement.js` | The judgement, with no Pi imports (same split as `pi-client/proxy-sse-signals`), so plain Node can drive it |
+| `skill/implement/extensions/tests/confinement_harness.mjs` | Node driver: one scenario per invocation, one JSON line out |
+
+**No second path policy.** The module normalises the tool's `path` the way the
+built-in tools resolve it (relative to the session cwd, plus `~`, `@` mention
+and `file://` forms) and asks `implement.py confinement-check --path
+<target>`; the exit code decides. The normalisation matters for confinement:
+resolving `~/x` as `<cwd>/~/x` would let an out-of-worktree write pass.
+
+**Fail modes.** `IMPLEMENT_WORKTREE_PATH` unset is a no-op (the checker is
+never spawned); allowed → no block; refused (main checkout, sibling worktree,
+unrelated repository, outside any git work tree) → block naming both the
+declared worktree and the refused path; set-but-unusable or an unrunnable
+checker → **block** (fail closed). `bash` tool calls are deliberately **not**
+inspected — a shell redirect cannot be classified reliably — so the
+`_child_main_checkout_violation` placement scan and the finish gate remain the
+backstop for that route, pinned by
+`test_bash_tool_calls_are_not_inspected`.
+
+**Wiring and report.** `_confinement_extension_path()` resolves
+`../extensions/worktree_confinement.ts` from `implement.py` (`Path.resolve()`
+follows the installed `~/.pi/agent/skills/implement` symlink), never from the
+cwd. Both spawners append `-e <path>` after `--no-extensions` and return
+`confinement_extension`; `phase_drive` copies it into the child's
+`children_driven` entry for diagnosis. The pane transport carries the same
+`-e` inside its `herdr agent start … -- <args>` list, so a pane-driven child
+is held to the same pre-edit rule.
+
+**Red `node` note.** The module is plain JavaScript imported from the `.ts`
+entry point because this environment's Node is not built with TypeScript
+support; the extension still loads normally in Pi (TS is a superset of JS).
+
+**Tests.** `skill/implement/tests/test_worktree_confinement_extension.py`
+drives the real handler through the Node harness against a stub
+`confinement-check` (`IMPLEMENT_CONFINEMENT_CHECK`), covering allowed,
+main-checkout, sibling-worktree, unusable-declaration, missing-checker and
+unset-env scenarios, the `bash` limitation, `~` expansion, and the
+"verdict is authoritative" anti-duplication pin; it also asserts both
+spawners' argv and report field, the symlinked-install resolution, and the
+drive-report entry. Harness tests skip cleanly when `node` is absent.
+
 
 `phase_start` invoked from inside a linked worktree records
 `report["confinement"] = {declared_root, actual_root, allowed, reason}` next to

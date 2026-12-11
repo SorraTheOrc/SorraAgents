@@ -3168,6 +3168,30 @@ def _nearest_existing_dir(path: Path) -> Path | None:
     return current
 
 
+def _confinement_extension_path() -> Path:
+    """Absolute path of the bundled pre-edit confinement extension.
+
+    ``skill/implement/extensions/worktree_confinement.ts`` sits next to this
+    module's package (``scripts/implement.py``), so the path is derived from
+    ``__file__`` — never from the process cwd. ``resolve()`` follows the
+    installed ``~/.pi/agent/skills/implement`` symlink to the canonical file,
+    and a worktree checkout resolves to its own copy.
+
+    Spawners pass it with an explicit ``-e <path>``: ``--no-extensions``
+    disables extension *discovery* only, so the one extension a driven child
+    needs still loads (SA-0MX0G2AL0007WKPX).
+
+    Returns:
+        The resolved extension path (whether or not it exists — the spawner
+        must not fail because a checkout lacks it).
+    """
+    return (
+        Path(__file__).resolve().parent.parent
+        / "extensions"
+        / "worktree_confinement.ts"
+    )
+
+
 def _declared_worktree() -> tuple[str | None, str | None]:
     """Read the driven child's declared worktree from the environment.
 
@@ -19423,10 +19447,10 @@ def _default_session_spawner(
     """Spawn a fresh Pi session to implement *child_id*.
 
     Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
-    <model>] --approve --no-extensions`` as a separate process with a clean
-    context window, waits for it to exit, and reports success. The child
-    session runs the standard implement skill; its ``start`` phase is
-    idempotent so the pre-created worktree is resumed.
+    <model>] --approve --no-extensions -e <confinement extension>`` as a
+    separate process with a clean context window, waits for it to exit, and
+    reports success. The child session runs the standard implement skill; its
+    ``start`` phase is idempotent so the pre-created worktree is resumed.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
     the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
@@ -19441,7 +19465,13 @@ def _default_session_spawner(
     ``--no-extensions`` disables extension discovery in the child so a
     globally installed ``turn_end`` handler cannot trip Pi core's boundary
     dispatch — see the inline comment below and
-    ``docs/dev/implement-skill-reference.md``.
+    ``docs/dev/implement-skill-reference.md``. An explicit ``-e <path>`` is
+    granted to the bundled pre-edit confinement extension, which
+    ``--no-extensions`` does not disable: a stray ``write``/``edit`` outside
+    the child's worktree is refused at the tool call, before it can dirty the
+    main checkout (SA-0MX0G2AL0007WKPX). The path is resolved relative to this
+    module (:func:`_confinement_extension_path`) and reported as
+    ``confinement_extension`` for diagnosis.
 
     A ``timeout`` (or non-zero exit) result is **not** a verdict: the caller
     (``phase_drive``) reconciles it against the child's actual work-item state
@@ -19468,6 +19498,8 @@ def _default_session_spawner(
         "returncode": None,
         "reason": "",
     }
+    extension_path = _confinement_extension_path()
+    result["confinement_extension"] = str(extension_path)
     pi_bin = _resolve_pi_bin(env)
     if not pi_bin:
         result["reason"] = (
@@ -19517,6 +19549,8 @@ def _default_session_spawner(
         *model_args,
         "--approve",
         "--no-extensions",
+        "-e",
+        str(extension_path),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -19767,9 +19801,14 @@ def _pane_session_spawner(
        to look up ``needsProducerReview``. A rename failure is logged and the
        chain continues; naming is never allowed to fail a drive.
     3. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
-       <provider> --model <model>] --approve --no-extensions`` — the same
-       extensions-disabled child session shape as the headless path, naming
-       the same resolved model in the same argv position.
+       <provider> --model <model>] --approve --no-extensions -e <confinement
+       extension>`` — the same extensions-disabled child session shape as the
+       headless path, naming the same resolved model in the same argv position.
+       The explicit ``-e`` loads the bundled pre-edit confinement extension
+       (``--no-extensions`` disables discovery only), so a pane-driven child is
+       held to the same pre-edit rule as a headless one
+       (SA-0MX0G2AL0007WKPX); the path is reported as
+       ``confinement_extension``.
     4. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
 
@@ -19834,6 +19873,8 @@ def _pane_session_spawner(
         "pane_id": None,
         "transport": "pane",
     }
+    extension_path = _confinement_extension_path()
+    result["confinement_extension"] = str(extension_path)
 
     herdr = client or HerdrSessionClient(
         env=env,
@@ -19881,7 +19922,13 @@ def _pane_session_spawner(
     start = herdr.start_agent(
         agent_name,
         pane_id,
-        args=[*model_args, "--approve", "--no-extensions"],
+        args=[
+            *model_args,
+            "--approve",
+            "--no-extensions",
+            "-e",
+            str(extension_path),
+        ],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),
     )
@@ -23301,6 +23348,12 @@ def phase_drive(
             # Report parity (AC5): every driven child names its transport and
             # the pane it ran in (``None`` for the headless transport).
             **_driven_pane_fields(spawn_result),
+            # The pre-edit confinement extension loaded into the child (None
+            # for a spawner double that does not report it), so a refused edit
+            # can be traced to the guard that produced it.
+            "confinement_extension": spawn_result.get(
+                "confinement_extension"
+            ),
         }
         record_entry(entry)
         pane_id = entry.get("pane_id")
