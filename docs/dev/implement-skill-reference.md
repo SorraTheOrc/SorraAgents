@@ -2827,10 +2827,22 @@ stage, aborting or advisory:
   concurrent-actor evidence available at runtime (the main checkout's and
   sibling worktrees' `.implement_state.json` entries, one bounded `wl` claim
   lookup, the main-checkout lock holder, live processes whose cwd is the main
-  checkout, or `unknown`) and the recovery command (`git checkout -- <path>`
-  / `git restore <path>`), so an agent hitting the abort can act without
-  spelunking. The evidence comes from the read-only shared helper
-  `skill/shared/concurrent_actor.py` (see *Concurrent-actor evidence* below).
+  checkout, or `unknown`) and the **cross-item** recovery clause
+  (`_cross_item_recovery_clause`): the changes belong to another session, and
+  the reader must never restore, stash or discard them, must identify the
+  owning pane/work item (searching
+  `.worklog/worktrees/*/.implement_state.json` and
+  `wl list --status in-progress` when attribution is `unknown`), let that
+  session commit or finish, then re-run `implement.py finish`. The evidence
+  comes from the read-only shared helper `skill/shared/concurrent_actor.py`
+  (see *Concurrent-actor evidence* below).
+
+  The old advice to run `git checkout -- <path>` / `git restore <path>` was
+  **removed**: for a cross-item refusal that dirt is another session's
+  uncommitted work, so restoring it is destructive
+  (SA-0MX0G2RAY00993FW). Recovery for a *pure* build-artefact mutation (no
+  owning session) is documented in
+  [worktree-isolation.md](worktree-isolation.md#cross-item-recovery).
 
 Pre-existing dirty files present in the baseline snapshot and project-declared
 expected-dirty paths are never a failure.

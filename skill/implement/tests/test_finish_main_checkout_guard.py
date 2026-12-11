@@ -412,7 +412,71 @@ def test_guard_message_names_the_correlated_actor_with_two_sibling_sessions(
     assert "WL-SIBLING-A" not in actor
     assert "Concurrent actor evidence: work item WL-SIBLING-B" in message
     assert "packages/shared.ts [ D]" in message
-    assert "git checkout --" in message
+    assert "these changes belong to another session (work item WL-SIBLING-B" in message
+    assert "never restore, stash or discard" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+
+
+def test_guard_message_names_the_actor_and_never_advises_discarding():
+    """A named actor is carried into the cross-item recovery clause."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        ["docs/dev/x.md [ M]"],
+        "work item WL-OWNER (session 01a2)",
+        "pre_push",
+    )
+
+    assert "these changes belong to another session (work item WL-OWNER" in message
+    assert "Identify the owning pane/work item" in message
+    assert "let it commit or finish" in message
+    assert "re-run `implement.py finish`" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+    assert "stash" in message  # only the prohibition, never the advice
+    assert "never restore, stash or discard them" in message
+
+
+def test_guard_message_unknown_actor_says_how_to_find_the_owner():
+    """``unknown`` attribution still gives a non-destructive owner lookup."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        ["docs/dev/x.md [ M]"],
+        "unknown",
+        "pre_push",
+    )
+
+    assert "these changes belong to another session" in message
+    assert "`.worklog/worktrees/*/.implement_state.json`" in message
+    assert "`wl list --status in-progress`" in message
+    assert "let it commit or finish" in message
+    assert "re-run `implement.py finish`" in message
+    assert "never restore, stash or discard them" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+
+
+def test_guard_message_keeps_the_existing_contract():
+    """The loud-abort contract outside the recovery clause is unchanged."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        [f"path-{i}.ts [ M]" for i in range(25)],
+        "unknown",
+        "pre_push",
+    )
+
+    assert (
+        "Main-checkout mutation detected (pre_push verify): tracked-file "
+        "changes in the main checkout at /main were NOT made by this finish "
+        "run. Aborting instead of silently committing, fast-forwarding or "
+        "pushing them."
+        in message
+    )
+    assert "Offending paths:" in message
+    assert "path-19.ts [ M]" in message
+    assert "path-20.ts [ M]" not in message
+    assert "… and 5 more" in message
+    assert "Concurrent actor evidence: unknown" in message
 
 
 def test_annotate_excluded_churn_notes_appends_unknown_explicitly(tmp_path):
@@ -684,7 +748,8 @@ def test_finish_aborts_on_foreign_deletion_naming_path(tmp_path):
 
     assert report["success"] is False
     assert "packages/shared/src/database.ts" in report["message"]
-    assert "git checkout --" in report["message"]
+    assert "never restore, stash or discard" in report["message"]
+    assert "git checkout --" not in report["message"]
     assert "unknown" in report["message"] or "actor" in report["message"]
 
     # The item is released to open — the LAST status write is ``open``; a
@@ -1047,7 +1112,7 @@ def test_gate_json_abort_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -1074,7 +1139,7 @@ def test_gate_retries_exhausted_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -1101,7 +1166,7 @@ def test_build_failure_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -1128,7 +1193,7 @@ def test_user_abort_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments

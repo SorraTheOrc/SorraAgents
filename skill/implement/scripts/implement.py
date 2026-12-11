@@ -3908,6 +3908,39 @@ def _annotate_excluded_churn_notes(
     return [f"{note} [likely actor: {evidence}]" for note in notes], evidence
 
 
+def _cross_item_recovery_clause(actor_evidence: str) -> str:
+    """The recovery clause for the guard's loud abort (cross-item ownership).
+
+    The offending main-checkout dirt belongs to a concurrent session that has
+    not committed yet, so the clause never advises restoring, stashing or
+    discarding it. It names the owner when attribution does, and tells the
+    reader how to find the owner when attribution is ``unknown``; either way
+    the recovery sequence is the same: find the owning session, let it commit
+    or finish, then re-run ``finish`` (SA-0MX0G2RAY00993FW).
+    """
+    owner = (actor_evidence or "").strip()
+    known = bool(owner) and owner.lower() != "unknown"
+    ownership = (
+        f"these changes belong to another session ({owner})"
+        if known
+        else "these changes belong to another session"
+    )
+    find_owner = (
+        "Identify the owning pane/work item, "
+        if known
+        else (
+            "Identify the owning session by searching "
+            "`.worklog/worktrees/*/.implement_state.json` and "
+            "`wl list --status in-progress`, "
+        )
+    )
+    return (
+        f"Recovery: {ownership}; never restore, stash or discard them. "
+        f"{find_owner}let it commit or finish, then re-run "
+        f"`implement.py finish`."
+    )
+
+
 def _main_checkout_guard_message(
     repo_root: str,
     violations: list[str],
@@ -3916,9 +3949,10 @@ def _main_checkout_guard_message(
 ) -> str:
     """Render the loud-abort message for a main-checkout guard failure.
 
-    Names every offending path, the concurrent-actor evidence available at
-    runtime and the recovery command, so an agent hitting the abort can
-    restore the main checkout and re-run finish without spelunking.
+    Names every offending path and the concurrent-actor evidence available at
+    runtime, then gives the **cross-item** recovery path: the changes belong to
+    another session, so find it, let it commit or finish, and re-run
+    ``finish`` — never restore, stash or discard another actor's work.
     """
     listing = "\n".join(f"  - {p}" for p in violations[:20])
     if len(violations) > 20:
@@ -3930,9 +3964,7 @@ def _main_checkout_guard_message(
         f"or pushing them.\n"
         f"Offending paths:\n{listing}\n"
         f"Concurrent actor evidence: {actor_evidence}\n"
-        f"Recovery: in the main checkout run `git checkout -- <path>` (or "
-        f"`git restore <path>`) for each path above to restore the tracked "
-        f"files from HEAD, then re-run `implement.py finish`."
+        f"{_cross_item_recovery_clause(actor_evidence)}"
     )
 
 
