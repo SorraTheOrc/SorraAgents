@@ -3130,6 +3130,253 @@ def _current_checkout_is_linked_worktree(cwd: str | None = None) -> bool:
     return _is_worktree(Path(result.stdout.strip()))
 
 
+def _checkout_root_for(path: Path) -> str | None:
+    """Return the git working-tree root that contains *path*.
+
+    The path may not exist yet — a pre-edit confinement check has to judge a
+    write target before it is created — so the **nearest existing ancestor**
+    supplies the ``cwd`` for the resolution. A path outside any git work tree
+    yields ``None`` (the caller fails closed).
+
+    Args:
+        path: A resolved absolute path (directory or not-yet-created target).
+
+    Returns:
+        The resolved working-tree root as a POSIX string, or ``None``.
+    """
+    probe = _nearest_existing_dir(path)
+    if probe is None:
+        return None
+    result = run_cmd(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(probe),
+        check=False,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return Path(result.stdout.strip()).resolve().as_posix()
+
+
+def _nearest_existing_dir(path: Path) -> Path | None:
+    """Return the nearest existing directory at or above *path*, or ``None``."""
+    current = path
+    while not current.is_dir():
+        if current.parent == current:
+            return None
+        current = current.parent
+    return current
+
+
+def _declared_worktree() -> tuple[str | None, str | None]:
+    """Read the driven child's declared worktree from the environment.
+
+    ``phase_drive`` exports :data:`WORKTREE_ENV` into each driven child so the
+    child can prove which worktree it owns before its first edit. This is the
+    single reader of that variable: absence means "not a driven session", and
+    every unusable value fails **closed** with an actionable message instead of
+    silently disabling the guard (a quietly ignored declaration is exactly the
+    defect this guard removes).
+
+    A usable value is an absolute path that resolves to an existing directory
+    which is a **linked git worktree** (``.git`` is a file, per
+    :func:`_is_worktree`) — the shape ``phase_start`` creates under
+    ``<main-checkout>/.worklog/worktrees/``.
+
+    Returns:
+        ``(declared_root, error)``: ``(None, None)`` when the variable is
+        unset (non-driven session), ``(resolved_root, None)`` when usable, and
+        ``(None, message)`` when the value is unusable.
+    """
+    raw = os.environ.get(WORKTREE_ENV)
+    if raw is None:
+        return None, None
+    value = raw.strip()
+    if not value:
+        return None, (
+            f"{WORKTREE_ENV} is set but empty. It must be the absolute path of "
+            "this session's own worktree (for example "
+            "<main-checkout>/.worklog/worktrees/wl-<work-item-id>-<slug>); "
+            "refusing rather than ignoring the declaration."
+        )
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} is not an absolute path. A relative value "
+            "is ambiguous — it would resolve against whatever cwd the session "
+            "happens to be in — so it cannot confine anything. Pass the "
+            "absolute worktree root instead."
+        )
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:  # pragma: no cover - exotic filesystem failure
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} cannot be resolved ({exc}). Pass the "
+            "absolute path of this session's worktree."
+        )
+    if not resolved.is_dir():
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} does not resolve to an existing directory "
+            f"({resolved}). The declared worktree must exist before the "
+            "session works in it; pass the absolute path of this session's "
+            "worktree."
+        )
+    if not _is_worktree(resolved):
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} is not a registered git worktree "
+            f"({resolved} holds no .git pointer file). A driven child's "
+            "declared root is its linked worktree, never the main checkout "
+            "and never an arbitrary directory."
+        )
+    return resolved.as_posix(), None
+
+
+def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
+    """Classify *path* against the driven child's declared worktree.
+
+    Single path-classification rule: the path is allowed **iff** the git
+    working-tree root that contains it is exactly the declared worktree. That
+    covers the main checkout, a sibling item's linked worktree and an
+    unrelated repository in one comparison, and reuses ``git rev-parse
+    --show-toplevel`` through :func:`_checkout_root_for` and
+    ``git rev-parse --git-common-dir`` through :func:`_get_repo_root` — no
+    second classification scheme.
+
+    Args:
+        path: Optional path to classify (defaults to the current directory).
+
+    Returns:
+        A JSON-ready dict with ``allowed``, ``worktree`` (the declared root,
+        or the raw unusable value), ``cwd`` (the classified path),
+        ``checkout_root`` (the git root containing it, if any), ``repo_root``
+        (the main checkout root, if any) and ``reason``.
+    """
+    raw_declared = os.environ.get(WORKTREE_ENV)
+    probe = Path(path).expanduser() if path else Path.cwd()
+    try:
+        resolved = probe.resolve()
+    except OSError:  # pragma: no cover - exotic filesystem failure
+        resolved = probe.absolute()
+
+    verdict: dict[str, Any] = {
+        "allowed": False,
+        "worktree": raw_declared,
+        "cwd": resolved.as_posix(),
+        "checkout_root": None,
+        "repo_root": None,
+        "reason": "",
+    }
+    if raw_declared is None:
+        verdict["allowed"] = True
+        verdict["reason"] = (
+            f"not a driven session: {WORKTREE_ENV} is unset, so the "
+            "confinement policy does not apply"
+        )
+        return verdict
+
+    declared, malformed = _declared_worktree()
+    if malformed or declared is None:
+        verdict["worktree"] = raw_declared
+        verdict["reason"] = malformed or f"unusable {WORKTREE_ENV}"
+        return verdict
+    verdict["worktree"] = declared
+    probe_dir = _nearest_existing_dir(resolved)
+    if probe_dir is not None:
+        verdict["repo_root"] = _get_repo_root(str(probe_dir))
+    actual = _checkout_root_for(resolved)
+    verdict["checkout_root"] = actual
+    if actual is None:
+        verdict["reason"] = (
+            f"{verdict['cwd']} is not inside a git work tree; a driven child "
+            f"may only work inside its declared worktree {declared}"
+        )
+        return verdict
+    if actual == declared:
+        verdict["allowed"] = True
+        verdict["reason"] = f"inside the declared worktree {declared}"
+        return verdict
+    repo_root = verdict["repo_root"]
+    is_main_checkout = (
+        repo_root is not None
+        and Path(repo_root).resolve().as_posix() == actual
+    )
+    surface = (
+        "the main checkout"
+        if is_main_checkout
+        else "a checkout other than this worktree (a sibling item's worktree "
+        "or an unrelated repository)"
+    )
+    verdict["reason"] = (
+        f"outside the declared worktree: {actual} is {surface}; the declared "
+        f"worktree is {declared}"
+    )
+    return verdict
+
+
+def _confinement_refusal_message(verdict: dict[str, Any]) -> str:
+    """Render the actionable refusal for a disallowed verdict.
+
+    Names the declared worktree, the offending root and the recovery rule, so
+    the session can correct course instead of silently dirtying a checkout
+    every other session shares.
+    """
+    declared = verdict.get("worktree") or f"(unusable {WORKTREE_ENV})"
+    actual = verdict.get("checkout_root") or verdict.get("cwd")
+    return (
+        "Driven-child confinement violation: this session is confined to its "
+        f"declared worktree {declared}, but the effective repository root of "
+        f"{verdict.get('cwd')} is {actual}.\n"
+        f"Reason: {verdict.get('reason')}.\n"
+        "A driven child MUST run every command with a path that resolves "
+        "inside its own worktree — never the main checkout, never a sibling "
+        "item's worktree, and never through an absolute path outside it.\n"
+        f"Recovery: cd into {declared}, re-run the command there, and if a "
+        "write already landed outside it, move it into the worktree (or "
+        "discard it). Never stash, commit or revert another session's "
+        "changes."
+    )
+
+
+def _enforce_driven_confinement(
+    path: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """The single confinement chokepoint for driven sessions.
+
+    Called once from ``_main`` before any phase (and therefore before the
+    first mutation). A non-driven session (``WORKTREE_ENV`` unset) is a
+    pass-through: the policy applies to driven children only.
+
+    Args:
+        path: Optional path to classify (defaults to the current directory).
+
+    Returns:
+        ``(verdict, refusal)``: ``refusal`` is ``None`` when the session may
+        proceed, otherwise the actionable refusal message.
+    """
+    verdict = _confinement_verdict(path)
+    if verdict["allowed"]:
+        return verdict, None
+    return verdict, _confinement_refusal_message(verdict)
+
+
+def _confinement_check_cli(path: str | None = None) -> int:
+    """``confinement-check``: print the JSON verdict and return the exit code.
+
+    The subcommand always emits JSON — it is a machine-readable policy query
+    (the pre-edit extension consumes it) — and exits non-zero when the path is
+    outside the declared worktree.
+
+    Args:
+        path: Optional ``--path`` target (defaults to the current directory).
+
+    Returns:
+        ``0`` when allowed, ``1`` otherwise.
+    """
+    verdict = _confinement_verdict(path)
+    print(format_json_output(verdict))
+    return 0 if verdict["allowed"] else 1
+
+
 def _surface_extension_prose(
     extension: SkillExtension | None,
     which: str,
@@ -13575,6 +13822,19 @@ def _phase_start_locked(
     repo_root = _get_repo_root() or str(Path.cwd().resolve())
     pre_item: dict[str, Any] | None = None
     if _current_checkout_is_linked_worktree():
+        # The historical skip is preserved for every existing consumer, and the
+        # new ``confinement`` entry records *which* worktree this session
+        # declares and which one it actually sits in (SA-0MX0G26S4001V4VR
+        # AC4). A driven child resolves this before its first edit; a human
+        # resuming a linked worktree has no declaration and is reported as
+        # not driven (allowed, policy not applicable).
+        confinement = _confinement_verdict()
+        report["confinement"] = {
+            "declared_root": confinement["worktree"],
+            "actual_root": confinement["checkout_root"],
+            "allowed": confinement["allowed"],
+            "reason": confinement["reason"],
+        }
         report["main_checkout_pre_check"] = {
             "verdict": "skipped",
             "reason": "inside a linked worktree",
@@ -24816,15 +25076,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "action",
-        choices=["start", "finish", "abort", "parent", "drive", "cleanup"],
+        choices=[
+            "start",
+            "finish",
+            "abort",
+            "parent",
+            "drive",
+            "cleanup",
+            "confinement-check",
+        ],
         help=(
             "Workflow phase to execute ('cleanup' removes a finished item's "
-            "worktree; run it as the session's last bash command)"
+            "worktree; run it as the session's last bash command). "
+            "'confinement-check' reports whether a path is inside this driven "
+            "child's IMPLEMENT_WORKTREE_PATH and takes no work item id."
         ),
     )
     parser.add_argument(
         "work_item_id",
-        help="Work item ID (e.g., SA-XXXXXXXXXXX)",
+        nargs="?",
+        default=None,
+        help=(
+            "Work item ID (e.g., SA-XXXXXXXXXXX); required for every action "
+            "except 'confinement-check'"
+        ),
+    )
+    parser.add_argument(
+        "--path",
+        default=None,
+        help=(
+            "confinement-check: path to classify (default: the current "
+            "directory). Relative values resolve against the current "
+            "directory; a not-yet-created path resolves through its nearest "
+            "existing ancestor."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -24962,7 +25247,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "diagnosis remains the default."
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.action != "confinement-check" and not args.work_item_id:
+        parser.error(
+            f"the following arguments are required for '{args.action}': "
+            "work_item_id"
+        )
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24992,6 +25283,36 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     """Internal main with proper exception handling."""
     args = parse_args(argv)
+
+    # ── Driven-child confinement chokepoint ───────────────────────
+    # Single enforcement point: every subcommand passes through here BEFORE
+    # any phase runs, and therefore before the first mutation. A driven child
+    # (``IMPLEMENT_WORKTREE_PATH`` set) whose effective repository root is the
+    # main checkout, a sibling item's worktree or an unrelated repository is
+    # refused with a message naming its own worktree, the offending root and
+    # the recovery rule (SA-0MX0G26S4001V4VR). Non-driven sessions (variable
+    # unset) are untouched. ``confinement-check`` is the read-only policy query
+    # itself — it reports the verdict instead of being refused by it.
+    if args.action == "confinement-check":
+        return _confinement_check_cli(args.path)
+
+    confinement, refusal = _enforce_driven_confinement()
+    if refusal is not None:
+        if args.json:
+            print(
+                format_json_output(
+                    {
+                        "phase": args.action,
+                        "work_item_id": args.work_item_id,
+                        "success": False,
+                        "confinement": confinement,
+                        "message": refusal,
+                    }
+                )
+            )
+        else:
+            LOG.error(refusal)
+        return 1
 
     # Track the work item for ALL phases (start/finish/abort) so that the
     # top-level exception and signal handlers can always release the item

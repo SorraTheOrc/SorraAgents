@@ -156,10 +156,21 @@ SA-0MT4DFE8Y004J8SP):
   "global_agents": 18039,
   "project_agents": 4271,
   "skills_prose": 2580,
-  "skill_implement_md": 14161,
+  "skill_implement_md": 15064,
   "total": 24801
 }
 ```
+
+> **Driven-child confinement brief note (2026-12-11, SA-0MX0G26S4001V4VR):** the
+> implement brief now states that `IMPLEMENT_WORKTREE_PATH` is **enforced** by a
+> single `implement.py` chokepoint ahead of every phase (plus the
+> `confinement-check` JSON policy query), because the variable was previously
+> written but never read — a driven child that strayed to the shared checkout
+> was only caught after its session ended. That added 903 B
+> (`skill_implement_md` `14161` → `15064`, a component excluded from `total`);
+> the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#driven-child-confinement-enforcement-implement_worktree_path-sa-0mx0g26s4001v4vr).
+> Conscious, recorded revision — the ratchet stays.
 
 > **Submodule re-sync brief note (2026-12-10, RISE-0MX62RNN4006XX1M):** the
 > implement brief now states that a created *and* resumed worktree re-syncs its

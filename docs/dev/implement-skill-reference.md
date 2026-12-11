@@ -3002,6 +3002,89 @@ Two consequences of the audit are worth naming:
 Cross-repo *locking* is out of scope here (WL-0MVPE2DA7007WF84 /
 WL-0MVWK20DK004TQZM); this section audits confinement only.
 
+## Driven-child confinement enforcement (`IMPLEMENT_WORKTREE_PATH`) (SA-0MX0G26S4001V4VR)
+
+`phase_drive` exports `IMPLEMENT_WORKTREE_PATH` into every driven child "so
+the child can verify its worktree root before its first edit", but before this
+item **no code path read it**: confinement was a documented convention, and
+`phase_start` deliberately skips its pre-claim main-checkout check when invoked
+from inside a linked worktree (correct for a resuming child). A driven child
+that `cd`-ed to the shared checkout therefore got no pre-check at all — the
+only backstop was the driver's after-the-fact placement scan, which runs once
+the session has ended and the shared checkout is already dirty for every other
+session.
+
+### The chokepoint
+
+`_main` calls `_enforce_driven_confinement()` immediately after argument
+parsing and **before any phase runs** — hence before the first mutation — so
+every subcommand (`start`, `finish`, `abort`, `parent`, `drive`, `cleanup`) is
+covered by one guard, not six. A refusal is JSON when `--json` is passed
+(`{phase, work_item_id, success: false, confinement, message}`) and a logged
+error otherwise, and it returns non-zero without claiming an assignee, writing
+a worktree or commenting on the item.
+
+One path-classification rule (`_confinement_verdict`): a path is allowed **iff**
+the git working-tree root containing it (`git rev-parse --show-toplevel`
+through `_checkout_root_for`) is exactly the declared worktree. That single
+comparison covers the main checkout, a sibling item's linked worktree and an
+unrelated repository — there is no second classification scheme, and it reuses
+`_get_repo_root` / `_is_worktree` / the linked-worktree helpers.
+
+### The declaration (`_declared_worktree`)
+
+The variable is read in exactly one place. Absence is the non-driven case
+(pass-through: today's behaviour), and every unusable value fails **closed**
+with an actionable message instead of silently disabling the guard:
+
+| Value | Verdict |
+|---|---|
+| unset | allowed — "not a driven session", the policy does not apply |
+| empty / whitespace | refused — must be the absolute worktree path |
+| relative | refused — ambiguous, it would resolve against whatever `cwd` |
+| missing directory | refused — the worktree must exist first |
+| existing dir with no `.git` pointer file | refused — not a linked worktree (never the main checkout, never an arbitrary dir) |
+| absolute linked worktree | the declared root |
+
+### `confinement-check` (machine-readable policy query)
+
+```bash
+python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
+```
+
+Always prints JSON `{allowed, worktree, cwd, checkout_root, repo_root, reason}`
+and exits `1` when the resolved path is outside the declared worktree. It is
+exempt from the chokepoint (it *is* the policy query, so it must be able to
+report a refusal) and is the entry point a follow-on pre-edit extension calls
+to judge a write target **before** the write: a not-yet-created path resolves
+through its nearest existing ancestor.
+
+### `phase_start` report key
+
+`phase_start` invoked from inside a linked worktree records
+`report["confinement"] = {declared_root, actual_root, allowed, reason}` next to
+the preserved `main_checkout_pre_check: {"verdict": "skipped", "reason":
+"inside a linked worktree"}`. The linked-worktree skip keeps its exact shape
+and reason string, so existing consumers are untouched; the verdict is
+additive. `phase_start` never refuses on that record — the chokepoint in
+`_main` does, before the phase runs — it reports the mismatch so callers (and
+the drive driver) can see it.
+
+### Tests
+
+`skill/implement/tests/test_driven_confinement_guard.py` (real git fixtures via
+`shared.git_sandbox`) pins: allowed inside the worktree, allowed for a
+not-yet-created path inside it, refused in the main checkout, refused in a
+sibling worktree, refused for five unusable values, the non-driven
+pass-through, the chokepoint refusing before **every** phase function is
+entered (phases, `StatusLifecycle` and `wl_add_comment` are mocked so
+`assert_not_called` proves nothing mutated), and both `phase_start` verdict
+records. The implement suite's `conftest.py` drops an ambient
+`IMPLEMENT_WORKTREE_PATH` for every test: a suite run inside a driven child
+inherits a declaration for *this* repository, and a test driving
+`implement.main` against a throwaway fixture repository would otherwise be
+refused by *who ran the suite* rather than by the code under test.
+
 ## Stale shared-package resolution gate (SA-0MVPI41SR008JYXL)
 
 A worktree resolves a path-consumed workspace package (the reference case is

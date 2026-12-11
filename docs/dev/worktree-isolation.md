@@ -140,7 +140,47 @@ Rules:
 `phase_drive` exports `IMPLEMENT_WORKTREE_PATH` (the absolute child worktree
 path) into each driven child session's environment, alongside the
 `IMPLEMENT_DRIVE_ACTIVE=1` recursion guard. It is the machine-checkable
-counterpart to the human instruction above.
+counterpart to the human instruction above — and it is **enforced**, not
+advisory (SA-0MX0G26S4001V4VR).
+
+### The chokepoint
+
+Every `implement.py` subcommand passes through one guard in `_main`, **before
+any phase runs** and therefore before the first mutation
+(`_enforce_driven_confinement` → `_confinement_verdict`). A driven child whose
+effective repository root is **not** its declared worktree is refused, and the
+message names the declared worktree, the offending root and the recovery rule:
+
+- the **main checkout** — the shared surface every other session's `finish`
+  scans;
+- a **sibling item's linked worktree** — that tree belongs to its own session,
+  and racing it is forbidden;
+- an **unrelated repository**, or a path outside any git work tree.
+
+A non-driven session (`IMPLEMENT_WORKTREE_PATH` unset) is a pass-through: the
+policy applies to driven children only. An **unusable** declaration — empty,
+relative, missing, or not a linked worktree — fails **closed** with an
+actionable message; a silently ignored declaration is exactly the defect this
+guard removes.
+
+### `confinement-check` (JSON policy query)
+
+```bash
+python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
+# {"allowed": true|false, "worktree": "<declared root>", "cwd": "<classified path>",
+#  "checkout_root": "<git root containing it>", "repo_root": "<main checkout>",
+#  "reason": "<why>"}
+```
+
+It always prints JSON and exits non-zero when the resolved path is outside the
+declared worktree. `--path` defaults to the current directory; a
+**not-yet-created** target (the pre-edit extension's use case) resolves through
+its nearest existing ancestor, so a write can be judged before it happens.
+
+`phase_start` invoked from inside a linked worktree records the verdict as
+`report["confinement"]` (`declared_root`, `actual_root`, `allowed`, `reason`)
+alongside the preserved `main_checkout_pre_check`
+(`{"verdict": "skipped", "reason": "inside a linked worktree"}`).
 
 ## The state file: `repo_root` is the main checkout
 
@@ -686,6 +726,7 @@ revert another session's work without explicit permission.
 | A test run mutates the guarded checkout, or the main checkout of a worktree-scoped run | outer `guarded_run_all` guard and the inner `live_repo_guard` plugin (both snapshot **every reachable checkout**) | `skill/shared/tests/test_git_sandbox.py` (`TestGuardedRoots`), `skill/test/tests/test_guarded_run_all.py`, `tests/test_live_repo_mutation_guard.py` |
 | A foreign mutation of the main checkout is observed by `finish` (deletion **or** modification) | finish main-checkout guard (`_snapshot_main_checkout` → `_verify_main_checkout` on every pre-push abort path — `build_failure`, `gate_failure`, `user_abort` — at `pre_push` and at `pre_worktree_removal`; the refactor verify is advisory): aborts loudly, names every offending path, the concurrent-actor evidence and `git checkout -- <path>`; the item stays `open` | `skill/implement/tests/test_finish_main_checkout_guard.py` |
 | A foreign mutation of the main checkout exists **before** a start claims its item | pre-claim guard in `phase_start` (`_main_checkout_pre_check`): read-only snapshot + Key-Files-aware classification; refuses, names the offending paths, leaves the item `open` and unclaimed, creates no worktree | `skill/implement/tests/test_phase_start_main_checkout_guard.py` |
+| A driven child runs **any** `implement.py` subcommand from outside its declared worktree | confinement chokepoint in `_main` (`_enforce_driven_confinement`, before any phase/mutation): refuses with the declared root, the offending root and the recovery rule; unusable `IMPLEMENT_WORKTREE_PATH` values fail closed; `confinement-check` exposes the same policy as JSON | `skill/implement/tests/test_driven_confinement_guard.py` |
 | Two finishes operate on the same main checkout concurrently | per-checkout exclusive `flock` on `<main-checkout>/.worklog/locks/main-checkout.lock` (bounded wait, kernel-released, stale lock files never block): the second finish exits non-zero naming the holder, without touching the checkout or the work item | `skill/implement/tests/test_finish_main_checkout_lock.py` |
 | A concurrent finish's full-suite run serialises the others behind the lock | `finish` resolves the dev-push gate's tree-keyed verdict for the would-be-commit tree **before** taking the lock; the push serves it (`verdict=cached`) and the lock covers only commit → fast-forward → push → ancestry assertion (SA-0MWFJS3820032YB4) | `skill/implement/tests/test_finish_main_checkout_lock.py` |
 | A finish commit never reaches `origin/dev` (including the rebased replacement hash produced by non-fast-forward recovery) | post-push ancestry assertion (`git merge-base --is-ancestor <commit> refs/remotes/origin/dev`) fails closed: worktree + branch retained, item `open`, refusal comment posted | `tests/test_implement_finish_local_dev_verified_sync.py` |

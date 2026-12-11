@@ -126,6 +126,22 @@ hint, not the completion test.
 > worktree is equally forbidden), and run `wl` worktree-safely with
 > `wl --worklog-dir <main-checkout>/.worklog …`
 > ([docs/dev/worktree-isolation.md](../../docs/dev/worktree-isolation.md)).
+>
+> **`IMPLEMENT_WORKTREE_PATH` is enforced, not advisory.** Every
+> `implement.py` subcommand passes one chokepoint in `_main` **before any
+> phase runs** (hence before the first mutation): a driven child whose
+> effective repository root is the main checkout, a sibling item's worktree or
+> an unrelated repository is refused, naming its declared worktree, the
+> offending root and the recovery rule. An unusable value (relative, empty,
+> missing, not a linked worktree) fails closed; env unset is untouched. Query
+> the same policy as JSON (exit non-zero when outside; a not-yet-created
+> `--path` resolves through its nearest existing ancestor):
+>
+> ```bash
+> python3 $(skill_path implement)/scripts/implement.py confinement-check [--path <target>]
+> ```
+>
+> ([reference](../../docs/dev/implement-skill-reference.md#driven-child-confinement-enforcement-implement_worktree_path-sa-0mx0g26s4001v4vr))
 
 > **`node_modules` is a worktree-local link farm:** `start` materialises
 > per-package and nested symlinks (superseding the whole-directory symlink). **Do NOT run `npm install` inside a worktree** — it

@@ -31,6 +31,16 @@ test that wrote it, naming the test and the remediation (the hermetic helpers
 in ``skill/shared/git_sandbox.py``). It is inert without an inherited index and
 is bound to the index inherited at session start, so a test that exports its
 own index on purpose is unaffected.
+
+Inherited-``IMPLEMENT_WORKTREE_PATH`` guard (SA-0MX0G26S4001V4VR):
+``implement.py`` now **enforces** the declared worktree, refusing every
+subcommand from outside it. A suite run inside a driven child session inherits
+a declaration naming *this* repository's worktree, so a test that drives
+``implement.main`` against a throwaway fixture repository would be refused
+before its phase ran — a verdict decided by who ran the suite rather than by
+the code under test. The autouse fixture below drops the variable for every
+test (and every subprocess those tests spawn), keeping the suite deterministic;
+the confinement tests set it themselves.
 """
 
 from __future__ import annotations
@@ -214,3 +224,21 @@ def _isolated_test_semaphore_dir(tmp_path_factory, monkeypatch):
     monkeypatch.setenv(
         "PI_SEMAPHORE_DIR", str(tmp_path_factory.mktemp("test-semaphores"))
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_declared_worktree(monkeypatch):
+    """Drop an ambient ``IMPLEMENT_WORKTREE_PATH`` for every test.
+
+    ``implement.py`` refuses every subcommand from outside the declared
+    worktree (SA-0MX0G26S4001V4VR). A suite executed inside a driven child
+    session inherits a declaration naming *this* repository's worktree, so a
+    test driving ``implement.main`` against its own throwaway fixture
+    repository would be refused before its phase ran — a verdict decided by
+    who ran the suite, not by the code under test. Deleting the variable here
+    (monkeypatched ``os.environ`` is inherited by the subprocesses a test
+    spawns) keeps the suite deterministic; the confinement tests set it
+    themselves inside the test body. ``pytest`` sets autouse fixtures up before
+    the test body, so an in-test ``setenv`` wins.
+    """
+    monkeypatch.delenv("IMPLEMENT_WORKTREE_PATH", raising=False)
