@@ -175,7 +175,10 @@ worktree, or with a truncated title matches its existing item.
   `Refactor-Repeat:` comment; identical re-scans are a silent dedupe.
 - **Stale findings** are pruned by `scripts/reverify.py` (dry-run by default;
   `--apply` closes only provably stale `no-longer-reproduces`/`target-gone`
-  items and never touches human-authored work).
+  items and never touches human-authored work). Each command runs from the
+  finding's project root (nearest ancestor with a project marker, repository
+  root fallback) so a nested sub-project's finding is re-checked where it was
+  filed, not cwd-blind from the repository root.
 - **Legacy duplicate backlogs** are collapsed by
   `scripts/consolidate_duplicates.py` (dry-run by default; `--apply` keeps the
   oldest open canonical and unions every member's affected lines).

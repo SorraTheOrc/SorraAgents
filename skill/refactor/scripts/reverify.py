@@ -14,7 +14,13 @@ For every item attributable to a linter family it:
    ``ruff check --isolated --select <RULE> <path>`` from the item's finding
    identity when an older item predates the metadata;
 2. re-runs the command and classifies the item as ``still-reproduces``,
-   ``no-longer-reproduces`` or ``target-gone``;
+   ``no-longer-reproduces`` or ``target-gone``. The command runs from the
+   finding's **project root** — the nearest ancestor of the target file that
+   carries a project marker (``pyproject.toml``, ``ruff.toml``, ``.ruff.toml``,
+   ``setup.cfg``, ``setup.py``), falling back to the repository root. Running
+   from the repository root is cwd-blind for a nested sub-project because
+   ``ruff --isolated`` derives first-party detection from the cwd
+   (FOLK-0MX7PJ0200078LB3);
 3. on ``--apply`` closes ``target-gone`` / ``no-longer-reproduces`` items with
    an evidence comment and a recorded rationale — never silently.
 
@@ -104,6 +110,17 @@ ACTIONABLE_CLASSIFICATIONS = frozenset({CLASS_FIXED, CLASS_GONE})
 REVERIFY_AUTHOR = "refactor-reverify"
 EVIDENCE_MARKER = "Reverify-Evidence:"
 
+#: Files that mark a directory as a Python project root. The linter's cwd
+#: decides ``--isolated`` first-party detection, so a nested sub-project's
+#: findings only reproduce from its own root (FOLK-0MX7PJ0200078LB3).
+PROJECT_MARKERS = (
+    "pyproject.toml",
+    "ruff.toml",
+    ".ruff.toml",
+    "setup.cfg",
+    "setup.py",
+)
+
 # Identity / metadata markers (refactor and audit families).
 _REFACTOR_KEY_RE = re.compile(r"Refactor-Finding-Key:[ \t]*(\S+)", re.IGNORECASE)
 _CFP_KEY_RE = re.compile(r"CFP-Chore-Key:[ \t]*(\S+)", re.IGNORECASE)
@@ -171,6 +188,7 @@ class Classification:
     path: str = ""
     linter: str = ""
     command: str = ""
+    cwd: str = ""
     hit_count: int = 0
     reason: str = ""
     recorded_fingerprint: str = ""
@@ -186,6 +204,7 @@ class Classification:
             "path": self.path,
             "linter": self.linter,
             "command": self.command,
+            "cwd": self.cwd,
             "hit_count": self.hit_count,
             "reason": self.reason,
             "recorded_fingerprint": self.recorded_fingerprint,
@@ -274,6 +293,80 @@ def resolve_repo_root(explicit: str | None = None) -> str:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         root = None
     return os.path.abspath(root or os.getcwd())
+
+
+def resolve_verification_root(repo_root: str, path: str) -> str:
+    """Return the project root that owns *path* for re-verification.
+
+    Walk up from ``dirname(repo_root / path)`` to *repo_root* inclusive and
+    return the nearest directory containing one of :data:`PROJECT_MARKERS`.
+    *repo_root* is returned when no marker exists or *path* escapes the
+    repository.
+
+    ``ruff --isolated`` disables configuration, so its first-party detection
+    falls back to ``src=["."]`` **relative to the cwd**. A nested sub-project's
+    findings therefore only reproduce when the command runs from that
+    sub-project's root; running everything from the repository root can
+    falsely report a live finding as ``no-longer-reproduces``
+    (FOLK-0MX7PJ0200078LB3).
+    """
+    root = os.path.abspath(repo_root)
+    target = os.path.abspath(
+        path if os.path.isabs(path) else os.path.join(root, path)
+    )
+    try:
+        inside = os.path.commonpath([root, target])
+    except ValueError:  # different drives on Windows
+        return root
+    if os.path.normcase(inside) != os.path.normcase(root):
+        return root
+
+    current = (
+        root
+        if os.path.normcase(target) == os.path.normcase(root)
+        else os.path.dirname(target)
+    )
+    while True:
+        if any(
+            os.path.isfile(os.path.join(current, marker))
+            for marker in PROJECT_MARKERS
+        ):
+            return current
+        if os.path.normcase(current) == os.path.normcase(root):
+            return root
+        parent = os.path.dirname(current)
+        if parent == current:
+            return root
+        current = parent
+
+
+def translate_target_argument(
+    argv: Sequence[str], finding_path: str, abs_target: str
+) -> list[str] | None:
+    """Replace the recorded finding-path token with *abs_target* (pure).
+
+    A repository-relative path in the recorded command does not resolve from a
+    nested project root, so callers run the translated argv from that root.
+    Returns ``None`` when no argument identifies the finding — callers must
+    then keep the previous repository-root behaviour rather than run an
+    unverifiable command from a guessed directory (fail safe).
+    """
+    finding_norm = normalise_path(finding_path)
+    if not finding_norm:
+        return None
+    target_norm = os.path.normcase(os.path.abspath(abs_target))
+    translated: list[str] = []
+    matched = False
+    for token in argv:
+        token_is_target = os.path.isabs(token) and (
+            os.path.normcase(os.path.abspath(token)) == target_norm
+        )
+        if token_is_target or normalise_path(token) == finding_norm:
+            translated.append(abs_target)
+            matched = True
+        else:
+            translated.append(token)
+    return translated if matched else None
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +649,25 @@ def classify_item(
         result.reason = f"unsupported verification command: {command}"
         return result
 
-    proc = run(_with_json_output(argv), repo_root)
+    # A nested sub-project only reproduces its findings from its own root
+    # (``--isolated`` makes first-party detection cwd-relative). When that
+    # root differs, translate the recorded finding path to an absolute one so
+    # it still resolves; anything ambiguous stays on the safe repository-root
+    # behaviour (FOLK-0MX7PJ0200078LB3).
+    cwd = repo_root
+    effective_argv = argv
+    verification_root = resolve_verification_root(repo_root, evidence.path)
+    if os.path.normcase(os.path.abspath(verification_root)) != os.path.normcase(
+        os.path.abspath(repo_root)
+    ):
+        translated = translate_target_argument(argv, evidence.path, abs_path)
+        if translated is not None:
+            effective_argv = translated
+            cwd = verification_root
+            result.command = shlex.join(effective_argv)
+    result.cwd = cwd
+
+    proc = run(_with_json_output(effective_argv), cwd)
     result.hit_count = 0
     if proc.returncode not in (0, 1):
         result.reason = (
@@ -672,6 +783,8 @@ def build_evidence_comment(result: Classification) -> str:
     ]
     if result.command:
         lines.append(f"- **Command:** `{result.command}`")
+    if result.cwd:
+        lines.append(f"- **Working directory:** `{result.cwd}`")
     lines.append(f"- **Hits:** {result.hit_count}")
     if result.recorded_fingerprint:
         lines.append(f"- **Recorded fingerprint:** `{result.recorded_fingerprint}`")

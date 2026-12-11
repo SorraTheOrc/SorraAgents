@@ -285,7 +285,18 @@ python3 $(skill_path refactor)/scripts/reverify.py --json   # machine output
 
 Per item it re-runs the recorded `Refactor-Verification-Command`
 (`Audit-Verification-Command` for audit chores, or a derived
-`ruff check --isolated --select <RULE> <path>`) and classifies it:
+`ruff check --isolated --select <RULE> <path>`) and classifies it. The command
+runs from the **finding's project root** — the nearest ancestor of the target
+file (bounded by the repository root) that contains a project marker
+(`pyproject.toml`, `ruff.toml`, `.ruff.toml`, `setup.cfg` or `setup.py`),
+falling back to the repository root when none exists. Because `--isolated`
+disables configuration and ruff derives first-party detection from the cwd, a
+nested sub-project's I001 only reproduces from that sub-project's root; the
+target argument is therefore translated to an absolute path when the cwd
+changes (an unmatched path token keeps the previous repository-root behaviour,
+fail safe). The chosen directory is recorded in the `Reverify-Evidence:`
+comment, and the finding identity (`Classification.path`) stays
+repository-relative.
 
 | Classification | Meaning | `--apply` action |
 |---|---|---|
@@ -302,7 +313,8 @@ Safety:
   `Refactor: … in <path>` identity, a `[SEVERITY] <path>:<line> — … (<RULE>)`
   quality title, or an audit `CFP-Chore-Key` / `ruff <RULE> in <path>` title.
   Human-authored `bug`/`feature`/`epic` items are never touched.
-- **Never silent**: each closure records a `Reverify-Evidence:` comment and a
+- **Never silent**: each closure records a `Reverify-Evidence:` comment
+  (classification, command, working directory, hits and fingerprints) and a
   close rationale; a failed comment blocks the close.
 - **Idempotent**: closed items are terminal and skipped on the next run.
 
