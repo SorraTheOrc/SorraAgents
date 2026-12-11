@@ -288,6 +288,133 @@ def test_verify_records_actor_evidence_on_failure(tmp_path):
     assert "work item WL-SIBLING" in guard["verifies"][0]["actor_evidence"]
 
 
+def _write_initialised_store(repo: Path) -> None:
+    """Mark *repo*'s ``.worklog`` store initialised so the helper may query it."""
+    store = repo / ".worklog"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "initialized").write_text("", encoding="utf-8")
+
+
+def _key_files_runner(descriptions: dict[str, str]):
+    """A stub ``wl show`` runner returning each item's description."""
+
+    def runner(command: list[str], _timeout: float) -> subprocess.CompletedProcess:
+        assert "show" in command, command
+        item_id = command[command.index("show") + 1]
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "success": True,
+                    "workItem": {
+                        "id": item_id,
+                        "description": descriptions.get(item_id, ""),
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    return runner
+
+
+def test_verify_threads_offending_paths_to_the_actor_helper(tmp_path):
+    """The guard's offending paths reach the shared helper (SA-0MX0G2M2J006XYQV)."""
+    repo = git_sandbox.init_repo(tmp_path / "main")
+    target = repo / "packages" / "shared.ts"
+    target.parent.mkdir()
+    target.write_text("export {}\n", encoding="utf-8")
+    git_sandbox.commit_all(repo, "seed")
+    own = tmp_path / "own-worktree"
+    own.mkdir()
+    baseline = implement._snapshot_main_checkout(str(repo))
+    target.unlink()
+    seen: dict = {}
+
+    def spy(repo_root, **kwargs):
+        seen["repo_root"] = repo_root
+        seen.update(kwargs)
+        return "work item WL-SIBLING-B (key-file overlap: packages/shared.ts)"
+
+    with patch.object(implement, "_describe_concurrent_actor", spy):
+        guard: dict = {"verifies": [], "verdict": "pass"}
+        violations = implement._verify_main_checkout(
+            guard,
+            baseline,
+            repo_root=str(repo),
+            worktree_path=str(own),
+            own_churn=[],
+            expected_dirty=(),
+            stage="pre_push",
+            work_item_id="WL-SELF",
+        )
+
+    assert violations == ["packages/shared.ts [ D]"]
+    assert seen["offending_paths"] == ["packages/shared.ts [ D]"]
+    assert seen["own_work_item_id"] == "WL-SELF"
+    assert "WL-SIBLING-B" in guard["verifies"][0]["actor_evidence"]
+
+
+def test_guard_message_names_the_correlated_actor_with_two_sibling_sessions(
+    tmp_path,
+):
+    """Two live siblings still yield the correlating name in the abort message.
+
+    AC1/AC5: with several driven sessions in progress the finish guard's
+    failure names the actor whose Key Files cover the offending path, instead of
+    ``Concurrent actor evidence: unknown``. Only the ``wl`` boundary is stubbed;
+    discovery, ranking and message rendering are the production code.
+    """
+    repo = git_sandbox.init_repo(tmp_path / "main")
+    _write_initialised_store(repo)
+    _write_sibling_state(repo, "WL-SIBLING-A")
+    _write_sibling_state(repo, "WL-SIBLING-B")
+    target = repo / "packages" / "shared.ts"
+    target.parent.mkdir()
+    target.write_text("export {}\n", encoding="utf-8")
+    git_sandbox.commit_all(repo, "seed")
+    own = tmp_path / "own-worktree"
+    own.mkdir()
+    baseline = implement._snapshot_main_checkout(str(repo))
+    target.unlink()
+
+    real = implement._describe_concurrent_actor
+    runner = _key_files_runner(
+        {
+            "WL-SIBLING-A": "## Key Files\n- docs/unrelated.md\n",
+            "WL-SIBLING-B": "## Key Files\n- packages/shared.ts\n",
+        }
+    )
+
+    def correlated(repo_root, **kwargs):
+        return real(repo_root, wl_runner=runner, **kwargs)
+
+    with patch.object(implement, "_describe_concurrent_actor", correlated):
+        guard: dict = {"verifies": [], "verdict": "pass"}
+        violations = implement._verify_main_checkout(
+            guard,
+            baseline,
+            repo_root=str(repo),
+            worktree_path=str(own),
+            own_churn=[],
+            expected_dirty=(),
+            stage="pre_push",
+            work_item_id="WL-SELF",
+        )
+        actor = guard["verifies"][0]["actor_evidence"]
+        message = implement._main_checkout_guard_message(
+            str(repo), violations, actor, "pre_push"
+        )
+
+    assert "work item WL-SIBLING-B" in actor
+    assert "key-file overlap: packages/shared.ts" in actor
+    assert "WL-SIBLING-A" not in actor
+    assert "Concurrent actor evidence: work item WL-SIBLING-B" in message
+    assert "packages/shared.ts [ D]" in message
+    assert "git checkout --" in message
+
+
 def test_annotate_excluded_churn_notes_appends_unknown_explicitly(tmp_path):
     """The actor second signal is always labelled, ``unknown`` included."""
     repo = git_sandbox.init_repo(tmp_path / "main")

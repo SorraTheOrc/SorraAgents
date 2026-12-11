@@ -137,6 +137,10 @@ try:
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
     from shared.herdr_session import HerdrSessionClient, agent_name_for_child
+    from shared.key_files import (
+        dirty_file_matches_key_files,
+        extract_key_files_from_description,
+    )
     from shared.repo_lock import DEFAULT_LOCK_RELPATH as _REPO_LOCK_RELPATH
     from shared.repo_lock import RepoLock, release_repo_lock
     from shared.skill_extensions import (
@@ -2966,76 +2970,10 @@ def dirty_paths_from_status(
     return paths
 
 
-# Matches ``## Key Files``, ``## Key Files (predicted)`` and the plan
-# helper's ``**Key Files:**`` form (SA-0MV0NSOGE000OSMR).
-_KEY_FILES_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*Key Files.*|\*\*Key Files:?\*\*.*)\s*$",
-    re.MULTILINE | re.IGNORECASE,
-)
-
-
-def extract_key_files_from_description(description: str) -> list[str]:
-    """Extract file paths from a work item description's Key Files section.
-
-    Handles the heading variants seen across real work items — ``## Key
-    Files``, ``## Key Files (predicted)`` and the plan helper's
-    ``**Key Files:**`` form. Returns an empty list when no Key Files section
-    is present; callers treat that as "relevance cannot be judged" and stay
-    conservative (SA-0MV0NSOGE000OSMR).
-    """
-    if not description:
-        return []
-    match = _KEY_FILES_HEADING_RE.search(description)
-    if not match:
-        return []
-    files: list[str] = []
-    for line in description[match.end():].splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        # A further markdown heading, or a standalone bold section marker,
-        # ends the Key Files list.
-        if re.match(r"^#{1,6}\s", stripped) or (
-            stripped.startswith("**") and not stripped.startswith("- ")
-        ):
-            break
-        backtick = re.search(r"`([^`]+)`", stripped)
-        if backtick:
-            candidate = backtick.group(1).strip()
-        else:
-            bullet = re.match(r"^[-*]\s+(\S+)", stripped)
-            candidate = bullet.group(1) if bullet else ""
-        if candidate:
-            files.append(candidate)
-    return files
-
-
-def dirty_file_matches_key_files(dirty_path: str, key_files: list[str]) -> bool:
-    """True when *dirty_path* plausibly overlaps one of *key_files*.
-
-    Matching is deliberately generous (errs toward *relevant*, which keeps
-    the conservative abort) — equality, directory-prefix containment in
-    either direction, or a matching basename. This is agent-discretion
-    encoded as a simple, deterministic overlap check; it is not a whitelist
-    (SA-0MV0NSOGE000OSMR).
-    """
-    dirty = dirty_path.strip().lstrip("./")
-    if not dirty:
-        return False
-    dirty_base = os.path.basename(dirty.rstrip("/"))
-    for key in key_files:
-        candidate = key.strip().lstrip("./")
-        if not candidate:
-            continue
-        if dirty == candidate:
-            return True
-        if dirty.startswith(candidate.rstrip("/") + "/"):
-            return True
-        if candidate.startswith(dirty.rstrip("/") + "/"):
-            return True
-        if dirty_base and os.path.basename(candidate.rstrip("/")) == dirty_base:
-            return True
-    return False
+# ``extract_key_files_from_description`` and ``dirty_file_matches_key_files``
+# are shared with ``concurrent_actor``'s path correlation (SA-0MX0G2M2J006XYQV)
+# and imported above from ``shared.key_files`` so the dirty-tree classifier and
+# attribution cannot drift apart.
 
 
 def classify_dirty_tree_relevance(
@@ -3874,7 +3812,10 @@ def _record_finish_own_churn(
 
 
 def _main_checkout_actor_evidence(
-    repo_root: str, worktree_path: str, work_item_id: str = ""
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str = "",
+    offending_paths: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Best-effort concurrent-actor evidence for the guard's abort message.
 
@@ -3887,6 +3828,13 @@ def _main_checkout_actor_evidence(
     live ``/proc`` sessions, and returns ``"unknown"`` when none is
     discoverable.
 
+    With several parallel driven sessions there is always more than one
+    candidate, so the guard's *offending_paths* are threaded through: the helper
+    then refuses to decline on ambiguity and instead ranks candidates by
+    correlation (Key-Files overlap and live-process worktree evidence), naming
+    the single best match or ``unknown`` when the correlation is inconclusive
+    (SA-0MX0G2M2J006XYQV).
+
     Attribution is informational only: the abort message still fires and the
     guard verdict is unchanged whether an owner is named or not. The delegation
     is fail-open — a missing helper or any error degrades to ``"unknown"`` and
@@ -3898,6 +3846,8 @@ def _main_checkout_actor_evidence(
             evidence scan).
         work_item_id: This finish run's own work item (excluded so the run
             never names itself, e.g. via the lock it holds while finishing).
+        offending_paths: The guard's offending paths (``"<path> [<code>]"``
+            entries are accepted), used to correlate the candidates.
     """
     if _describe_concurrent_actor is None:  # pragma: no cover - partial install
         return "unknown"
@@ -3906,6 +3856,9 @@ def _main_checkout_actor_evidence(
             repo_root,
             own_worktree=worktree_path,
             own_work_item_id=work_item_id,
+            offending_paths=(
+                list(offending_paths) if offending_paths is not None else None
+            ),
             worklog_dir=str(Path(repo_root) / ".worklog"),
         )
     except Exception:
@@ -4049,7 +4002,10 @@ def _verify_main_checkout(
     if violations:
         entry["offending"] = violations
         entry["actor_evidence"] = _main_checkout_actor_evidence(
-            repo_root, worktree_path, work_item_id
+            repo_root,
+            worktree_path,
+            work_item_id,
+            offending_paths=violations,
         )
     guard["verifies"].append(entry)
     guard["verdict"] = entry["verdict"]

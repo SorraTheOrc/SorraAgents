@@ -2922,23 +2922,53 @@ Sources, in priority order, each optional:
    pid and a work item that is not this run's own (finish holds this lock).
 4. **Live processes** — pids whose `/proc/<pid>/cwd` resolves to the main
    checkout (Linux only, bounded). These name a session rather than a work item
-   and are appended beside a named owner.
+   and are appended beside a named owner. A process that also carries
+   `IMPLEMENT_WORKTREE_PATH` in its `/proc/<pid>/environ` correlates with the
+   candidate that owns that worktree, so a driven child that strayed into the
+   shared checkout is attributed to its item.
 
 **Informational only.** The verdict is derived solely from the git-plumbing
 rule above; actor evidence never turns a green run red or a red run green and
 never excuses a tracked-file deletion. It is a **documented second signal**,
 never a substitute for the plumbing rule and never a path-name or `wl-*`
-heuristic. When no single owner is discoverable — no state file, several
-candidate owners, unreadable JSON, or a lock held by an unrelated process — the
-helper returns the explicit string `unknown`. Every error degrades to `unknown`
-and is never raised into the verdict path. The helper runs at most once per
-guarded run, when a guard builds a note or failure message (never in the
-per-test fingerprint path); it adds no subprocess to the per-test guard path.
+heuristic. Every error degrades to `unknown` and is never raised into the
+verdict path. The helper runs at most once per guarded run, when a guard builds
+a note or failure message (never in the per-test fingerprint path); it adds no
+subprocess to the per-test guard path.
 Pinned by
-`skill/shared/tests/test_concurrent_actor.py` (the four required `unknown`
-fallbacks and the bounded/read-only contract) and
+`skill/shared/tests/test_concurrent_actor.py` and
 `skill/implement/tests/test_finish_main_checkout_guard.py` (the finish-side
 delegation and note annotation).
+
+#### Correlation contract (multi-candidate ranking)
+
+Several parallel driven sessions are the normal mode, so "more than one
+candidate owner" cannot by itself mean `unknown` (SA-0MX0G2M2J006XYQV). When
+the caller supplies the guard's `offending_paths`, a source that yields several
+candidates is **ranked** instead of declined:
+
+| Signal | Evidence | Score |
+|---|---|---|
+| Key-Files overlap | The offending paths overlap the Key Files of the candidate's claimed item (`wl show <id> --json`, parsed by the same `shared.key_files` parser the dirty-tree classifier uses) | number of overlapping paths |
+| pid evidence | A live process whose cwd is the main checkout carries the candidate's worktree in `IMPLEMENT_WORKTREE_PATH` | 1 |
+
+- **One winner only.** The single best score is named, and the evidence text
+  carries the correlation signal (e.g. `work item WL-B (…); key-file overlap:
+  packages/shared/src.ts` or `…; pid 1234 with cwd in the main checkout`).
+- **Decline on anything inconclusive.** A tie between the top scorers, a best
+  score of zero, or contradictory signals (one candidate matches by pid,
+  another by Key Files) still returns `unknown` — never a confidently wrong
+  name.
+- **Bounded and read-only.** At most `DEFAULT_WL_LOOKUP_LIMIT` `wl show`
+  lookups are spent, each bounded by `DEFAULT_WL_LOOKUP_TIMEOUT_SECONDS`; the
+  helper still writes nothing. A missing store/parser, a timeout or a malformed
+  payload simply removes the Key-Files signal, which can only make the result
+  more conservative.
+- **No fall-through.** A source that stays inconclusive returns `unknown`
+  rather than consulting a lower-priority source.
+- **Opt-in.** Callers that pass no `offending_paths` keep the previous
+  decline-on-ambiguity behaviour unchanged; attribution remains informational
+  and the guard verdict is identical whether an owner is named or not.
 
 ### Fail-closed `repo_root` resolution
 
@@ -2975,7 +3005,7 @@ that asserts observable behaviour (no source greps).
 |---|---|---|---|---|
 | `_snapshot_main_checkout` / `_main_checkout_status_map` | nothing — `git status --porcelain=v1` read only | `repo_root` | confined (read-only) | `test_finish_write_surface_confinement.py::test_guard_surfaces_leave_the_checkout_byte_identical` |
 | `_verify_main_checkout` / `_main_checkout_guard_violations` | nothing — re-snapshot plus an in-memory verdict | `repo_root` | confined (read-only; never restores a foreign deletion) | `test_finish_write_surface_confinement.py::test_guard_verify_reports_a_foreign_deletion_without_touching_it` |
-| `_main_checkout_actor_evidence` / `describe_concurrent_actor` | nothing — `.implement_state.json` reads, the lock file's diagnostic metadata, one bounded `wl list` lookup and `/proc/<pid>/cwd` reads | `repo_root` | confined (read-only; the `wl` store is only queried when initialised) | `test_finish_write_surface_confinement.py::test_guard_surfaces_leave_the_checkout_byte_identical`, `skill/shared/tests/test_concurrent_actor.py::test_helper_is_read_only` |
+| `_main_checkout_actor_evidence` / `describe_concurrent_actor` | nothing — `.implement_state.json` reads, the lock file's diagnostic metadata, bounded `wl list`/`wl show` lookups and `/proc/<pid>/{cwd,environ}` reads | `repo_root` | confined (read-only; the `wl` store is only queried when initialised) | `test_finish_write_surface_confinement.py::test_guard_surfaces_leave_the_checkout_byte_identical`, `skill/shared/tests/test_concurrent_actor.py::test_helper_is_read_only`, `skill/shared/tests/test_concurrent_actor.py::test_helper_is_read_only_across_several_candidates` |
 | `_fast_forward_local_dev_for_push` | `git fetch` / `checkout` / `merge --ff-only` — refs and working tree | `repo_root` | confined — every git call uses `cwd=repo_root` | `test_finish_write_surface_confinement.py::test_main_checkout_git_operations_only_run_in_repo_root` |
 | `_restore_local_dev_after_failed_push` | `git reset --merge` / `git update-ref` | `repo_root` | confined — same `cwd` rule | `test_finish_write_surface_confinement.py::test_main_checkout_git_operations_only_run_in_repo_root` |
 | `_sync_parent_branch` | `git fetch` / `merge --ff-only` on the shared branch | `repo_root` | confined — same `cwd` rule | `test_finish_write_surface_confinement.py::test_main_checkout_git_operations_only_run_in_repo_root` |
