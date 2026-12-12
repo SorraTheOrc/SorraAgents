@@ -8792,10 +8792,13 @@ def _modified_criteria_note(
         "",
         heading,
         "",
-        "These criteria were re-worded from their original form (table status "
-        "`modified`, reported as the audit's `adjusted` verdict — acceptable "
-        "variance). The original wording and the reason are shown verbatim. "
-        "This is advisory only: AC status never gates closure.",
+        (
+            "These criteria were re-worded from their original form (table "
+            "status `modified`, reported as the audit's `adjusted` verdict — "
+            "acceptable variance). The original wording and the reason are "
+            "shown verbatim. This is advisory only: AC status never gates "
+            "closure."
+        ),
         "",
     ]
     for entry in modified:
