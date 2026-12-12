@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MXJG6FHL003A2F0
+# smell: formatting
+# severity: low
+# description: Shebang is present but file is not executable
+# -->
 # <!-- REFACTOR-SA-0MXEJZA77000AQI2
 # smell: ruff_specific
 # severity: medium
@@ -23,7 +28,7 @@ skill's own tree — ~124 min model time wasted):
   - AC4: a correctly-configured launch (from the owning project root) runs
     silently unchanged.
   - Undeterminable ownership still fails fast with a clear error.
-"""  # noqa: EXE001
+"""
 from __future__ import annotations
 
 import json
