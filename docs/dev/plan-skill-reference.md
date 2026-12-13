@@ -199,6 +199,18 @@ the similarity test compares whole criteria and ignores such prefixes, so
 restating only the first line of a wrapped parent AC leaves the criterion
 uncovered. See SA-0MUG36DQ2008DH3L.
 
+**Labelled blocks are not criteria.** A bare bold label line inside the AC
+section (``**Key Files:**`` — a bold span alone on the line, with no list
+marker and no trailing prose) ends AC collection: the open entry is flushed and
+the label's bullet list is never collected. The `**Key Files:**` convention puts
+a source-file list inside the prose AC section, so without this boundary those
+file paths were extracted as criteria and the review reported phantom gaps (and
+`apply_coverage_review` created children titled after source files). The rule is
+label-agnostic and conservative — a bold-led bullet (`- **Title.** text`) and a
+bold span followed by prose stay inside their AC — and a later repeated
+`## Acceptance Criteria` heading re-enters the section. See
+WL-0MXAXO0PW002E4NT.
+
 ## AC coverage review: triage-generated children are excluded
 
 The AC coverage review (`run_coverage_review` / `apply_coverage_review` in

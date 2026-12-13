@@ -3,7 +3,8 @@
 Tests cover:
   - Tree fetch with recursive descent
   - Dependency-based ordering (topological sort)
-  - Acceptance criteria extraction from markdown descriptions
+  - Acceptance criteria extraction from markdown descriptions (including
+    labelled-block boundaries such as a bare `**Key Files:**` label)
   - Coverage computation (parent vs child ACs)
   - Gap resolution (auto-close unambiguous gaps)
   - Conflict detection (unresolvable gaps)
@@ -12,6 +13,7 @@ Tests cover:
 Related work item: SA-0MSLRVQIF0040GAM
 """
 
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -769,6 +771,102 @@ wl next --json
         assert extract_acceptance_criteria(wrapped) == extract_acceptance_criteria(
             single_line
         )
+
+    # -- Labelled block boundary (WL-0MXAXO0PW002E4NT) --------------------
+
+    def test_bare_bold_label_terminates_ac_collection(self):
+        """A ``**Key Files:**`` block ends the AC section: its file bullets
+        are formatting, not criteria (WL-0MXAXO0PW002E4NT)."""
+        desc = """## Acceptance Criteria
+
+- [ ] Run-not-before children are visible to the tree walk.
+- [ ] A regression test pins the visibility.
+
+**Key Files:**
+
+- `skill/shared/tree_coverage.py`
+- `skill/shared/tests/test_tree_coverage.py`
+
+## Impact
+
+Planners stop seeing a fully covered epic stopped.
+"""
+        assert extract_acceptance_criteria(desc) == [
+            "[ ] Run-not-before children are visible to the tree walk.",
+            "[ ] A regression test pins the visibility.",
+        ]
+
+    def test_bare_bold_label_does_not_merge_into_open_entry(self):
+        """The label flushes the open AC instead of being appended to it."""
+        desc = """## Acceptance Criteria
+- Only criterion
+**Key Files:**
+- `a/file.py`
+"""
+        assert extract_acceptance_criteria(desc) == ["Only criterion"]
+
+    def test_bare_bold_label_boundary_is_label_agnostic(self):
+        """Any bare bold label, not just ``Key Files``, ends the section."""
+        desc = """## Acceptance Criteria
+- Only criterion
+**Open Questions:**
+- Who owns the rollout?
+"""
+        assert extract_acceptance_criteria(desc) == ["Only criterion"]
+
+    def test_bold_line_with_trailing_text_is_still_a_continuation(self):
+        """A bold span with prose after it is not a label line, so it keeps
+        joining the open AC (conservative boundary)."""
+        desc = """## Acceptance Criteria
+- A criterion that wraps
+  **and continues** after the bold span.
+"""
+        assert extract_acceptance_criteria(desc) == [
+            "A criterion that wraps **and continues** after the bold span."
+        ]
+
+    def test_bold_led_bullets_are_not_fragmented_by_the_boundary(self):
+        """A genuine multi-bullet AC list whose items lead with bold text is
+        collected whole, not truncated at the first bullet."""
+        desc = """## Acceptance Criteria
+- **AC1 \u2014 Hermetic git usage:** uses a temporary repository.
+- **AC2 \u2014 Deterministic:** returns the same result on every run.
+"""
+        assert extract_acceptance_criteria(desc) == [
+            "**AC1 \u2014 Hermetic git usage:** uses a temporary repository.",
+            "**AC2 \u2014 Deterministic:** returns the same result on every run.",
+        ]
+
+    def test_repeated_ac_heading_after_bold_label_block_reenters(self):
+        """A later repeated ``## Acceptance Criteria`` heading re-enters the
+        section after a labelled block (no permanent suppression)."""
+        desc = """## Acceptance Criteria
+- First criterion
+**Key Files:**
+- `a/file.py`
+## Acceptance Criteria
+- Second criterion
+"""
+        assert extract_acceptance_criteria(desc) == [
+            "First criterion",
+            "Second criterion",
+        ]
+
+    def test_bold_label_before_the_ac_section_does_not_block_extraction(self):
+        """A label block outside the AC section is irrelevant: the ACs below
+        the later heading are still extracted."""
+        desc = """**Key Files:**
+
+- `a/file.py`
+
+## Acceptance Criteria
+- First criterion
+- Second criterion
+"""
+        assert extract_acceptance_criteria(desc) == [
+            "First criterion",
+            "Second criterion",
+        ]
 
 
 # =========================================================================
@@ -2360,3 +2458,212 @@ class TestRunNotBeforeChildrenVisibility:
         assert result["created_children"] == []
         assert runner.created == []
         assert runner.advanced is True
+
+
+# =========================================================================
+# 9. Labelled block (`**Key Files:**`) inside the AC section
+# =========================================================================
+
+
+#: AC section of WL-0MXAW6WRD005TSV0, verbatim from the worklog store. Its
+#: ``**Key Files:**`` block sits *inside* the AC section (the bold label is
+#: not a heading), which made the extractor return both file paths as
+#: criteria 7 and 8 (WL-0MXAXO0PW002E4NT).
+_WL_0MXAW6WRD005TSV0_DESCRIPTION = """## Acceptance Criteria
+
+- [ ] `_wl_show_children` includes not-yet-started children (`--include-not-started`), so a child gated by a future `startOn` is visible to the tree walk.
+- [ ] A regression test pins that a child whose `startOn` lies in the future is returned by `fetch_descendant_tree` / appears in `run_coverage_review`'s `child_summary` and counts toward coverage.
+- [ ] A regression test pins that a parent whose only covering child is run-not-before reports `recommendation: "proceed"` (not `stop`) when its ACs are otherwise covered.
+- [ ] `apply_coverage_review` does not create a duplicate covering child for an AC already covered by a gated child.
+- [ ] `python3 skill/shared/tree_coverage.py run-coverage-review WL-0MXANPQKI002I9EY` reports 100% coverage / `proceed` after the fix.
+- [ ] Changed-scope test gate green.
+
+**Key Files:**
+
+- `skill/shared/tree_coverage.py`
+- `skill/shared/tests/test_tree_coverage.py`
+
+## Impact
+
+Planners stop being told a fully-covered epic has uncovered criteria, and the
+coverage review stops creating duplicate children for criteria a
+run-not-before child already covers.
+"""
+
+
+class _ProseRunner:
+    """Serve item descriptions over prose while an empty AC table is reported.
+
+    Accepts any work-item id (the regression fixture uses a ``WL-`` id, the
+    review fixtures use ``SA-`` ids), so it is not tied to one project prefix.
+    """
+
+    def __init__(
+        self,
+        descriptions: dict[str, str],
+        children: dict[str, list[dict]] | None = None,
+    ):
+        self._descriptions = descriptions
+        self._children = children or {}
+        #: Titles of every ``wl create`` call, in call order.
+        self.created: list[str] = []
+        #: Comment bodies added, in call order.
+        self.comments: list[str] = []
+        self.advanced = False
+
+    @staticmethod
+    def _target(tokens: list[str]) -> str | None:
+        return next(
+            (t for t in tokens if re.match(r"^[A-Z]{2,5}-[A-Z0-9]+$", t)),
+            None,
+        )
+
+    def __call__(self, cmd):
+        tokens = [str(token) for token in cmd]
+        target = self._target(tokens)
+
+        if "ac" in tokens:
+            # Migrated store, no AC rows: the prose fallback is exercised.
+            return _FakeResult(json.dumps({"success": True, "criteria": []}))
+        if "list" in tokens and "--parent" in tokens:
+            return _FakeResult(
+                json.dumps(
+                    {
+                        "success": True,
+                        "workItems": self._children.get(target, []),
+                    }
+                )
+            )
+        if "dep" in tokens and "list" in tokens:
+            return _FakeResult(
+                json.dumps({"success": True, "inbound": [], "outbound": []})
+            )
+        if "create" in tokens:
+            title = ""
+            if "--title" in tokens:
+                title = tokens[tokens.index("--title") + 1]
+            self.created.append(title)
+            return _FakeResult(
+                json.dumps({"success": True, "workItem": {"id": "SA-NEW"}})
+            )
+        if "update" in tokens:
+            self.advanced = True
+            return _FakeResult(json.dumps({"success": True}))
+        if "comment" in tokens:
+            if "add" in tokens and "--comment" in tokens:
+                self.comments.append(tokens[tokens.index("--comment") + 1])
+            return _FakeResult(json.dumps({"success": True}))
+        if "show" in tokens and target in self._descriptions:
+            return _FakeResult(
+                json.dumps(
+                    {
+                        "success": True,
+                        "workItem": {
+                            "id": target,
+                            "description": self._descriptions[target],
+                        },
+                    }
+                )
+            )
+        return _FakeResult("{}", returncode=1)
+
+
+class TestKeyFilesBlockProseReader:
+    """AC2: the prose reader returns only the real criteria of a Key Files item.
+
+    The fixture is the verbatim AC section of WL-0MXAW6WRD005TSV0, whose
+    ``**Key Files:**`` block previously contributed two file-path rows.
+    """
+
+    def _rows(self):
+        runner = _ProseRunner(
+            {"WL-0MXAW6WRD005TSV0": _WL_0MXAW6WRD005TSV0_DESCRIPTION}
+        )
+        return fetch_acceptance_criteria("WL-0MXAW6WRD005TSV0", runner=runner)
+
+    def test_returns_exactly_the_six_real_criteria(self):
+        rows = self._rows()
+        assert len(rows) == 6
+        assert [row["position"] for row in rows] == [0, 1, 2, 3, 4, 5]
+
+    def test_no_file_path_rows(self):
+        """No row is one of the Key Files bullets — the paths stay in the block."""
+        file_paths = {
+            "`skill/shared/tree_coverage.py`",
+            "`skill/shared/tests/test_tree_coverage.py`",
+        }
+        for row in self._rows():
+            text = row["text"]
+            bare = text.removeprefix("[ ] ")
+            assert bare not in file_paths
+
+    def test_every_row_is_prose_sourced(self):
+        assert {row["source"] for row in self._rows()} == {"prose"}
+
+    def test_last_real_criterion_is_uncontaminated_by_the_label(self):
+        assert self._rows()[-1]["text"] == "[ ] Changed-scope test gate green."
+
+
+class TestKeyFilesBlockCoverageReview:
+    """AC3: coverage and gap closure ignore a labelled block's file bullets.
+
+    Before the fix the parent looked like it had three criteria — the real one
+    plus two file paths. The file paths matched the child's documentation AC at
+    0.2–0.4 similarity: below the coverage floor (0.4) but above the
+    auto-close floor (0.2), so ``apply_coverage_review`` invented
+    ``Close coverage gap: `skill/shared/tree_coverage.py` `` children.
+    """
+
+    _PARENT_DESCRIPTION = (
+        "## Acceptance Criteria\n"
+        "\n"
+        "- Coverage review includes run-not-before children\n"
+        "\n"
+        "**Key Files:**\n"
+        "\n"
+        "- `skill/shared/tree_coverage.py`\n"
+        "- `skill/shared/tests/test_tree_coverage.py`\n"
+        "\n"
+        "## Impact\n"
+        "\n"
+        "Planners stop seeing phantom gaps.\n"
+    )
+    _CHILD_DESCRIPTION = (
+        "## Acceptance Criteria\n"
+        "\n"
+        "- Coverage review includes run-not-before children\n"
+        "- Update the tree_coverage shared helper docs\n"
+        "- Update the test_tree_coverage shared helper docs\n"
+    )
+
+    def _runner(self) -> _ProseRunner:
+        return _ProseRunner(
+            {
+                "SA-01": self._PARENT_DESCRIPTION,
+                "SA-02": self._CHILD_DESCRIPTION,
+            },
+            children={"SA-01": [{"id": "SA-02", "title": "Gated coverage"}]},
+        )
+
+    def test_coverage_pct_computed_over_real_criteria_only(self):
+        result = run_coverage_review("SA-01", runner=self._runner())
+
+        assert result["parent_acs"] == [
+            "Coverage review includes run-not-before children"
+        ]
+        assert result["coverage"]["coverage_pct"] == 100.0
+        assert result["coverage"]["fully_covered"] is True
+        assert result["recommendation"] == "proceed"
+
+    def test_apply_creates_no_file_path_titled_child(self):
+        runner = self._runner()
+
+        result = apply_coverage_review(
+            "SA-01", target_stage="plan_complete", runner=runner
+        )
+
+        assert result["action"] == "proceed"
+        assert result["created_children"] == []
+        assert runner.created == []
+        assert not any(title.startswith("Close coverage gap:") for title in runner.created)
+        assert not any("tree_coverage.py" in title for title in runner.created)
