@@ -4,6 +4,9 @@
 # Reports orphaned stashes (no matching open work item), dirty main
 # checkouts, and stale (debris) worktrees — trees outside the repository's
 # worktree root or belonging to a terminal work item — with the prune remedy.
+# It also reports the count and size of any `audit-exec-*` audit execution
+# worktrees (SA-0MXL2DU2X0076MVO): a killed or timed-out audit leaves its
+# throwaway checkout behind, and the audit runner reaps those at audit start.
 # Designed to run periodically (cron, CI, or manually).
 #
 # Usage:
@@ -481,6 +484,111 @@ PY
     return 1
 }
 
+# ── Check 3b: audit execution worktrees (SA-0MXL2DU2X0076MVO) ────────────
+#
+# Every audit runs its F3 suite in a throwaway ``audit-exec-<id>`` worktree
+# under ``.worklog/worktrees/`` and removes it on every *normal* exit path.
+# A SIGKILLed or rc=124-timed-out audit never reaches that teardown, so the
+# worktree and its ``git worktree`` registration persist — and
+# ``git worktree prune`` cannot clear them because the directory still
+# exists. Measured 2026-12-12: 18 such orphans, 391 MB, all still registered.
+#
+# The audit runner now reaps them at audit start when it can prove the owning
+# audit is dead (dead PID in the sidecar owner marker) or when the directory
+# is older than its bounded age, and it reports the decisions on stderr.
+# This check reports what is left — count, size and each path — so the
+# accumulation is visible and the operator can remove a leftover explicitly.
+# Reporting only: the notice never changes this script's exit code, so every
+# other check keeps its warning semantics.
+
+check_audit_exec_worktrees() {
+    local json_flag=false
+    [[ "$JSON_OUTPUT" == "true" ]] && json_flag=true
+
+    # The inline python owns both detection and formatting, so the JSON shape
+    # lives in one place. It always exits 0 (reporting only, never escalated).
+    if python3 - "$REPO_ROOT" "$json_flag" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+json_flag = sys.argv[2] == "true"
+CHECK = "audit_exec_worktrees"
+PREFIX = "audit-exec-"
+WORKTREE_ROOT = repo_root / ".worklog" / "worktrees"
+REMEDY = "git worktree remove <path> && git worktree prune"
+
+
+def human_size(count):
+    value = float(count)
+    for unit in ("B", "KB", "MB"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def entry_size(path):
+    """On-disk footprint of the checkout, never following symlinks.
+
+    A worktree links the host ``node_modules`` (a symlink, not a copy), so
+    following it would report gigabytes that the worktree does not own.
+    """
+    total = 0
+    for child in path.rglob("*"):
+        try:
+            if child.is_symlink():
+                continue
+            if child.is_file():
+                total += child.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+entries = []
+if WORKTREE_ROOT.is_dir():
+    for child in sorted(WORKTREE_ROOT.iterdir()):
+        try:
+            if child.name.startswith(PREFIX) and child.is_dir() \
+                    and not child.is_symlink():
+                entries.append({"path": str(child), "bytes": entry_size(child)})
+        except OSError:
+            continue
+
+total_bytes = sum(entry["bytes"] for entry in entries)
+if json_flag:
+    print(json.dumps({
+        "check": CHECK,
+        "status": "notice" if entries else "ok",
+        "count": len(entries),
+        "total_bytes": total_bytes,
+        "entries": entries,
+        "remedy": REMEDY,
+    }))
+elif entries:
+    print(
+        f"ℹ {len(entries)} audit-exec-* execution worktree(s), "
+        f"{human_size(total_bytes)} total:"
+    )
+    for entry in entries:
+        print(f"  - {entry['path']} ({human_size(entry['bytes'])})")
+    print(
+        "  Reaped automatically at audit start once the owning audit is "
+        "provably dead or the checkout is older than a day."
+    )
+    print(f"  Remove a leftover explicitly (operator decision): {REMEDY}")
+else:
+    print("✓ No audit-exec-* execution worktrees.")
+raise SystemExit(0)
+PY
+    then
+        return 0
+    fi
+    return 1
+}
+
 # ── Check 4: Main-checkout finish lock (WL-0MVPADZ1Z000FOSG AC5) ────────
 
 check_main_checkout_lock() {
@@ -748,6 +856,7 @@ check_orphaned_stashes || overall_exit=1
 check_dirty_checkout || overall_exit=1
 check_orphaned_worktrees || overall_exit=1
 check_debris_worktrees || overall_exit=1
+check_audit_exec_worktrees || overall_exit=1
 check_main_checkout_lock || overall_exit=1
 check_tracked_deletions || overall_exit=1
 check_self_referential_upstream || overall_exit=1

@@ -779,6 +779,52 @@ Regression coverage:
 (`TestDebrisWorktreeReports`). Documentation of record:
 [worktree isolation](worktree-isolation.md#the-placement-guard).
 
+### Orphaned audit execution worktrees (`audit-exec-*`)
+
+A separate debris class is owned by the **audit** skill, not the implement
+workflow: every audit runs its F3 suite in a throwaway `audit-exec-<id>`
+worktree under the host root's `.worklog/worktrees/`, removed by
+`_remove_execution_worktree` on every normal exit path. A SIGKILL or an
+external rc=124 per-audit timeout reaches no teardown, so the directory and
+its registration persist (and `git worktree prune` cannot clear them — the
+directory still exists). Measured 2026-12-12: 18 orphans, 391 MB.
+
+`audit_runner._reap_orphaned_execution_worktrees` is the bounded backstop,
+called from `_phase_gate` at **audit start** (reaping stale entries for the
+same host and recording what it removed in the merge-gate evidence). The
+liveness rule is marker-based, never a guess:
+
+- creation writes `audit-exec-<id>.owner.json` with the owning `pid` and
+  `created_at`;
+- **provably dead** pid (gone, or a zombie) → reaped (`owner_dead`);
+- a pid that **answers** `os.kill(pid, 0)` → kept (`owner_alive`), however
+  old — a live owner *is* a live audit;
+- no usable pid and older than `EXECUTION_WORKTREE_MAX_AGE_DEFAULT` (24 h)
+  → reaped (`stale_older_than_max_age`); younger → kept.
+
+The current run's own issue id is always excluded, each decision is logged
+on stderr naming the target and its reason, and the reaper is idempotent and
+fail-soft: no candidates means no git calls and no output, a per-target
+failure is logged and recorded but never raised, and an unclassifiable
+registration probe keeps the target. It is a **backstop, never the only
+cleanup** — `cmd_issue`'s `finally` still removes the worktree itself on every
+normal exit.
+
+**Reporting path.** `scripts/hygiene_check.sh` runs
+`check_audit_exec_worktrees`, which reports the count, total size and each
+path in text and `--json`
+(`{"check":"audit_exec_worktrees","status":"notice","count":N,
+"total_bytes":B,"entries":[…],"remedy":…}`). Like the debris classes above
+it is a **notice** that never changes the script's exit code; a leftover whose
+owner is long gone is removed only by an explicit operator decision
+(`git worktree remove <path> && git worktree prune`).
+
+Regression coverage:
+`skill/audit/tests/test_audit_runner_exec_worktree_reaper.py` and
+`tests/test_implement_stash_hygiene.py` (`TestAuditExecWorktreeReports`).
+Documentation of record:
+[worktree isolation](worktree-isolation.md#audit-execution-worktrees-audit-exec--and-their-reaper-sa-0mxl2du2x0076mvo).
+
 ## Concurrent drives in one checkout (MS-0MX65PZJN008S1BM)
 
 Two `implement.py drive` runs may legitimately share one checkout. Each drive

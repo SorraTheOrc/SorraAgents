@@ -694,6 +694,64 @@ directory name carries no id (untagged scratch trees such as `wl-base-check`)
 is never guessed: such a tree is unreported here (fail-open) and keeps blocking
 the guard (fail-closed).
 
+#### Audit execution worktrees (`audit-exec-*`) and their reaper (SA-0MXL2DU2X0076MVO)
+
+Every audit runs its F3 suite in a throwaway `audit-exec-<id>` worktree
+under the host root's `.worklog/worktrees/` and removes it on every *normal*
+exit path — the success, red-suite, validation-abort and SIGTERM/SIGINT paths
+(`_remove_execution_worktree`, plus the abort handler's
+`_cleanup_active_execution_worktree`). A **SIGKILL or an external rc=124
+per-audit timeout reaches none of those**, so the directory *and* its
+`git worktree` registration persist. `git worktree prune` cannot help: it
+only clears registrations whose directory is gone. Measured 2026-12-12 after
+one ship session: 18 orphans, 391 MB, all 18 still registered — dead weight
+that can never serve a cache hit and slows every later `git worktree`
+operation.
+
+The **orphan reaper** (`_reap_orphaned_execution_worktrees`) is the bounded
+backstop, with two triggers:
+
+| Trigger | What it does |
+|---|---|
+| **Audit start** (`_phase_gate`, before the execution worktree is created) | reaps stale entries for the same host and records what it removed in the audit's merge-gate evidence |
+| **`scripts/hygiene_check.sh`** (`check_audit_exec_worktrees`) | reports the count, total size and each `audit-exec-*` path, in text and `--json` (`{"check":"audit_exec_worktrees","status":"notice","count":N,"total_bytes":B,"entries":[…],"remedy":…}`) — a notice that never changes the exit code |
+
+**Liveness rule (bounded, never guessed).** Creation writes a sidecar
+`audit-exec-<id>.owner.json` recording the owning `pid` and
+`created_at`. The reaper decides in this order:
+
+1. the worktree's issue id is the **current run's own** id → kept;
+2. the recorded pid is **provably dead** (`os.kill(pid, 0)` raises
+   `ProcessLookupError`, or the process is a zombie) → **reaped**
+   (`owner_dead`);
+3. the recorded pid **answers** → kept (`owner_alive`), however old the
+   directory is — a live owner *is* a live audit;
+4. no usable pid (no marker, unreadable marker, malformed pid) and the
+   directory is **older than** `EXECUTION_WORKTREE_MAX_AGE_DEFAULT`
+   (24 h) → **reaped** (`stale_older_than_max_age`); younger → kept.
+
+Each decision is logged on stderr with the target path and its reason, so an
+operator can see why a tree went (or stayed). The reaper is **idempotent and
+fail-soft**: with no candidates it makes no git calls and reports nothing; a
+per-target failure is logged and recorded in the run's report and never
+raised, and when the `git worktree list` registration probe itself fails the
+target is kept — the reaper never deletes a path it cannot classify. It
+removes a registered worktree with `git worktree remove --force` (then
+`git worktree prune`) and an unregistered leftover directory directly.
+
+It is a **backstop, never the only cleanup**: `cmd_issue`'s `finally`
+still removes the worktree itself on every normal exit (pinned by
+`skill/audit/tests/test_audit_runner_exec_worktree_reaper.py`). The existing
+orphans measured on 2026-12-12 were **not** deleted by that item — removal
+stays an explicit operator decision:
+
+```bash
+git worktree remove <path> && git worktree prune
+```
+
+Regression coverage: `skill/audit/tests/test_audit_runner_exec_worktree_reaper.py`
+and `tests/test_implement_stash_hygiene.py` (`TestAuditExecWorktreeReports`).
+
 ## The main checkout is a guarded surface
 
 A linked worktree shares one object store — and, in agent workflows, one

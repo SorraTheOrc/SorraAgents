@@ -90,6 +90,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
@@ -14006,6 +14007,22 @@ def _integrate_into_dev(ctx: _AuditContext,
 #: never collide.
 _EXECUTION_WORKTREE_PREFIX = "audit-exec"
 
+#: Sidecar suffix of the owner marker written next to an execution worktree
+#: at creation (SA-0MXL2DU2X0076MVO). ``<worktree>.owner.json`` records the
+#: creating process's pid and the creation time, which is what lets the
+#: orphan reaper prove that an ``audit-exec-*`` worktree's audit is dead
+#: instead of guessing from its age alone.
+_EXECUTION_WORKTREE_MARKER_SUFFIX = ".owner.json"
+
+#: Bounded staleness (seconds) for an execution worktree whose owner cannot
+#: be proven alive or dead — no marker, or a marker without a usable pid.
+#: Only such a worktree older than this bound is reaped; a worktree with a
+#: live owner pid is never reaped (an audit cannot legitimately outlive this
+#: bound, and a killed owner is reaped immediately). A day is comfortably
+#: longer than any real audit run and short enough that orphans cannot
+#: accumulate unnoticed.
+EXECUTION_WORKTREE_MAX_AGE_DEFAULT = 24 * 60 * 60.0
+
 #: A value that looks like a git object name (short or full sha). Used to
 #: reject a mocked/garbage runner output before treating it as a resolved
 #: commit — a fake runner that answers unknown commands with a JSON success
@@ -14290,6 +14307,11 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # Root + vendored node_modules symlinks (SA-0MSGS763C006SM1B,
         # SA-0MWQZGZ83001RSO6): never npm-install inside a worktree.
         evidence.extend(_provision_worktree_dependencies(worktree_path, host_root))
+        # SA-0MXL2DU2X0076MVO (AC4): record the owning pid and creation time
+        # so the orphan reaper can prove this worktree stale if the process
+        # dies before its teardown runs (SIGKILL, rc=124 timeout). Fail-open:
+        # a marker failure only degrades the reaper to its age bound.
+        _write_execution_worktree_owner_marker(worktree_path, issue_id=issue_id)
         return worktree_path, "\n".join(evidence)
     except Exception as exc:  # noqa: BLE001 -- fail-open: fall back to launch
         return None, f"execution worktree creation error: {exc}"
@@ -14395,6 +14417,10 @@ def _remove_execution_worktree(owning_root: Path | None, runner: Runner,
                 f"Execution worktree cleanup failed for {target}: {exc}",
                 file=sys.stderr,
             )
+        # SA-0MXL2DU2X0076MVO: the sidecar owner marker dies with its
+        # worktree. Best-effort — a leftover marker only degrades the reaper
+        # to its bounded-age fallback for a path that no longer exists.
+        _remove_execution_worktree_owner_marker(target)
     # Clear registrations whose directories no longer exist (SA-0MWZAUB14008EOZQ)
     # so `git worktree list` contains no residual `audit-exec-*` entry.
     try:
@@ -14404,6 +14430,314 @@ def _remove_execution_worktree(owning_root: Path | None, runner: Runner,
             f"Execution worktree prune failed: {exc}",
             file=sys.stderr,
         )
+
+
+def _execution_worktree_marker_path(worktree_path: Path | str) -> Path:
+    """Sidecar path of an execution worktree's owner marker.
+
+    The marker lives **next to** the worktree directory (never inside it): it
+    must survive a partially-removed checkout and must never appear as
+    untracked content in the audited tree's status.
+    """
+    return Path(str(worktree_path) + _EXECUTION_WORKTREE_MARKER_SUFFIX)
+
+
+def _write_execution_worktree_owner_marker(
+    worktree_path: Path | str,
+    *,
+    issue_id: str | None = None,
+    pid: int | None = None,
+    created_at: float | None = None,
+) -> None:
+    """Record the owning pid + creation time next to *worktree_path*.
+
+    SA-0MXL2DU2X0076MVO (AC4): the orphan reaper needs to distinguish "the
+    audit that owns this worktree is dead" from "the audit is still running"
+    without guessing from the directory's age. Fail-open and never raises — a
+    marker that cannot be written only degrades the reaper to its bounded-age
+    fallback.
+    """
+    payload = {
+        "pid": int(pid if pid is not None else os.getpid()),
+        "created_at": float(created_at if created_at is not None else time.time()),
+        "issue_id": issue_id or "",
+    }
+    try:
+        _execution_worktree_marker_path(worktree_path).write_text(
+            json.dumps(payload), encoding="utf-8",
+        )
+    except OSError as exc:
+        print(
+            f"Execution worktree owner marker write failed for "
+            f"{worktree_path}: {exc} (best-effort)",
+            file=sys.stderr,
+        )
+
+
+def _read_execution_worktree_owner_marker(worktree_path: Path | str) -> dict | None:
+    """Read a worktree's owner marker; ``None`` when absent or unreadable."""
+    try:
+        payload = json.loads(
+            _execution_worktree_marker_path(worktree_path).read_text(
+                encoding="utf-8",
+            )
+        )
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _remove_execution_worktree_owner_marker(worktree_path: Path | str) -> None:
+    """Best-effort removal of a worktree's owner marker (never raises)."""
+    try:
+        _execution_worktree_marker_path(worktree_path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"Execution worktree owner marker cleanup failed for "
+            f"{worktree_path}: {exc} (best-effort)",
+            file=sys.stderr,
+        )
+
+
+def _process_state(pid: int) -> str | None:
+    """Kernel state letter for *pid* (``Z``/``X`` = defunct), else ``None``.
+
+    A SIGKILLed child whose parent has not reaped it yet still answers
+    ``os.kill(pid, 0)``; it can never run its teardown either, so a zombie
+    counts as dead for the orphan reaper. Linux-only probe: an absent
+    ``/proc`` (or an unreadable entry) is simply "unknown".
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None
+    # ``pid (comm) state ...`` — ``comm`` is parenthesised and may contain
+    # spaces or ``)`` characters, so split on the LAST ``)``.
+    _, _, remainder = stat.rpartition(")")
+    fields = remainder.split()
+    return fields[0] if fields else None
+
+
+def _execution_worktree_owner_is_dead(marker: dict | None) -> bool:
+    """True only when the marker's owning process is **provably** dead.
+
+    Fail-safe in both directions: no marker, a malformed pid, the current
+    process's own pid, an ``EPERM`` owner and any indeterminate probe answer
+    all count as *not provably dead*, so the caller falls back to its bounded
+    age rule rather than deleting something it cannot classify.
+    """
+    if not marker:
+        return False
+    pid = marker.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        # The process exists but is not ours: alive unless defunct (a zombie
+        # still answers the signal probe).
+        return _process_state(pid) in ("Z", "X", "x")
+    except OSError:
+        return False
+    return _process_state(pid) in ("Z", "X", "x")
+
+
+def _execution_worktree_age(worktree_path: Path, marker: dict | None,
+                            now: float) -> float:
+    """Age in seconds: the marker's creation time, else the directory mtime."""
+    if marker:
+        created_at = marker.get("created_at")
+        if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+            return max(0.0, now - float(created_at))
+    try:
+        return max(0.0, now - worktree_path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _registered_worktree_paths(runner: Runner) -> set[Path] | None:
+    """Resolved paths registered in ``git worktree list``; ``None`` on error.
+
+    ``None`` means the registration state is unknown, which the reaper treats
+    as a reason to keep a target (it never deletes a path it cannot
+    classify).
+    """
+    try:
+        proc = runner(["git", "worktree", "list", "--porcelain"])
+    except Exception:  # noqa: BLE001 -- fail-soft probe
+        return None
+    if proc.returncode != 0:
+        return None
+    paths: set[Path] = set()
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            paths.add(Path(line[len("worktree "):].strip()).resolve())
+    return paths
+
+
+def _execution_worktree_dirs(host_root: Path | str) -> list[Path]:
+    """``audit-exec-*`` directories under the host root's worktree root."""
+    try:
+        children = sorted((Path(host_root) / ".worklog" / "worktrees").iterdir())
+    except OSError:
+        return []
+    prefix = _EXECUTION_WORKTREE_PREFIX + "-"
+    return [
+        child for child in children
+        if child.name.startswith(prefix)
+        and child.is_dir() and not child.is_symlink()
+    ]
+
+
+def _log_execution_worktree_reaper(message: str) -> None:
+    """One stderr line per reaper decision, naming its target and reason."""
+    print(f"Orphaned execution worktree {message}", file=sys.stderr)
+
+
+def _reap_orphaned_execution_worktrees(
+    host_root: Path | str,
+    runner: Runner,
+    *,
+    exclude_issue_ids: Sequence[str] = (),
+    max_age_seconds: float = EXECUTION_WORKTREE_MAX_AGE_DEFAULT,
+    now: float | None = None,
+) -> dict:
+    """Reap orphaned ``audit-exec-*`` worktrees under *host_root* (SA-0MXL2DU2X0076MVO).
+
+    A killed or timed-out audit (SIGKILL, or the per-audit rc=124 cap) never
+    runs its teardown, so its execution worktree and ``git worktree``
+    registration persist forever — ``git worktree prune`` cannot clear them
+    because the directory still exists. This reaper is the periodic backstop:
+    it runs at audit start (``_phase_gate``) and is also safe to call from any
+    later path.
+
+    Liveness rule (AC3 + AC4), in order:
+
+    1. the target's issue id is in *exclude_issue_ids* -> **kept** (the
+       current run's own id is never reaped);
+    2. the owner marker records a pid that is **provably dead** (gone, or a
+       zombie) -> **reaped** (``owner_dead``);
+    3. the marker records a live pid -> **kept** (``owner_alive``), however
+       old the directory is: a live owner *is* a live audit;
+    4. no usable pid (no marker, unreadable marker, malformed pid) and the
+       worktree is older than *max_age_seconds* -> **reaped**
+       (``stale_older_than_max_age``); younger -> **kept** (``young``).
+
+    Idempotent and fail-soft (AC2): no candidates -> no git calls and an empty
+    report; a per-target failure is logged, recorded in ``errors`` and never
+    raised — this can never change an audit or release verdict. A registered
+    target is removed with ``git worktree remove --force`` (followed by
+    ``git worktree prune``); an unregistered directory is removed directly.
+    When the registration probe itself fails, the target is kept and reported
+    as ``registration_unknown``.
+
+    Returns ``{"reaped": [...], "skipped": [...], "errors": [...],
+    "pruned": bool}`` where reaped/skipped entries are ``{"path", "reason"}``
+    and error entries are ``{"path", "error"}``.
+    """
+    reaped: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    pruned = False
+
+    candidates = _execution_worktree_dirs(host_root)
+    if not candidates:
+        return {"reaped": reaped, "skipped": skipped, "errors": errors,
+                "pruned": pruned}
+
+    excluded = {str(issue_id) for issue_id in exclude_issue_ids}
+    current = time.time() if now is None else float(now)
+    prefix_len = len(_EXECUTION_WORKTREE_PREFIX) + 1
+    # One probe for the whole batch: a registered worktree must be removed via
+    # git (so the registration goes with it), an unregistered directory is a
+    # plain leak of a crashed ``worktree add``.
+    registered = _registered_worktree_paths(runner)
+    removed_registration = False
+
+    for worktree_path in candidates:
+        issue_id = worktree_path.name[prefix_len:]
+        if issue_id in excluded:
+            skipped.append({"path": str(worktree_path),
+                            "reason": "excluded_current_run"})
+            continue
+
+        marker = _read_execution_worktree_owner_marker(worktree_path)
+        pid = marker.get("pid") if marker else None
+        pid_known = (
+            isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+        )
+        if pid_known:
+            if not _execution_worktree_owner_is_dead(marker):
+                skipped.append({"path": str(worktree_path),
+                                "reason": "owner_alive"})
+                _log_execution_worktree_reaper(
+                    f"kept: {worktree_path} (owner_alive)"
+                )
+                continue
+            reason = "owner_dead"
+        else:
+            age = _execution_worktree_age(worktree_path, marker, current)
+            if age <= max_age_seconds:
+                skipped.append({"path": str(worktree_path), "reason": "young"})
+                _log_execution_worktree_reaper(
+                    f"kept: {worktree_path} (young: {age:.0f}s "
+                    f"<= {max_age_seconds:.0f}s)"
+                )
+                continue
+            reason = "stale_older_than_max_age"
+
+        if registered is None:
+            # Fail-soft: never delete a path whose registration we cannot
+            # classify. It stays for the next run (and the hygiene report).
+            skipped.append({"path": str(worktree_path),
+                            "reason": "registration_unknown"})
+            _log_execution_worktree_reaper(
+                f"kept: {worktree_path} (registration_unknown)"
+            )
+            continue
+
+        try:
+            if worktree_path.resolve() in registered:
+                proc = runner(["git", "worktree", "remove", "--force",
+                               str(worktree_path)])
+                if proc.returncode != 0:
+                    detail = (getattr(proc, "stderr", "") or "").strip()
+                    raise RuntimeError(
+                        f"git worktree remove failed (rc={proc.returncode})"
+                        + (f": {detail}" if detail else "")
+                    )
+                removed_registration = True
+            else:
+                shutil.rmtree(worktree_path)
+        except (OSError, RuntimeError) as exc:
+            errors.append({"path": str(worktree_path), "error": str(exc)})
+            _log_execution_worktree_reaper(
+                f"reap failed: {worktree_path} ({exc})"
+            )
+            continue
+
+        _remove_execution_worktree_owner_marker(worktree_path)
+        reaped.append({"path": str(worktree_path), "reason": reason})
+        _log_execution_worktree_reaper(f"reaped: {worktree_path} ({reason})")
+
+    if removed_registration:
+        # Clear any registration left behind by a crashed ``worktree add`` or
+        # a target whose directory vanished mid-run (same sweep as
+        # ``_remove_execution_worktree``). Best-effort.
+        try:
+            runner(["git", "worktree", "prune"])
+            pruned = True
+        except Exception as exc:  # noqa: BLE001 -- fail-soft
+            _log_execution_worktree_reaper(f"prune failed ({exc})")
+
+    return {"reaped": reaped, "skipped": skipped, "errors": errors,
+            "pruned": pruned}
 
 
 def _cleanup_active_execution_worktree() -> None:
@@ -15053,6 +15387,30 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # execution base resolves to the owning/launch root, never the framework
     # cwd (SA-0MW4ZRLSI005PHL6).
     ctx.per_audit_project_root = str(per_audit_root)
+
+    # ------------------------------------------------------------------
+    # SA-0MXL2DU2X0076MVO (AC5): reap orphaned ``audit-exec-*`` worktrees at
+    # audit start. A SIGKILLed or rc=124-timed-out audit never reaches its
+    # teardown (``cmd_issue``'s finally or the abort-signal path), so its
+    # worktree and registration persist and ``git worktree prune`` cannot
+    # clear them (the directory still exists). The reaper removes only what
+    # it can prove orphaned (dead owner pid) or bound by age, never the
+    # current run's own id, and is fail-soft: a reap failure is logged and
+    # can never change this audit's verdict.
+    # ------------------------------------------------------------------
+    reap_report = _reap_orphaned_execution_worktrees(
+        _execution_worktree_host(ctx.code_root or None, owning_root),
+        runner,
+        exclude_issue_ids=(issue_id,),
+    )
+    if reap_report["reaped"]:
+        ctx.merge_gate_evidence += (
+            "\nOrphaned execution worktree reaper:\n"
+            + "\n".join(
+                f"- reaped {entry['path']} ({entry['reason']})"
+                for entry in reap_report["reaped"]
+            )
+        )
 
     # ------------------------------------------------------------------
     # AC2 (SA-0MW4ZRLSI005PHL6): refuse to audit a main checkout that is
