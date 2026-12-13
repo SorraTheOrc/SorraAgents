@@ -13,12 +13,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import pytest
+import test_cache
 from audit.scripts import audit_runner
 from audit.tests.test_audit_runner_phase1 import (
     _make_phase1_runner,
     _phase1_child,
 )
 from audit.tests.wl_helpers import stateful_wl_side_effect
+from shared import git_sandbox as gs
 from test.scripts.run_tests import repo_has_pytest_suite
 
 
@@ -1564,6 +1566,97 @@ class TestFullSuiteCacheClassification:
         assert status == "error"
         assert sha is None
         mock_q.assert_not_called()
+
+
+def _linked_exec_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """A main checkout plus an ``audit-exec-*``-style linked worktree.
+
+    The worktree is detached at the main checkout's HEAD and carries **no**
+    ``.worklog`` of its own — exactly what the audit skill's F3 execution
+    worktree looks like. ``.worklog/`` is gitignored so both checkouts
+    fingerprint the same git state.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gs.run_git(repo, ["init", "-q"], check=True)
+    (repo / ".gitignore").write_text(".worklog/\n")
+    (repo / "tracked.txt").write_text("one\n")
+    gs.run_git(repo, ["add", "-A"], check=True)
+    gs.run_git(repo, ["commit", "-q", "-m", "init"], check=True)
+    worktree = tmp_path / "audit-exec-TEST"
+    gs.run_git(
+        repo, ["worktree", "add", "-q", "--detach", str(worktree)], check=True
+    )
+    return repo, worktree
+
+
+class TestUnifiedWorktreeCacheNamespace:
+    """An audit worktree reads the main checkout's cache (SA-0MVEJIRZ60017H4V AC5).
+
+    Before the namespace was unified, an ``audit-exec-*`` worktree resolved
+    ``cache_dir()`` to its own empty ``<git-dir>/test-cache``, so a green
+    full-suite verdict already held by the main checkout was unreachable and
+    the audit re-executed the suite cold (measured: 31 minutes per audit).
+    """
+
+    def test_preflight_serves_main_checkout_tree_entry(self, tmp_path: Path) -> None:
+        """AC5: a read-only query inside the worktree returns main's tree entry."""
+        repo, worktree = _linked_exec_worktree(tmp_path)
+        tree = test_cache.compute_tree_state(repo / ".git" / "index", cwd=repo)
+        test_cache.store(
+            "pytest",
+            tree,
+            cwd=str(repo),
+            stdout="3 passed\n",
+            stderr="",
+            exit_code=0,
+            scope="full",
+            fingerprint_kind=test_cache.FINGERPRINT_KIND_TREE,
+        )
+        assert not (worktree / ".worklog").exists()
+        assert test_cache.cache_dir(worktree) == test_cache.cache_dir(repo)
+
+        entry = test_cache.query_cached(
+            "pytest",
+            cwd=str(worktree),
+            fingerprint=tree,
+            fingerprint_kind=test_cache.FINGERPRINT_KIND_TREE,
+        )
+
+        assert entry is not None
+        assert entry["cached"] is True
+        assert entry["fingerprint_kind"] == test_cache.FINGERPRINT_KIND_TREE
+        assert entry["git_state"] == tree
+        assert entry["exit_code"] == 0
+        assert entry["scope"] == "full"
+
+    def test_preflight_classifies_main_checkout_green_run_as_fresh(
+        self, tmp_path: Path
+    ) -> None:
+        """AC5: F3's classifier reports green — no cold suite in the worktree."""
+        repo, worktree = _linked_exec_worktree(tmp_path)
+        test_cache.store(
+            "pytest",
+            test_cache.compute_git_state(str(repo)),
+            cwd=str(repo),
+            stdout="3 passed\n",
+            stderr="",
+            exit_code=0,
+            scope="full",
+        )
+
+        # The module conftest serves a patched green ``query_cached`` by
+        # default; this test must exercise the real shared-store read path.
+        with mock.patch.object(audit_runner, "query_cached", test_cache.query_cached):
+            status, sha, problems = audit_runner._classify_full_suite_cache(
+                _green_run_git_runner(),
+                cwd=str(worktree),
+                commands=["pytest"],
+            )
+
+        assert status == "green"
+        assert sha == _GREEN_RUN_HEAD
+        assert problems == []
 
 
 class TestHerdrSuiteEvidence:

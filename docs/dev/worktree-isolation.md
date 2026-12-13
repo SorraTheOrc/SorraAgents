@@ -817,13 +817,14 @@ executes a suite** (`verification["executed"] is False`). The dev-push pre-push
    (`_create_execution_worktree`, `ctx.execution_root`) and executes the suite
    there — never in the audited (main/launch) checkout. The worktree is
    removed after the run.
-3. **The isolated run's cache entries are grafted back.** Because the
-   execution worktree has no `.worklog`, its entries live under
-   `<git-dir>/test-cache` and vanish with the worktree. `mirror_cache_entries`
-   copies each missing entry into the main checkout's `.worklog/cache`
-   (never overwriting an existing entry — the dev-push hook's
-   `mirror_suite_cache` semantics), so read-only consumers and later audits
-   serve the verdict instead of re-executing.
+3. **The isolated run writes straight into the main checkout's cache.** Since
+   the cache namespace was unified (SA-0MVEJIRZ60017H4V) a linked worktree
+   resolves the main checkout's `.worklog/cache`, so the run's entries are
+   immediately visible to read-only consumers and later audits — no graft
+   needed. `mirror_cache_entries` (the historical graft for the split
+   namespace, where the execution worktree's `<git-dir>/test-cache` used to
+   vanish with the tree) is now a no-op for linked worktrees, kept as a
+   safety net for checkouts whose cache directories genuinely differ.
 4. **A verdict observed while its checkout moved is quarantined.**
    `run_cached` snapshots the guarded checkout around every executed run
    (`snapshot_own_checkout` / `compare_own_checkout_states`) and, when HEAD or

@@ -66,7 +66,10 @@ skill's read-only `query_cached(..., cwd=TARGET_PROJECT_ROOT)` continues to
 hit the same entries because both resolve the same project root.
 
 - **Storage**: `<repo>/.worklog/cache/` (fallback `<repo>/.git/test-cache/`,
-  resolved worktree-aware). Gitignored; never committed.
+  resolved worktree-aware). A linked worktree resolves its **main checkout's**
+  cache (SA-0MVEJIRZ60017H4V), so a run inside a worktree writes/reads the
+  same store the main checkout's pre-push hook, post-push verification and
+  the audit skill query. Gitignored; never committed.
 - **Invalidation**: git-state fingerprint (HEAD sha + the **content** of
   every dirty tracked/untracked path, not just the `git status --porcelain`
   path list) + 2-hour TTL. Any content change — including a second edit to a

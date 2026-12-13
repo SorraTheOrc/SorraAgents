@@ -8,7 +8,13 @@ module adds a caching layer so repeated verification is cheap:
 - **Per-repo, gitignored storage**: ``<repo>/.worklog/cache/`` when a
   ``.worklog`` directory exists, otherwise ``<repo>/.git/test-cache/``
   (resolved worktree-aware via ``git rev-parse --git-dir``). Non-git repos
-  fall back to ``<repo>/.test-cache/``.
+  fall back to ``<repo>/.test-cache/``. A **linked worktree shares its main
+  checkout's namespace** (SA-0MVEJIRZ60017H4V): it resolves to the main
+  checkout's ``.worklog/cache`` (or ``<git-common-dir>/test-cache`` when the
+  main checkout has none), so evidence recorded in either checkout is
+  visible to the other at the same git state — a worktree-local ``.worklog``
+  (the ``implement.py start`` layout) no longer forks the namespace, and an
+  audit's ``audit-exec-*`` worktree no longer starts from an empty cache.
 - **Keyed by normalized command + git-state fingerprint**: the fingerprint is
   HEAD sha plus a content hash of every path ``git status --porcelain``
   reports as dirty (tracked modifications, staged changes, deletions and
@@ -142,6 +148,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -878,29 +885,75 @@ def _fingerprint_for_cache(cwd: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_git_paths(repo_root: Path) -> tuple[Path, Path] | None:
+    """Return ``(git_dir, common_dir)`` for *repo_root*, or ``None``.
+
+    Both paths come from one ``git rev-parse --git-dir --git-common-dir``
+    call and are resolved relative to *repo_root* (the command's ``cwd``), so
+    a relative answer from a subdirectory is anchored correctly. ``None``
+    means git could not describe the directory (not a repository, or a
+    failing/timed-out git) and the caller keeps the non-git fallbacks.
+
+    A **linked worktree** is the case where the two differ: its git dir is
+    ``<git-common-dir>/worktrees/<name>`` while the common dir is the main
+    checkout's ``.git``. A submodule's git dir *is* its common dir, so a
+    submodule is never mistaken for a linked worktree.
+    """
+    output = _run_git(str(repo_root), "rev-parse", "--git-dir", "--git-common-dir")
+    if not output:
+        return None
+    lines = output.splitlines()
+    if len(lines) < 2:  # pragma: no cover - defensive
+        return None
+
+    def _absolute(value: str) -> Path:
+        path = Path(value.strip())
+        if not path.is_absolute():
+            path = repo_root / path
+        try:
+            return path.resolve()
+        except OSError:  # pragma: no cover - defensive
+            return path
+
+    return _absolute(lines[0]), _absolute(lines[1])
+
+
 def cache_dir(repo_root: str | Path) -> Path:
     """Resolve the per-repo cache directory for *repo_root*.
 
     Resolution order:
-      1. ``<repo>/.worklog/cache/`` when ``<repo>/.worklog`` exists
-      2. ``<git-dir>/test-cache/`` — git dir resolved worktree-aware via
-         ``git rev-parse --git-dir`` (``<repo>/.git`` in the main checkout;
-         inside the shared git dir for worktrees). Anything under the git dir
-         is untracked by definition.
-      3. ``<repo>/.test-cache/`` — documented fallback for non-git repos.
+      1. **Linked worktree** (``git rev-parse --git-dir`` differs from
+         ``--git-common-dir``): the *main checkout's* namespace — the main
+         checkout's ``.worklog/cache`` when it has a ``.worklog``, otherwise
+         ``<git-common-dir>/test-cache``. Both are exactly what the main
+         checkout itself resolves to, so a worktree and its main checkout
+         share one store (SA-0MVEJIRZ60017H4V). A worktree-local ``.worklog``
+         (the ``implement.py start`` layout) is deliberately ignored: it used
+         to fork the namespace and hide evidence from the other checkout.
+      2. ``<repo>/.worklog/cache/`` when ``<repo>/.worklog`` exists.
+      3. ``<git-dir>/test-cache/`` — git dir resolved worktree-aware via
+         ``git rev-parse --git-dir``. Anything under the git dir is untracked
+         by definition.
+      4. ``<repo>/.test-cache/`` — documented fallback for non-git repos.
+
+    A repository without worktrees resolves exactly as it always has (AC2).
     """
     repo_root = Path(repo_root).resolve()
     worklog = repo_root / ".worklog"
+    git_paths = _resolve_git_paths(repo_root)
+    if git_paths is not None:
+        git_dir, common_dir = git_paths
+        if git_dir != common_dir:
+            main_root = common_dir.parent if common_dir.name == ".git" else None
+            if main_root is not None and (main_root / ".worklog").is_dir():
+                return main_root / ".worklog" / "cache"
+            return common_dir / "test-cache"
+        if worklog.is_dir():
+            return worklog / "cache"
+        return git_dir / "test-cache"
+
     if worklog.is_dir():
         return worklog / "cache"
-
-    git_dir = _run_git(str(repo_root), "rev-parse", "--git-dir")
-    if git_dir:
-        git_dir_path = Path(git_dir.strip())
-        if not git_dir_path.is_absolute():
-            git_dir_path = repo_root / git_dir_path
-        return git_dir_path / "test-cache"
-
     return repo_root / ".test-cache"
 
 
@@ -1126,10 +1179,25 @@ def newest_build_artefact_mtime(cwd: str | Path | None = None) -> float | None:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """Write *text* to *path* atomically (temp file + os.replace)."""
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    """Write *text* to *path* atomically (temp file + os.replace).
+
+    The temp name carries this writer's pid plus a random suffix. Two
+    checkouts (a linked worktree and its main checkout now share one cache
+    namespace, SA-0MVEJIRZ60017H4V) can publish the same entry concurrently;
+    with a fixed ``.<name>.tmp`` name one writer's ``os.replace`` could
+    publish the other's half-written file, leaving a torn entry.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass  # the successful replace moved it
+        except OSError as exc:  # pragma: no cover - defensive
+            LOG.warning("test cache: cannot remove temp file %s (%s)", tmp, exc)
 
 
 def lookup(
@@ -1948,12 +2016,15 @@ def mirror_cache_entries(
     """Graft *source*'s cache entries into *destination*'s cache.
 
     An isolated full-suite run (the audit skill's F3 execution worktree) is a
-    linked worktree with no ``.worklog`` of its own, so :func:`cache_dir`
-    stores its entries under ``<git-dir>/test-cache`` — and ``git worktree
-    remove`` deletes that directory with the worktree. Read-only consumers
-    (subsequent audits and post-push verification) query the **main
-    checkout's** ``.worklog/cache``, so without a graft every audit re-executes
-    a suite whose verdict it already holds (WL-0MVSPZ1FH000RWET).
+    linked worktree, so :func:`cache_dir` resolves it to the **main
+    checkout's** ``.worklog/cache`` — the store read-only consumers
+    (subsequent audits and post-push verification) query. The graft is
+    therefore a **no-op for a linked worktree** since the namespaces were
+    unified (SA-0MVEJIRZ60017H4V); before that the execution worktree wrote
+    to ``<git-dir>/test-cache`` and ``git worktree remove`` deleted the
+    directory with the tree, so every audit re-executed a suite whose verdict
+    it already held (WL-0MVSPZ1FH000RWET). It is kept for checkouts whose
+    cache directories genuinely differ (e.g. an explicit destination).
 
     Mirrors the dev-push hook's ``mirror_suite_cache`` semantics: cache keys
     are content-addressed (command + git state), so copying an entry the

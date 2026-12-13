@@ -13,6 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -669,6 +670,132 @@ def test_cache_dir_falls_back_to_git_dir(git_repo: Path) -> None:
     assert not str(cache).startswith(str(git_repo / ".worklog"))
 
 
+def test_cache_dir_non_git_directory_keeps_the_documented_fallback(
+    tmp_path: Path,
+) -> None:
+    """AC2: a non-git directory still resolves <repo>/.test-cache (unchanged)."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert cache_dir(plain) == plain / ".test-cache"
+    (plain / ".worklog").mkdir()
+    assert cache_dir(plain) == plain / ".worklog" / "cache"
+
+
+# ---------------------------------------------------------------------------
+# One cache namespace across a worktree and its main checkout
+# (SA-0MVEJIRZ60017H4V AC1/AC2)
+# ---------------------------------------------------------------------------
+
+
+def _linked_worktree(repo: Path, name: str = "worktree") -> Path:
+    """Create a detached linked worktree of *repo* at its HEAD."""
+    worktree = repo.parent / name
+    git(repo, "worktree", "add", "-q", "--detach", str(worktree))
+    return worktree
+
+
+def _remove_worktree(repo: Path, worktree: Path) -> None:
+    git(repo, "worktree", "remove", "--force", str(worktree))
+
+
+def test_cache_dir_linked_worktree_shares_the_main_checkout_cache(
+    git_repo: Path,
+) -> None:
+    """AC1: a linked worktree caches in the main checkout's .worklog/cache."""
+    (git_repo / ".worklog").mkdir()
+    worktree = _linked_worktree(git_repo)
+    try:
+        expected = git_repo / ".worklog" / "cache"
+        assert cache_dir(git_repo) == expected
+        assert cache_dir(worktree) == expected
+    finally:
+        _remove_worktree(git_repo, worktree)
+
+
+def test_worktree_local_worklog_does_not_fork_the_cache_namespace(
+    git_repo: Path,
+) -> None:
+    """AC1: the `implement.py start` layout (worktree-local .worklog) is shared."""
+    (git_repo / ".worklog").mkdir()
+    worktree = _linked_worktree(git_repo)
+    # implement.py start gives the worktree its own .worklog; it must not
+    # become a second cache namespace.
+    (worktree / ".worklog").mkdir()
+    try:
+        assert cache_dir(worktree) == git_repo / ".worklog" / "cache"
+    finally:
+        _remove_worktree(git_repo, worktree)
+
+
+def test_linked_worktree_without_a_main_worklog_shares_the_main_git_dir(
+    git_repo: Path,
+) -> None:
+    """AC1: with no .worklog in the main checkout both resolve <main>/.git/test-cache."""
+    worktree = _linked_worktree(git_repo)
+    try:
+        main_cache = (git_repo / ".git" / "test-cache").resolve()
+        assert cache_dir(git_repo) == main_cache
+        assert cache_dir(worktree) == main_cache
+    finally:
+        _remove_worktree(git_repo, worktree)
+
+
+def test_plain_clone_cache_dir_is_unchanged_by_a_sibling_worktree(
+    git_repo: Path,
+) -> None:
+    """AC2: a repository without worktrees resolves exactly as before."""
+    assert cache_dir(git_repo) == (git_repo / ".git" / "test-cache").resolve()
+    (git_repo / ".worklog").mkdir()
+    assert cache_dir(git_repo) == (git_repo / ".worklog" / "cache").resolve()
+    worktree = _linked_worktree(git_repo)
+    try:
+        # Adding a linked worktree changes only the worktree's resolution.
+        assert cache_dir(git_repo) == (git_repo / ".worklog" / "cache").resolve()
+    finally:
+        _remove_worktree(git_repo, worktree)
+
+
+def test_worktree_run_is_served_from_the_main_checkout_and_back(
+    git_repo: Path,
+) -> None:
+    """AC1: a run cached in either checkout is a hit from the other.
+
+    Both checkouts sit at the same git state (a detached worktree at the main
+    checkout's HEAD, ``.worklog`` gitignored), so their fingerprints match and
+    the unified namespace makes the entry reachable from either side.
+    """
+    (git_repo / ".gitignore").write_text(".worklog/\n")
+    git(git_repo, "add", "-A")
+    git(git_repo, "commit", "-q", "-m", "ignore worklog")
+    (git_repo / ".worklog").mkdir()
+    worktree = _linked_worktree(git_repo)
+    (worktree / ".worklog").mkdir()
+    try:
+        assert compute_git_state(str(worktree)) == compute_git_state(str(git_repo))
+        calls: list[str] = []
+        runner = make_runner(calls)
+
+        # Recorded from inside the worktree...
+        first = run_cached("pytest", cwd=str(worktree), runner=runner)
+        assert first["cached"] is False
+        # ...served from the main checkout.
+        second = query_cached("pytest", cwd=str(git_repo))
+        assert second is not None
+        assert second["cached"] is True
+        assert second["stdout"] == first["stdout"]
+
+        # ...and the reverse direction: a main-checkout run is served from the
+        # worktree.
+        third = run_cached("pytest", cwd=str(git_repo), force=True, runner=runner)
+        assert third["cached"] is False
+        fourth = query_cached("pytest", cwd=str(worktree))
+        assert fourth is not None
+        assert fourth["cached"] is True
+        assert len(calls) == 2  # each direction served without executing
+    finally:
+        _remove_worktree(git_repo, worktree)
+
+
 def test_cache_entries_are_written_atomically_and_gitignored(
     git_repo: Path,
 ) -> None:
@@ -690,6 +817,89 @@ def test_cache_entries_are_written_atomically_and_gitignored(
     ).stdout
     assert "test-cache" not in status
     assert ".worklog" not in status
+
+
+# ---------------------------------------------------------------------------
+# Concurrent writers sharing one namespace (SA-0MVEJIRZ60017H4V AC3)
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_write_uses_a_unique_temp_file_per_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3: every write publishes through its own temp name.
+
+    A fixed ``.<name>.tmp`` name lets a second writer's ``os.replace``
+    publish the first writer's half-written file. Pinning distinct temp names
+    is the deterministic half of the no-torn-write contract.
+    """
+    target = tmp_path / "artifact.txt"
+    published_from: list[str] = []
+    real_replace = os.replace
+
+    def _spy(src, dst):
+        published_from.append(Path(src).name)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy)
+    test_cache._atomic_write(target, "first")
+    test_cache._atomic_write(target, "second")
+
+    assert len(published_from) == 2
+    assert published_from[0] != published_from[1]
+    assert target.read_text() == "second"
+    # Neither writer leaves its own temp file behind.
+    leftovers = [
+        entry.name
+        for entry in tmp_path.iterdir()
+        if entry.name.startswith(f".{target.name}.")
+    ]
+    assert leftovers == []
+
+
+def test_concurrent_writers_never_leave_a_torn_entry(git_repo: Path) -> None:
+    """AC3: 8 interleaved writers at one key leave a complete, valid entry.
+
+    A linked worktree now writes the same content-addressed key as its main
+    checkout, so the two can race. Each published file must be one writer's
+    complete payload — never a mix — and no temp file may survive.
+    """
+    state = compute_git_state(str(git_repo))
+    payloads = [("A" * 4096 + "\n") * 200, ("B" * 4096 + "\n") * 200]
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def _writer(index: int) -> None:
+        try:
+            barrier.wait(timeout=30)
+            store(
+                "pytest",
+                state,
+                cwd=str(git_repo),
+                stdout=payloads[index % 2],
+                stderr="",
+                exit_code=index % 2,
+            )
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert errors == []
+    entry_dir = cache_dir(git_repo) / cache_key(
+        normalize_test_command("pytest"), state
+    )
+    meta = json.loads((entry_dir / "metadata.json").read_text())
+    assert meta["git_state"] == state
+    assert meta["exit_code"] in (0, 1)
+    assert (entry_dir / "stderr.txt").read_text() == ""
+    # The published payload is one writer's *whole* output, not a mix.
+    assert (entry_dir / "stdout.txt").read_text() in payloads
+    assert list(cache_dir(git_repo).rglob("*.tmp")) == []
 
 
 def test_store_replaces_existing_entry(git_repo: Path) -> None:

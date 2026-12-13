@@ -5821,8 +5821,11 @@ def _run_tests_via_test_skill(
         file=sys.stderr,
     )
     # Graft the entries this run wrote into the caller's cache before the
-    # isolated worktree (and its <git-dir>/test-cache) is removed
-    # (WL-0MVSPZ1FH000RWET). Fail-soft: cache plumbing never changes a verdict.
+    # isolated worktree is removed (WL-0MVSPZ1FH000RWET). A linked worktree
+    # resolves the main checkout's cache directly since the namespace was
+    # unified (SA-0MVEJIRZ60017H4V), so this is a no-op there — kept as a
+    # safety net for checkouts whose cache directories genuinely differ.
+    # Fail-soft: cache plumbing never changes a verdict.
     if mirror_to is not None:
         try:
             mirror_cache_entries(project_root, mirror_to)

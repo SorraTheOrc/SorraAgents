@@ -467,10 +467,11 @@ and `--thresholds FILE` combine; inline `--threshold` wins for duplicate keys.
 > `HEAD`) when the worktree cannot hold the pushed commit, and its
 > `dev-push gate evidence` line records the resolved `root`/`head`/`pushed` and
 > whether the full-suite entry was `cached`, `executed` or `no-evidence`.
-> Because a worktree's test cache is private to it, the hook's
-> `mirror_suite_cache` copies its entries into the main checkout's
-> `.worklog/cache` so post-push verification and the audit skill (F3) still see
-> the pushed commit's green full-suite entry.
+> Because a linked worktree now shares the main checkout's cache namespace
+> (SA-0MVEJIRZ60017H4V), the worktree's pre-push gate entries are written
+> directly into the main checkout's `.worklog/cache` so post-push verification
+> and the audit skill (F3) see them without the hook's `mirror_suite_cache`
+> copy (which remains as a no-op safety net).
 >
 > The hook is only **active** when git dispatches to it. Two supported
 > mechanisms satisfy this: (a) `core.hooksPath` points at `.githooks`

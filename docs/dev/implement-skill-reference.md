@@ -3640,17 +3640,18 @@ exposed as `report["steps"]["push"]["gate_evidence"]` (`root`, `head`,
 `pushed`, `full_suite`) for `--json` consumers. The evidence path executes no
 test command and never turns a gate-accepted push into a failure.
 
-**Cache compatibility.** Cache keys stay path-independent. A worktree's cache
-directory is private and is discarded with the tree. The gate's verdict is
-**tree-keyed** (command + the pushed commit's tree SHA with
+**Cache compatibility.** Cache keys stay path-independent. A linked worktree
+shares its main checkout's cache namespace (SA-0MVEJIRZ60017H4V):
+`cache_dir()` resolves it to the main checkout's `.worklog/cache` (or
+`<git-common-dir>/test-cache` when the main checkout has none), so either
+checkout's entries are visible to the other at the same git state. The gate's
+verdict is **tree-keyed** (command + the pushed commit's tree SHA with
 `fingerprint_kind="tree"` — SA-0MW7C6BMZ00931JG), so it is the same entry a
 tree-keyed finish gate records for that tree and either consumer reuses the
-other's verdict. `.githooks/pre-push`'s `mirror_suite_cache` copies any entries
-the fresh worktree cache holds (tree-kind included) that the main checkout's
-`.worklog/cache` lacks (content-addressed, so an identical key is an identical
-run). Without it, pushing from the worktree would lose the pushed commit's
-green `scope: full` tree-kind entry as far as the main checkout's post-push
-verification and the audit skill (F3) are concerned.
+other's verdict. `.githooks/pre-push`'s `mirror_suite_cache` (a worklog-package
+template) still copies any entries the fresh worktree cache holds that the
+main checkout's cache lacks; with the unified namespace that copy is a no-op
+for linked worktrees but remains harmless for other layouts.
 
 ## A lost push race does not re-run the full suite (SA-0MWFJS9OL001ZTTC)
 
@@ -5680,7 +5681,9 @@ parent itself gets no worktree.
   > line is emitted (also in `report["steps"]["push"]["gate_evidence"]`); the
   > hook's `mirror_suite_cache` copies the worktree's cache entries into the
   > main checkout's `.worklog/cache` so the pushed commit's green full-suite
-  > entry stays visible to post-push verification and the audit. The mirroring
+  > entry stays visible to post-push verification and the audit (a no-op for
+  > linked worktrees since the namespaces were unified,
+  > SA-0MVEJIRZ60017H4V). The mirroring
   > is behaviour of the **canonical pre-push hook template** shipped by the
   > `worklog` package (`PRE_PUSH_HOOK_CONTENT`, emitted by `wl init` and kept
   > current by `wl doctor upgrade`) — not a repository-local patch, so
@@ -5811,8 +5814,10 @@ parent itself gets no worktree.
     *does* execute — the audit skill's F3 cache-miss auto-execution — it runs
     in a fresh **detached** worktree pinned at `origin/dev`
     (`_create_execution_worktree` → `ctx.execution_root`), not in the audited
-    main checkout, and its entries are grafted into the main checkout's
-    `.worklog/cache` (`mirror_cache_entries`, never overwriting an existing
+    main checkout. Because a linked worktree resolves the main checkout's
+    cache directly (SA-0MVEJIRZ60017H4V), the run's entries land in
+    `.worklog/cache` without a graft; `mirror_cache_entries` is kept as a
+    no-op safety net for that path (it never overwrites an existing entry).
     entry). A run that observes its checkout move mid-execution is quarantined
     (`state_changed_during_run`, exit `75`) and is never triaged into a
     `test-failure` item. See

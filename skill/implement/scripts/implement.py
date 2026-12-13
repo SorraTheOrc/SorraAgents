@@ -6705,9 +6705,10 @@ def _resolve_post_push_verification(
     the full suite against this exact commit and cached the result.
 
     The pushed-commit checkout (``worktree_path``) is queried first, then the
-    main checkout's cache (``repo_root``) as the documented fallback: the
-    pre-push hook mirrors its entry into the main-checkout
-    ``.worklog/cache``, while a worktree's own cache directory is separate.
+    main checkout's cache (``repo_root``) as the documented fallback: since
+    the namespace was unified (SA-0MVEJIRZ60017H4V) a linked worktree
+    resolves the main checkout's ``.worklog/cache`` directly, so the two
+    queries read the same store and the historical mirroring is a no-op.
 
     **Tree-keyed first** (SA-0MWAXC5TD00461FN): the dev-push gate binds its
     verdict to the pushed commit's tree SHA with ``fingerprint_kind="tree"``
