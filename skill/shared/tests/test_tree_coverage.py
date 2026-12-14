@@ -2578,19 +2578,27 @@ class _ProseRunner:
 
     Accepts any work-item id (the regression fixture uses a ``WL-`` id, the
     review fixtures use ``SA-`` ids), so it is not tied to one project prefix.
+    Pass ``criteria`` to serve migrated-store AC rows as well; the description
+    is still served so marker readers can read it.
     """
 
     def __init__(
         self,
         descriptions: dict[str, str],
         children: dict[str, list[dict]] | None = None,
+        criteria: dict[str, list[dict]] | None = None,
     ):
         self._descriptions = descriptions
         self._children = children or {}
+        self._criteria = criteria
         #: Titles of every ``wl create`` call, in call order.
         self.created: list[str] = []
+        #: Every ``wl create`` command, in call order.
+        self.create_commands: list[list[str]] = []
         #: Comment bodies added, in call order.
         self.comments: list[str] = []
+        #: Every ``wl update`` command, in call order.
+        self.updates: list[list[str]] = []
         self.advanced = False
 
     @staticmethod
@@ -2605,8 +2613,14 @@ class _ProseRunner:
         target = self._target(tokens)
 
         if "ac" in tokens:
-            # Migrated store, no AC rows: the prose fallback is exercised.
-            return _FakeResult(json.dumps({"success": True, "criteria": []}))
+            # Without ``criteria`` this is the migrated store with no AC rows,
+            # so the prose fallback is exercised.
+            rows = (
+                self._criteria.get(target, [])
+                if self._criteria is not None
+                else []
+            )
+            return _FakeResult(json.dumps({"success": True, "criteria": rows}))
         if "list" in tokens and "--parent" in tokens:
             return _FakeResult(
                 json.dumps(
@@ -2625,11 +2639,14 @@ class _ProseRunner:
             if "--title" in tokens:
                 title = tokens[tokens.index("--title") + 1]
             self.created.append(title)
+            self.create_commands.append(tokens)
+            new_id = f"SA-NEW{len(self.create_commands)}"
             return _FakeResult(
-                json.dumps({"success": True, "workItem": {"id": "SA-NEW"}})
+                json.dumps({"success": True, "workItem": {"id": new_id}})
             )
         if "update" in tokens:
             self.advanced = True
+            self.updates.append(tokens)
             return _FakeResult(json.dumps({"success": True}))
         if "comment" in tokens:
             if "add" in tokens and "--comment" in tokens:
@@ -2749,3 +2766,491 @@ class TestKeyFilesBlockCoverageReview:
         assert runner.advanced is False
         assert not any(title.startswith("Close coverage gap:") for title in runner.created)
         assert not any("tree_coverage.py" in title for title in runner.created)
+
+
+# =========================================================================
+# 10. Parent-AC marker contract, Eight-stub replay and coverage-stub accounting
+# =========================================================================
+
+_MARKER_RED = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red tracer bullet: the parent-AC marker reader is not implemented yet "
+        "(WL-0MXMREJAL000B1OH)"
+    ),
+)
+
+_STUB_RED = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red tracer bullet: coverage-stub accounting is not implemented yet "
+        "(WL-0MXMREJAL000B1OH)"
+    ),
+)
+
+
+def _ac_section(acs: list[str]) -> str:
+    """Render *acs* as a prose ``## Acceptance Criteria`` section."""
+    return "## Acceptance Criteria\n" + "\n".join(f"- {ac}" for ac in acs) + "\n"
+
+
+class TestParseParentAcMarkers:
+    """Unit pins for ``parse_parent_ac_markers(description, ac_count=None)``.
+
+    Contract: the reader returns ``{"positions": [...], "warnings": [...]}``.
+    Positions are 1-based indices into the parent's reviewed AC order (table
+    rows when migrated, prose bullets otherwise), de-duplicated and sorted.
+    ``ac_count`` is the optional upper bound used to reject out-of-range
+    positions with a warning while keeping valid siblings in the same marker.
+    """
+
+    @_MARKER_RED
+    def test_single_position(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent AC:** 4")
+
+        assert result["positions"] == [4]
+        assert result["warnings"] == []
+
+    @_MARKER_RED
+    def test_multiple_positions(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent AC:** 1, 4, 6")
+
+        assert result["positions"] == [1, 4, 6]
+        assert result["warnings"] == []
+
+    @_MARKER_RED
+    def test_space_separated_tokens(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent AC:** 1 4 6")
+
+        assert result["positions"] == [1, 4, 6]
+
+    @_MARKER_RED
+    def test_hyphen_numeric_range(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent AC:** 1-3, 6")
+
+        assert result["positions"] == [1, 2, 3, 6]
+        assert result["warnings"] == []
+
+    @_MARKER_RED
+    def test_en_dash_numeric_range_with_plural_label(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent ACs:** 1–3, 6")
+
+        assert result["positions"] == [1, 2, 3, 6]
+        assert result["warnings"] == []
+
+    @_MARKER_RED
+    def test_ac_prefixed_tokens(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers("**Covers parent AC:** AC1, AC 4")
+
+        assert result["positions"] == [1, 4]
+        assert result["warnings"] == []
+
+    @_MARKER_RED
+    def test_case_insensitive_label_with_optional_plural(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        for label in (
+            "**covers parent ac:** 2",
+            "**COVERS PARENT ACS:** 2",
+        ):
+            result = parse_parent_ac_markers(label)
+            assert result["positions"] == [2], label
+            assert result["warnings"] == [], label
+
+    @_MARKER_RED
+    def test_marker_line_anywhere_in_description(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        description = (
+            "# Child title\n\nSome prose first.\n\n"
+            "**Covers parent AC:** 3\n\nMore prose after.\n"
+        )
+
+        result = parse_parent_ac_markers(description)
+
+        assert result["positions"] == [3]
+
+    @_MARKER_RED
+    def test_out_of_range_position_warns_and_valid_siblings_still_apply(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers(
+            "**Covers parent AC:** 1, 9, 3", ac_count=3
+        )
+
+        assert result["positions"] == [1, 3]
+        assert result["warnings"]
+        assert any("9" in warning for warning in result["warnings"])
+
+    @_MARKER_RED
+    def test_unparseable_token_warns_and_valid_siblings_still_apply(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers(
+            "**Covers parent AC:** 1, banana, 3", ac_count=3
+        )
+
+        assert result["positions"] == [1, 3]
+        assert result["warnings"]
+        assert any("banana" in warning for warning in result["warnings"])
+
+    @_MARKER_RED
+    def test_absent_marker_returns_no_positions_and_no_warnings(self):
+        from shared.tree_coverage import parse_parent_ac_markers
+
+        result = parse_parent_ac_markers(
+            "## Acceptance Criteria\n- A child criterion\n"
+        )
+
+        assert result["positions"] == []
+        assert result["warnings"] == []
+
+
+class TestMarkerCoverageIntegration:
+    """Markers pre-seed coverage so a marker-covered parent creates no stubs."""
+
+    @_MARKER_RED
+    def test_marker_covered_parent_proceeds_and_creates_no_stub_children(self):
+        parent_acs = ["Parent criterion alpha", "Parent criterion beta"]
+        children = [
+            {"id": "SA-C1", "title": "Feature one"},
+            {"id": "SA-C2", "title": "Feature two"},
+        ]
+        descriptions = {
+            "SA-P1": _ac_section(parent_acs),
+            "SA-C1": (
+                "**Covers parent AC:** 1\n\n"
+                + _ac_section(["Completely unrelated child work one"])
+            ),
+            "SA-C2": (
+                "**Covers parent AC:** 2\n\n"
+                + _ac_section(["Completely unrelated child work two"])
+            ),
+        }
+
+        review_runner = _ProseRunner(
+            descriptions, children={"SA-P1": children}
+        )
+        review = run_coverage_review("SA-P1", runner=review_runner)
+        assert review["recommendation"] == "proceed"
+
+        apply_runner = _ProseRunner(
+            descriptions, children={"SA-P1": children}
+        )
+        result = apply_coverage_review("SA-P1", runner=apply_runner)
+        assert result["action"] == "proceed"
+        assert result["created_children"] == []
+        assert apply_runner.created == []
+
+
+#: Live parent ACs of WL-0MXM21EC800532WG, verbatim from the worklog store.
+#: The live item has eight ACs (matching the eight deleted ``Close coverage
+#: gap:`` stubs this fixture replays); the plan prose's "seven" is a miscount.
+_WL_0MXM21EC800532WG_PARENT_ID = "WL-0MXM21EC800532WG"
+_WL_0MXM21EC800532WG_PARENT_ACS = [
+    "**Lease held for a live audit.** While an admitted audit's dispatched pane is live, herdr keeps that audit's proxy lease fresh (renew inside the proxy TTL). Verified by a test that advances a fake clock past the lease TTL with a live pane and asserts a renew (not a lapse) and that the proxy stub still reports the budget saturated.",
+    "**No second audit admitted while one is live.** With `cap=1`, a second audit candidate in any project is refused as `audit-budget-saturated` for as long as the first audit pane is live — including after more than two lease TTLs of wall-clock time. Verified by a regression test that reproduces the reported symptom (fake clock across TTLs, multiple projects, live panes) and fails before the fix.",
+    "**Terminal paths release promptly.** A completed, aborted, pane-closed or crashed audit releases its lease (or lets it expire) and never blocks the budget afterwards; the existing pane-close and claim-pipeline release paths keep working. Verified by tests for each terminal path.",
+    "**Renewal failure never kills a running audit.** An unreachable/failing proxy at renew time is recorded as evidence and leaves the audit running, while new admissions still fail closed with a named reason. Verified by tests for `unreachable`/`timeout`/`404` renew outcomes.",
+    "**Local evidence reflects live audits.** The host dispatch ledger's reported live audit count includes a long-running audit whose pane is live (pane-aware counting and/or heartbeat refresh) and drops it once the pane closes, so the `audit-budget-divergence` evidence no longer reports `live: 0` for running audits. Verified by unit tests on the counting helper.",
+    "**Decision-log traceability.** Every renew, lapse and renewal failure is recorded under a named reason token in the downtime decision log, so an operator can explain a dispatch tick from the log alone.",
+    "**Validation.** The reproduction/regression tests from AC2 pass, and the changed-scope test gate plus the full project suite pass with the change.",
+    "**Documentation.** `docs/dev/downtime-dispatcher.md` (audit-lease section) documents lease renewal across the audit's lifetime, the renewal cadence, the proxy TTL relationship and the failure modes; `CONFIG.md` is updated if a new knob is introduced. All related documentation is updated.",
+]
+
+#: The six live feature children of WL-0MXM21EC800532WG, with their verbatim
+#: titles/ACs from the worklog store and the parent markers that declare their
+#: parent-AC coverage (the marker writer is the linked SorraAgents follow-up).
+_WL_0MXM21EC800532WG_CHILDREN = [
+    {
+        "id": "WL-0MXMH5GFK0072VBX",
+        "title": "Red regression tests: audit lease lapses while an audit runs",
+        "marker": "2, 7",
+        "acs": [
+            "A regression test in `packages/herdr/src/downtime-worker.audit-lease-renewal.test.ts` drives one dispatch tick per simulated hour across >2 TTLs with `cap=1`, a live audit pane in project A and an audit candidate in project B, and asserts the B candidate is refused with reason `audit-budget-saturated`; the assertion is on the refusal, not on an incidental error.",
+            "The test is proven RED on the pre-fix tree for the documented reason, and that evidence is recorded as a comment on the parent item (expected-versus-actual of the failing assertion; no `--force`-style skips).",
+            "The fake clock is injected (`now`/clock seam threaded through the tick and the proxy stub) — no test sleeps on real time, and the whole file runs in under a second.",
+            "The proxy stub models the shipped contract: `POST …/audit/lease` grants `cap=1` with `expires_at = acquired_at + 3600 s`, `GET …/audit/availability` derives `live`/`available` from the stub's own lease registry, and `POST …/audit/lease/renew` extends an existing session only.",
+            "Unit-test skeletons are authored for the renewal-decision outcome matrix (renew / skip / escalate, plus `unreachable`, `timeout` and `404` failure arms) and for the pane-aware live-audit count; each skeleton is skipped with an explicit `TODO(<feature item id>)` until its implementation item lands, and the skip is removed by that item.",
+            "Running the changed-scope gate for this item passes (the new file's failures are the intended RED assertions, tracked as `it.fails`/`test.fails` only where the implementation item is still open).",
+        ],
+    },
+    {
+        "id": "WL-0MXMH5P790053EKZ",
+        "title": "Renewal decision helper and named reason tokens",
+        "marker": "4, 6",
+        "acs": [
+            "`decideAuditLeaseRenewal({ itemId, paneId, severity, now, lastRenewAt, leaseExpiresAt, renewCount, ttlMs, livePaneIds })` returns exactly one of `renew` (with the item-derived session id `herdr-audit-<itemId>` and the next-due timestamp), `skip` (with reason `pane-not-live`, `not-due` or `no-lease`) or `escalate` (with reason `renewal-bound-exceeded`), and never throws on partial input.",
+            "Renewal is due when the served `expiresAt` is within one third of the TTL of expiry, or — when no expiry is served — when `now >= lastRenewAt + interval` with a default interval of 10 minutes and a floor of 60 s.",
+            "A pane that is absent from the caller's trusted `livePaneIds` is NEVER renewed (`pane-not-live`), and an UNKNOWN pane projection (`undefined`) is treated as not-live (fail closed) — the helper can never keep a closed audit's lease alive.",
+            "An escalation is evidence-only: once a renewal count/time bound is exceeded the arm is `escalate`, and the helper never expresses a release — releasing a genuinely-held lease is not representable in its return type.",
+            "The names `audit-lease-renewed`, `audit-lease-renew-failed`, `audit-lease-renewal-bounded` and `audit-lease-lapse-observed` exist in `downtime-log-budget.ts` as exported constants alongside the existing `AUDIT_BUDGET_*` tokens, are accepted by the decision-log event type, and are covered by unit tests asserting the exact strings.",
+            "Unit tests cover the full outcome matrix including `unreachable`/`timeout`/`http-404` mapping of renew outcomes to failure evidence (the mapping is a helper in the same module, not in the caller).",
+        ],
+    },
+    {
+        "id": "WL-0MXMH5WB10025E19",
+        "title": "Renew live audit leases from the pane sweep",
+        "marker": "1, 2",
+        "acs": [
+            "A renewal pass runs on the dispatcher's existing pane-maintenance cadence (fire-and-forget, cadence-bounded, never on the pre-dispatch await path) and, for every host-ledger `kind: \"audit\"` entry whose `paneId` is in the trusted live-pane projection, calls `AuditLeaseClient.renew('herdr-audit-<itemId>')` when the decision helper says `renew`.",
+            "With the fake clock advancing past one and two proxy TTLs and a live pane, the F1 regression test turns from RED to GREEN: a renew is observed before each expiry, the stub still reports the budget saturated, and the project-B candidate stays refused as `audit-budget-saturated`.",
+            "A failed renew (`unreachable` / `timeout` / `http-404`) is recorded as evidence under `audit-lease-renew-failed` (with the failure arm as `detail`) and the audit is left running — no release, no pane action, no dispatch outcome change; a `404` (lost/expired lease) additionally emits `audit-lease-lapse-observed` and marks the local renewal state lost, so the next pass re-acquires rather than silently believing the lease is held, and the lapse is explainable from the decision log alone (parent AC6).",
+            "Each successful renew appends one `audit-lease-renewed` decision-log entry (rate-limited by the existing decision-log min interval so a quiet hour is not flooded) and refreshes the ledger entry's `heartbeatAt`, so the 2 h stale reap cannot drop a live multi-hour audit from the ledger.",
+            "An audit whose renewal count exceeds the bound emits `audit-lease-renewal-bounded` once per episode and keeps renewing (fail closed: a live audit's lease is never released), so a wedged-but-alive pane is operator-visible without re-creating the concurrency bug.",
+            "Renewal stops with the pane: after the pane is closed or the claim pipeline aborts, no further renew is issued for that item on any later pass, and the existing release path is the only call that touches the lease (asserted by a test that closes the pane and ticks twice more).",
+            "The changed-scope gate for this item passes, including the existing `downtime-worker.dispatch-audit-lease.test.ts` acquire/release cover.",
+        ],
+    },
+    {
+        "id": "WL-0MXMH6G3N008JNCU",
+        "title": "Pane-aware live audit evidence in the divergence log",
+        "marker": "5",
+        "acs": [
+            "`readAuditLocalEvidence` accepts an optional trusted live-pane projection and, when it is present, counts `kind: \"audit\"` entries by pane liveness (`reduceLedgerCounts`) instead of freshness alone.",
+            "When the pane projection is UNKNOWN (a failed `herdr pane list`), the read falls back to the freshness count — matching the tri-state contract used by `readHostBudgetStatus` — and the returned evidence records which rule produced the figure (e.g. a `source: \"pane-aware\" | \"freshness\"` field) so the log entry is self-describing.",
+            "With a multi-hour live audit entry (heartbeat older than 2 h but a live pane, plus the heartbeat refresh from F3) the reported `live` count is `>= 1` and `detectAuditDivergence` no longer emits a divergence for the observed `proxy {live:1,cap:1,available:false}` / `local {live:0}` shape.",
+            "Once the pane closes (pane gone, entry released or stale) the count drops back to `0` — asserted in the same unit test, so the change cannot masquerade as a permanent hold.",
+            "Unit tests cover the counting helper's three input shapes (pane-aware with live pane, pane-aware with unknown panes, entry whose pane is absent) and the divergent/agreeing evidence pair; the `audit-budget-divergence` event shape is unchanged for consumers that already parse it apart from the added `source` field.",
+            "The `readAuditLocalEvidence` caller in `index.ts` (`getActiveAudit`) threads the SAME `hostBudgetLivePanes(...)` projection the admission path uses, with no extra pane-list subprocess on the refusing path.",
+        ],
+    },
+    {
+        "id": "WL-0MXMH6LZG0060SFY",
+        "title": "Terminal paths stop renewal then release the lease",
+        "marker": "3",
+        "acs": [
+            "Table-driven tests cover the four terminal paths — audit completes (pane exits), claim-pipeline abort (`downtime-worker.dispatch-claims.ts` rollback), pane close (reaper `releaseAuditLease`), and process crash (no renewal at all) — and each asserts the lease is released or expires within one TTL and the budget is available again afterwards.",
+            "Ordering is pinned: on a pane close or claim abort the renewal pass issued in the same tick cannot re-renew the session — a test closes the pane and runs two further renewal passes with an unchanged clock and asserts no renew call is made.",
+            "The existing pane-close release (`pane-close-reaper.ts`) and claim-pipeline release keep passing unchanged; no release path is removed, reordered ahead of its log record, or made conditional on the new renewal state.",
+            "A crash leaves no renewal behind: the pass is in-process only (no persisted timer/daemon), so restarting herdr performs no renew for a lease whose pane is gone; asserted by a test that re-creates the pass with a stale ledger entry and an empty live-pane projection.",
+            "An audit whose pane is live but whose claim was abandoned is not renewed indefinitely: the trusted live-pane projection wins (it is the same source `sweepClosedPanes` uses), so a pane the reaper closes stops being renewed on the next pass.",
+            "The changed-scope gate passes, including `pane-close-reaper` and `downtime-worker.dispatch-audit-lease` cover.",
+        ],
+    },
+    {
+        "id": "WL-0MXMH6RVU003YZY6",
+        "title": "Document audit lease renewal lifetime and failure modes",
+        "marker": "8",
+        "acs": [
+            "The audit-lease section of `docs/dev/downtime-dispatcher.md` documents: acquire-on-admission, renewal by the pane sweep, the default 10-minute cadence with its floor/ceiling and the served-`expiresAt` rule, the relationship to the shipped 1 h proxy TTL, and that renewal stops when the pane stops being live.",
+            "The same section documents the failure modes table (`unreachable`, `timeout`, `404` lost lease → re-acquire, `audit-lease-renewal-bounded` escalation) and states explicitly that renewal never releases a lease and a failed renew never stops a running audit.",
+            "The decision-log evidence tokens (`audit-lease-renewed`, `audit-lease-renew-failed`, `audit-lease-renewal-bounded`, `audit-lease-lapse-observed`) are listed with what each proves, next to the existing `audit-budget-divergence` token, and the doc's file-reference table names the new renewal module and its exports.",
+            "The stale claim that a leaked lease is bounded by the proxy's own expiry is removed or corrected everywhere it appears (`docs/dev/downtime-dispatcher.md`, code comments in `index.ts`), replaced by the real backstops.",
+            "The local live-audit evidence description reflects the pane-aware count with its freshness fallback and provenance field.",
+            "`CONFIG.md` documents any new knob introduced by F3 (renew interval override and its bounds); if no knob ships, the doc says the cadence is a constant, and the item records that decision.",
+            "A docs lint/link check and the changed-scope gate pass.",
+        ],
+    },
+]
+
+
+class TestReplayWL0MXM21EC800532WG:
+    """Fixture replay of WL-0MXM21EC800532WG (the eight-stub reproduction).
+
+    The live parent has eight ACs; all six feature children carry a marker
+    covering them (union = 1..8). With markers trusted the review returns
+    ``proceed`` and creates no stub children — the pre-fix review created
+    eight ``Close coverage gap:`` stubs for those same criteria.
+    """
+
+    @staticmethod
+    def _children() -> list[dict]:
+        return [
+            {
+                "id": child["id"],
+                "title": child["title"],
+                "status": "completed",
+            }
+            for child in _WL_0MXM21EC800532WG_CHILDREN
+        ]
+
+    @staticmethod
+    def _descriptions() -> dict[str, str]:
+        descriptions = {
+            _WL_0MXM21EC800532WG_PARENT_ID: _ac_section(
+                _WL_0MXM21EC800532WG_PARENT_ACS
+            )
+        }
+        for child in _WL_0MXM21EC800532WG_CHILDREN:
+            descriptions[child["id"]] = (
+                f"**Covers parent AC:** {child['marker']}\n\n"
+                + _ac_section(child["acs"])
+            )
+        return descriptions
+
+    @staticmethod
+    def _criteria() -> dict[str, list[dict]]:
+        criteria = {
+            _WL_0MXM21EC800532WG_PARENT_ID: [
+                ac_row(
+                    text,
+                    position,
+                    work_item_id=_WL_0MXM21EC800532WG_PARENT_ID,
+                    row_id=f"WL-AP{position:02d}",
+                )
+                for position, text in enumerate(
+                    _WL_0MXM21EC800532WG_PARENT_ACS
+                )
+            ]
+        }
+        for child_index, child in enumerate(
+            _WL_0MXM21EC800532WG_CHILDREN
+        ):
+            criteria[child["id"]] = [
+                ac_row(
+                    text,
+                    position,
+                    work_item_id=child["id"],
+                    row_id=f"WL-AC{child_index}{position:02d}",
+                )
+                for position, text in enumerate(child["acs"])
+            ]
+        return criteria
+
+    @_MARKER_RED
+    def test_prose_replay_proceeds_and_creates_no_stub_children(self):
+        """The eight-stub reproduction becomes a no-op under markers."""
+        parent = _WL_0MXM21EC800532WG_PARENT_ID
+        runner = _ProseRunner(
+            self._descriptions(), children={parent: self._children()}
+        )
+
+        review = run_coverage_review(parent, runner=runner)
+        assert review["recommendation"] == "proceed"
+
+        apply_runner = _ProseRunner(
+            self._descriptions(), children={parent: self._children()}
+        )
+        result = apply_coverage_review(parent, runner=apply_runner)
+        assert result["created_children"] == []
+        assert apply_runner.created == []
+
+    @_MARKER_RED
+    def test_migrated_table_replay_proceeds_and_creates_no_stub_children(self):
+        """The same fixture works when parent/child rows come from the table."""
+        parent = _WL_0MXM21EC800532WG_PARENT_ID
+        runner = _ProseRunner(
+            self._descriptions(),
+            children={parent: self._children()},
+            criteria=self._criteria(),
+        )
+
+        review = run_coverage_review(parent, runner=runner)
+        assert review["recommendation"] == "proceed"
+        assert review["parent_acs"] == _WL_0MXM21EC800532WG_PARENT_ACS
+
+        apply_runner = _ProseRunner(
+            self._descriptions(),
+            children={parent: self._children()},
+            criteria=self._criteria(),
+        )
+        result = apply_coverage_review(parent, runner=apply_runner)
+        assert result["created_children"] == []
+        assert apply_runner.created == []
+
+
+class TestCoverageStubAccounting:
+    """Generated coverage stubs are tagged, reported separately, and inert."""
+
+    @_STUB_RED
+    def test_is_coverage_stub_child_mirrors_the_triage_predicate(self):
+        from shared.tree_coverage import is_coverage_stub_child
+
+        assert is_coverage_stub_child({"tags": ["coverage-stub"]}) is True
+        assert (
+            is_coverage_stub_child({"tags": "bug, coverage-stub"}) is True
+        )
+        assert (
+            is_coverage_stub_child(
+                {"tags": ["coverage-stub"], "status": "completed"}
+            )
+            is True
+        )
+        assert is_coverage_stub_child({"tags": []}) is False
+        assert is_coverage_stub_child({}) is False
+        assert (
+            is_coverage_stub_child(
+                {"title": "Close coverage gap: X", "tags": []}
+            )
+            is False
+        )
+
+    @_STUB_RED
+    def test_stub_only_closure_tags_stubs_reports_them_and_does_not_advance(self):
+        parent_desc = _ac_section(
+            ["Support user authentication via OAuth login"]
+        )
+        child_desc = _ac_section(["OAuth support"])
+        runner = _ProseRunner(
+            {"SA-01": parent_desc, "SA-02": child_desc},
+            children={
+                "SA-01": [
+                    {"id": "SA-02", "title": "Child", "status": "open"}
+                ]
+            },
+        )
+
+        result = apply_coverage_review("SA-01", runner=runner)
+
+        assert result["action"] == "auto_close"
+        created = result["created_children"]
+        assert created
+        create_cmd = next(
+            cmd for cmd in runner.create_commands if "create" in cmd
+        )
+        assert "--tags" in create_cmd
+        tags = create_cmd[create_cmd.index("--tags") + 1]
+        assert "coverage-stub" in [tag.strip() for tag in tags.split(",")]
+        stub_children = result["review"]["stub_children"]
+        assert {entry["id"] for entry in stub_children} == set(created)
+        # Pure-gate contract: the review issues no stage update. The plan's
+        # "advanced is False" is pinned through the runner's observed stage
+        # write rather than a result key (SA-0MXN5Y46N007SN78 removed the key).
+        assert runner.advanced is False
+        assert runner.updates == []
+
+    @_STUB_RED
+    def test_stub_only_child_set_is_reported_and_never_vacuously_proceeds(self):
+        parent_desc = _ac_section(
+            ["Support user authentication via OAuth login"]
+        )
+        stub_child = {
+            "id": "SA-STUB",
+            "title": "Close coverage gap: Support user authentication",
+            "tags": ["coverage-stub"],
+            "status": "completed",
+        }
+        descriptions = {
+            "SA-01": parent_desc,
+            "SA-STUB": _ac_section(["OAuth support"]),
+        }
+
+        review_runner = _ProseRunner(
+            descriptions, children={"SA-01": [stub_child]}
+        )
+        review = run_coverage_review("SA-01", runner=review_runner)
+        assert review["recommendation"] != "proceed"
+        assert {entry["id"] for entry in review["stub_children"]} == {
+            "SA-STUB"
+        }
+
+        apply_runner = _ProseRunner(
+            descriptions, children={"SA-01": [stub_child]}
+        )
+        result = apply_coverage_review("SA-01", runner=apply_runner)
+        assert result["action"] != "proceed"
+        assert apply_runner.advanced is False
+        assert apply_runner.updates == []
