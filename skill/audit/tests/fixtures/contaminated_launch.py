@@ -198,6 +198,13 @@ def _build_origin(root: Path, submodule_src: Path, *,
     (work / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
     (work / "src").mkdir()
     (work / "src" / "main.py").write_text("print('base')\n", encoding="utf-8")
+    # A minimal tracked pytest suite so the F3 execution worktree passes its
+    # pre-flight validation (SA-0MWZAU93A0076S3D): a repo with no resolvable
+    # suite command is (correctly) not an execution base.
+    (work / "tests").mkdir()
+    (work / "tests" / "test_smoke.py").write_text(
+        "def test_smoke():\n    assert True\n", encoding="utf-8"
+    )
     # Track the submodule as a gitlink + .gitmodules entry.
     subprocess.run(
         ["git", "-c", "protocol.file.allow=always", "submodule", "add",

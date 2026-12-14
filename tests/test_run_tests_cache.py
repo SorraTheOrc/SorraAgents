@@ -172,6 +172,51 @@ def test_summary_reports_cache_miss_clearly(
     assert "no cached result" in out.lower() or "not cached" in out.lower()
 
 
+def test_summary_serves_a_run_cached_in_a_linked_worktree(
+    cache_repo: Path,
+    fake_run: list[str],
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC1 (SA-0MVEJIRZ60017H4V): worktree and main checkout share one cache.
+
+    The linked worktree carries its own ``.worklog`` (the ``implement.py
+    start`` layout) and sits at the main checkout's git state, so a suite run
+    in either checkout is served by ``--summary`` in the other without
+    executing anything.
+    """
+    (cache_repo / ".gitignore").write_text(".worklog/\n")
+    git(cache_repo, "add", "-A")
+    git(cache_repo, "commit", "-q", "-m", "ignore worklog")
+    worktree = cache_repo.parent / "worktree"
+    git(cache_repo, "worktree", "add", "-q", "--detach", str(worktree))
+    (worktree / ".worklog").mkdir()
+    try:
+        # Recorded from inside the worktree...
+        monkeypatch.setattr(rt, "detect_project_root", lambda: worktree)
+        assert run_main(["--suite", "pytest", "--json"]) == 0
+        assert len(fake_run) == 1  # executed once, in the worktree
+        capsys.readouterr()
+
+        # ...served by --summary from the main checkout.
+        monkeypatch.setattr(rt, "detect_project_root", lambda: cache_repo)
+        assert run_main(["--suite", "pytest", "--summary"]) == 0
+        assert len(fake_run) == 1  # nothing re-executed
+        assert "Tests  12 passed (12)" in capsys.readouterr().out
+
+        # ...and the reverse direction: a main-checkout run (``--force``
+        # rewrites the entry) is served from inside the worktree.
+        assert run_main(["--suite", "pytest", "--force", "--json"]) == 0
+        assert len(fake_run) == 2
+        capsys.readouterr()
+        monkeypatch.setattr(rt, "detect_project_root", lambda: worktree)
+        assert run_main(["--suite", "pytest", "--summary"]) == 0
+        assert len(fake_run) == 2
+        assert "Tests  12 passed (12)" in capsys.readouterr().out
+    finally:
+        git(cache_repo, "worktree", "remove", "--force", str(worktree))
+
+
 def test_summary_json_reports_cached_scope(
     cache_repo: Path, fake_run: list[str], capsys: pytest.CaptureFixture
 ) -> None:

@@ -237,7 +237,11 @@ class TestInstalledHookBehaviour:
 
         assert result.returncode == 0, result.stderr
         assert marker.exists(), "installed hook did not invoke wl sync"
-        assert marker.read_text(encoding="utf-8").strip() == "sync"
+        # The hook bounds the sync and passes --if-idle so a contended lock
+        # skips instead of queueing (SA-0MXAWIJUT001A18P).
+        recorded = marker.read_text(encoding="utf-8").split()
+        assert recorded and recorded[0] == "sync"
+        assert "--if-idle" in recorded
 
     def test_skip_env_bypasses_wl_sync(self, sandbox):
         hook = self._install(sandbox)

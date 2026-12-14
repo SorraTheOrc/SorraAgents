@@ -86,11 +86,11 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-import configparser
 import contextlib
 import errno
 import fnmatch
 import functools
+import inspect
 import json
 import logging
 import os
@@ -118,7 +118,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -133,9 +133,14 @@ from import_guard import guard_shared_import
 
 try:
     from shared.code_freeze import is_code_freeze_active
+    from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
     from shared.herdr_session import HerdrSessionClient, agent_name_for_child
+    from shared.key_files import (
+        dirty_file_matches_key_files,
+        extract_key_files_from_description,
+    )
     from shared.repo_lock import DEFAULT_LOCK_RELPATH as _REPO_LOCK_RELPATH
     from shared.repo_lock import RepoLock, release_repo_lock
     from shared.skill_extensions import (
@@ -153,6 +158,12 @@ try:
         ENV_LOCK_TOKEN,
         WorkItemLock,
         lock_file_path,
+    )
+    from shared.worktree_deps import (
+        ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
+    )
+    from shared.worktree_deps import (
+        iter_declared_submodule_paths as _iter_declared_submodule_paths,
     )
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
@@ -2427,8 +2438,8 @@ def _start_on_holds(
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    reference = now or datetime.now(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    reference = now or datetime.now(UTC)
     return parsed if parsed > reference else None
 
 
@@ -2959,76 +2970,10 @@ def dirty_paths_from_status(
     return paths
 
 
-# Matches ``## Key Files``, ``## Key Files (predicted)`` and the plan
-# helper's ``**Key Files:**`` form (SA-0MV0NSOGE000OSMR).
-_KEY_FILES_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*Key Files.*|\*\*Key Files:?\*\*.*)\s*$",
-    re.MULTILINE | re.IGNORECASE,
-)
-
-
-def extract_key_files_from_description(description: str) -> list[str]:
-    """Extract file paths from a work item description's Key Files section.
-
-    Handles the heading variants seen across real work items — ``## Key
-    Files``, ``## Key Files (predicted)`` and the plan helper's
-    ``**Key Files:**`` form. Returns an empty list when no Key Files section
-    is present; callers treat that as "relevance cannot be judged" and stay
-    conservative (SA-0MV0NSOGE000OSMR).
-    """
-    if not description:
-        return []
-    match = _KEY_FILES_HEADING_RE.search(description)
-    if not match:
-        return []
-    files: list[str] = []
-    for line in description[match.end():].splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        # A further markdown heading, or a standalone bold section marker,
-        # ends the Key Files list.
-        if re.match(r"^#{1,6}\s", stripped) or (
-            stripped.startswith("**") and not stripped.startswith("- ")
-        ):
-            break
-        backtick = re.search(r"`([^`]+)`", stripped)
-        if backtick:
-            candidate = backtick.group(1).strip()
-        else:
-            bullet = re.match(r"^[-*]\s+(\S+)", stripped)
-            candidate = bullet.group(1) if bullet else ""
-        if candidate:
-            files.append(candidate)
-    return files
-
-
-def dirty_file_matches_key_files(dirty_path: str, key_files: list[str]) -> bool:
-    """True when *dirty_path* plausibly overlaps one of *key_files*.
-
-    Matching is deliberately generous (errs toward *relevant*, which keeps
-    the conservative abort) — equality, directory-prefix containment in
-    either direction, or a matching basename. This is agent-discretion
-    encoded as a simple, deterministic overlap check; it is not a whitelist
-    (SA-0MV0NSOGE000OSMR).
-    """
-    dirty = dirty_path.strip().lstrip("./")
-    if not dirty:
-        return False
-    dirty_base = os.path.basename(dirty.rstrip("/"))
-    for key in key_files:
-        candidate = key.strip().lstrip("./")
-        if not candidate:
-            continue
-        if dirty == candidate:
-            return True
-        if dirty.startswith(candidate.rstrip("/") + "/"):
-            return True
-        if candidate.startswith(dirty.rstrip("/") + "/"):
-            return True
-        if dirty_base and os.path.basename(candidate.rstrip("/")) == dirty_base:
-            return True
-    return False
+# ``extract_key_files_from_description`` and ``dirty_file_matches_key_files``
+# are shared with ``concurrent_actor``'s path correlation (SA-0MX0G2M2J006XYQV)
+# and imported above from ``shared.key_files`` so the dirty-tree classifier and
+# attribution cannot drift apart.
 
 
 def classify_dirty_tree_relevance(
@@ -3123,6 +3068,277 @@ def _current_checkout_is_linked_worktree(cwd: str | None = None) -> bool:
     return _is_worktree(Path(result.stdout.strip()))
 
 
+def _checkout_root_for(path: Path) -> str | None:
+    """Return the git working-tree root that contains *path*.
+
+    The path may not exist yet — a pre-edit confinement check has to judge a
+    write target before it is created — so the **nearest existing ancestor**
+    supplies the ``cwd`` for the resolution. A path outside any git work tree
+    yields ``None`` (the caller fails closed).
+
+    Args:
+        path: A resolved absolute path (directory or not-yet-created target).
+
+    Returns:
+        The resolved working-tree root as a POSIX string, or ``None``.
+    """
+    probe = _nearest_existing_dir(path)
+    if probe is None:
+        return None
+    result = run_cmd(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(probe),
+        check=False,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return Path(result.stdout.strip()).resolve().as_posix()
+
+
+def _nearest_existing_dir(path: Path) -> Path | None:
+    """Return the nearest existing directory at or above *path*, or ``None``."""
+    current = path
+    while not current.is_dir():
+        if current.parent == current:
+            return None
+        current = current.parent
+    return current
+
+
+def _confinement_extension_path() -> Path:
+    """Absolute path of the bundled pre-edit confinement extension.
+
+    ``skill/implement/extensions/worktree_confinement.ts`` sits next to this
+    module's package (``scripts/implement.py``), so the path is derived from
+    ``__file__`` — never from the process cwd. ``resolve()`` follows the
+    installed ``~/.pi/agent/skills/implement`` symlink to the canonical file,
+    and a worktree checkout resolves to its own copy.
+
+    Spawners pass it with an explicit ``-e <path>``: ``--no-extensions``
+    disables extension *discovery* only, so the one extension a driven child
+    needs still loads (SA-0MX0G2AL0007WKPX).
+
+    Returns:
+        The resolved extension path (whether or not it exists — the spawner
+        must not fail because a checkout lacks it).
+    """
+    return (
+        Path(__file__).resolve().parent.parent
+        / "extensions"
+        / "worktree_confinement.ts"
+    )
+
+
+def _declared_worktree() -> tuple[str | None, str | None]:
+    """Read the driven child's declared worktree from the environment.
+
+    ``phase_drive`` exports :data:`WORKTREE_ENV` into each driven child so the
+    child can prove which worktree it owns before its first edit. This is the
+    single reader of that variable: absence means "not a driven session", and
+    every unusable value fails **closed** with an actionable message instead of
+    silently disabling the guard (a quietly ignored declaration is exactly the
+    defect this guard removes).
+
+    A usable value is an absolute path that resolves to an existing directory
+    which is a **linked git worktree** (``.git`` is a file, per
+    :func:`_is_worktree`) — the shape ``phase_start`` creates under
+    ``<main-checkout>/.worklog/worktrees/``.
+
+    Returns:
+        ``(declared_root, error)``: ``(None, None)`` when the variable is
+        unset (non-driven session), ``(resolved_root, None)`` when usable, and
+        ``(None, message)`` when the value is unusable.
+    """
+    raw = os.environ.get(WORKTREE_ENV)
+    if raw is None:
+        return None, None
+    value = raw.strip()
+    if not value:
+        return None, (
+            f"{WORKTREE_ENV} is set but empty. It must be the absolute path of "
+            "this session's own worktree (for example "
+            "<main-checkout>/.worklog/worktrees/wl-<work-item-id>-<slug>); "
+            "refusing rather than ignoring the declaration."
+        )
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} is not an absolute path. A relative value "
+            "is ambiguous — it would resolve against whatever cwd the session "
+            "happens to be in — so it cannot confine anything. Pass the "
+            "absolute worktree root instead."
+        )
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:  # pragma: no cover - exotic filesystem failure
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} cannot be resolved ({exc}). Pass the "
+            "absolute path of this session's worktree."
+        )
+    if not resolved.is_dir():
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} does not resolve to an existing directory "
+            f"({resolved}). The declared worktree must exist before the "
+            "session works in it; pass the absolute path of this session's "
+            "worktree."
+        )
+    if not _is_worktree(resolved):
+        return None, (
+            f"{WORKTREE_ENV}={raw!r} is not a registered git worktree "
+            f"({resolved} holds no .git pointer file). A driven child's "
+            "declared root is its linked worktree, never the main checkout "
+            "and never an arbitrary directory."
+        )
+    return resolved.as_posix(), None
+
+
+def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
+    """Classify *path* against the driven child's declared worktree.
+
+    Single path-classification rule: the path is allowed **iff** the git
+    working-tree root that contains it is exactly the declared worktree. That
+    covers the main checkout, a sibling item's linked worktree and an
+    unrelated repository in one comparison, and reuses ``git rev-parse
+    --show-toplevel`` through :func:`_checkout_root_for` and
+    ``git rev-parse --git-common-dir`` through :func:`_get_repo_root` — no
+    second classification scheme.
+
+    Args:
+        path: Optional path to classify (defaults to the current directory).
+
+    Returns:
+        A JSON-ready dict with ``allowed``, ``worktree`` (the declared root,
+        or the raw unusable value), ``cwd`` (the classified path),
+        ``checkout_root`` (the git root containing it, if any), ``repo_root``
+        (the main checkout root, if any) and ``reason``.
+    """
+    raw_declared = os.environ.get(WORKTREE_ENV)
+    probe = Path(path).expanduser() if path else Path.cwd()
+    try:
+        resolved = probe.resolve()
+    except OSError:  # pragma: no cover - exotic filesystem failure
+        resolved = probe.absolute()
+
+    verdict: dict[str, Any] = {
+        "allowed": False,
+        "worktree": raw_declared,
+        "cwd": resolved.as_posix(),
+        "checkout_root": None,
+        "repo_root": None,
+        "reason": "",
+    }
+    if raw_declared is None:
+        verdict["allowed"] = True
+        verdict["reason"] = (
+            f"not a driven session: {WORKTREE_ENV} is unset, so the "
+            "confinement policy does not apply"
+        )
+        return verdict
+
+    declared, malformed = _declared_worktree()
+    if malformed or declared is None:
+        verdict["worktree"] = raw_declared
+        verdict["reason"] = malformed or f"unusable {WORKTREE_ENV}"
+        return verdict
+    verdict["worktree"] = declared
+    probe_dir = _nearest_existing_dir(resolved)
+    if probe_dir is not None:
+        verdict["repo_root"] = _get_repo_root(str(probe_dir))
+    actual = _checkout_root_for(resolved)
+    verdict["checkout_root"] = actual
+    if actual is None:
+        verdict["reason"] = (
+            f"{verdict['cwd']} is not inside a git work tree; a driven child "
+            f"may only work inside its declared worktree {declared}"
+        )
+        return verdict
+    if actual == declared:
+        verdict["allowed"] = True
+        verdict["reason"] = f"inside the declared worktree {declared}"
+        return verdict
+    repo_root = verdict["repo_root"]
+    is_main_checkout = (
+        repo_root is not None
+        and Path(repo_root).resolve().as_posix() == actual
+    )
+    surface = (
+        "the main checkout"
+        if is_main_checkout
+        else "a checkout other than this worktree (a sibling item's worktree "
+        "or an unrelated repository)"
+    )
+    verdict["reason"] = (
+        f"outside the declared worktree: {actual} is {surface}; the declared "
+        f"worktree is {declared}"
+    )
+    return verdict
+
+
+def _confinement_refusal_message(verdict: dict[str, Any]) -> str:
+    """Render the actionable refusal for a disallowed verdict.
+
+    Names the declared worktree, the offending root and the recovery rule, so
+    the session can correct course instead of silently dirtying a checkout
+    every other session shares.
+    """
+    declared = verdict.get("worktree") or f"(unusable {WORKTREE_ENV})"
+    actual = verdict.get("checkout_root") or verdict.get("cwd")
+    return (
+        "Driven-child confinement violation: this session is confined to its "
+        f"declared worktree {declared}, but the effective repository root of "
+        f"{verdict.get('cwd')} is {actual}.\n"
+        f"Reason: {verdict.get('reason')}.\n"
+        "A driven child MUST run every command with a path that resolves "
+        "inside its own worktree — never the main checkout, never a sibling "
+        "item's worktree, and never through an absolute path outside it.\n"
+        f"Recovery: cd into {declared}, re-run the command there, and if a "
+        "write already landed outside it, move it into the worktree (or "
+        "discard it). Never stash, commit or revert another session's "
+        "changes."
+    )
+
+
+def _enforce_driven_confinement(
+    path: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """The single confinement chokepoint for driven sessions.
+
+    Called once from ``_main`` before any phase (and therefore before the
+    first mutation). A non-driven session (``WORKTREE_ENV`` unset) is a
+    pass-through: the policy applies to driven children only.
+
+    Args:
+        path: Optional path to classify (defaults to the current directory).
+
+    Returns:
+        ``(verdict, refusal)``: ``refusal`` is ``None`` when the session may
+        proceed, otherwise the actionable refusal message.
+    """
+    verdict = _confinement_verdict(path)
+    if verdict["allowed"]:
+        return verdict, None
+    return verdict, _confinement_refusal_message(verdict)
+
+
+def _confinement_check_cli(path: str | None = None) -> int:
+    """``confinement-check``: print the JSON verdict and return the exit code.
+
+    The subcommand always emits JSON — it is a machine-readable policy query
+    (the pre-edit extension consumes it) — and exits non-zero when the path is
+    outside the declared worktree.
+
+    Args:
+        path: Optional ``--path`` target (defaults to the current directory).
+
+    Returns:
+        ``0`` when allowed, ``1`` otherwise.
+    """
+    verdict = _confinement_verdict(path)
+    print(format_json_output(verdict))
+    return 0 if verdict["allowed"] else 1
+
+
 def _surface_extension_prose(
     extension: SkillExtension | None,
     which: str,
@@ -3172,6 +3388,38 @@ def _surface_postfix_prose(
     return _surface_extension_prose(extension, "postfix", json_output, report)
 
 
+def _expand_untracked_directory(repo_root: str, directory: str) -> list[str]:
+    """Expand a wholly-untracked directory entry into its individual files.
+
+    ``git status --porcelain`` collapses an untracked directory to a single
+    ``dir/`` entry. A placement-violation message must name the file that was
+    actually written — the incident shape wrote
+    ``tests/helpers/fake-tools.ts`` and the operator needs that path, not its
+    parent — so the entry is expanded with
+    ``git ls-files --others --exclude-standard``. Falls back to the directory
+    entry itself when the expansion cannot be read or yields nothing, so a
+    change surface is never silently dropped.
+
+    Args:
+        repo_root: The checkout the entry belongs to.
+        directory: The untracked directory entry (with a trailing ``/``).
+
+    Returns:
+        The git-reported untracked file paths under *directory*, or
+        ``[directory]`` when none can be resolved.
+    """
+    result = run_cmd(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", directory],
+        cwd=repo_root,
+        capture=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return [directory]
+    files = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return files or [directory]
+
+
 def _main_checkout_offending_paths(
     repo_root: str, expected_dirty: tuple[str, ...] = ()
 ) -> list[str]:
@@ -3211,8 +3459,18 @@ def _main_checkout_offending_paths(
         is_surface, reported = _dirty_entry_is_change_surface(
             repo_root, file_path, expected_dirty
         )
-        if is_surface:
-            paths.extend(reported)
+        if not is_surface:
+            continue
+        for reported_path in reported:
+            if reported_path.endswith("/"):
+                # An untracked directory is collapsed by git; name the files.
+                for expanded in _expand_untracked_directory(
+                    repo_root, reported_path
+                ):
+                    if not _path_is_expected_dirty(expanded, expected_dirty):
+                        paths.append(expanded)
+            else:
+                paths.append(reported_path)
     return sorted(set(paths))
 
 
@@ -3263,7 +3521,7 @@ def _snapshot_main_checkout(repo_root: str) -> dict[str, Any]:
         ``{"taken_at": <ISO timestamp>, "status": {path: code}}``.
     """
     return {
-        "taken_at": datetime.now(timezone.utc).isoformat(),
+        "taken_at": datetime.now(UTC).isoformat(),
         "status": _main_checkout_status_map(repo_root),
     }
 
@@ -3554,7 +3812,10 @@ def _record_finish_own_churn(
 
 
 def _main_checkout_actor_evidence(
-    repo_root: str, worktree_path: str, work_item_id: str = ""
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str = "",
+    offending_paths: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Best-effort concurrent-actor evidence for the guard's abort message.
 
@@ -3567,6 +3828,13 @@ def _main_checkout_actor_evidence(
     live ``/proc`` sessions, and returns ``"unknown"`` when none is
     discoverable.
 
+    With several parallel driven sessions there is always more than one
+    candidate, so the guard's *offending_paths* are threaded through: the helper
+    then refuses to decline on ambiguity and instead ranks candidates by
+    correlation (Key-Files overlap and live-process worktree evidence), naming
+    the single best match or ``unknown`` when the correlation is inconclusive
+    (SA-0MX0G2M2J006XYQV).
+
     Attribution is informational only: the abort message still fires and the
     guard verdict is unchanged whether an owner is named or not. The delegation
     is fail-open — a missing helper or any error degrades to ``"unknown"`` and
@@ -3578,6 +3846,8 @@ def _main_checkout_actor_evidence(
             evidence scan).
         work_item_id: This finish run's own work item (excluded so the run
             never names itself, e.g. via the lock it holds while finishing).
+        offending_paths: The guard's offending paths (``"<path> [<code>]"``
+            entries are accepted), used to correlate the candidates.
     """
     if _describe_concurrent_actor is None:  # pragma: no cover - partial install
         return "unknown"
@@ -3586,6 +3856,9 @@ def _main_checkout_actor_evidence(
             repo_root,
             own_worktree=worktree_path,
             own_work_item_id=work_item_id,
+            offending_paths=(
+                list(offending_paths) if offending_paths is not None else None
+            ),
             worklog_dir=str(Path(repo_root) / ".worklog"),
         )
     except Exception:
@@ -3635,6 +3908,39 @@ def _annotate_excluded_churn_notes(
     return [f"{note} [likely actor: {evidence}]" for note in notes], evidence
 
 
+def _cross_item_recovery_clause(actor_evidence: str) -> str:
+    """The recovery clause for the guard's loud abort (cross-item ownership).
+
+    The offending main-checkout dirt belongs to a concurrent session that has
+    not committed yet, so the clause never advises restoring, stashing or
+    discarding it. It names the owner when attribution does, and tells the
+    reader how to find the owner when attribution is ``unknown``; either way
+    the recovery sequence is the same: find the owning session, let it commit
+    or finish, then re-run ``finish`` (SA-0MX0G2RAY00993FW).
+    """
+    owner = (actor_evidence or "").strip()
+    known = bool(owner) and owner.lower() != "unknown"
+    ownership = (
+        f"these changes belong to another session ({owner})"
+        if known
+        else "these changes belong to another session"
+    )
+    find_owner = (
+        "Identify the owning pane/work item, "
+        if known
+        else (
+            "Identify the owning session by searching "
+            "`.worklog/worktrees/*/.implement_state.json` and "
+            "`wl list --status in-progress`, "
+        )
+    )
+    return (
+        f"Recovery: {ownership}; never restore, stash or discard them. "
+        f"{find_owner}let it commit or finish, then re-run "
+        f"`implement.py finish`."
+    )
+
+
 def _main_checkout_guard_message(
     repo_root: str,
     violations: list[str],
@@ -3643,9 +3949,10 @@ def _main_checkout_guard_message(
 ) -> str:
     """Render the loud-abort message for a main-checkout guard failure.
 
-    Names every offending path, the concurrent-actor evidence available at
-    runtime and the recovery command, so an agent hitting the abort can
-    restore the main checkout and re-run finish without spelunking.
+    Names every offending path and the concurrent-actor evidence available at
+    runtime, then gives the **cross-item** recovery path: the changes belong to
+    another session, so find it, let it commit or finish, and re-run
+    ``finish`` — never restore, stash or discard another actor's work.
     """
     listing = "\n".join(f"  - {p}" for p in violations[:20])
     if len(violations) > 20:
@@ -3657,9 +3964,7 @@ def _main_checkout_guard_message(
         f"or pushing them.\n"
         f"Offending paths:\n{listing}\n"
         f"Concurrent actor evidence: {actor_evidence}\n"
-        f"Recovery: in the main checkout run `git checkout -- <path>` (or "
-        f"`git restore <path>`) for each path above to restore the tracked "
-        f"files from HEAD, then re-run `implement.py finish`."
+        f"{_cross_item_recovery_clause(actor_evidence)}"
     )
 
 
@@ -3729,7 +4034,10 @@ def _verify_main_checkout(
     if violations:
         entry["offending"] = violations
         entry["actor_evidence"] = _main_checkout_actor_evidence(
-            repo_root, worktree_path, work_item_id
+            repo_root,
+            worktree_path,
+            work_item_id,
+            offending_paths=violations,
         )
     guard["verifies"].append(entry)
     guard["verdict"] = entry["verdict"]
@@ -4259,6 +4567,155 @@ def git_worktree_add(
     return result.returncode == 0
 
 
+def git_worktree_attach(branch: str, worktree_path: str) -> bool:
+    """Create a worktree by attaching an **existing** branch.
+
+    Unlike :func:`git_worktree_add` this never passes ``-b``, so the branch
+    is checked out as-is (its commits are preserved) instead of being
+    recreated from a parent ref. Used when an aborted run left an orphaned
+    ``wl-<id>-<slug>`` branch behind that still carries unique commits
+    (VC-0MXAPAGZM000M33B).
+
+    Args:
+        branch: Name of the existing local branch.
+        worktree_path: Path for the worktree directory.
+
+    Returns:
+        True if the worktree was created.
+    """
+    result = run_cmd(
+        ["git", "worktree", "add", worktree_path, branch],
+        check=False,
+        timeout=120,
+    )
+    return result.returncode == 0
+
+
+def _local_branch_tip(cwd: str, branch: str) -> str | None:
+    """Return the commit a local branch points at, or ``None`` if absent."""
+    result = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _worktree_holding_branch(cwd: str, branch: str) -> str | None:
+    """Return the path of the worktree that has *branch* checked out, if any."""
+    result = run_cmd(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return None
+    current_path: str | None = None
+    for line in result.stdout.splitlines():
+        if line.startswith("worktree "):
+            current_path = line[len("worktree ") :]
+        elif line.strip() == f"branch refs/heads/{branch}":
+            return current_path
+    return None
+
+
+def _commits_ahead(cwd: str, base_ref: str, branch: str) -> int:
+    """Count commits reachable from *branch* but not from *base_ref*."""
+    result = run_cmd(
+        ["git", "rev-list", "--count", f"{base_ref}..{branch}"],
+        cwd=cwd,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return 0
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def reconcile_orphaned_branch(
+    branch: str,
+    worktree_path: str,
+    base_ref: str,
+    repo_root: str,
+) -> dict[str, Any]:
+    """Reconcile a stale ``wl-*`` branch left behind by an aborted run.
+
+    ``phase_abort`` removes the worktree directory but leaves the branch, so a
+    later ``start`` finds the tree absent while the branch still exists. Plain
+    ``git worktree add -b <branch>`` then fails with \"a branch named ...
+    already exists\" (VC-0MXAPAGZM000M33B).
+
+    Decision matrix (only called when the worktree is absent):
+
+    * **no branch** → ``{"action": "none"}`` — the historical creation path.
+    * **branch first** → ``{"action": "deleted"}`` — no unique commits, so
+      the orphaned branch is deleted and recreated from *base_ref* (the
+      surgical abort-path fix).
+    * **branch ahead** → ``{"action": "reused"}`` — unique commits are
+      preserved by re-attaching the worktree to the existing branch instead of
+      deleting it (never discard a crashed run's work).
+    * **branch checked out elsewhere** → ``{"action": "conflict"}`` with the
+      holding ``worktree`` — an actionable failure, never a silent takeover.
+
+    Args:
+        branch: Branch name (``wl-<id>-<slug>``).
+        worktree_path: Absolute path the worktree should occupy.
+        base_ref: Ref the fresh branch would fork from (``worktree_base``).
+        repo_root: Main checkout root used as the git cwd.
+
+    Returns:
+        Dict describing the branch tip, action and (for ``conflict``) holder.
+    """
+    if _is_worktree(Path(worktree_path)):
+        # The caller only reconciles an absent tree; guard against misuse so a
+        # live worktree is never mutated by a branch cleanup.
+        return {"action": "none", "branch": branch, "reason": "worktree_present"}
+
+    tip = _local_branch_tip(repo_root, branch)
+    if tip is None:
+        return {"action": "none", "branch": branch}
+
+    holder = _worktree_holding_branch(repo_root, branch)
+    if holder is not None:
+        return {
+            "action": "conflict",
+            "branch": branch,
+            "tip": tip,
+            "worktree": holder,
+        }
+
+    ahead = _commits_ahead(repo_root, base_ref, branch)
+    if ahead > 0:
+        return {
+            "action": "reused",
+            "branch": branch,
+            "tip": tip,
+            "ahead": ahead,
+        }
+
+    result = run_cmd(
+        ["git", "branch", "-D", branch],
+        cwd=repo_root,
+        check=False,
+        capture=True,
+    )
+    if result.returncode != 0:
+        return {
+            "action": "delete_failed",
+            "branch": branch,
+            "tip": tip,
+            "error": (result.stderr or result.stdout or "").strip(),
+        }
+    return {"action": "deleted", "branch": branch, "tip": tip}
+
+
 # A parent branch whose ``remote`` key must never change: a worktree
 # registration writes ``.`` into ``branch.<new-wl-branch>.remote`` only; the
 # parent's key is guarded by :func:`assert_parent_tracking_untouched`.
@@ -4703,7 +5160,7 @@ def _build_churn_baseline(cwd: str) -> dict[str, Any]:
     dirty = sorted(_tracked_dirty_paths(cwd))
     known = {**_index_gitlinks(cwd), **gitlinks}
     return {
-        "taken_at": datetime.now(timezone.utc).isoformat(),
+        "taken_at": datetime.now(UTC).isoformat(),
         "gitlinks": gitlinks,
         "index_gitlinks": _index_gitlinks(cwd),
         "dirty_paths": {
@@ -4780,6 +5237,11 @@ def _restore_build_churn_path(
     Nothing is ever discarded by force: a submodule with local modifications
     fails the checkout and is reported as unrestorable rather than cleaned —
     the local work may be the item's own.
+
+    This is the **single submodule checkout path**: :func:`_sync_submodule_worktrees`
+    reuses it to re-sync a worktree's submodule composition after a rebase or
+    on a resumed ``start`` (RISE-0MX62RNN4006XX1M), so there is no parallel
+    checkout mechanism.
 
     Args:
         cwd: Worktree root.
@@ -6243,9 +6705,10 @@ def _resolve_post_push_verification(
     the full suite against this exact commit and cached the result.
 
     The pushed-commit checkout (``worktree_path``) is queried first, then the
-    main checkout's cache (``repo_root``) as the documented fallback: the
-    pre-push hook mirrors its entry into the main-checkout
-    ``.worklog/cache``, while a worktree's own cache directory is separate.
+    main checkout's cache (``repo_root``) as the documented fallback: since
+    the namespace was unified (SA-0MVEJIRZ60017H4V) a linked worktree
+    resolves the main checkout's ``.worklog/cache`` directly, so the two
+    queries read the same store and the historical mirroring is a no-op.
 
     **Tree-keyed first** (SA-0MWAXC5TD00461FN): the dev-push gate binds its
     verdict to the pushed commit's tree SHA with ``fingerprint_kind="tree"``
@@ -6310,7 +6773,7 @@ def _resolve_post_push_verification(
         "change_set": change_set,
         "entries": [],
         "reason": reason,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
         "cache_roots": [worktree_path, repo_root],
     }
     if not commands:
@@ -8484,352 +8947,6 @@ def _ensure_shared_build(
     return block
 
 
-# Directories pruned by the nested node_modules discovery walk. ``.git`` and
-# ``.worklog`` are large/irrelevant trees; ``node_modules`` is pruned so the
-# walk never descends into (and therefore never mirrors) a dependency tree's
-# own nested dependencies (OSL-0MUFG3PJA00379CT).
-_NESTED_NODE_MODULES_PRUNE_DIRS = frozenset({".git", ".worklog", "node_modules"})
-
-
-def _iter_nested_node_modules(repo_root: str) -> Iterator[tuple[str, str]]:
-    """Yield nested ``node_modules`` directories under the main checkout.
-
-    Walks *repo_root* top-down, pruning :data:`_NESTED_NODE_MODULES_PRUNE_DIRS`
-    (so ``.git``/``.worklog`` trees are ignored and a ``node_modules``
-    directory is never descended into) and never following symlinked
-    directories. The repository-root ``node_modules`` is excluded — it is
-    owned by :func:`_ensure_node_modules_symlink`.
-
-    Args:
-        repo_root: Absolute path to the main checkout.
-
-    Yields:
-        ``(rel_parent, rel_node_modules)`` POSIX-style paths relative to
-        *repo_root*, e.g. ``(".pi/packages/x", ".pi/packages/x/node_modules")``.
-    """
-    repo = Path(repo_root)
-    for dirpath, dirnames, _filenames in os.walk(repo, topdown=True):
-        current = Path(dirpath)
-        rel_parent = os.path.relpath(current, repo)
-        # A nested candidate is a child named node_modules, but not the
-        # repository-root one (handled separately).
-        is_nested_candidate = rel_parent != "." and "node_modules" in dirnames
-        # Prune heavy/irrelevant trees, dependency trees, and symlinked
-        # directories (never follow — avoids loops and branch shadowing).
-        dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if name not in _NESTED_NODE_MODULES_PRUNE_DIRS
-            and not (current / name).is_symlink()
-        )
-        if not is_nested_candidate:
-            continue
-        if not (current / "node_modules").is_dir():  # pragma: no cover - defensive
-            continue
-        yield rel_parent, os.path.join(rel_parent, "node_modules")
-
-
-def _iter_declared_submodule_paths(repo_root: str | None) -> tuple[str, ...]:
-    """Return the submodule paths declared by the main checkout's ``.gitmodules``.
-
-    A nested ``node_modules`` inside one of these paths belongs to a *gitlink*,
-    which is why the bootstrap ordering matters (SA-0MVTOR53E003IIEQ): a symlink
-    created there while the submodule is still unchecked makes
-    ``git submodule update --init`` refuse to clone ("destination path already
-    exists and is not an empty directory"), and a symlink created *after* the
-    init leaves the superproject reporting the submodule as modified unless the
-    path is ignored inside the submodule.
-
-    ``.gitmodules`` is read with :mod:`configparser` rather than a ``git``
-    subprocess so the callers stay subprocess-free on their hot path (the
-    submodule helper must issue exactly one ``git`` command: the update). A
-    malformed or unreadable file is logged and treated as "no submodules",
-    matching the fail-open contract.
-
-    Nested submodules are covered implicitly: a candidate path *under* a
-    declared path matches it as a prefix (:func:`_enclosing_submodule_path`).
-
-    Args:
-        repo_root: Absolute path to the main checkout, or None if unknown.
-
-    Returns:
-        Declared submodule paths in declaration order, repository-relative and
-        POSIX-normalised (e.g. ``("core",)``); empty when the repository has no
-        ``.gitmodules`` or it declares no ``path``.
-    """
-    if not repo_root:
-        return ()
-    gitmodules = Path(repo_root) / ".gitmodules"
-    if not gitmodules.is_file():
-        return ()
-
-    parser = configparser.ConfigParser(interpolation=None)
-    # Section names are quoted (``[submodule "core"]``) and git keys are
-    # case-insensitive; ``optionxform`` is left at its lowercase default.
-    try:
-        parser.read(gitmodules, encoding="utf-8")
-    except (configparser.Error, OSError, UnicodeDecodeError) as exc:
-        LOG.warning("Could not read submodule paths from %s: %s", gitmodules, exc)
-        return ()
-
-    paths: list[str] = []
-    for section in parser.sections():
-        if not section.lower().startswith("submodule "):
-            continue
-        rel = (parser.get(section, "path", fallback="") or "").strip()
-        rel = rel.replace("\\", "/").strip("/")
-        if rel and rel not in paths:
-            paths.append(rel)
-    return tuple(paths)
-
-
-def _enclosing_submodule_path(
-    rel_path: str, submodule_paths: tuple[str, ...]
-) -> str | None:
-    """Return the declared submodule path containing *rel_path*, if any.
-
-    Args:
-        rel_path: Repository-relative path to test (POSIX or OS separators).
-        submodule_paths: Declared submodule paths from
-            :func:`_iter_declared_submodule_paths`.
-
-    Returns:
-        The matching declared submodule path, or ``None`` when *rel_path* is
-        outside every submodule.
-    """
-    rel = rel_path.replace("\\", "/").strip("/")
-    for submodule_path in submodule_paths:
-        if rel == submodule_path or rel.startswith(submodule_path + "/"):
-            return submodule_path
-    return None
-
-
-def _first_unpopulated_submodule(
-    rel_path: str, submodule_paths: tuple[str, ...], worktree_root: Path
-) -> str | None:
-    """Return the first gitlink on the path to *rel_path* that has no checkout.
-
-    Every directory git clones a submodule into must be empty when
-    ``git submodule update --init`` runs, so a declared submodule path on the
-    way to *rel_path* that carries no ``.git`` entry is a clone target: nothing
-    may be created inside it (SA-0MVTOR53E003IIEQ).
-
-    Args:
-        rel_path: Repository-relative path being considered as a symlink parent.
-        submodule_paths: Declared submodule paths.
-        worktree_root: The worktree the entries would be created in.
-
-    Returns:
-        The first unpopulated declared submodule path on the way to *rel_path*,
-        or ``None`` when every declared submodule involved is checked out (or
-        none is involved).
-    """
-    rel = rel_path.replace("\\", "/").strip("/")
-    if not rel or rel == ".":
-        return None
-    parts = rel.split("/")
-    for index in range(1, len(parts) + 1):
-        prefix = "/".join(parts[:index])
-        if prefix in submodule_paths and not (
-            worktree_root / prefix / ".git"
-        ).exists():
-            return prefix
-    return None
-
-
-def _ensure_worktree_local_exclude_entry(
-    work_tree_dir: Path, entry: str
-) -> bool:
-    """Cover *entry* in *work_tree_dir*'s **own** git exclude file.
-
-    A ``.gitignore`` pattern written as ``node_modules/`` (trailing slash)
-    matches a directory but **not** a symlink, so a nested ``node_modules``
-    symlink inside a submodule surfaces as an untracked entry there and the
-    superproject then reports ``M <submodule>`` — a worktree that looks dirty
-    for no reason (SA-0MVTOR53E003IIEQ). Adding the bare name to the internal
-    exclude file hides it without touching a tracked ``.gitignore``.
-
-    Only ever call this with a **submodule** checkout: its exclude file is
-    work-tree-local (``<main>/.git/worktrees/<wt>/modules/<name>/info/exclude``
-    in a linked worktree). The superproject's ``info/exclude`` is the shared
-    main-checkout file and must never be written from a worktree.
-
-    Idempotent: an existing entry is left untouched.
-
-    Args:
-        work_tree_dir: Root of the checkout whose exclude file to update.
-        entry: The exclude entry to add (e.g. ``"node_modules"``).
-
-    Returns:
-        True when the entry is present afterwards, False on failure (logged at
-        ``WARNING``; never fatal).
-    """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-path", "info/exclude"],
-            cwd=str(work_tree_dir),
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
-        LOG.warning(
-            "Could not locate the exclude file for %s: %s", work_tree_dir, exc
-        )
-        return False
-    if result.returncode != 0:
-        LOG.warning(
-            "Could not locate the exclude file for %s (rc=%d): %s",
-            work_tree_dir,
-            result.returncode,
-            result.stderr.strip(),
-        )
-        return False
-
-    raw_path = result.stdout.strip()
-    if not raw_path:
-        return False
-    exclude_path = Path(raw_path)
-    if not exclude_path.is_absolute():
-        exclude_path = (work_tree_dir / exclude_path).resolve()
-
-    try:
-        existing = (
-            exclude_path.read_text(encoding="utf-8")
-            if exclude_path.is_file()
-            else ""
-        )
-    except OSError as exc:
-        LOG.warning("Could not read %s: %s", exclude_path, exc)
-        return False
-    if entry in {line.strip() for line in existing.splitlines()}:
-        return True
-
-    try:
-        exclude_path.parent.mkdir(parents=True, exist_ok=True)
-        with exclude_path.open("a", encoding="utf-8") as handle:
-            if existing and not existing.endswith("\n"):
-                handle.write("\n")
-            handle.write(f"{entry}\n")
-    except OSError as exc:
-        LOG.warning("Could not update %s: %s", exclude_path, exc)
-        return False
-
-    LOG.info(
-        "Excluded %r in %s so the nested symlink keeps the worktree clean.",
-        entry,
-        exclude_path,
-    )
-    return True
-
-
-def _ensure_nested_node_modules_symlinks(
-    worktree_path: str, repo_root: str | None
-) -> int:
-    """Auto-symlink the main checkout's *nested* node_modules into a worktree.
-
-    Companion to :func:`_ensure_node_modules_symlink`, which materialises the
-    repository-root ``node_modules`` (link farm, or the degradation
-    whole-directory symlink). On checkouts whose dependencies live in a
-    nested/workspace package (for example a pi package under
-    ``.pi/packages/<pkg>/node_modules``) the worktree would otherwise have no
-    dependencies at all, so tools run from the worktree (``pi``, ``tsx``) fail
-    with ``Cannot find module``.
-
-    For every nested ``node_modules`` directory discovered in the main checkout
-    (:func:`_iter_nested_node_modules`) this creates
-    ``<worktree>/<rel>/node_modules`` as a symlink to
-    ``<main-checkout>/<rel>/node_modules`` when ALL of these conditions hold:
-
-    - the worktree has no entry at that path (dir or symlink) — never
-      overwrite; AND
-    - the parent directory ``<worktree>/<rel>`` already exists — never
-      fabricate a package directory the branch removed (avoids shadowing
-      branch state); AND
-    - when the parent lies inside a declared submodule
-      (:func:`_iter_declared_submodule_paths`), that submodule is **checked
-      out** (its work tree has a ``.git``). A symlink inside an uninitialised
-      gitlink blocks ``git submodule update --init`` on the next ``start`` —
-      the bootstrap-ordering defect of SA-0MVTOR53E003IIEQ.
-
-    A link created inside a checked-out submodule is covered by that
-    submodule's own exclude file (:func:`_ensure_worktree_local_exclude_entry`)
-    so the superproject does not report the parent as modified.
-
-    Best-effort only: a per-candidate failure is logged at ``WARNING`` and does
-    not abort; remaining candidates are still processed. Symlinks only — the
-    helper never copies, installs, or invokes a package manager.
-
-    Args:
-        worktree_path: Absolute path to the worktree directory.
-        repo_root: Absolute path to the main checkout, or None if unknown.
-
-    Returns:
-        Number of nested node_modules symlinks created.
-    """
-    if not repo_root:
-        LOG.info("No repo root known; skipping nested node_modules symlinks.")
-        return 0
-
-    wt_root = Path(worktree_path)
-    repo = Path(repo_root)
-    submodule_paths = _iter_declared_submodule_paths(repo_root)
-    created = 0
-
-    for rel_parent, rel_nm in _iter_nested_node_modules(repo_root):
-        wt_nm = wt_root / rel_nm
-        wt_parent = wt_root / rel_parent
-        enclosing_submodule = _enclosing_submodule_path(rel_parent, submodule_paths)
-        unpopulated = _first_unpopulated_submodule(rel_parent, submodule_paths, wt_root)
-        if os.path.lexists(wt_nm):
-            if enclosing_submodule is not None and unpopulated is None:
-                # Resume path: the link is already there, but an earlier run
-                # (or the pre-fix ordering) may not have covered it — otherwise
-                # the superproject reports `M <sub>` and the tree looks dirty.
-                _ensure_worktree_local_exclude_entry(wt_parent, wt_nm.name)
-            LOG.info(
-                "Worktree already has %s; skipping nested node_modules symlink.",
-                wt_nm,
-            )
-            continue
-        if not wt_parent.is_dir():
-            LOG.info(
-                "Worktree has no %s; skipping nested node_modules symlink "
-                "(would fabricate a package directory).",
-                wt_parent,
-            )
-            continue
-        if unpopulated is not None:
-            LOG.info(
-                "Skipping nested node_modules symlink at %s: submodule %s is not "
-                "checked out in the worktree, and a symlink inside the empty "
-                "gitlink would block `git submodule update --init`.",
-                wt_nm,
-                unpopulated,
-            )
-            continue
-        main_nm = repo / rel_nm
-        try:
-            os.symlink(str(main_nm), str(wt_nm), target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
-            LOG.warning(
-                "Failed to symlink nested node_modules %s -> %s: %s",
-                wt_nm,
-                main_nm,
-                exc,
-            )
-            continue
-        LOG.info("Symlinked %s -> %s", wt_nm, main_nm)
-        created += 1
-        if enclosing_submodule is not None:
-            _ensure_worktree_local_exclude_entry(wt_parent, wt_nm.name)
-
-    if created:
-        LOG.info("Created %d nested node_modules symlink(s).", created)
-    return created
-
-
 def _clear_placeholder_submodule_dirs(
     worktree_path: str, repo_root: str | None
 ) -> int:
@@ -8969,6 +9086,242 @@ def _ensure_submodules(worktree_path: str, repo_root: str | None = None) -> bool
             exc,
         )
         return False
+
+
+def _submodule_checkout_head(worktree_path: str, path: str) -> str | None:
+    """The commit a submodule checkout inside *worktree_path* is at.
+
+    Args:
+        worktree_path: Worktree (or checkout) root holding the gitlink.
+        path: Repository-relative submodule path.
+
+    Returns:
+        The submodule's ``HEAD`` sha, or ``None`` when the path holds no
+        readable repository (uninitialised, missing or corrupt).
+    """
+    try:
+        proc = _run_git_plumbing(
+            str(Path(worktree_path) / path), ["rev-parse", "HEAD"]
+        )
+    except OSError as exc:  # the path does not exist yet
+        LOG.debug("Cannot read the submodule HEAD at %s: %s", path, exc)
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout.strip()
+
+
+def _submodule_has_local_changes(worktree_path: str, path: str) -> bool:
+    """Whether a submodule checkout carries work of its own.
+
+    Uncommitted changes *inside* the submodule are the item's (or a sibling
+    session's) work, never framework noise, so a re-sync must report them and
+    never clean them. An unreadable inner repository is treated as "has local
+    changes" — the conservative answer when the tooling cannot prove
+    otherwise.
+
+    Args:
+        worktree_path: Worktree (or checkout) root holding the gitlink.
+        path: Repository-relative submodule path.
+
+    Returns:
+        ``True`` when the checkout is dirty or unreadable.
+    """
+    try:
+        proc = _run_git_plumbing(
+            str(Path(worktree_path) / path), ["status", "--porcelain=v1"]
+        )
+    except OSError:
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool(proc.stdout.strip())
+
+
+def _submodule_sync_diagnostic(entry: dict[str, Any]) -> str:
+    """The loud, named diagnostic for a submodule HEAD/gitlink mismatch.
+
+    Names the worktree, the reason, and every affected submodule path with the
+    commit ``HEAD`` records and the commit that was actually checked out — so
+    a stale-composition test failure is diagnosable from the work item instead
+    of surfacing as an unrelated suite red (RISE-0MX62RNN4006XX1M AC3).
+
+    Args:
+        entry: A :func:`_sync_submodule_worktrees` report.
+
+    Returns:
+        Multi-line, human-readable diagnostic text.
+    """
+    lines = [
+        "Submodule composition mismatch in worktree "
+        f"{entry.get('worktree_path')} (reason: {entry.get('reason')}).",
+        "A full-suite run measures the submodule *checkout*, not the gitlink, "
+        "so a mismatch reds the suite against code this tree does not "
+        "record. No local work is ever discarded by the re-sync.",
+    ]
+    for item in entry.get("resynced") or []:
+        lines.append(
+            f"- {item['path']}: checkout {item.get('head') or '<unreadable>'} "
+            f"did not match the gitlink HEAD records ({item['recorded']}) — "
+            f"re-synced to {item['recorded']}."
+        )
+    for item in entry.get("unrestorable") or []:
+        detail = " ".join(str(item.get("error") or "no detail").split())
+        if len(detail) > 300:
+            detail = detail[:297] + "..."
+        lines.append(
+            f"- {item['path']}: checkout {item.get('head') or '<unreadable>'} "
+            f"does not match the gitlink HEAD records ({item['recorded']}) "
+            f"and could NOT be re-synced ({item.get('reason')}): {detail}"
+        )
+    return "\n".join(lines)
+
+
+def _sync_submodule_worktrees(
+    worktree_path: str,
+    *,
+    work_item_id: str | None = None,
+    reason: str = "resume",
+) -> dict[str, Any]:
+    """Re-sync submodule checkouts to the gitlinks the worktree records.
+
+    The single re-sync entry point shared by ``start`` (a created *or*
+    resumed worktree) and the ``finish`` recovery rebase, so the tested
+    submodule composition equals the committed one (RISE-0MX62RNN4006XX1M).
+
+    Why this is needed: ``git rebase`` (and ``git worktree add`` for a fork
+    that later advances) rewrites the superproject tree but never touches a
+    submodule working tree. A worktree forked before ``dev`` advanced a
+    pointer therefore keeps the old submodule checkout while ``HEAD`` records
+    the new gitlink; the full suite then measures stale engine code and reds
+    deterministically — a false red, since the committed tree is correct.
+
+    Path selection is driven by the gitlinks recorded in ``HEAD`` (and the
+    current index), never by a hard-coded submodule path: the framework
+    serves several repositories. The move itself reuses
+    :func:`_restore_build_churn_path` — the one checkout path shared with the
+    build-churn restore — so no parallel checkout mechanism exists. It never
+    fetches by bare SHA (that fails against this project's ``file://``
+    remote); ``git submodule update --init --checkout`` resolves the recorded
+    commit from reachable refs.
+
+    Fail-open and loud: an unreachable or locally-modified submodule never
+    fails the calling phase (a start that currently succeeds must still
+    succeed, and a submodule carrying its own work is never force-cleaned),
+    but every mismatch is named in a work-item comment (and the log), so it
+    can never hide behind an opaque suite failure.
+
+    Args:
+        worktree_path: Worktree root whose composition is being re-synced.
+        work_item_id: Work item to comment the named diagnostic on, when
+            known. ``None`` keeps the diagnostic log-only.
+        reason: Stable token naming the calling path (``create``, ``resume``
+            or ``post_rebase``) for the report and the comment.
+
+    Returns:
+        Report dict: ``reason``, ``worktree_path``, ``applicable`` (the tree
+        records at least one gitlink), ``in_sync``, ``resynced``,
+        ``unrestorable``, ``unrecorded`` (index-only gitlinks, never touched),
+        ``ok`` (no mismatch left unresolved) and ``message`` (the diagnostic
+        text, empty when nothing mismatched).
+    """
+    entry: dict[str, Any] = {
+        "reason": reason,
+        "worktree_path": worktree_path,
+        "applicable": False,
+        "in_sync": [],
+        "resynced": [],
+        "unrestorable": [],
+        "unrecorded": [],
+        "ok": True,
+        "message": "",
+    }
+    if not Path(worktree_path).is_dir():
+        # No tree yet (a start that has not created it, or a stubbed
+        # ``git_worktree_add`` in a harness): there is no composition to
+        # re-sync, and the re-sync must never be the thing that raises.
+        LOG.info(
+            "No worktree at %s — nothing to re-sync (reason=%s).",
+            worktree_path,
+            reason,
+        )
+        return entry
+    try:
+        recorded = _head_gitlinks(worktree_path)
+        staged = _index_gitlinks(worktree_path)
+    except OSError as exc:  # pragma: no cover - defensive (see the guard above)
+        LOG.warning(
+            "Could not read the gitlinks recorded in %s (reason=%s): %s",
+            worktree_path,
+            reason,
+            exc,
+        )
+        return entry
+    entry["applicable"] = bool(recorded)
+    known = dict(staged)
+    known.update(recorded)
+    for path in sorted(known):
+        head = _submodule_checkout_head(worktree_path, path)
+        target = recorded.get(path)
+        if target is None:
+            # A gitlink the index stages but ``HEAD`` does not record (a build
+            # advanced it, or a staged bump) has no committed composition to
+            # re-sync to: report it, never move it.
+            entry["unrecorded"].append(
+                {"path": path, "head": head, "gitlink": staged.get(path)}
+            )
+            continue
+        if head == target:
+            entry["in_sync"].append({"path": path, "commit": target})
+            continue
+        try:
+            restored = _restore_build_churn_path(
+                worktree_path, path, {path: target}, set(known)
+            )
+        except OSError as exc:  # an unreadable/uninitialised checkout
+            restored = {"restored": False, "error": str(exc)}
+        detail: dict[str, Any] = {
+            "path": path,
+            "recorded": target,
+            "head": head,
+            "commit": restored.get("commit"),
+        }
+        if restored.get("restored"):
+            entry["resynced"].append(detail)
+            LOG.warning(
+                "Re-synced submodule %s in %s from %s to the gitlink HEAD "
+                "records (%s; reason=%s).",
+                path,
+                worktree_path,
+                head or "<unreadable>",
+                target,
+                reason,
+            )
+            continue
+        detail["error"] = restored.get("error") or restored.get("reason") or ""
+        detail["reason"] = (
+            "local_modifications"
+            if _submodule_has_local_changes(worktree_path, path)
+            else "unresolvable"
+        )
+        entry["unrestorable"].append(detail)
+        entry["ok"] = False
+        LOG.error(
+            "Submodule %s in %s is at %s but the gitlink HEAD records %s and "
+            "it could not be re-synced (%s; reason=%s). The full suite will "
+            "measure the checkout, not the committed composition.",
+            path,
+            worktree_path,
+            head or "<unreadable>",
+            target,
+            detail["error"] or "no detail",
+            detail["reason"],
+        )
+    if entry["resynced"] or entry["unrestorable"]:
+        entry["message"] = _submodule_sync_diagnostic(entry)
+        if work_item_id:
+            wl_add_comment(work_item_id, entry["message"])
+    return entry
 
 
 def _should_defer_worktree_removal(
@@ -13482,6 +13835,19 @@ def _phase_start_locked(
     repo_root = _get_repo_root() or str(Path.cwd().resolve())
     pre_item: dict[str, Any] | None = None
     if _current_checkout_is_linked_worktree():
+        # The historical skip is preserved for every existing consumer, and the
+        # new ``confinement`` entry records *which* worktree this session
+        # declares and which one it actually sits in (SA-0MX0G26S4001V4VR
+        # AC4). A driven child resolves this before its first edit; a human
+        # resuming a linked worktree has no declaration and is reported as
+        # not driven (allowed, policy not applicable).
+        confinement = _confinement_verdict()
+        report["confinement"] = {
+            "declared_root": confinement["worktree"],
+            "actual_root": confinement["checkout_root"],
+            "allowed": confinement["allowed"],
+            "reason": confinement["reason"],
+        }
         report["main_checkout_pre_check"] = {
             "verdict": "skipped",
             "reason": "inside a linked worktree",
@@ -13962,6 +14328,72 @@ def _phase_start_locked(
             worktree_base,
             base_resolution.get("reason", "in_sync"),
         )
+        # An aborted run removes the worktree directory but leaves its
+        # ``wl-<id>-<slug>`` branch behind, so a later start would otherwise
+        # fail on ``git worktree add -b`` with \"a branch named ... already
+        # exists\" (VC-0MXAPAGZM000M33B). Reconcile the stale branch before
+        # registering the tree: reuse it when it carries unique commits,
+        # delete it when it does not, and refuse loudly when another worktree
+        # holds it.
+        branch_reconciliation = reconcile_orphaned_branch(
+            branch, abs_wt_path, worktree_base, repo_root
+        )
+        report["steps"]["branch_reconciliation"] = branch_reconciliation
+        action = branch_reconciliation.get("action")
+        if action == "conflict":
+            msg = (
+                f"Cannot start {work_item_id}: branch {branch} is already "
+                f"checked out at {branch_reconciliation.get('worktree')}. "
+                "Finish or abort that run (or remove the other worktree) and "
+                "re-run start."
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            report["branch_conflict"] = branch_reconciliation
+            wl_add_comment(work_item_id, f"Start phase refused: {msg}")
+            try:
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError:
+                LOG.error("Failed to reset work item %s status to open", work_item_id)
+            if json_output:
+                print(format_json_output(report))
+            return report
+        if action == "delete_failed":
+            msg = (
+                f"Failed to create worktree at {abs_wt_path} from "
+                f"{worktree_base}: could not remove the orphaned branch "
+                f"{branch} ({branch_reconciliation.get('error')})"
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            try:
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError:
+                LOG.error("Failed to reset work item %s status to open", work_item_id)
+            if json_output:
+                print(format_json_output(report))
+            return report
+        if action == "deleted":
+            LOG.info(
+                "Removed orphaned branch %s left by an aborted run (tip %s)",
+                branch,
+                branch_reconciliation.get("tip"),
+            )
+        elif action == "reused":
+            LOG.info(
+                "Reusing orphaned branch %s (%s commit(s) ahead of %s); "
+                "re-attaching the worktree to preserve its commits",
+                branch,
+                branch_reconciliation.get("ahead"),
+                worktree_base,
+            )
+            worktree_base_note = (
+                f"{branch} (reused existing branch, "
+                f"{branch_reconciliation.get('ahead')} commit(s) ahead of "
+                f"{worktree_base})"
+            )
         # Snapshot the parent's tracking config BEFORE the registration so the
         # post-add guard can distinguish "this registration poisoned the
         # parent" (a hard failure) from a pre-existing defect (detection's
@@ -13971,7 +14403,11 @@ def _phase_start_locked(
             _git_config_get(repo_root, f"branch.{parent_branch}.remote"),
             _git_config_get(repo_root, f"branch.{parent_branch}.merge"),
         )
-        if not git_worktree_add(branch, abs_wt_path, worktree_base):
+        if action == "reused":
+            created = git_worktree_attach(branch, abs_wt_path)
+        else:
+            created = git_worktree_add(branch, abs_wt_path, worktree_base)
+        if not created:
             msg = (
                 f"Failed to create worktree at {abs_wt_path} from "
                 f"{worktree_base}"
@@ -14015,8 +14451,25 @@ def _phase_start_locked(
     # failure is fail-open the worktree would silently keep an uninitialised
     # submodule that cannot build. Best-effort: a warning on failure, never
     # fatal (SA-0MSN52GGN002B0AZ).
+    submodules_initialised = _ensure_submodules(abs_wt_path, _get_repo_root())
+    # Then re-sync every submodule checkout to the gitlink this worktree's
+    # ``HEAD`` records (RISE-0MX62RNN4006XX1M). ``start`` reuses a resumed
+    # worktree as-is and initialisation is best-effort and silent: it repairs
+    # only when the recorded commit is reachable from the submodule's refs, and
+    # a failure is a warning that names nothing — so a checkout a rebase or a
+    # fork left on an older pointer can silently survive into the session and
+    # the full suite then measures stale submodule code and false-reds. The
+    # re-sync is the guarantee and the reporter: fail-open by design (a start
+    # that succeeds today must not start failing), but a mismatch is named in
+    # a work-item comment instead of hiding behind an opaque suite failure.
+    submodule_sync = _sync_submodule_worktrees(
+        abs_wt_path,
+        work_item_id=work_item_id,
+        reason="resume" if resumed else "create",
+    )
     report["steps"]["submodules"] = {
-        "initialised": _ensure_submodules(abs_wt_path, _get_repo_root())
+        "initialised": submodules_initialised,
+        "sync": submodule_sync,
     }
 
     # Materialise the worktree-local node_modules link farm (or, for repos
@@ -14152,6 +14605,7 @@ def _recover_non_fast_forward_push(
     ff_retry_out: dict[str, Any] | None = None,
     rebase_round: int = 1,
     rebase_build_out: dict[str, Any] | None = None,
+    submodule_sync_out: dict[str, Any] | None = None,
 ) -> str:
     """Recover from a non-fast-forward push by rebasing and retrying.
 
@@ -14187,6 +14641,10 @@ def _recover_non_fast_forward_push(
             record (or the failure record). ``finish`` attaches it to
             ``report["steps"]["push"]`` so the rebuild is auditable
             (SA-0MWMRHW01009Q22Q AC1/AC5).
+        submodule_sync_out: Optional dict populated with the post-rebase
+            submodule re-sync record. ``finish`` attaches it to
+            ``report["steps"]["push"]`` so the composition the retry push was
+            gated on is auditable (RISE-0MX62RNN4006XX1M AC2).
 
     Returns:
         The (possibly rewritten) commit hash that was pushed.
@@ -14257,6 +14715,23 @@ def _recover_non_fast_forward_push(
         ff_retry.get("method"),
         ff_retry.get("advanced"),
     )
+
+    # 1a. Re-sync the submodule working trees to the gitlinks the *rebased*
+    #     tree records (RISE-0MX62RNN4006XX1M AC2). ``git rebase`` rewrites
+    #     the superproject tree but never touches a submodule checkout, so a
+    #     rebase onto a ``dev`` that advanced a pointer would leave the retry
+    #     push gated on stale engine code — a false red against a tree that is
+    #     actually correct. Runs *before* the rebuild so the build's churn
+    #     baseline already sees the committed composition (a stale checkout
+    #     would otherwise look like the item's own change and be preserved).
+    #     Fail-open and loud: an unreachable or locally-modified submodule is
+    #     named in a comment, never force-cleaned and never a hard stop.
+    sync_entry = _sync_submodule_worktrees(
+        worktree_path, work_item_id=work_item_id, reason="post_rebase"
+    )
+    if submodule_sync_out is not None:
+        submodule_sync_out.clear()
+        submodule_sync_out.update(sync_entry)
 
     # 1b. Rebuild the rebased tree BEFORE the retry push reaches the full-suite
     #     gate (SA-0MWMRHW01009Q22Q mechanism A, AC1). The rebase pulled in
@@ -14519,9 +14994,16 @@ def phase_finish(
 
     # ── Step 0.5: Worktree placement gate ──────────────────────────
     # All implementation work must happen inside the worktree created by
-    # `implement.py start`. If changes were made in the main checkout
-    # instead, refuse rather than silently build/test/commit an empty
-    # worktree and mark the item in_review.
+    # `implement.py start`. The main checkout is scanned from *inside* the
+    # worktree (cwd never short-circuits it): non-excluded main-checkout dirt
+    # is a placement violation **even when this worktree also holds work** —
+    # dirty files or commits ahead, the 2026-11-22 abandoned-edit shape
+    # (parent SA-0MWRCSJK8000H9HA). The worktree's own state only selects the
+    # message. Pre-existing ambient dirt is exempted at the single baseline
+    # seam `_attributable_foreign_paths` (fed by `read_session_baseline`);
+    # without a baseline every non-excluded path fails closed. Refuse rather
+    # than silently build/test/commit a dirty main checkout and mark the item
+    # in_review.
     violation = _worktree_placement_violation(
         worktree_path,
         parent_branch=state.parent_branch if state else DEFAULT_PARENT_BRANCH,
@@ -15219,7 +15701,7 @@ def _phase_finish_locked(
         "lock_path": str(_main_checkout_lock_path(repo_root)),
         "acquired": lock_fd is not None,
         "acquired_at": (
-            datetime.now(timezone.utc).isoformat() if lock_fd is not None else None
+            datetime.now(UTC).isoformat() if lock_fd is not None else None
         ),
         "timeout_seconds": lock_timeout,
         "waited_seconds": lock_wait_seconds,
@@ -15630,6 +16112,7 @@ def _phase_finish_locked(
                             pending_nff = None
                             ff_retry: dict[str, Any] = {}
                             rebase_build: dict[str, Any] = {}
+                            rebase_submodules: dict[str, Any] = {}
                             commit_hash = _recover_non_fast_forward_push(
                                 worktree_path=worktree_path,
                                 repo_root=repo_root,
@@ -15642,6 +16125,7 @@ def _phase_finish_locked(
                                 ff_retry_out=ff_retry,
                                 rebase_round=nff_retries,
                                 rebase_build_out=rebase_build,
+                                submodule_sync_out=rebase_submodules,
                             )
                             # AC1 (SA-0MW3H07A8004Q54C): record the post-rebase
                             # fast-forward retry, and treat its own churn as
@@ -15671,6 +16155,14 @@ def _phase_finish_locked(
                                 # and the retry.
                                 report["steps"]["push"]["rebase_build"] = (
                                     rebase_build
+                                )
+                            if rebase_submodules:
+                                # RISE-0MX62RNN4006XX1M AC2: record the
+                                # submodule composition the retry push was
+                                # gated on (which gitlinks moved, and whether
+                                # the checkouts were re-synced).
+                                report["steps"]["push"]["submodule_sync"] = (
+                                    rebase_submodules
                                 )
                             report["steps"]["push"].update(
                                 _push_retry_trail_fields(push_evidence)
@@ -17991,6 +18483,20 @@ def phase_parent(
                         cid, title, child.get("status", ""), worktree_path
                     )
                     continue
+                # The worktree holding work does NOT exempt the main checkout
+                # (parent SA-0MWRCSJK8000H9HA): a child that left an abandoned
+                # edit in the main checkout while committing a slice in its
+                # worktree must fail closed before finish is ever run.
+                violation = _child_main_checkout_violation(
+                    cid,
+                    worktree_path,
+                    parent_branch,
+                    baseline=_resolve_child_baseline(
+                        cid, worktree_path, parent_branch
+                    ),
+                )
+                if violation:
+                    return _fail_placement(cid, violation)
                 if _run_finish(cid, title) is None:
                     return report
             elif worktree_path:
@@ -18055,6 +18561,19 @@ def phase_parent(
                     cid, title, child.get("status", ""), worktree_path
                 )
                 continue
+            # Same tightened rule as the skip-in-progress branch: the worktree
+            # holding work never suppresses the main-checkout scan, so a
+            # stray write is reported fail-closed before finish runs.
+            violation = _child_main_checkout_violation(
+                cid,
+                worktree_path,
+                parent_branch,
+                baseline=_resolve_child_baseline(
+                    cid, worktree_path, parent_branch
+                ),
+            )
+            if violation:
+                return _fail_placement(cid, violation)
             if _run_finish(cid, title) is None:
                 return report
             continue
@@ -18917,10 +19436,10 @@ def _default_session_spawner(
     """Spawn a fresh Pi session to implement *child_id*.
 
     Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
-    <model>] --approve --no-extensions`` as a separate process with a clean
-    context window, waits for it to exit, and reports success. The child
-    session runs the standard implement skill; its ``start`` phase is
-    idempotent so the pre-created worktree is resumed.
+    <model>] --approve --no-extensions -e <confinement extension>`` as a
+    separate process with a clean context window, waits for it to exit, and
+    reports success. The child session runs the standard implement skill; its
+    ``start`` phase is idempotent so the pre-created worktree is resumed.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
     the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
@@ -18935,7 +19454,13 @@ def _default_session_spawner(
     ``--no-extensions`` disables extension discovery in the child so a
     globally installed ``turn_end`` handler cannot trip Pi core's boundary
     dispatch — see the inline comment below and
-    ``docs/dev/implement-skill-reference.md``.
+    ``docs/dev/implement-skill-reference.md``. An explicit ``-e <path>`` is
+    granted to the bundled pre-edit confinement extension, which
+    ``--no-extensions`` does not disable: a stray ``write``/``edit`` outside
+    the child's worktree is refused at the tool call, before it can dirty the
+    main checkout (SA-0MX0G2AL0007WKPX). The path is resolved relative to this
+    module (:func:`_confinement_extension_path`) and reported as
+    ``confinement_extension`` for diagnosis.
 
     A ``timeout`` (or non-zero exit) result is **not** a verdict: the caller
     (``phase_drive``) reconciles it against the child's actual work-item state
@@ -18962,6 +19487,8 @@ def _default_session_spawner(
         "returncode": None,
         "reason": "",
     }
+    extension_path = _confinement_extension_path()
+    result["confinement_extension"] = str(extension_path)
     pi_bin = _resolve_pi_bin(env)
     if not pi_bin:
         result["reason"] = (
@@ -19011,6 +19538,8 @@ def _default_session_spawner(
         *model_args,
         "--approve",
         "--no-extensions",
+        "-e",
+        str(extension_path),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -19188,6 +19717,53 @@ def _pane_child_env(env: Mapping | None) -> dict[str, str]:
     return pairs
 
 
+def _label_driven_pane(
+    herdr: Any,
+    pane_id: str,
+    child_id: str,
+    child_title: str | None,
+    result: dict[str, Any],
+) -> None:
+    """Name a drive-created child pane, fail-open (SA-0MWUVMYU40071COY).
+
+    The label is composed by :func:`shared.herdr_pane.compose_drive_pane_label`
+    (``Implement <title> - <id>``, bounded and suffix-preserving) and applied
+    with ``herdr pane rename`` immediately after the split, so the pane is
+    identifiable before the agent starts. Naming is **advisory**: a rename
+    failure is logged and recorded on *result*, never raised, so it cannot
+    fail a drive chain (AC3).
+
+    Args:
+        herdr: The ``HerdrSessionClient``-compatible client used for the split.
+        pane_id: The freshly split pane.
+        child_id: The child work item the pane is driving.
+        child_title: The child's display title (may be blank).
+        result: The spawner result dict, annotated with the label outcome.
+    """
+    label = _compose_drive_pane_label(child_id, child_title)
+    result["pane_label"] = label
+    try:
+        rename = herdr.rename_pane(pane_id, label)
+    except Exception as exc:  # noqa: BLE001 - naming is advisory by design
+        LOG.warning(
+            "Failed to label Herdr pane %s for %s: %s",
+            pane_id, child_id, exc,
+        )
+        result["pane_label_updated"] = False
+        result["pane_label_reason"] = str(exc)
+        return
+    if not rename.get("success"):
+        reason = rename.get("reason") or "unknown herdr failure"
+        LOG.warning(
+            "Failed to label Herdr pane %s for %s: %s",
+            pane_id, child_id, reason,
+        )
+        result["pane_label_updated"] = False
+        result["pane_label_reason"] = reason
+        return
+    result["pane_label_updated"] = True
+
+
 def _pane_session_spawner(
     child_id: str,
     worktree_path: str,
@@ -19198,6 +19774,7 @@ def _pane_session_spawner(
     focus: bool = DEFAULT_PANE_FOCUS,
     client: Any | None = None,
     model: str | None = None,
+    child_title: str | None = None,
 ) -> dict[str, Any]:
     """Drive *child_id* as an interactive Pi TUI agent in a sibling pane.
 
@@ -19206,11 +19783,22 @@ def _pane_session_spawner(
 
     1. ``pane split --current --cwd <worktree> --env K=V… [--focus|--no-focus]``
        — a sibling pane in the caller's tab, never a new tab/workspace.
-    2. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
-       <provider> --model <model>] --approve --no-extensions`` — the same
-       extensions-disabled child session shape as the headless path, naming
-       the same resolved model in the same argv position.
-    3. ``agent prompt <name> "/skill:implement <child>" --wait --until done
+    2. ``pane rename <pane_id> "Implement <title> - <child>"`` (fail-open) —
+       names the pane the instant it appears, so the operator can tell which
+       work item it is working on without reading scrollback. The trailing
+       `` - <child>`` suffix is a contract: ContextHub's pane reaper parses it
+       to look up ``needsProducerReview``. A rename failure is logged and the
+       chain continues; naming is never allowed to fail a drive.
+    3. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
+       <provider> --model <model>] --approve --no-extensions -e <confinement
+       extension>`` — the same extensions-disabled child session shape as the
+       headless path, naming the same resolved model in the same argv position.
+       The explicit ``-e`` loads the bundled pre-edit confinement extension
+       (``--no-extensions`` disables discovery only), so a pane-driven child is
+       held to the same pre-edit rule as a headless one
+       (SA-0MX0G2AL0007WKPX); the path is reported as
+       ``confinement_extension``.
+    4. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
@@ -19254,6 +19842,10 @@ def _pane_session_spawner(
             never killed by the client's 60 s default (SA-0MW7PAKSF008H8OH).
         model: The resolved ``provider/model`` pair to pin the child to, or
             ``None`` for a direct/manual caller (child argv unchanged).
+        child_title: The child's display title, used to label the pane at
+            creation (``Implement <title> - <id>``). Optional so a caller that
+            only knows the id still gets the id-only label (``Implement -
+            <id>``).
 
     Returns:
         ``{"success", "returncode", "reason", "pane_id", "transport"}`` —
@@ -19270,6 +19862,8 @@ def _pane_session_spawner(
         "pane_id": None,
         "transport": "pane",
     }
+    extension_path = _confinement_extension_path()
+    result["confinement_extension"] = str(extension_path)
 
     herdr = client or HerdrSessionClient(
         env=env,
@@ -19299,6 +19893,10 @@ def _pane_session_spawner(
 
     pane_id = str(split["pane_id"])
     result["pane_id"] = pane_id
+    # Name the pane the instant it exists, before the agent starts (AC1). A
+    # rename failure is reported on the result and logged, never raised: the
+    # drive chain and the agent argv are unaffected (AC3).
+    _label_driven_pane(herdr, pane_id, child_id, child_title, result)
     agent_name = agent_name_for_child(child_id)
     result["agent_name"] = agent_name
 
@@ -19313,7 +19911,13 @@ def _pane_session_spawner(
     start = herdr.start_agent(
         agent_name,
         pane_id,
-        args=[*model_args, "--approve", "--no-extensions"],
+        args=[
+            *model_args,
+            "--approve",
+            "--no-extensions",
+            "-e",
+            str(extension_path),
+        ],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),
     )
@@ -19377,26 +19981,86 @@ def _pane_lifecycle_client(client: Any | None = None) -> Any:
 
 
 def _driven_pane_fields(spawn_result: Mapping[str, Any]) -> dict[str, Any]:
-    """The ``transport``/``pane_id`` report fields for a driven child entry.
+    """The pane report fields for a driven child entry.
 
-    Report parity (AC5): every ``children_driven`` entry carries both keys, so
-    a pane-driven child is distinguishable from a headless one in the human
-    summary and in ``--json``. A spawner that predates the pane transport (or
-    a test double) reports neither: the transport then defaults to
-    ``headless`` and ``pane_id`` is ``None``.
+    Report parity (AC5): every ``children_driven`` entry carries ``transport``
+    and ``pane_id``, so a pane-driven child is distinguishable from a headless
+    one in the human summary and in ``--json``. A spawner that predates the
+    pane transport (or a test double) reports neither: the transport then
+    defaults to ``headless`` and ``pane_id`` is ``None``.
+
+    A pane-transport result that named (or tried to name) its pane also
+    contributes the label and its outcome, so a fail-open rename failure is
+    visible in the report and not only in the log
+    (SA-0MWUVMYU40071COY AC3).
 
     Args:
         spawn_result: The spawner's result dict.
 
     Returns:
-        ``{"transport": str, "pane_id": str | None}``.
+        The ``transport``/``pane_id`` fields plus, for a pane result, the
+        ``pane_label`` / ``pane_label_updated`` / ``pane_label_reason``
+        fields when present.
     """
     transport = str(spawn_result.get("transport") or TRANSPORT_HEADLESS)
     pane_id = spawn_result.get("pane_id")
-    return {
+    fields: dict[str, Any] = {
         "transport": transport,
         "pane_id": str(pane_id) if pane_id else None,
     }
+    if spawn_result.get("pane_label"):
+        fields["pane_label"] = str(spawn_result["pane_label"])
+    if "pane_label_updated" in spawn_result:
+        fields["pane_label_updated"] = bool(
+            spawn_result["pane_label_updated"]
+        )
+    if spawn_result.get("pane_label_reason"):
+        fields["pane_label_reason"] = str(spawn_result["pane_label_reason"])
+    return fields
+
+
+def _call_spawner(
+    spawner: Callable[..., dict[str, Any]],
+    child_id: str,
+    worktree_path: str,
+    timeout: int,
+    env: dict[str, str],
+    child_title: str = "",
+) -> dict[str, Any]:
+    """Invoke *spawner*, threading ``child_title`` only when it accepts it.
+
+    The title is a pane-transport concern: the headless spawner and the
+    injected ``spawn_session`` test doubles predate it, so the boundary stays
+    backward compatible. Only a spawner that declares the keyword (the pane
+    spawner, directly or bound into a ``functools.partial``) receives it; a
+    blank title is omitted entirely.
+
+    Args:
+        spawner: The selected transport callable.
+        child_id: The child work item to drive.
+        worktree_path: The child's pre-created worktree.
+        timeout: Per-child session budget in seconds.
+        env: The child environment.
+        child_title: The child's display title used to label the pane.
+
+    Returns:
+        The spawner's result dict, unchanged.
+    """
+    if not child_title:
+        return spawner(child_id, worktree_path, timeout, env)
+    try:
+        parameters = inspect.signature(spawner).parameters
+    except (TypeError, ValueError):  # pragma: no cover - unusual callables
+        return spawner(child_id, worktree_path, timeout, env)
+    accepts_title = "child_title" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if accepts_title:
+        return spawner(
+            child_id, worktree_path, timeout, env, child_title=child_title,
+        )
+    return spawner(child_id, worktree_path, timeout, env)
 
 
 def _pane_inspect_remedy(pane_id: str) -> str:
@@ -21769,8 +22433,10 @@ def phase_drive(
         remedy) and ``worktree_sweep`` records the start-of-run sweep of
         terminal children's leftover trees (SA-0MVTE8XAJ002IUDR). Every
         ``children_driven`` entry additionally carries ``transport`` and
-        ``pane_id`` (``None`` for the headless transport); a child whose pane
-        was closed once its terminal stage was confirmed records
+        ``pane_id`` (``None`` for the headless transport) plus the
+        ``pane_label`` / ``pane_label_updated`` / ``pane_label_reason`` fields
+        for the label applied at creation (SA-0MWUVMYU40071COY); a child whose
+        pane was closed once its terminal stage was confirmed records
         ``pane_closed``/``pane_cleanup``, while a pane kept open is named in
         ``retained_panes`` with its verdict and inspection remedy. A child
         whose driven agent reported ``blocked`` sets ``blocked_child`` /
@@ -21838,6 +22504,15 @@ def phase_drive(
         )
         _emit_phase_report(report, json_output)
         return report
+
+    # Title lookup for the pane label (SA-0MWUVMYU40071COY): the child dicts
+    # from ``wl show --children`` already carry ``title``. A child added mid-run
+    # (or a stale parent report) falls back to the id-only label.
+    child_titles: dict[str, str] = {
+        str(child.get("id")): str(child.get("title") or "")
+        for child in children
+        if child.get("id")
+    }
 
     # ── Resolve + pre-validate the child-session model ──────────────
     # One resolution per invocation, before the child loop and before any
@@ -22638,7 +23313,14 @@ def phase_drive(
                 child_id, attempts[child_id], max_child_sessions,
                 worktree_path,
             )
-            spawn_result = spawner(child_id, worktree_path, timeout, env)
+            spawn_result = _call_spawner(
+                spawner,
+                child_id,
+                worktree_path,
+                timeout,
+                env,
+                child_title=child_titles.get(str(child_id), ""),
+            )
         finally:
             # AC3: the release is bounded to the session, on every outcome —
             # success, non-zero exit and timeout all leave no stale flock, so
@@ -22655,6 +23337,12 @@ def phase_drive(
             # Report parity (AC5): every driven child names its transport and
             # the pane it ran in (``None`` for the headless transport).
             **_driven_pane_fields(spawn_result),
+            # The pre-edit confinement extension loaded into the child (None
+            # for a spawner double that does not report it), so a refused edit
+            # can be traced to the guard that produced it.
+            "confinement_extension": spawn_result.get(
+                "confinement_extension"
+            ),
         }
         record_entry(entry)
         pane_id = entry.get("pane_id")
@@ -23097,6 +23785,22 @@ def _printable_path_listing(paths: list[str], limit: int = 20) -> str:
     return listing
 
 
+def _absolute_path_listing(
+    root: str | Path, paths: list[str], limit: int = 20
+) -> str:
+    """Render repo-relative offending paths as absolute paths.
+
+    A placement-violation message must name the file a stray write actually
+    touched. The incident wrote an **absolute** path under the main checkout
+    (``cd <main-checkout> && printf … > /abs/path``), so naming the absolute
+    path is the unambiguous recovery evidence. The repo-relative form remains
+    a substring of it, so either form is recognisable in the message.
+    """
+    return _printable_path_listing(
+        [str((Path(root) / p).resolve()) for p in paths], limit=limit
+    )
+
+
 def _placement_path_listing(paths: list[str], parent_branch: str) -> str:
     """Render the evidence for one placement-violation change surface.
 
@@ -23183,7 +23887,8 @@ def _split_offending_by_baseline(
 
     With no baseline — or a baseline that does not cover the surface — every
     path is treated as post-baseline, so the message is byte-identical to the
-    legacy wording and detection is never weakened.
+    legacy wording and detection is never weakened. Attribution itself is
+    delegated to the single seam :func:`_attributable_foreign_paths`.
 
     Args:
         baseline: The session-baseline record (or raw surface mapping), or
@@ -23195,15 +23900,9 @@ def _split_offending_by_baseline(
         A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
         union is exactly *offending* (no path is dropped or duplicated).
     """
-    surfaces = _baseline_surfaces(baseline)
-    entry = surfaces.get(str(surface.resolve())) or {}
-    if not isinstance(entry, dict):
-        return list(offending), []
-    base_dirty = set(entry.get("dirty") or [])
-    if not base_dirty:
-        return list(offending), []
-    post = sorted(p for p in offending if p not in base_dirty)
-    pre = sorted(p for p in offending if p in base_dirty)
+    post = _attributable_foreign_paths(surface, offending, baseline=baseline)
+    post_set = set(post)
+    pre = sorted(p for p in offending if p not in post_set)
     return post, pre
 
 
@@ -23217,6 +23916,65 @@ def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
     # A raw surface mapping (surface abs-path keys → entries) is also
     # accepted, mirroring :func:`_foreign_surface_offenders_since`.
     return baseline if all(isinstance(k, str) for k in baseline) else {}
+
+
+def _attributable_foreign_paths(
+    surface_root: str | Path,
+    dirty_paths: list[str],
+    *,
+    baseline: dict[str, Any] | None = None,
+) -> list[str]:
+    """Single attribution seam for foreign dirty paths in the placement guards.
+
+    Both placement guards — :func:`_child_main_checkout_violation` and
+    :func:`_worktree_placement_violation` — route **every** foreign dirty
+    path through this one predicate, so the decision "is this path evidence
+    of a stray write?" lives in exactly one place.
+
+    With ``baseline is None`` every supplied path is a change surface: this is
+    today's fail-closed classification. With a baseline record, only paths
+    that **appeared or changed** since the baseline are attributable — a path
+    absent from the surface's recorded dirty set, or one whose porcelain
+    status differs from the recorded status. Pre-existing ambient dirt is
+    therefore never attributed to a session.
+
+    The blocked baseline items (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS)
+    plug in **here**: they refine how the baseline is captured and compared
+    without restructuring either guard.
+
+    Args:
+        surface_root: The change surface the paths belong to (the main
+            checkout or a registered sibling worktree).
+        dirty_paths: The surface's non-excluded dirty paths, as classified by
+            :func:`_main_checkout_offending_paths`.
+        baseline: Optional session-baseline record (or raw surface mapping).
+            ``None`` treats every path as a change surface.
+
+    Returns:
+        The subset of *dirty_paths* attributable to the session, sorted.
+    """
+    if baseline is None:
+        return list(dirty_paths)
+    surfaces = _baseline_surfaces(baseline)
+    surface = Path(surface_root).resolve()
+    entry = surfaces.get(str(surface))
+    if not isinstance(entry, dict):
+        # The surface is absent from the baseline: it is entirely new, so
+        # every dirty path on it appeared since the baseline.
+        return list(dirty_paths)
+    base_dirty = set(entry.get("dirty") or [])
+    base_status = entry.get("status") or {}
+    if not base_dirty and not base_status:
+        return list(dirty_paths)
+    current_status = _surface_status_map(
+        surface, expected_dirty_paths(str(surface))
+    )
+    attributable: list[str] = []
+    for path in dirty_paths:
+        status_changed = current_status.get(path) != base_status.get(path)
+        if path not in base_dirty or status_changed:
+            attributable.append(path)
+    return sorted(attributable)
 
 
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
@@ -23497,22 +24255,35 @@ def _worktree_placement_violation(
     """Return an error message when implementation work landed outside the worktree.
 
     All implementation work must happen inside the worktree created by
-    ``implement.py start``. A violation exists only when ALL of:
+    ``implement.py start``. A violation exists when:
 
-    1. the current directory is not the worktree (or a subdirectory of it),
-    2. another change surface holds the work — the main checkout holds
-       uncommitted changes outside ``.worklog/``, or the cwd resolves into a
-       **registered sibling worktree** of the same repository that holds
-       changes (SA-0MW5FIJNQ002Z24I). Each surface is classified with its own
+    1. another change surface holds attributable work — the main checkout
+       holds uncommitted changes outside ``.worklog/``, or (when the cwd
+       resolves into a **registered sibling worktree** of the same repository
+       and the child's own worktree holds no work) that sibling holds changes
+       (SA-0MW5FIJNQ002Z24I). Each surface is classified with its own
        ``ignoreDirtyPaths`` declaration and a dirty submodule is expanded
        into its inner changes (RISE-0MWOIAXAG008HMK3), and
-    3. the worktree itself holds NO changes (no dirty files and no commits
-       ahead of the parent branch) — i.e. the work was done in the main
-       checkout or a sibling worktree, not the worktree.
+    2. the changes are **attributable**: with no baseline every non-excluded
+       dirty path counts (fail closed); with a session baseline only paths
+       that appeared since it count.
 
-    Condition 3 keeps the gate precise: pre-existing/unrelated dirt in the
-    main checkout (or in a sibling item's tree) does not block a legitimate
-    finish when the work actually lives in the worktree.
+    The cwd condition no longer short-circuits the guard: a cwd inside the
+    worktree (the normal driven-child shape) still lets the main-checkout
+    scan run, because a child can write through an absolute path under the
+    main checkout while its cwd is the worktree. cwd is retained only to
+    resolve *which* surface it sits in — the sibling determination — which
+    keeps the sibling exemption unchanged (a dirty sibling is not evidence
+    while the child's own worktree holds work).
+
+    The worktree's own state decides only *which* of the two messages is
+    produced: one when the worktree holds no work, and one when the worktree
+    holds work AND the main checkout also holds changes.
+
+    Every foreign dirty path is classified through the single attribution
+    seam :func:`_attributable_foreign_paths`; the blocked baseline items
+    (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS) plug in there without
+    restructuring this guard.
 
     Args:
         worktree_path: Absolute path to the worktree.
@@ -23520,35 +24291,38 @@ def _worktree_placement_violation(
             ``os.getcwd()``).
         repo_root: Main repo root (defaults to discovery from *cwd*).
         parent_branch: Branch the worktree forked from (default: ``dev``).
-        baseline: Optional session-baseline record. When supplied, the
-            sibling-branch message splits its dirty paths into post-baseline
-            offenders and pre-existing dirt, adding the pre-dates clause
-            (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged: a dirty live
-            sibling containing cwd is still a violation.
+        baseline: Optional session-baseline record. When supplied, only paths
+            that appeared since the baseline are attributable (on both the
+            sibling and main-checkout surfaces), so pre-existing ambient
+            dirt never blocks a finish (RISE-0MWOIAXAG008HMK3 AC3).
 
     Returns:
         An actionable error message string (naming both roots when the work
-        landed in a sibling worktree) if placement is violated, otherwise
-        ``None``.
+        landed in a sibling worktree and naming every offending path) if
+        placement is violated, otherwise ``None``.
     """
     wt = Path(worktree_path).resolve()
     cur = Path(cwd or os.getcwd()).resolve()
-    if cur == wt or wt in cur.parents:
-        return None  # already inside the worktree
 
     root = Path(repo_root or _get_repo_root(cur) or cur).resolve()
     root_expected = expected_dirty_paths(str(root))
+    wt_expected = expected_dirty_paths(str(wt))
+
+    # The worktree's state decides only *which* message is produced below —
+    # it never suppresses the main-checkout scan.
+    worktree_has_changes = _git_path_has_changes(
+        wt, parent_branch, expected_dirty=wt_expected
+    )
 
     # A cwd inside a *sibling* worktree is a foreign write surface: the main
     # checkout scan below would miss changes written into another item's
     # linked worktree entirely, so a registered sibling that contains cwd is
-    # checked explicitly as its own surface (SA-0MW5FIJNQ002Z24I).
+    # checked explicitly as its own surface (SA-0MW5FIJNQ002Z24I). The sibling
+    # exemption is unchanged: when the child's own worktree holds work, a
+    # dirty sibling is not evidence and the scan falls through to the main
+    # checkout.
     sibling = _sibling_worktree_containing(cur, root, wt)
-    if sibling is not None:
-        if _git_path_has_changes(
-            wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-        ):
-            return None  # work lives in the worktree; sibling dirt is unrelated
+    if sibling is not None and not worktree_has_changes:
         # Resolve the *sibling's own* expected-dirty declaration, not the
         # root repo's: a linked worktree is a checkout of the project and may
         # carry its own ``ignoreDirtyPaths`` (RISE-0MWOIAXAG008HMK3 AC1).
@@ -23562,7 +24336,8 @@ def _worktree_placement_violation(
             # Split the full dirty set into post-baseline offenders and
             # pre-existing dirt when a baseline was supplied, so the clause
             # names only what pre-dates the session and no path is listed
-            # twice (RISE-0MWOIAXAG008HMK3 AC3). Detection is unchanged.
+            # twice (RISE-0MWOIAXAG008HMK3 AC3). Both sides go through the
+            # single attribution seam.
             post, pre = _split_offending_by_baseline(
                 baseline, sibling, offending
             )
@@ -23584,25 +24359,41 @@ def _worktree_placement_violation(
                 f"Move these changes into {wt} (or discard them), then "
                 f"re-run `implement.py finish`."
             )
-        # A clean sibling is not evidence; fall through to the main-checkout
-        # scan, which still applies when the work landed there instead.
+        # A clean (or exempt) sibling is not evidence; fall through to the
+        # main-checkout scan, which still applies when the work landed there.
 
-    if not git_has_dirty_files(
-        git_status(cwd=str(root)), expected_dirty=root_expected, repo_root=root
-    ):
-        return None  # main checkout clean; work must be in the worktree
+    # The main-checkout scan runs for every cwd — including the normal
+    # driven-child shape where cwd is the worktree. Every non-excluded path
+    # is attributed through the single seam (baseline-aware when supplied).
+    main_offending = _attributable_foreign_paths(
+        root,
+        _main_checkout_offending_paths(str(root), expected_dirty=root_expected),
+        baseline=baseline,
+    )
+    if not main_offending:
+        return None  # main checkout clean, or only pre-existing/ambient dirt
 
-    if _git_path_has_changes(
-        wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-    ):
-        return None  # work lives in the worktree; main-checkout dirt is unrelated
-
+    evidence = _absolute_path_listing(root, main_offending)
+    if worktree_has_changes:
+        return (
+            f"Work found in the main checkout at {root} as well as in the "
+            f"worktree {wt}: the worktree holds changes, but the main "
+            f"checkout also holds uncommitted changes that were not moved "
+            f"into it. Every implementation write must resolve inside the "
+            f"worktree — `cwd` alone is not sufficient. Offending "
+            f"main-checkout paths:\n{evidence}\n"
+            f"Move these changes into {wt} (or discard them), then re-run "
+            f"`implement.py finish`."
+        )
     return (
         f"Work done outside the worktree: uncommitted changes were found in "
         f"the main checkout at {root} while the worktree {wt} contains no "
         f"changes. All implementation work MUST be done in the worktree "
-        f"created by `implement.py start`. Move your changes into the "
-        f"worktree and re-run `implement.py finish`."
+        f"created by `implement.py start`, so every write path must resolve "
+        f"inside the worktree — `cwd` alone is not sufficient. Offending "
+        f"main-checkout paths:\n{evidence}\n"
+        f"Move your changes into the worktree ({wt}) and re-run "
+        f"`implement.py finish`."
     )
 
 
@@ -23773,23 +24564,17 @@ def _foreign_surface_offenders_since(
     offenders: list[dict[str, Any]] = []
     for surface, cur in current.items():
         base = surfaces.get(surface)
-        cur_dirty = set(cur.get("dirty", []))
+        cur_dirty = sorted(cur.get("dirty", []))
+        # Every foreign dirty path goes through the single attribution seam,
+        # so a later baseline refinement (SA-0MWM88CIH0026QXI /
+        # SA-0MWM88J2D001HFMS) needs no change here.
+        offending = _attributable_foreign_paths(
+            surface, cur_dirty, baseline=baseline
+        )
         if base is None:
-            new_paths = sorted(cur_dirty)
-            status_changed: list[str] = []
             ahead_added = bool(cur.get("ahead", 0))
         else:
-            base_dirty = set(base.get("dirty", []))
-            new_paths = sorted(cur_dirty - base_dirty)
-            base_status = base.get("status", {}) or {}
-            cur_status = cur.get("status", {}) or {}
-            status_changed = sorted(
-                p
-                for p in cur_dirty & base_dirty
-                if cur_status.get(p) != base_status.get(p)
-            )
             ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
-        offending = sorted(set(new_paths) | set(status_changed))
         if offending or ahead_added:
             offenders.append(
                 {
@@ -23845,7 +24630,7 @@ def record_session_baseline(
     record = {
         "child_id": child_id,
         "parent_branch": parent_branch,
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "recorded_at": datetime.now(UTC).isoformat(),
         "surfaces": surfaces,
     }
     path = _session_baseline_path(wt)
@@ -23942,6 +24727,8 @@ def _format_baseline_violation(
     offenders: list[dict[str, Any]],
     parent_branch: str,
     baseline: dict[str, Any] | None = None,
+    *,
+    worktree_has_changes: bool = False,
 ) -> str:
     """Render a post-baseline placement violation naming paths and roots.
 
@@ -23952,6 +24739,10 @@ def _format_baseline_violation(
     surface, the message adds a labelled pre-dates clause naming those paths
     (RISE-0MWOIAXAG008HMK3 AC3), so the operator can tell "this child wrote
     here" from "this was already dirty".
+
+    *worktree_has_changes* selects between the two distinct main-checkout
+    messages (AC5): when the worktree also holds work, the message states that
+    both surfaces changed; otherwise it states the worktree holds no work.
     """
     surfaces: dict[str, Any] = {}
     if isinstance(baseline, dict):
@@ -23964,14 +24755,30 @@ def _format_baseline_violation(
         paths = list(offender.get("paths") or [])
         pre_clause = _preexisting_dirt_clause(surfaces, offender, paths)
         if surface.resolve() == root.resolve():
-            parts.append(
-                f"Child {child_id} produced changes in the main checkout at "
-                f"{root} instead of its worktree {wt} since its session "
-                f"baseline. The worktree has no changes (no dirty files and "
-                f"no commits ahead of {parent_branch}). Offending "
-                f"main-checkout paths:\n{_printable_path_listing(paths)}"
-                f"{pre_clause}"
-            )
+            if worktree_has_changes:
+                parts.append(
+                    f"Child {child_id} produced changes in the main checkout "
+                    f"at {root} as well as in its worktree {wt} since its "
+                    f"session baseline. The worktree holds changes, but the "
+                    f"main checkout also holds changes that appeared after "
+                    f"the baseline and must be moved into the worktree — "
+                    f"`cwd` alone is not sufficient, every write path must "
+                    f"resolve inside the worktree. Offending main-checkout "
+                    f"paths:\n{_absolute_path_listing(root, paths)}"
+                    f"{pre_clause}"
+                )
+            else:
+                parts.append(
+                    f"Child {child_id} produced changes in the main checkout "
+                    f"at {root} instead of its worktree {wt} since its "
+                    f"session baseline. The worktree has no changes (no "
+                    f"dirty files and no commits ahead of {parent_branch}), "
+                    f"so the work did not land in its own worktree — `cwd` "
+                    f"is not sufficient, every write path must resolve "
+                    f"inside the worktree. Offending main-checkout "
+                    f"paths:\n{_absolute_path_listing(root, paths)}"
+                    f"{pre_clause}"
+                )
             continue
         ahead_note = (
             f" The sibling gained commits ahead of {parent_branch} after "
@@ -24013,25 +24820,36 @@ def _child_main_checkout_violation(
     even ``cd`` into **another item's linked worktree** and write there
     (SA-0MW5FIJNQ002Z24I). This guard detects that failure after the fact so
     ``phase_parent``/``phase_drive`` fail closed instead of silently
-    proceeding. A violation exists only when ALL of:
+    proceeding. A violation exists when:
 
-    1. the child is non-terminal (the caller enforces this),
-    2. another change surface holds the work — the main checkout holds
-       uncommitted changes outside ``.worklog/``, or a **registered sibling
-       worktree** of the same repository holds changes and is a *live*
-       surface (:func:`_is_live_foreign_surface` — stale debris from stale
-       scratch trees and terminal items is never evidence). Each surface is
+    1. the child is non-terminal (the caller enforces this), and
+    2. another change surface holds attributable work — the main checkout
+       holds uncommitted changes outside ``.worklog/``, or (when the child's
+       own worktree holds no work) a **registered sibling worktree** of the
+       same repository holds changes and is a *live* surface
+       (:func:`_is_live_foreign_surface` — stale debris from stale scratch
+       trees and terminal items is never evidence). Each surface is
        classified with **its own** ``ignoreDirtyPaths`` declaration, and a
        dirty submodule is expanded into its inner changes
-       (:func:`_dirty_entry_is_change_surface`, RISE-0MWOIAXAG008HMK3), and
-    3. the child's worktree holds NO changes (no dirty files and no commits
-       ahead of the parent branch) — so the work did not land in the worktree.
+       (:func:`_dirty_entry_is_change_surface`, RISE-0MWOIAXAG008HMK3).
 
-    Condition 3 keeps the guard precise: pre-existing/unrelated dirt in the
-    main checkout (or in a sibling item's tree) does not block a child whose
-    work legitimately lives in its worktree. This mirrors
-    :func:`_worktree_placement_violation`, minus the cwd-sensitive check that
-    only applies to ``phase_finish``.
+    The child's own worktree deciding *whether* the main checkout is
+    inspected is the logic gap this guard closes (parent
+    SA-0MWRCSJK8000H9HA): a non-terminal child's non-excluded main-checkout
+    dirt is a violation **even when the worktree also holds work** — the
+    2026-11-22 incident shape (an abandoned main-checkout edit plus a
+    committed slice in the worktree). The worktree's state decides only
+    *which* message is produced. Pre-existing ambient dirt is exempted by the
+    **session baseline**, not by the worktree's state. The sibling-surface
+    exemption is unchanged: a dirty sibling is not evidence while the
+    child's own worktree holds work (parent constraint).
+
+    Every foreign dirty path is classified through the single attribution
+    seam :func:`_attributable_foreign_paths`; with no baseline it treats each
+    non-excluded path as a change surface (fail closed), and with a baseline
+    it keeps only paths that appeared since it. The blocked baseline items
+    (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS) plug in at that seam without
+    restructuring this guard.
 
     A child with recorded **spawn-failure evidence**
     (:func:`record_spawn_failure`) is exempt: its session died before writing
@@ -24046,8 +24864,8 @@ def _child_main_checkout_violation(
     against it and only paths/commits that are new or changed since the
     baseline are reported. Pre-existing ambient dirt is therefore never a
     violation; a genuine post-baseline write still fails closed. With no
-    baseline the legacy full scan runs unchanged, so existing callers keep
-    their behaviour.
+    baseline every non-excluded dirty path is reported (the tightened
+    fail-closed classification).
 
     Args:
         child_id: The child work item ID (named in the message).
@@ -24073,14 +24891,7 @@ def _child_main_checkout_violation(
         return None
     root = Path(repo_root_str).resolve()
     root_expected = expected_dirty_paths(str(root))
-
-    # The worktree holding the child's own work makes every other change
-    # surface unrelated (precise-guard rule) — check it first so a
-    # legitimate child never pays for the foreign-surface scans below.
-    if _git_path_has_changes(
-        wt, parent_branch, expected_dirty=expected_dirty_paths(str(wt))
-    ):
-        return None
+    wt_expected = expected_dirty_paths(str(wt))
 
     # A child whose session failed before producing any work cannot have
     # written the surfaces scanned below: the driver recorded that evidence
@@ -24096,6 +24907,15 @@ def _child_main_checkout_violation(
             child_id,
         )
         return None
+
+    # Whether the child's own worktree holds work now decides only *which*
+    # message is produced — never whether the foreign surfaces are inspected.
+    # That is the tightened rule (parent SA-0MWRCSJK8000H9HA): an abandoned
+    # edit left in the main checkout is a violation even when the committed
+    # slice landed in the worktree.
+    worktree_has_changes = _git_path_has_changes(
+        wt, parent_branch, expected_dirty=wt_expected
+    )
 
     # Baseline-aware comparison: only dirt that appeared *after* the child's
     # session started is attributable to it. A never-spawned child's ambient
@@ -24120,6 +24940,10 @@ def _child_main_checkout_violation(
             if surface == root.resolve():
                 reportable.append(offender)
                 continue
+            # Sibling-surface exemption (parent constraint): a dirty sibling
+            # is not evidence while the child's own worktree holds work.
+            if worktree_has_changes:
+                continue
             # Keep the debris filter: a new surface only counts when it is a
             # live in-scope sibling (never out-of-root scratch or terminal
             # debris, WL-0MWQLHDOS006CAIH).
@@ -24128,55 +24952,85 @@ def _child_main_checkout_violation(
         if not reportable:
             return None
         return _format_baseline_violation(
-            child_id, wt, root, reportable, parent_branch, baseline
+            child_id,
+            wt,
+            root,
+            reportable,
+            parent_branch,
+            baseline,
+            worktree_has_changes=worktree_has_changes,
         )
 
-    offending = _main_checkout_offending_paths(str(root), expected_dirty=root_expected)
+    # Legacy (no baseline) path: every non-excluded dirty path is a change
+    # surface, routed through the single attribution seam.
+    offending = _attributable_foreign_paths(
+        root,
+        _main_checkout_offending_paths(str(root), expected_dirty=root_expected),
+        baseline=None,
+    )
     sibling_offending: list[tuple[Path, list[str]]] = []
-    for sibling in _registered_sibling_worktree_paths(wt, root):
-        # Resolve the *sibling's own* expected-dirty declaration per surface —
-        # not the root repo's list. A linked worktree is a checkout of the
-        # project and may declare its own framework noise
-        # (RISE-0MWOIAXAG008HMK3 AC1).
-        sibling_expected = expected_dirty_paths(str(sibling))
-        # Cheap first (dirty scan), then the debris filter (path scope, then
-        # at most one worklog lookup), then the evidence listing: the fast
-        # paths never reach the worklog (WL-0MWQLHDOS006CAIH).
-        if not _git_path_has_changes(
-            sibling, parent_branch, expected_dirty=sibling_expected
-        ):
-            continue
-        if not _is_live_foreign_surface(sibling, wt, root):
-            continue
-        sibling_offending.append(
-            (
-                sibling,
-                _main_checkout_offending_paths(
-                    str(sibling), expected_dirty=sibling_expected
-                ),
+    if not worktree_has_changes:
+        for sibling in _registered_sibling_worktree_paths(wt, root):
+            # Resolve the *sibling's own* expected-dirty declaration per
+            # surface — not the root repo's list. A linked worktree is a
+            # checkout of the project and may declare its own framework noise
+            # (RISE-0MWOIAXAG008HMK3 AC1).
+            sibling_expected = expected_dirty_paths(str(sibling))
+            # Cheap first (dirty scan), then the debris filter (path scope,
+            # then at most one worklog lookup), then the evidence listing: the
+            # fast paths never reach the worklog (WL-0MWQLHDOS006CAIH).
+            if not _git_path_has_changes(
+                sibling, parent_branch, expected_dirty=sibling_expected
+            ):
+                continue
+            if not _is_live_foreign_surface(sibling, wt, root):
+                continue
+            sibling_offending.append(
+                (
+                    sibling,
+                    _attributable_foreign_paths(
+                        sibling,
+                        _main_checkout_offending_paths(
+                            str(sibling), expected_dirty=sibling_expected
+                        ),
+                        baseline=None,
+                    ),
+                )
             )
-        )
     if not offending and not sibling_offending:
         return None  # no foreign change surface
 
     parts: list[str] = []
     if offending:
-        parts.append(
-            f"Child {child_id} produced changes in the main checkout at "
-            f"{root} instead of its worktree {wt}. The worktree has no "
-            f"changes (no dirty files and no commits ahead of "
-            f"{parent_branch}), so the child's work did not land in its own "
-            f"worktree — `cwd` is not sufficient. Offending main-checkout "
-            f"paths:\n{_printable_path_listing(offending)}"
-        )
+        if worktree_has_changes:
+            parts.append(
+                f"Child {child_id} produced changes in the main checkout at "
+                f"{root} as well as in its worktree {wt}. The worktree "
+                f"holds changes, but the main checkout also holds "
+                f"uncommitted changes that were not moved into the worktree "
+                f"— `cwd` alone is not sufficient and every write path must "
+                f"resolve inside the worktree. Offending main-checkout "
+                f"paths:\n{_absolute_path_listing(root, offending)}"
+            )
+        else:
+            parts.append(
+                f"Child {child_id} produced changes in the main checkout at "
+                f"{root} instead of its worktree {wt}. The worktree has no "
+                f"changes (no dirty files and no commits ahead of "
+                f"{parent_branch}), so the child's work did not land in its "
+                f"own worktree — `cwd` is not sufficient and every write "
+                f"path must resolve inside the worktree. Offending "
+                f"main-checkout paths:\n{_absolute_path_listing(root, offending)}"
+            )
     for sibling, sibling_paths in sibling_offending:
         parts.append(
             f"Child {child_id} produced changes in the sibling worktree "
             f"{sibling} instead of its worktree {wt}. The worktree has no "
             f"changes (no dirty files and no commits ahead of "
             f"{parent_branch}), so the child's work did not land in its own "
-            f"worktree — `cwd` is not sufficient and a sibling worktree "
-            f"belongs to another work item. "
+            f"worktree — `cwd` is not sufficient and every write path must "
+            f"resolve inside the worktree; a sibling worktree belongs to "
+            f"another work item. "
             f"{_placement_path_listing(sibling_paths, parent_branch)}"
         )
     return (
@@ -24264,15 +25118,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "action",
-        choices=["start", "finish", "abort", "parent", "drive", "cleanup"],
+        choices=[
+            "start",
+            "finish",
+            "abort",
+            "parent",
+            "drive",
+            "cleanup",
+            "confinement-check",
+        ],
         help=(
             "Workflow phase to execute ('cleanup' removes a finished item's "
-            "worktree; run it as the session's last bash command)"
+            "worktree; run it as the session's last bash command). "
+            "'confinement-check' reports whether a path is inside this driven "
+            "child's IMPLEMENT_WORKTREE_PATH and takes no work item id."
         ),
     )
     parser.add_argument(
         "work_item_id",
-        help="Work item ID (e.g., SA-XXXXXXXXXXX)",
+        nargs="?",
+        default=None,
+        help=(
+            "Work item ID (e.g., SA-XXXXXXXXXXX); required for every action "
+            "except 'confinement-check'"
+        ),
+    )
+    parser.add_argument(
+        "--path",
+        default=None,
+        help=(
+            "confinement-check: path to classify (default: the current "
+            "directory). Relative values resolve against the current "
+            "directory; a not-yet-created path resolves through its nearest "
+            "existing ancestor."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -24410,7 +25289,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "diagnosis remains the default."
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.action != "confinement-check" and not args.work_item_id:
+        parser.error(
+            f"the following arguments are required for '{args.action}': "
+            "work_item_id"
+        )
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24440,6 +25325,36 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     """Internal main with proper exception handling."""
     args = parse_args(argv)
+
+    # ── Driven-child confinement chokepoint ───────────────────────
+    # Single enforcement point: every subcommand passes through here BEFORE
+    # any phase runs, and therefore before the first mutation. A driven child
+    # (``IMPLEMENT_WORKTREE_PATH`` set) whose effective repository root is the
+    # main checkout, a sibling item's worktree or an unrelated repository is
+    # refused with a message naming its own worktree, the offending root and
+    # the recovery rule (SA-0MX0G26S4001V4VR). Non-driven sessions (variable
+    # unset) are untouched. ``confinement-check`` is the read-only policy query
+    # itself — it reports the verdict instead of being refused by it.
+    if args.action == "confinement-check":
+        return _confinement_check_cli(args.path)
+
+    confinement, refusal = _enforce_driven_confinement()
+    if refusal is not None:
+        if args.json:
+            print(
+                format_json_output(
+                    {
+                        "phase": args.action,
+                        "work_item_id": args.work_item_id,
+                        "success": False,
+                        "confinement": confinement,
+                        "message": refusal,
+                    }
+                )
+            )
+        else:
+            LOG.error(refusal)
+        return 1
 
     # Track the work item for ALL phases (start/finish/abort) so that the
     # top-level exception and signal handlers can always release the item

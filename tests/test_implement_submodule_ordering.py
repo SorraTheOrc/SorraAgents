@@ -62,9 +62,10 @@ for _path in (str(_REPO_ROOT), str(_REPO_ROOT / "skill")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from skill.shared import git_sandbox
+from skill.shared import git_sandbox, worktree_deps
 
 _IMPLEMENT_PY = _REPO_ROOT / "skill" / "implement" / "scripts" / "implement.py"
+_WORKTREE_DEPS_PY = _REPO_ROOT / "skill" / "shared" / "worktree_deps.py"
 _SKILL_MD = _REPO_ROOT / "skill" / "implement" / "SKILL.md"
 _REFERENCE_MD = _REPO_ROOT / "docs" / "dev" / "implement-skill-reference.md"
 
@@ -301,14 +302,14 @@ class TestUnpopulatedSubmoduleDetection:
         paths = ("core", "vendor/lib")
 
         assert (
-            implement_mod._first_unpopulated_submodule("vendor/lib/x", paths, wt)
+            worktree_deps.first_unpopulated_submodule("vendor/lib/x", paths, wt)
             == "vendor/lib"
         )
         assert (
-            implement_mod._first_unpopulated_submodule("core/node_modules", paths, wt)
+            worktree_deps.first_unpopulated_submodule("core/node_modules", paths, wt)
             is None
         )
-        assert implement_mod._first_unpopulated_submodule("other/pkg", paths, wt) is None
+        assert worktree_deps.first_unpopulated_submodule("other/pkg", paths, wt) is None
 
 class TestNestedSymlinkPassRespectsSubmodules:
     def test_unpopulated_submodule_path_is_skipped(self, tmp_path, implement_mod):
@@ -498,6 +499,7 @@ class TestPhaseStartBootstrap:
 
 class TestStructuralOrdering:
     SOURCE = _IMPLEMENT_PY.read_text(encoding="utf-8")
+    DEPS_SOURCE = _WORKTREE_DEPS_PY.read_text(encoding="utf-8")
 
     def test_submodule_init_precedes_node_modules_preparation(self):
         sub_idx = self.SOURCE.index("_ensure_submodules(abs_wt_path")
@@ -513,16 +515,16 @@ class TestStructuralOrdering:
         assert sub_idx < nested_idx
 
     def test_nested_pass_checks_declared_submodules(self):
-        func_start = self.SOURCE.index("def _ensure_nested_node_modules_symlinks(")
-        func_body = self.SOURCE[func_start:func_start + 6000]
-        assert "_iter_declared_submodule_paths(" in func_body, (
+        func_start = self.DEPS_SOURCE.index("def ensure_nested_node_modules_symlinks(")
+        func_body = self.DEPS_SOURCE[func_start:func_start + 6000]
+        assert "iter_declared_submodule_paths(" in func_body, (
             "the nested-symlink pass must know which paths are submodules"
         )
-        assert "_first_unpopulated_submodule(" in func_body, (
+        assert "first_unpopulated_submodule(" in func_body, (
             "the pass must require a checked-out submodule before linking inside it"
         )
-        guard_start = self.SOURCE.index("def _first_unpopulated_submodule(")
-        guard_body = self.SOURCE[guard_start:guard_start + 2000]
+        guard_start = self.DEPS_SOURCE.index("def first_unpopulated_submodule(")
+        guard_body = self.DEPS_SOURCE[guard_start:guard_start + 2000]
         assert '".git"' in guard_body, (
             "a populated submodule is detected by its .git entry"
         )

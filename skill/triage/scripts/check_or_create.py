@@ -51,6 +51,7 @@ if _SKILLS_ROOT_STR in sys.path:
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from scripts.failure_notice import FailureNotice
+from shared.test_infra import INFRA_NOTICE_CODE
 from test_runner import canonicalize_quiet_pytest_command
 
 # ---------------------------------------------------------------------------
@@ -64,6 +65,17 @@ from test_runner import canonicalize_quiet_pytest_command
 #: noise (WL-0MVSPZ1FH000RWET AC3).
 PHANTOM_NOTICE_CODES = frozenset({"state_changed_during_run"})
 
+#: Runner notice codes that identify an **execution-environment** failure: the
+#: suite could not be executed at all (a missing command, an empty command set,
+#: or no detectable suite), so there is no verdict to triage. Minting (or
+#: enhancing) a ``test-failure`` item — let alone a child of the item under
+#: audit — from such a run is noise (SA-0MWZAUA3G002CRAF). Deliberately narrow:
+#: codes such as ``suite_timeout`` and ``unparsed_failure`` are handled
+#: elsewhere and must not be swallowed here.
+EXECUTION_ENVIRONMENT_NOTICE_CODES = frozenset(
+    {"command_not_found", "no_commands_executed", "no_suites_detected"}
+)
+
 
 def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Return suppression facts when *payload* is a known phantom verdict.
@@ -75,7 +87,10 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
 
     * ``phantom: true`` — an explicit flag from a caller that already proved
       the verdict is mixed-tree (``phantom_reason`` is optional detail);
+    * ``execution_environment: true`` — an explicit flag that the suite could
+      not be executed at all (no verdict to triage, SA-0MWZAUA3G002CRAF);
     * ``notice_code`` in :data:`PHANTOM_NOTICE_CODES`;
+    * ``notice_code`` in :data:`EXECUTION_ENVIRONMENT_NOTICE_CODES`;
     * a truthy ``state_changed_during_run`` notice emitted by
       :func:`test_cache.run_cached` / the test skill's aggregate.
 
@@ -92,10 +107,24 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
             or "explicit phantom flag supplied by the caller",
             "notice_code": payload.get("notice_code") or "explicit_phantom",
         }
+    if payload.get("execution_environment") is True:
+        return {
+            "reason": payload.get("execution_environment_reason")
+            or "execution-environment failure (the suite could not be executed)",
+            "notice_code": payload.get("notice_code") or "execution_environment",
+        }
     notice_code = payload.get("notice_code")
     if notice_code in PHANTOM_NOTICE_CODES:
         return {
             "reason": f"runner notice {notice_code} (mixed-tree verdict)",
+            "notice_code": notice_code,
+        }
+    if notice_code in EXECUTION_ENVIRONMENT_NOTICE_CODES:
+        return {
+            "reason": (
+                f"runner notice {notice_code} (execution-environment failure; "
+                "no verdict to triage)"
+            ),
             "notice_code": notice_code,
         }
     if payload.get("state_changed_during_run"):
@@ -107,6 +136,66 @@ def detect_phantom(payload: dict[str, Any]) -> dict[str, Any] | None:
             "notice_code": "state_changed_during_run",
         }
     return None
+
+
+#: Runner notice codes that identify an **infrastructure** verdict: the suite
+#: ran in an isolated worktree in which a dependency that the populated
+#: checkout resolves is absent (SA-0MWQZGZ83001RSO6). Such a failure is an
+#: artefact of the harness, not a product defect, so it must never mint (or
+#: enhance) a ``test-failure`` item.
+INFRA_NOTICE_CODES = frozenset({INFRA_NOTICE_CODE})
+
+
+def detect_infrastructure(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return suppression facts when *payload* is an infrastructure verdict.
+
+    Sibling of :func:`detect_phantom`, and deliberately equally conservative:
+    suppression fires only on an **explicit** signal from the runner that
+    already proved the failure is environmental (a dependency present in the
+    populated checkout but missing from the isolated worktree). A genuine
+    missing dependency — absent everywhere — is never suppressed. Recognised
+    signals, in order:
+
+    * ``infrastructure: true`` — an explicit flag from a caller that already
+      proved environment causality (``infrastructure_reason`` is optional
+      detail);
+    * ``notice_code`` in :data:`INFRA_NOTICE_CODES`;
+    * a truthy ``missing_dependency_in_worktree`` notice emitted by
+      :func:`shared.test_infra.classify_infrastructure_failure`.
+
+    Args:
+        payload: The triage request payload.
+
+    Returns:
+        ``{"reason": <str>, "notice_code": <str>}`` when the payload is a
+        known infrastructure verdict, or ``None`` to continue normal triage.
+    """
+    if payload.get("infrastructure") is True:
+        return {
+            "reason": payload.get("infrastructure_reason")
+            or "explicit infrastructure flag supplied by the caller",
+            "notice_code": payload.get("notice_code") or INFRA_NOTICE_CODE,
+        }
+    notice_code = payload.get("notice_code")
+    if notice_code in INFRA_NOTICE_CODES:
+        return {
+            "reason": (
+                f"runner notice {notice_code} "
+                "(missing dependency inside an isolated worktree)"
+            ),
+            "notice_code": notice_code,
+        }
+    if payload.get("missing_dependency_in_worktree"):
+        return {
+            "reason": (
+                "a dependency resolved by the populated checkout is missing "
+                "from the isolated execution worktree (environmental, not a "
+                "product failure)"
+            ),
+            "notice_code": INFRA_NOTICE_CODE,
+        }
+    return None
+
 
 # ---------------------------------------------------------------------------
 # WL CLI helpers
@@ -541,10 +630,11 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
 
     Supports parent_work_item_id to create child work items for test failures.
     """
-    # Phantom suppression runs before any lookup or creation: a mixed-tree
-    # verdict must never mint (or enhance) a critical test-failure item, and
-    # the suppression reason is returned so the caller can record it
-    # (WL-0MVSPZ1FH000RWET AC3).
+    # Suppression runs before any lookup or creation: a mixed-tree verdict or
+    # an execution-environment failure must never mint (or enhance) a critical
+    # test-failure item, and the suppression reason is returned so the caller
+    # can record it (WL-0MVSPZ1FH000RWET AC3, SA-0MWZAUA3G002CRAF). A
+    # ``test-failure`` item is never parented to the item under audit.
     phantom = detect_phantom(payload)
     if phantom is not None:
         emit_event(
@@ -562,6 +652,29 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             "matchedId": None,
             "reason": f"suppressed_phantom ({phantom['reason']})",
             "notice_code": phantom["notice_code"],
+        }
+
+    # Infrastructure suppression runs immediately after phantom suppression and
+    # still before any lookup or creation: a failure proven to be an artefact of
+    # an isolated execution worktree must never mint (or enhance) a critical
+    # test-failure item (SA-0MWQZGZ83001RSO6).
+    infrastructure = detect_infrastructure(payload)
+    if infrastructure is not None:
+        emit_event(
+            "triage.issue.suppressed",
+            {
+                "testName": payload.get("test_name"),
+                "reason": infrastructure["reason"],
+                "noticeCode": infrastructure["notice_code"],
+            },
+        )
+        return {
+            "suppressed": True,
+            "created": False,
+            "issueId": None,
+            "matchedId": None,
+            "reason": f"suppressed_infrastructure ({infrastructure['reason']})",
+            "notice_code": infrastructure["notice_code"],
         }
 
     # Parse input — support both flat and nested failure_signature formats

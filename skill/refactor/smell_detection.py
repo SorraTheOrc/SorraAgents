@@ -2,10 +2,16 @@
 
 Provides:
   - detect_smells(): Main entry point for hybrid smell detection.
+  - detect_smells_with_state(): The same detection plus per-pass state.
   - detect_linter_smells(): Linter-based code smell detection.
   - detect_llm_smells(): LLM-based design/architectural smell detection.
   - load_rules(): Load smell detection rules from config or defaults.
   - classify_smell_severity(): Map raw severity to normalised level.
+  - any_detector_ran() / format_detector_status(): Read the per-pass state.
+
+Every detection pass records whether it ran and, when it did not, why.  A
+skip is never silent: a scan whose only detector was inert must not report as
+a clean scan (PH-0MXHE41L4007F9T7).
 
 Usage:
 
@@ -99,6 +105,79 @@ REQUIRED_FINDING_KEYS = {"file", "line", "severity", "message", "source", "smell
 VALID_SEVERITIES = {"critical", "high", "medium", "low"}
 
 # ---------------------------------------------------------------------------
+# Detector pass state
+# ---------------------------------------------------------------------------
+
+#: Names of the detection passes, in report order.
+DETECTOR_LINTER = "linter"
+DETECTOR_LLM = "llm"
+DETECTOR_ORDER = (DETECTOR_LINTER, DETECTOR_LLM)
+
+#: Why a pass did not run.  The linter codes are the ones owned by the
+#: linter-reporting work (SA-0MXAQVQJJ004ZT3J) so both report sections read as
+#: one contract; the LLM codes distinguish ``--no-llm`` from "no client
+#: configured" from "LLM rules disabled".
+SKIP_NO_LLM = "no_llm"
+SKIP_NO_CLIENT = "no_client"
+SKIP_RULES_DISABLED = "rules_disabled"
+SKIP_LINTER_DISABLED = "linter_disabled"
+SKIP_LINTER_UNAVAILABLE = "linter_unavailable"
+SKIP_NO_MATCHING_FILES = "no_matching_files"
+
+
+def _ran(findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the state of a pass that executed, with its finding count."""
+    return {"ran": True, "findings": len(findings)}
+
+
+def _skipped(reason: str) -> dict[str, Any]:
+    """Return the state of a pass that did not execute, with its reason."""
+    return {"ran": False, "reason": reason}
+
+
+def any_detector_ran(detectors: dict[str, dict[str, Any]]) -> bool:
+    """Return whether at least one pass executed for the scanned files.
+
+    Args:
+        detectors: The per-pass state returned by
+            :func:`detect_smells_with_state`.
+
+    Returns:
+        ``True`` when any recorded pass ran, ``False`` otherwise (including an
+        empty mapping, which cannot evidence a clean scan).
+    """
+    return any(state.get("ran") for state in detectors.values())
+
+
+def format_detector_status(detectors: dict[str, dict[str, Any]]) -> str:
+    """Render the per-pass state as one human-readable line.
+
+    Args:
+        detectors: The per-pass state returned by
+            :func:`detect_smells_with_state`.
+
+    Returns:
+        A line such as
+        ``0 of 2 detectors ran: linter — linter_unavailable; llm — no_client``,
+        or ``1 of 2 detectors ran: linter — ran (0 findings); llm — no_client``.
+    """
+    names = [name for name in DETECTOR_ORDER if name in detectors]
+    names.extend(name for name in detectors if name not in names)
+    ran = sum(1 for name in names if detectors[name].get("ran"))
+    details: list[str] = []
+    for name in names:
+        state = detectors[name]
+        if state.get("ran"):
+            details.append(f"{name} — ran ({state.get('findings', 0)} findings)")
+        else:
+            details.append(f"{name} — {state.get('reason', 'unknown')}")
+    return (
+        f"{ran} of {len(names)} detectors ran: " + "; ".join(details)
+        if details
+        else "0 of 0 detectors ran"
+    )
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -165,6 +244,46 @@ def detect_smells(
         ValueError: If *mode* is not one of ``"linter"``, ``"llm"``,
                     ``"hybrid"``.
     """
+    findings, _detectors = detect_smells_with_state(
+        files=files,
+        mode=mode,
+        rules=rules,
+        llm_client=llm_client,
+    )
+    return findings
+
+
+def detect_smells_with_state(
+    files: list[str],
+    mode: str = "hybrid",
+    rules: dict[str, Any] | None = None,
+    llm_client: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Detect code smells and report the state of every detection pass.
+
+    The additive counterpart of :func:`detect_smells`, which keeps its plain
+    ``list[dict]`` contract for existing callers.  Each pass is recorded as
+    ``{"ran": True, "findings": <count>}`` or
+    ``{"ran": False, "reason": <code>}``; a pass is never dropped silently.
+
+    Args:
+        files: List of file paths to analyze.
+        mode: Detection mode — ``"linter"``, ``"llm"``, or ``"hybrid"``
+              (default).  ``"linter"`` means the LLM pass was skipped by
+              request (``--no-llm``).
+        rules: Optional rules configuration. If ``None``, defaults are loaded
+               via :func:`load_rules`.
+        llm_client: Optional LLM client for LLM-based detection.
+
+    Returns:
+        A ``(findings, detectors)`` pair: the same findings
+        :func:`detect_smells` returns, plus a mapping of pass name
+        (``"linter"``, ``"llm"``) to its recorded state.
+
+    Raises:
+        ValueError: If *mode* is not one of ``"linter"``, ``"llm"``,
+                    ``"hybrid"``.
+    """
     if mode not in ("linter", "llm", "hybrid"):
         raise ValueError(
             f"Invalid mode: '{mode}'. Expected 'linter', 'llm', or 'hybrid'."
@@ -174,30 +293,45 @@ def detect_smells(
         rules = load_rules()
 
     all_findings: list[dict[str, Any]] = []
+    detectors: dict[str, dict[str, Any]] = {}
 
     if mode in ("linter", "hybrid"):
         linter_enabled = rules.get("linter", {}).get("enabled", True)
         if linter_enabled:
-            linter_findings = detect_linter_smells(
+            linter_findings, linter_state = detect_linter_smells_with_state(
                 files=files,
                 rules=rules,
             )
             all_findings.extend(linter_findings)
+            detectors[DETECTOR_LINTER] = linter_state
+        else:
+            detectors[DETECTOR_LINTER] = _skipped(SKIP_LINTER_DISABLED)
+    else:
+        # The mode excludes the linter pass: `--no-linter` reached us here.
+        detectors[DETECTOR_LINTER] = _skipped(SKIP_LINTER_DISABLED)
 
     if mode in ("llm", "hybrid"):
         llm_enabled = rules.get("llm", {}).get("enabled", True)
-        if llm_enabled and llm_client is not None:
+        if not llm_enabled:
+            detectors[DETECTOR_LLM] = _skipped(SKIP_RULES_DISABLED)
+        elif llm_client is None or not hasattr(llm_client, "analyze"):
+            detectors[DETECTOR_LLM] = _skipped(SKIP_NO_CLIENT)
+        else:
             llm_findings = detect_llm_smells(
                 files=files,
                 llm_client=llm_client,
                 rules=rules,
             )
             all_findings.extend(llm_findings)
+            detectors[DETECTOR_LLM] = _ran(llm_findings)
+    else:
+        # The mode excludes the LLM pass: `--no-llm` reached us here.
+        detectors[DETECTOR_LLM] = _skipped(SKIP_NO_LLM)
 
     # Deduplicate by (file, line, code)
     deduplicated = _deduplicate_findings(all_findings)
 
-    return deduplicated
+    return deduplicated, detectors
 
 
 def _process_linter_findings(
@@ -240,7 +374,7 @@ def _run_single_linter(
     existing_files: list[str],
     project_root: str,
     session_file_set: set[str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str | None]:
     """Probe, run, and normalize findings for a single linter.
 
     Checks whether the linter is available and whether any of the
@@ -258,30 +392,35 @@ def _run_single_linter(
         session_file_set: Set of absolute paths for the session's files.
 
     Returns:
-        A list of normalized finding dicts.
+        A ``(findings, skip_reason)`` pair.  ``skip_reason`` is ``None`` when
+        the linter executed, otherwise the code explaining why it did not
+        (``SKIP_NO_MATCHING_FILES`` or ``SKIP_LINTER_UNAVAILABLE``).
     """
     # Check if any files match this linter's language
     exts = _LINTER_LANG_EXTS.get(linter_name, ())
     lang_files = [f for f in existing_files if f.endswith(exts)]
     if not lang_files:
-        return []
+        return [], SKIP_NO_MATCHING_FILES
 
     # Probe linter availability
     linter_probe = probe_linter(linter_name)
     if not linter_probe.get("available"):
-        return []
+        return [], SKIP_LINTER_UNAVAILABLE
 
     # Run the linter
     runner = _LINTER_RUNNERS.get(linter_name)
     if runner is None:
-        return []
+        return [], SKIP_LINTER_UNAVAILABLE
     result = runner(project_root)
 
     # Filter and normalize findings
-    return _process_linter_findings(
-        linter_name,
-        result.get("findings", []),
-        session_file_set,
+    return (
+        _process_linter_findings(
+            linter_name,
+            result.get("findings", []),
+            session_file_set,
+        ),
+        None,
     )
 
 
@@ -304,8 +443,39 @@ def detect_linter_smells(
     Returns:
         A list of finding dicts.
     """
+    findings, _state = detect_linter_smells_with_state(
+        files=files,
+        rules=rules,
+        linter_output=linter_output,
+    )
+    return findings
+
+
+def detect_linter_smells_with_state(
+    files: list[str],
+    rules: dict[str, Any] | None = None,
+    linter_output: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Linter detection plus the state of the linter pass.
+
+    Args:
+        files: List of file paths to analyze.
+        rules: Optional rules configuration (unused in current impl).
+        linter_output: Optional pre-collected linter output keyed by linter
+                       name, used instead of running the linters.
+
+    Returns:
+        A ``(findings, state)`` pair.  ``state`` is ``{"ran": True,
+        "findings": <count>}`` when at least one linter executed, otherwise
+        ``{"ran": False, "reason": <code>}`` where the code is
+        ``SKIP_NO_MATCHING_FILES`` (no scanned file belongs to a language any
+        linter covers) or ``SKIP_LINTER_UNAVAILABLE`` (a covered language was
+        present but no linter executed).  Project-local linter resolution is
+        owned by SA-0MX93LDD7002TGPO; this records what the existing probe
+        already decides.
+    """
     if not files:
-        return []
+        return [], _skipped(SKIP_NO_MATCHING_FILES)
 
     findings: list[dict[str, Any]] = []
 
@@ -315,12 +485,13 @@ def detect_linter_smells(
         for linter_name, raw_output in linter_output.items():
             parsed = _parse_linter_output(linter_name, raw_output)
             findings.extend(parsed)
-        return _deduplicate_findings(findings)
+        deduplicated = _deduplicate_findings(findings)
+        return deduplicated, _ran(deduplicated)
 
     # Filter only existing files for actual linter runs
     existing_files = [f for f in files if os.path.isfile(f)]
     if not existing_files:
-        return []
+        return [], _skipped(SKIP_NO_MATCHING_FILES)
 
     # Build a set of normalized session file paths for filtering
     # ruff and eslint may report findings for files outside the
@@ -331,17 +502,30 @@ def detect_linter_smells(
     # Run actual linters on the project
     project_root = _find_common_root(existing_files)
     if project_root is None:
-        return []
+        return [], _skipped(SKIP_NO_MATCHING_FILES)
 
+    executed = False
+    skip_reasons: list[str] = []
     for linter_name in ("ruff", "eslint"):
-        findings.extend(
-            _run_single_linter(
-                linter_name, existing_files, project_root, session_file_set
-            )
+        linter_findings, skip_reason = _run_single_linter(
+            linter_name, existing_files, project_root, session_file_set
         )
+        findings.extend(linter_findings)
+        if skip_reason is None:
+            executed = True
+        else:
+            skip_reasons.append(skip_reason)
 
     # Deduplicate within linter findings
-    return _deduplicate_findings(findings)
+    deduplicated = _deduplicate_findings(findings)
+    if executed:
+        return deduplicated, _ran(deduplicated)
+    # No linter covered a scanned language unless one was merely unavailable.
+    if skip_reasons and all(
+        reason == SKIP_NO_MATCHING_FILES for reason in skip_reasons
+    ):
+        return deduplicated, _skipped(SKIP_NO_MATCHING_FILES)
+    return deduplicated, _skipped(SKIP_LINTER_UNAVAILABLE)
 
 
 def detect_llm_smells(

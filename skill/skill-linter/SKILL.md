@@ -53,16 +53,11 @@ this brief does not restate them.
 
 ## Permission flow
 
-1. Run the default dry run. It reports what would change and writes nothing.
-2. Review each finding: file, section, line span, current text, proposed text,
-   fix class and rationale.
-3. **Safe fixes** — approve by re-running with `--apply`. It removes exact
-   duplicate copies after the first occurrence, strips non-essential IDs and
-   deletes workflow-comment lines. Commit the result.
-4. **Recommendations** — near-duplicates are reported with full context and are
-   never modified automatically. Decide per finding, edit the document by hand,
-   and commit.
-5. Re-run until the report is clean, then review the git diff.
+1. Run the default dry run: it reports what would change and writes nothing.
+2. Review each finding: file, section, line span, current text, proposed text, fix class and rationale.
+3. **Safe fixes** — approve by re-running with `--apply`, which removes exact duplicate copies after the first occurrence, strips non-essential IDs and deletes workflow-comment lines. Commit the result.
+4. **Recommendations** — near-duplicates are reported with full context and never modified automatically; decide per finding, edit by hand, and commit.
+5. Re-run until clean, then review the git diff.
 
 ## Weekly run
 

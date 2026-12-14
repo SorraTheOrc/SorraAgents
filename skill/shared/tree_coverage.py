@@ -21,8 +21,12 @@ AC-coverage similarity semantics
 Acceptance criteria are extracted **whole**. A hard-wrapped ``- `` bullet's
 continuation lines are joined (with a single space, re-joining a word broken
 by a trailing hyphen) until the next blank line, the next top-level list
-marker or the next ``##`` heading, so a criterion is never truncated to its
-first physical line (SA-0MUG36DQ2008DH3L).
+marker, the next ``##`` heading or a bare bold label line
+(``**Key Files:**``), so a criterion is never truncated to its first physical
+line (SA-0MUG36DQ2008DH3L). A bare bold label ends the section rather than
+starting a criterion: the ``**Key Files:**`` convention puts a source-file
+list inside the prose AC section, and those paths are formatting, not
+requirements (WL-0MXAXO0PW002E4NT).
 
 ``jaccard_similarity`` tokenises each criterion as the set of ``\\b\\w+\\b``
 matches of its lowercased text: punctuation, markdown markers and inline-code
@@ -202,8 +206,18 @@ def _wl_show_children(
     ``wl show <id> --children`` form returns the *full descendant set*, which
     would make grandchildren look like siblings; the tree helpers require
     direct children so recursion and coverage walks stay correct.
+
+    ``--include-not-started`` is passed deliberately. ``wl list`` hides a child
+    whose ``startOn`` lies in the future unless the flag is given, but a child
+    gated by a run-not-before ``startOn`` is still a decomposition of its
+    parent's acceptance criteria: excluding it would make the coverage review
+    miss its ACs entirely and fail closed on an otherwise fully-covered parent
+    (WL-0MXAW6WRD005TSV0).
     """
-    cmd = ["wl", "list", "--parent", work_item_id, "--json"]
+    cmd = [
+        "wl", "list", "--parent", work_item_id,
+        "--include-not-started", "--json",
+    ]
     cmd[1:1] = resolve_worklog_flags(cmd)
     proc = _execute_subprocess(cmd, runner=runner)
     if proc.returncode != 0:
@@ -440,6 +454,14 @@ _CODE_FENCE_RE = re.compile(r"^(```|~~~)")
 # A lone list marker or a thematic break: an entry boundary, never AC text.
 _AC_BOUNDARY_RE = re.compile(r"^(?:[-+*]|\d+[.)])$|^(?:[-*_]\s*){3,}$")
 
+# A bare bold label line (``**Key Files:**`` / ``**Risks**:``): a bold span
+# alone on the line, no list marker and no trailing prose. It labels the block
+# that follows rather than stating a criterion, so it ends AC collection
+# (WL-0MXAXO0PW002E4NT). A bold-led bullet (``- **Title.** text``) is unaffected
+# because it starts with a marker, and a bold span followed by prose is a
+# wrapped continuation line, not a label.
+_BARE_BOLD_LABEL_RE = re.compile(r"^\*\*[^*]+\*\*:?\s*$")
+
 
 def is_triage_generated_child(child: dict) -> bool:
     """Return True when *child* was auto-created by the ``triage`` skill.
@@ -496,6 +518,18 @@ def extract_acceptance_criteria(description: str) -> list[str]:
     marker, by a blank line, by a heading, by a table row, by a code fence, by
     a lone list marker or thematic break, or by the end of the section. Text
     after a blank line is therefore never merged into the preceding AC.
+
+    **Labelled blocks.** A bare bold label line (``**Key Files:**`` — a bold
+    span alone on the line, with no list marker and no trailing prose) ends the
+    AC section: the open entry is flushed and the label's bullet list is not
+    collected. The ``**Key Files:**`` convention places a source-file list
+    inside the prose AC section, and those file paths are formatting, not
+    requirements. The boundary is label-agnostic (``**Risks:**``,
+    ``**Open Questions:**`` and any other bare bold label behave the same) and
+    conservative: only a bold span that is the whole line counts, so a
+    bold-led bullet (``- **Title.** text``) and a bold span followed by prose
+    both stay inside their AC. AC collection resumes at a later
+    ``## Acceptance Criteria`` heading.
 
     **Ignored content.** Fenced code-block lines, markdown table rows, and
     lone list markers / thematic breaks are never appended to an AC.
@@ -557,6 +591,14 @@ def extract_acceptance_criteria(description: str) -> list[str]:
             # A lone list marker or thematic break: ends the open entry and is
             # itself not AC text.
             _flush()
+            continue
+        if _BARE_BOLD_LABEL_RE.match(stripped):
+            # A bare bold label introduces a labelled block (``**Key Files:**``),
+            # not a criterion: flush the open entry and leave the section so the
+            # label's bullets are never collected. A later repeated AC heading
+            # re-enters the section.
+            _flush()
+            in_ac_section = False
             continue
         if re.match(r"^#+\s", stripped):
             # Deeper heading inside the section: ends the open entry.

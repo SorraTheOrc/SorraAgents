@@ -121,6 +121,22 @@ The shared `StatusLifecycle` helper (`skill/shared/status_lifecycle.py`) release
 
 Two backstops cover sessions that never reach a lifecycle exit: `release_session_claim` (the end-of-session report and the `signal_release` SIGINT/SIGTERM guard), and a TTL-bounded (default 24 h), idempotent `reap_stale_claims` sweep hooked into the worklog sync path, which releases claims idle beyond the TTL, recording each as a comment naming the previous assignee. Neither clears the `needsProducerReview` flag nor touches a `completed`/`deleted` item. Reference: `docs/dev/assignee-release.md`.
 
+## startOn: real time-based dependencies only
+
+`startOn` is the earliest instant an item may be worked on (default `createdAt`). A future-dated item is excluded from `wl list` / `wl next` unless `--include-not-started` or `--starts-before <iso>` is passed, so an invented hold silently hides work. Clear a hold with `wl update <id> --start-on ""`.
+
+Set it **only** for a real, time-based dependency — an external event with a known date, a release/maintenance window, or a dependent system's availability. Worked example: a migration waits for the vendor's API v2 on 2026-03-02. A *sequencing* dependency must be an explicit edge (`wl dep add` / `--parent`), never a `startOn`.
+
+| Do not use `startOn` for … | Use instead |
+|---|---|
+| "not scheduled yet" | leave `startOn` at `createdAt`; order by `--priority` |
+| "deprioritised" | `--priority` |
+| "waiting on another work item" | `wl dep add` / `--parent` |
+| "needs producer review" | `--needs-producer-review true` |
+| "do not dispatch during this session" | hold the `assignee` claim; release on exit |
+
+**Clearing obligation:** record the concrete condition when setting a hold, in a comment as `startOn clearing condition: <text>`; clear it (with a comment) the moment it is met — a met-but-uncleared hold is a defect. `scripts/check_start_on_holds.py` (in `scripts/hygiene_check.sh`) flags a future hold over 90 days or with no clearing condition. Motivating case: `CG-0MWR0BG9H007AFNU` was held to 2027-06-01 from 2026-11-21 though its precondition was met within days. Full model: [docs/dev/assignee-release.md](/home/rgardler/projects/SorraAgents/docs/dev/assignee-release.md).
+
 ## Stage vs Status distinction
 
 Two lifecycle axes, managed independently:

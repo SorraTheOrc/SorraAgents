@@ -304,7 +304,7 @@ The item's integration evidence is derived from the item itself:
 
 - **Verify:** `git fetch origin dev` (best-effort), then `git merge-base --is-ancestor <candidate> origin/dev` for each candidate (branch first). Command + result are recorded; ANY positive ancestor check makes the item merged.
 - **No baseline:** an owning repo with neither `origin/dev` nor a local `dev` has no integration target — recorded as non-blocking (never an integration trigger).
-- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); symlink the owning repo's `node_modules` (implement-skill convention — never npm-install inside a worktree); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
+- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); provision the owning repo's root **and** vendored `node_modules` (`_provision_worktree_dependencies` — link-only, never npm-install inside a worktree; see *Vendored dependency provisioning + infrastructure classification* below); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
 - **Integration-worktree submodules (SA-0MW7Z6WRO00242Z3):** `git worktree add` never populates a tracked gitlink, so a repo that vendors a submodule (e.g. tce-the-rising's `core/`) built against an **empty** directory and the gate reported a false-negative `Integration failed: build failed` on a tree that builds green in the populated checkout. `_integrate_into_dev` now calls the shared `_ensure_worktree_submodules` — the same fail-open helper the F3 execution worktree uses (SA-0MW4ZRLSI005PHL6) — after the commits are integrated and **before** the `node_modules` symlink/build (ordering hazard SA-0MVTOR53E003IIEQ). It runs `git -c protocol.file.allow=always submodule update --init --recursive` (600 s timeout, repository-overriding git env scrubbed) and appends `submodules initialised in integration worktree` (or `submodule initialisation skipped/failed (best-effort)`) to the integration evidence. **Fail-open is mandatory:** a repo without `.gitmodules` is unaffected (the helper is a no-op) and any init failure logs the best-effort note without aborting the audit.
 - **Conditional build (SA-0MT9607Q5009JA2V):** `_has_build_script()` reads the root `package.json` directly (no npm needed) and skips the build step when the file is missing or has no `scripts.build` entry, recording "No build script … — skipped" as a non-blocking evidence note. Malformed JSON or a non-object `scripts` value counts as "no build script" (fail-open — a broken manifest never blocks the gate). A repo WITH a build script runs `npm run build` unchanged and still fails the gate on a non-zero exit. Mirrors the implement skill's `run_build()` / `_has_build_script()` convention (SA-0MSM6JHG9002CZA1).
 - **Fail closed (AC3):** when integration cannot complete (fetch/ref failure, conflicts, build/test failure, push failure, or any unexpected error after evidence resolution) the gate emits "Ready to close: No" (+ `--needs-producer-review yes` via the independent no-verdict branch — a cascade-demotion-suppressed `No` leaves the flag untouched, see *Producer-review flag lifecycle*) — the pipeline never proceeds past Phase 1 with unmerged work. No rest of Phase 1 screening and no Phase 2 run (assessment would be misleading against unmerged code).
@@ -329,8 +329,14 @@ The stale-audit-base guard above only flags the **behind** case (delivered on `o
 
 Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 
-1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules *before* symlinking the shared `node_modules` (via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. The worktree is removed by `cmd_issue`'s finally block (`_remove_execution_worktree`). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
+1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3 — *before* provisioning the shared **root and vendored** `node_modules` (`_provision_worktree_dependencies`; see *Vendored dependency provisioning + infrastructure classification* below; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. Teardown runs on every exit path (see *Teardown on every exit path* below). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
 2. **Ahead/divergent guard (AC2)** — `_launch_checkout_divergence(owning_root, runner, launch_root)` returns divergent when `git rev-list origin/dev..HEAD` is non-empty, i.e. local `HEAD` contains commits absent from `origin/dev`. `_phase_gate` evaluates it **right after owning-root resolution and before F3 auto-execution**, so a contaminated suite never runs (and never triages spurious `test-failure` children). It is also applied belt-and-braces inside `_audit_base_freshness` (the merge-gate evidence), marking the base stale. **Scope (AC5):** only fires when the launch checkout IS the owning repo's main checkout (`launch_root.resolve() == owning_root.resolve()`); a feature-worktree launch legitimately sits ahead of `origin/dev` and is unaffected. Fail-open on any git error or an unresolvable `origin/dev`.
+
+**Pre-flight validation (SA-0MWZAU93A0076S3D).** Immediately after `_create_execution_worktree` — and before any F3 suite execution — `_phase_gate` calls `_validate_execution_worktree(path, runner)`, which fails open with a diagnostic when: the worktree path is missing, its `.git` file is missing, `git -C <path> ls-files` is empty (a registered-but-unpopulated tree), or `full_suite_commands(path)` yields no command (a zero-command run). A broken tree is never executed against and never triaged: `ctx.execution_worktree` stays set (so `cmd_issue`'s finally still removes it), but `ctx.execution_worktree_invalid` is `True`, so `ctx.execution_root` falls back to `per_audit_root` and both F3 `_run_tests_via_test_skill` call sites are skipped. The diagnostic names the path and the failed check in the merge-gate evidence (and on stderr); the audit continues to a fail-open partial verdict. This closes the 2026-11-27T15:45–16:10Z incident where a partially populated `audit-exec-SA-0MWI3MT6L004K1L7` worktree made pytest import its `tests/` but not the package under test, and that execution-environment failure was triaged into a phantom critical `test-failure` child.
+
+**Zero-command / execution-environment diagnostic (SA-0MWZAUA3G002CRAF).** A suite run that executed **nothing** carries no verdict, so `_run_tests_via_test_skill` never triages it. When a command cannot be spawned (`notice = command not found: <path>`) or the resolved command set is empty (`commands=0`), the result records an `execution_environment` field (`notice_code` `command_not_found` / `no_commands_executed`, a human-readable `reason`) and returns with **no triage** — no critical `test-failure` item is created or linked, and the execution-dependent ACs stay partial. This is the command-accounting/triage agreement the observed incident lacked: the same signal that makes the run `commands=0` also suppresses triage. The triage helper enforces the same contract independently (see [test-skill-reference.md](test-skill-reference.md#execution-environment-suppression-sa-0mwzaua3g002craf)), so neither caller can mint an item from an execution-environment failure.
+
+**Teardown on every exit path (SA-0MWZAUB14008EOZQ).** The execution worktree is removed on **every** outcome — green suite, red suite, a pre-flight validation abort, an unhandled error, and the SIGTERM/SIGINT abort-signal path (SIGTERM skips Python `finally`, so `_register_abort_signal_handlers` takes an `execution_worktree_cleanup` callback that removes the worktree before re-raising). `_phase_gate` publishes the cleanup context in `_ACTIVE_EXECUTION_WORKTREE` as soon as the worktree is created (even a validation-failed tree is retained for teardown); `cmd_issue`'s `finally` clears it. `_remove_execution_worktree(...)` also removes the canonical `<host>/.worklog/worktrees/audit-exec-<id>` path when the retained path is empty (a creation/validation failure) and runs `git worktree prune` so a residual registration from a crashed `worktree add` or an earlier run's leak is swept — `git worktree list` is clean afterwards. Every step is best-effort and fail-open: a cleanup failure is logged, never aborts the audit.
 
 **File-scope base (AC3).** The Phase 1/2 file-scope manifest's repository index resolves against `ctx.execution_root` (the fresh worktree) so evidence never reflects a stale/dirty layout; changed-file and touched-file resolution retain the guard-protected owning runner (after AC2, an ahead/divergent main checkout is refused, and a clean launch's tree is identical).
 
@@ -350,6 +356,70 @@ runs in — passes in an audit worktree instead of failing on `core/node_modules
 and having triage file a spurious blocking `test-failure` child. A missing host
 path, an uninitialised submodule and an existing worktree entry are all left
 alone: the link is best-effort and never overwrites.
+
+**Vendored dependency provisioning + infrastructure classification (SA-0MWQZGZ83001RSO6).**
+Both audit worktrees are fresh `origin/dev` checkouts and `node_modules` is
+gitignored, so a repo that vendors a pi package under `.pi/packages/<pkg>/` with
+its own gitignored `node_modules` resolves its dependency graph in the populated
+checkout but not in either worktree. The provisioning contract is therefore
+**all** dependency trees, in this order:
+
+1. **Submodules** (`_ensure_worktree_submodules`) — never before this point.
+2. **Root and vendored `node_modules`** (`_provision_worktree_dependencies(worktree,
+   host)`), called by both `_create_execution_worktree` and `_integrate_into_dev`.
+   It symlinks the host's root `node_modules` **and** every nested
+   `.pi/packages/*/node_modules` the host checkout materialises. The nested
+   discovery/symlink logic lives once in `skill/shared/worktree_deps.py`
+   (`iter_nested_node_modules`, `ensure_nested_node_modules_symlinks`) and is
+   re-exported by `implement.py`, so the implement and audit skills share a
+   single provisioner.
+3. **Build → test** — the suite now sees the same dependency graph as the
+   populated checkout.
+
+The provisioner is **link-only and fail-open**: it never copies, never installs,
+never invokes a package manager inside a worktree (SA-0MSGS763C006SM1B), only
+links what the host already has, never fabricates a package directory the branch
+removed, and skips a candidate inside a declared-but-unpopulated submodule (a
+symlink there would block `git submodule update --init`, SA-0MVTOR53E003IIEQ). A
+dependency absent from the host is not bootstrapped — the audit stays fail-open
+and the failure is not classified as infrastructure (see below).
+
+Even with provisioning, a residual environment failure must never mint a
+`test-failure` child. `_run_tests_via_test_skill` therefore partitions failures
+**before any triage** (and before any `wl` mutation): `skill/shared/test_infra.py
+::classify_infrastructure_failure` classifies a failure as infrastructure only
+when the text names a missing module/package (Node `MODULE_NOT_FOUND` /
+`ERR_MODULE_NOT_FOUND` / `Cannot find module|package`, Python
+`ModuleNotFoundError`, TypeScript `TS2307`), an importer/test path in the text
+resolves **inside** the isolated worktree, **and** the named dependency
+**exists** in the populated checkout. Suppressed failures are reported in the
+`Test skill run completed:` summary and the returned `suppressed_infrastructure`
+record, and the run stays red (an infrastructure failure yields **no** green
+evidence). The triage helper's own `detect_infrastructure` mirrors the
+`detect_phantom` contract — an explicit `infrastructure` flag or the
+`missing_dependency_in_worktree` notice code suppresses creation, so no caller
+can mint an item from it.
+
+*Rationale.* ContentCreator vendors the pi package `pi-llm-wiki-manual`, whose
+gitignored `node_modules` holds `mdast-util-from-markdown`. The audit of
+`WL-0MVYZ458V004GRF8` ran its suite in `audit-exec-WL-0MVYZ458V004GRF8`, which
+had no vendored tree: three tests in `tests/test_rebuild_wiki_meta.py` failed with
+`Cannot find package 'mdast-util-from-markdown'` while passing in the populated
+checkout. The failure was correctly excused as unrelated in permissive mode but
+still triaged into a high-priority `test-failure` child
+(`WL-0MWQXIR2J0001E1A`) whose own "passes on `dev`" AC was unmet, so the audited
+epic read "Ready to close: No" and needed producer review to delete the phantom
+blocker.
+
+**Tests.** `skill/audit/tests/fixtures/vendored_node_modules_repo.py` builds the
+offline ContentCreator shape (bare remote + clone with a gitignored vendored
+dependency), and `skill/audit/tests/test_audit_runner_worktree_dependencies.py`
+drives the real `_create_execution_worktree` / `_integrate_into_dev` to assert the
+dependency resolves inside both worktrees and that an infrastructure failure is
+never triaged. `skill/shared/tests/test_worktree_deps.py` and
+`skill/shared/tests/test_test_infra.py` pin the provisioner and the detector;
+`skill/triage/tests/test_check_or_create_infrastructure.py` pins the triage
+suppression.
 
 **Tests (AC4).** `skill/audit/tests/fixtures/contaminated_launch.py` builds an offline, `tmp_path`-only bare-remote fixture: a clean clone at `origin/dev`, and a **dirty** clone carrying one un-pushed commit touching a harness file and six commits behind `origin/dev`, with a tracked git submodule and no `node_modules`. `skill/audit/tests/test_audit_runner_contaminated_launch.py` exercises the production helpers and the `_phase_gate` F3 path: clean is fresh/proceeds, the dirty main checkout is refused before F3, and F3 runs in the execution worktree on a cache miss.
 
@@ -494,7 +564,7 @@ effect on the output. It exists because the ship gates
 ``check-freshness <id> --json`` — accepting it keeps the CLI in sync with its
 callers instead of failing with ``unrecognised arguments: --json``.
 
-**Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged content fingerprint (either accepted schema) AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. The time gate remains the legacy floor for fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
+**Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged content fingerprint (either accepted schema) AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. A **session-persisted** `wl audit-set --audit-file` report carries no embedded fingerprint line but stores the child's schema-2 digest in the audit **record**; `_resolve_stored_content_fingerprint` uses that record digest as an additive fallback, so such verdicts are reused too (SA-0MWWE4XQ8005WM3C). The time gate remains the legacy floor for fully fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
 
 ### Cross-repo byte parity (SA-0MX1UR45P0052NAN)
 
@@ -566,7 +636,7 @@ disagree on the digest:
 ## Test-failure modes — strict and permissive (SA-0MW0JJ36Z000AF57)
 
 Full contract for the `--strict` / `AUDIT_STRICT` audit mode. Summary in
-[`skill/audit/SKILL.md`](../../skill/audit/SKILL.md#test-failure-modes-sa-0mw0jj36z000af57).
+[`skill/audit/SKILL.md`](../../skill/audit/SKILL.md#test-failure-modes).
 
 ### Mode resolution and default (AC1)
 
@@ -934,12 +1004,21 @@ item while the backlog grows.
 ### Activation trigger
 
 Batch mode activates when the `audit-batch` priority queue holds at least
-2 pending work items (`AUDIT_BATCH_MIN_QUEUE_DEPTH`); below that the
-runner is backward compatible — it processes only its own single item.
-The automatic post-audit drain (a successful `issue` run drains the
-backlog) is opt-outable with `AUDIT_BATCH_DRAIN=0` or the `--no-batch-drain`
-flag (`--batch-drain` forces it on); drained items always run with
+2 pending work items (`AUDIT_BATCH_MIN_QUEUE_DEPTH`); below that it is a
+no-op. The **`batch` subcommand** is the explicit cross-project drain entry
+point. `issue <id>` is **single-item by default**: it audits only `<id>`
+(and, unchanged, its children) and never drains the shared queue.
+
+The post-audit drain from `issue` is an **explicit opt-in** (`--batch-drain`)
+and is project-scoped (see *Drain loop*); drained items always run with
 `batch_drain=False` so the drain cannot recurse.
+
+**Behaviour change (SA-0MWWE4OI1006OC42).** A plain `issue` run no longer
+drains the host-wide queue after the primary audit. Operators who relied on
+the implicit drain must run `audit_runner.py batch` to drain across
+projects. `AUDIT_BATCH_DRAIN=0` is a **hard disable** of an explicitly
+requested drain: it has no "auto-on" meaning and the environment variable
+never triggers a drain by itself.
 
 ### Queueing model
 
@@ -951,11 +1030,16 @@ flag (`--batch-drain` forces it on); drained items always run with
 - **Cross-project entries** (LP-0MW96A9GW009KVF7, parent
   LP-0MW0KZUJP0019SLS AC2): every entry carries an owning **project root**
   (the checkout root whose `.worklog` holds the item). The queue is
-  physically host-wide, so a repo-A drain can dequeue an item enqueued by
-  repo B; the per-entry root makes that safe — each item drains against its
+  physically host-wide, so a repo-A `batch` drain can dequeue an item enqueued
+  by repo B; the per-entry root makes that safe — each item drains against its
   own worklog. Legacy entries (written before the field, or by a producer
-  that cannot resolve ownership) carry no root and keep today's
-  single-root routing (AC5).
+  that cannot resolve ownership) carry no root and keep today's single-root
+  routing (AC5). A **`batch`** run is unscoped and may take any entry
+  (cross-project window). An **`issue --batch-drain`** run is scoped to the
+  audited item's owning root: foreign-rooted entries and rootless legacy
+  entries are left queued untouched (never dropped) and counted as
+  `skipped_foreign` / `skipped_unattributed`, so a single-item remediation
+  cannot be hijacked by another project's backlog (SA-0MWWE4OI1006OC42).
 - A producer (operator/herdr dispatch) enqueues items, or the `batch`
   subcommand **primes** the queue from `wl list --stage in_review --json`
   when it is below the depth threshold: candidates are ordered by queue
@@ -982,6 +1066,17 @@ elapses — whichever comes first; remaining items stay queued for the next
 window. A single item's audit failure is logged and does not abort the
 window.
 
+**Project scoping for `issue --batch-drain` (SA-0MWY4MDMY004DPMT).** A drain
+requested from an `issue` run is scoped with
+`PriorityQueue.dequeue_matching`: only entries whose stamped owning root
+matches the audited item's owning root are dequeued, and only the matching
+entry file is unlinked. Foreign and rootless legacy entries are never
+rewritten or dropped (repeated runs leave the queue byte-for-byte
+equivalent) and remain available to their own project's drain or to the
+unscoped `batch` window. When the audited item's owning root cannot be
+determined, the scoped drain audits nothing and reports every entry as a
+skip. The unscoped `batch` drain is unchanged.
+
 ### Configuration
 
 | Setting | Env var | Default |
@@ -989,11 +1084,13 @@ window.
 | Items per window | `AUDIT_BATCH_MAX_ITEMS` | 5 |
 | Wall-clock budget | `AUDIT_BATCH_TIMEOUT` (seconds) | 1800 (30 min) |
 | Activation depth | `AUDIT_BATCH_MIN_QUEUE_DEPTH` | 2 |
-| Auto-drain opt-out | `AUDIT_BATCH_DRAIN=0` | enabled |
+| Explicit-drain hard disable | `AUDIT_BATCH_DRAIN=0` | enabled (never auto-on) |
 
 CLI: `audit_runner.py batch [--max-items N] [--timeout S]` (standalone
-window; `--json` emits a machine-readable summary), and
-`audit_runner.py issue <id> [--batch-drain | --no-batch-drain]`.
+cross-project window; `--json` emits a machine-readable summary), and
+`audit_runner.py issue <id> [--batch-drain | --no-batch-drain]`
+(`issue` is single-item by default; `--batch-drain` opts in for that run and
+is scoped to the audited item's owning project).
 
 ### Observability (AC5)
 
@@ -1003,7 +1100,11 @@ Every window emits exactly one stderr line with
 cross-project windows the additive per-project map
 `projects_included={project_root: [item_ids...]}` is appended, so the
 report shows which repositories contributed to the window (AC4); a
-single-project window emits an empty map (backward compatible).
+single-project window emits an empty map (backward compatible). A **scoped**
+`issue --batch-drain` window also appends `skipped_foreign` (entries left
+queued because they belong to another project) and `skipped_unattributed`
+(legacy entries with no stamped owning root), both `0` for an unscoped
+`batch` window (SA-0MWY4MDMY004DPMT AC3).
 
 ## Cross-host audit lease (LP-0MW96A9GW009KVF7)
 
@@ -1207,11 +1308,26 @@ content from the worklog by supplying an explicit **code-repository root**:
 
 - **Scoped by the option** — the Phase 1 merge gate, the file-scope manifest
   (changed files + repo index) **and its validation root**, the audited HEAD
-  attestation, `--green-run` evidence, the code-quality scan and the Phase 2
-  cwd all resolve against `DIR`. Internally the value becomes `per_audit_root`
-  (`git_root`), is wrapped into the runner via `git -C <DIR>`, and is published
-  as `_AuditContext.per_audit_project_root` so every residual consumer follows
-  it.
+  attestation, `--green-run` evidence, the code-quality scan, the **Phase 1/2
+  model-session cwd** and the **cross-repo pre-flight** all resolve against
+  `DIR`. Internally the value becomes `per_audit_root` (`git_root`), is
+  wrapped into the runner via `git -C <DIR>`, and is published as
+  `_AuditContext.per_audit_project_root` (and `_AuditContext.code_root`) so
+  every residual consumer follows it.
+- **Model-session cwd (SA-0MWVZYS4S0006OCN Defect 1).** Every Phase 1/Phase 2
+  `pi` model session is spawned with its `cwd` pinned to the per-audit root
+  (`_ACTIVE_AUDIT_ROOT`, which is `DIR` when `--code-root` is supplied) rather
+  than the runner's launch directory. Relative Key File / touched-file / FILE
+  SCOPE manifest paths in the prompt, and the session's own `read`/`ls` tool
+  calls, therefore resolve in the **code repository** even when the runner is
+  launched from the worklog owner. Outside a run `_ACTIVE_AUDIT_ROOT` is
+  `None` and the spawn inherits the launch cwd (the historic behaviour for
+  direct/unit callers).
+- **Launching from the worklog owner is supported.** Because the model-session
+  cwd and the cross-repo pre-flight both honour `DIR`, a cross-repo audit no
+  longer has to be launched from the code repository: launching from the
+  worklog owner's checkout with `--code-root <sibling>` yields the same
+  evidence as launching from the sibling itself.
 - **Default — owning project.** With neither the flag nor the env var the
   behaviour is today's: the worklog-derived owning root (or a worktree of
   it). Precedence is `--code-root` flag > `AUDIT_CODE_ROOT` env > owning
@@ -1224,6 +1340,14 @@ content from the worklog by supplying an explicit **code-repository root**:
 - **Fail closed on a bad value.** A non-existent directory or a non-git
   directory is a hard `Error: Audit scope error: ...` with a non-zero exit
   and **zero** `pi` calls, matching the other scope errors.
+- **Cross-repo pre-flight is skipped when a code root is supplied
+  (SA-0MWVZYS4S0006OCN Defect 2).** The cross-repo detection below is only
+  correct for the *no-explicit-code-root* case, so it is skipped entirely
+  when `--code-root` / `AUDIT_CODE_ROOT` is present — the operator has
+  already scoped the audit to the correct repository. This lets a
+  cross-repo **child** item (whose Key Files are all code-root-relative)
+  proceed instead of aborting with `… No explicit code root was given`
+  despite `--code-root` being passed.
 - **Fail closed without the option (cross-repo detection).** When no code
   root is supplied and the item's resolved touched-file set is **entirely
   absent** from the owning repo while present in a sibling project, the run
@@ -1238,6 +1362,19 @@ content from the worklog by supplying an explicit **code-repository root**:
   passing `--code-root <owning-root>` (or the worktree checkout) is a strict
   no-op: identical manifest, HEAD attestation and verdict — the git command
   stream is byte-identical.
+- **Code-quality scan is cwd-independent (SA-0MWQZGQVH003JWG1).** With
+  `--code-root DIR` the code-quality file scope is resolved against `DIR`
+  (never the launch checkout), and the linter subprocess runs with its cwd
+  pinned to `DIR` (`_invoke_pinned`), so relative path arguments and ruff
+  config discovery both resolve under the code root. Launching from a
+  checkout other than `DIR` therefore no longer fabricates `E902 No such
+  file or directory` findings for files that exist under `DIR`
+  (WL-0MWTZEDWG008YMGQ). A path that does not exist under the code root is
+  dropped from the scope before linting; when the whole scope is filtered
+  out the scan is skipped with the documented empty-scope reason rather than
+  widening to a whole-repository lint. Launching from the code root remains
+  the safest option — it keeps `wl` resolution and the launch context
+  aligned — but it is no longer *required* for a correct linter result.
 
 Cross-repo invocation:
 
@@ -1408,6 +1545,9 @@ the resolved **code root** and the **worklog root**:
 
 Code root: /path/to/code-repository
 Worklog root: /path/to/worklog-owner
+Actually read root: /path/to/code-repository
+Git top-level: /path/to/code-repository
+Source listing: docs, skill, src, tests
 ```
 
 - **Code root** is `_AuditContext.per_audit_project_root` — the explicit
@@ -1416,6 +1556,15 @@ Worklog root: /path/to/worklog-owner
   repository). **Worklog root** is the parent of the resolved worklog store
   (`.worklog`), i.e. the project whose worklog holds the item; it is
   independent of the code root.
+- **Actually read attestation (WL-0MX8WKFOG0056BZF AC1):** `Actually read
+  root` is the per-audit target root the model session was pinned to
+  (`_call_pi` passes `cwd=`), `Git top-level` is `git rev-parse
+  --show-toplevel` run from that root, and `Source listing` is a bounded
+  `_project_top_levels` (git-tracked top-level entries) listing captured from
+  it. This proves the evidence came from the audited tree — a contaminated
+  read shows the wrong top-level listing — rather than only restating the
+  configured root. All three degrade to explicit `<unavailable>`/`<empty>`
+  markers on git failure so the report never lies by omission.
 - **Emitted on every persisted report**, including default (owning-root)
   audits — a reader must be able to tell which repository the evidence came
   from, and a cross-repo run is exactly the case where nobody remembers to
@@ -1432,6 +1581,38 @@ Worklog root: /path/to/worklog-owner
   `skill/audit/tests/test_audit_report_audit_scope.py`
   (`TestPersistedReportAuditScope`).
 
+**Reproducible verdicts and evidence scope (WL-0MX8WKFOG0056BZF):** a
+failing verdict must be reproducible and must never cite another repository's
+sources. Three deterministic guarantees back this, with the regression
+fixture in `skill/audit/tests/test_audit_runner_reproducible_verdict.py`
+(the incident evidence cited `~/projects/tce-the-rising/src/…`, a sibling
+project reached only through the runner's launch checkout):
+
+1. **Model session pinned to the audit root (AC1).** `_call_pi` spawns `pi`
+   with `cwd=<per-audit target root>` (published as `_ACTIVE_AUDIT_ROOT` by
+   `_phase_gate`). Without it the session inherits the runner's launch
+   directory, so relative prompt paths and the session's own `ls`/`read`
+   resolve against the wrong checkout. Outside a run (`_ACTIVE_AUDIT_ROOT is
+   None`) `cwd` is not overridden, preserving direct/unit-caller behaviour.
+2. **Existence probes fail closed (AC2).** `_path_is_outside_root(path, root)`
+   judges a path **outside** the audited repository root using `git rev-parse
+   --git-common-dir` (via `_same_git_repository`), so a worktree of the same
+   repository or an explicit `--code-root` counts as *inside*. It is applied
+   by `_filter_existing_paths` for an explicitly supplied project root, and
+   its historic cwd-relative `Path(path).exists()` fallback is removed — a
+   ghost path is never admitted from the launch checkout. Evidence that cites
+   an out-of-root path is rejected, never silently reported as `unmet`.
+3. **A residual contaminated verdict is bounded (AC3).** The ship audit gate
+   (`skill/ship/scripts/check-audit-gate.js`) normally blocks a content-fresh
+   `Ready to close: No` immediately. When the verdict's evidence cites a
+   repository-external path (`evidenceCitesExternalRepoPath`), the gate
+   re-runs the audit **once** (bounded by the shared remediation budget,
+   skipped under `--skip-audit-remediation`) and reports **both** verdicts
+   before blocking — a single contaminated `No` can no longer silently block
+   a release or cost a manual re-audit cycle. The placement is the gate (not
+   the runner) per the work item's documented assumption, reusing the existing
+   tested remediation path.
+
 **Concurrency:** `--max-concurrency N` bounds the number of concurrent pi/audit subprocesses host-wide. Precedence: `--max-concurrency` flag > `AUDIT_MAX_CONCURRENCY` env var > live proxy slot status > 6 static default. When no explicit request is present the ceiling is **derived from the live proxy slot capacity** (`/llama/local/status` → `max(1, min(available_slots, total_slots))`) so a 2-slot proxy never queues six pi sessions behind two slots (SA-0MVF1NKZQ009P3ZG AC3): six concurrent pi sessions used to queue behind two slots and the queue wait was charged against each call's own timeout budget, inflating p90 and pushing calls onto their 600 s/1,800 s caps. The derivation is fail-open and logged once per run (`Audit ceiling: ceiling=<N> source=<cli|env|slots|static> available_slots=<N> total_slots=<N>`) so the decision is observable in the audit log. An explicit `--max-concurrency` or `AUDIT_MAX_CONCURRENCY` is authoritative and is never silently overridden by slot discovery; an invalid env value warns and falls back to the static ceiling. The host-wide `issue` ingress cap (`AUDIT_MAX_HOST_AUDITS`, default 6) separately bounds independently launched `audit_runner.py issue` processes. Both defaults were right-sized to the host's measured audit-slot capacity (SA-0MUSZJRB9006ZCHE): the F7 harness (`skill/shared/validate_fanout.py`) showed the old ingress cap of 3 was the binding constraint on concurrent audits, and 6 (= 2x the 3-slot local LLM proxy pool) drains bursts with a batch-attributable load delta <= 1.63 and no swap growth on the 16-core host. Each pi launch holds one audit slot; when the ceiling is saturated the launch **waits on a shared bounded priority queue** (SA-0MTG5RYH8005RQNM) instead of failing fast: it enqueues a ticket at its work item's priority (critical > high > medium > low; missing/unknown priority defaults to medium), and is admitted in priority order (FIFO within a tier) as slots free up. The total wait for admission + slot is bounded by `AUDIT_QUEUE_TIMEOUT` (default 90s); `AUDIT_LOCK_TIMEOUT` now bounds only each individual semaphore attempt inside the admission poll (default 0s = immediate retry). Log lines (`Audit slot acquired: queued_at=<ts> priority=<level> queue_position=<N> dequeued_at=<ts> wait_seconds=<N> ticket=<id>`) make queue behaviour observable from stderr (AC4). If the bound is exhausted the audit still completes gracefully with the `unmet` evidence "Audit concurrency limit reached" (bounded, never fail-fast). Queue/admission and downtime-gate metrics are collected read-only by [`skill/shared/audit_gate_metrics.py`](../../skill/shared/audit_gate_metrics.py) (a pure-Python metrics collector); its host measurements and the keep-the-gate recommendation are recorded in [`downtime-idle-gate-evaluation.md`](downtime-idle-gate-evaluation.md) (SA-0MTG5UPBR0028K50).
 
 **Provider-error retry:** Pi calls that end in a provider error (`stopReason: "error"` / `errorMessage` on the last assistant message of `agent_end`, e.g. Local Proxy `finish_reason: error`) are retried automatically up to `_PI_MAX_RETRIES` (2) times with linear backoff (`_PI_RETRY_BACKOFF_SECONDS` = 2 s, growing 1x, 2x per retry attempt). The backoff is **slot-aware** (SA-0MW0LROWQ000JVTM): the concurrency slot is released before the backoff sleep and re-acquired through the priority queue afterwards, so parallel audits never retry-storm a saturated proxy pool while one item backs off. Timeouts and unparseable-but-otherwise-healthy responses are NOT retried. If a provider error persists after retries, ACs fall back to `partial` with evidence like "Pi provider error: <errorMessage> — criterion could not be evaluated." rather than the misleading "Pi model output could not be parsed" message, so operators can distinguish a transient model outage from a genuine parse failure.
@@ -1443,6 +1624,16 @@ Pi provider error: <message>. Provider: <model>. Phase: <phase>. Attempts: <n>. 
 ```
 
 The `Pi provider error: <message>` prefix is preserved for downstream consumers (the JSON payload's provider-error count greps it), `<phase>` is the `_phase_label(context)` name (`Phase 1 parent screening`, `Phase 1 child screening (<id>)`, `Phase 2 deep analysis`, `Phase 2 child deep analysis`, `Phase 2 batched deep analysis`), and `Attempts`/`Elapsed` reflect the retries actually made and the wall-clock duration including them.
+
+**Size-aware provider-error diagnosis (SA-0MWXYCG1R003ZWVT):** the prompt is measured **before** launch (`_measure_prompt`: `prompt_bytes = len(prompt.encode("utf-8"))`, `prompt_tokens_est = ceil(prompt_bytes / 4)`), so a failing call reports its size even when the provider stream carries no usage block. When the size is known, the evidence adds `Prompt size: <bytes> bytes (~<tokens> estimated tokens).` and a `Cause:` line, and the remediation follows the classified cause:
+
+- `context_overflow` — the measured prompt is at/above `_PROMPT_SIZE_OVERFLOW_TOKENS_EST` (4,000 estimated tokens, documented against the measured 2026-11-24 incident prompt: 19,478 bytes ≈ 4,870 estimated tokens, versus ordinary prompts at ~2,000 bytes ≈ 500 tokens), or the message itself names a context/size limit. The remediation is size-aware (deep-analyse children individually or in smaller batches, trim the description / persisted audit-report block, or use a larger context window) and the capacity-only clause is deliberately **not** emitted.
+- `prompt_shape` — the message names a malformed/unparseable request or response, or an otherwise-unrecognised error exhausted more than one attempt in under `_PROMPT_SHAPE_FAST_FAIL_SECONDS` (1 s), which is an instant rejection of the request shape, not contention.
+- `capacity` — a proxy/slot/transient message (`connection`, `rate limit`, `429`/`502`/`503`/`504`, `unavailable`, `overloaded`, `timeout`, `capacity`) or any unrecognised ordinary-size failure keeps the existing slot/concurrency remediation verbatim.
+
+Classification (`_classify_provider_error_cause`) applies a fixed precedence: (1) a known prompt size at/above `_PROMPT_SIZE_OVERFLOW_TOKENS_EST` → `context_overflow`; (2) a message naming a context/size limit → `context_overflow`; (3) a message naming a malformed/unparseable request or response → `prompt_shape`; (4) a proxy/slot/transient message → `capacity`; (5) an otherwise-unrecognised failure that exhausted more than one attempt in under `_PROMPT_SHAPE_FAST_FAIL_SECONDS` (1 s) → `prompt_shape`; (6) otherwise → `capacity`. The code comments on `_PROMPT_SIZE_OVERFLOW_TOKENS_EST` (the measured limit and its incident provenance) and `_classify_provider_error_cause` (the precedence) in `audit_runner.py` are the authoritative in-code description.
+
+The measured size is threaded from the `_call_pi` result through every evidence site (`phase2_deep`, `phase2_child`, the Phase 1 screens and the batch fallback, which prints its own measured-size warning before deferring to the per-call path). The diagnosis is evidence-only: no prompt or acceptance criterion is truncated, the bounded retry policy (`_PHASE2_MAX_RETRIES = 1`, slot-aware backoff) is unchanged, and verdict semantics/report format are untouched.
 
 **Bounded JSON re-ask (SA-0MU32TCFM003B78I / SA-0MVI6VNDF001VE1S):** the Phase 1 parent/child screens and Phase 2 parent/child deep-analysis prompts are JSON-first — a strict **JSON contract** instruction is carried on the **first** call of every JSON-expecting phase: ``Return ONLY a single valid JSON array and nothing else: no prose before or after it, no Markdown code fences, and no trailing comma before a closing ']' or '}'``, with the ``index``/``verdict``/``evidence`` schema restated. Historically the strict schema was only on the re-ask, so a first response that used a fence or a trailing comma paid for a second full-length call (p50 461 s). The extractor tolerates leading/trailing prose, complete Markdown code fences, and — new — **trailing commas outside string literals** (a common model formatting slip; repaired in-place without reinterpreting values). When a response still cannot be parsed into an index-bearing verdict array, the runner issues **exactly one** bounded "[JSON RE-ASK] return only the JSON array" call, observable under the `verdict_reask` context, counted in the reliability summary as `verdict_reasks`, and bounded by the per-call timeout, before falling back to the conservative `partial` verdict. A persistent failure therefore never becomes `met`/`Yes`; the re-ask only recovers a usable array when the model can re-emit it. Genuine parse failures in the 48-day SorraAgents corpus were 7/272 (2.6%), dominated by empty/narrative/truncated responses that the re-ask targets.
 
@@ -1456,10 +1647,21 @@ Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds>
 
 where `<context>` is the call type (e.g. `parent`, `phase2_deep`, `phase2_child:<i>`, `child:<id>`, `project`). This establishes a performance baseline for Phase 2 deep analysis (N+1 sequential agent-mode calls: one parent + one per active child) and makes regressions visible. **The committed measurement harness** [`scripts/measure_audit_performance.py`](../../scripts/measure_audit_performance.py) parses these lines across the `~/.audit_debug` corpus and prints the per-context latency table (calls, total, p50, p90, max, count-at-budget); the pinned snapshot, the single-item **audit wall-clock regression gate (≤ 10 minutes on a healthy, idle proxy)** and the reproduction command are recorded in [`audit-performance-baseline.md`](audit-performance-baseline.md) (SA-0MVI6VET100337TW). The same `elapsed_seconds` value is written into `--debug-log` JSONL entries alongside `issue_id`, `context`, `provider_error`, and the parse-outcome fields `reason` / `parse_ok` (see the reason taxonomy below).
 
+**Prompt-size measurement (SA-0MWXYCEU800148UB):** `_measure_prompt` measures the outgoing prompt **before** the pi subprocess is launched, so the size is known even on a provider-error return whose stream carries no `agent_end` usage block (where the stream-derived `input_tokens` is necessarily absent). The measured fields are:
+
+- `prompt_bytes = len(prompt.encode("utf-8"))` — exact UTF-8 byte length;
+- `prompt_tokens_est = ceil(prompt_bytes / _PROMPT_BYTES_PER_TOKEN_EST)` with `_PROMPT_BYTES_PER_TOKEN_EST = 4` — a deterministic size *signal*, not a billed token count (it matches the C1 fixture's `estimate_prompt_tokens` contract).
+
+The fields are threaded through every path from the `_call_pi` result:
+
+- **Timing line** — appended after `input_tokens` (when present), so a full Phase-2 line reads `… elapsed_seconds=<s> input_tokens=<n> prompt_bytes=<b> prompt_tokens_est=<t> ac_count=<N> avg_ac_elapsed_seconds=<s/N> model=<m>`, while a failing call that emitted no usage block still carries `prompt_bytes`/`prompt_tokens_est` (with no `input_tokens`). An operator can compare a failing prompt's size with a succeeding one from the timing line alone.
+- **Debug-log JSONL** (`--debug-log`) — each entry carries `prompt_bytes` and `prompt_tokens_est` alongside `elapsed_seconds`, `input_tokens`, `issue_id`, `context`, `provider_error`, `reason` and `parse_ok`.
+- **Provider-error evidence** — the `Prompt size: <bytes> bytes (~<tokens> estimated tokens).` line, documented under *Size-aware provider-error diagnosis* below.
+
 **Per-AC latency (Phase 2, LP-0MSQ32WM5000NCB7):** Phase-2 call sites pass the AC count to `_call_pi_and_maybe_log`, so the timing line additionally surfaces per-AC latency for the deep-analysis contexts (`phase2_deep`, `phase2_child:<i>`, `phase2_batch`):
 
 ```text
-Per-call timing: issue_id=<id> context=phase2_deep elapsed_seconds=<seconds> input_tokens=<tokens> ac_count=<N> avg_ac_elapsed_seconds=<seconds/N>
+Per-call timing: issue_id=<id> context=phase2_deep elapsed_seconds=<seconds> input_tokens=<tokens> prompt_bytes=<b> prompt_tokens_est=<t> ac_count=<N> avg_ac_elapsed_seconds=<seconds/N>
 ```
 
 - `ac_count=<N>` — number of acceptance criteria covered by the call (`len(ac_results)` for the parent, `len(child_acs)` per child, total indexed AC count for the batch).
@@ -1501,6 +1703,8 @@ Invalid values (0, negative, non-int) fail closed to the default with a warning 
 **Child-audit execution contract (SA-0MU32TE120012T49):** in-main-slot mode never presents a pending child as a normal result. Whenever any child AC is still pending main-slot review, the assembled report emits `Child screens pending: N (main-slot) — <child ids>` immediately after the `Ready to close:` header, the summary gains a `Child-audit execution gate:` line naming the children and the remediation, and closure is forced to `Ready to close: No` (the JSON payload exposes `pending_child_screens` and `ready_to_close: false`). A resumable signal (`<issue_id>.pending-screens.json` in the checkpoint directory, default `.worklog/audit-checkpoints/`) records the outstanding child ids and is deleted automatically when none remain, so a subsequent run completes exactly those child screens via child-verdict reuse without re-running completed phases. Detection keys on the in-main-slot `partial` evidence (`_pending_main_slot_child_ids`); a pending screen can never be silently mistaken for a reviewed child.
 
 **Resume-cycle composition (SA-0MVSTZ71J001P67S):** the documented resume instruction — perform each emitted `[AUDIT_IN_MAIN_SLOT_WORK]` screen, persist the child audit, re-run the parent — is now reachable end to end, in both service cases:
+
+**Persist command (SA-0MWWE4XQ8005WM3C).** The exact command a session must run to persist a serviced screen is `wl audit-set <child> --ready-to-close <yes|no> --audit-file <path-to-report>`; the emitted `[AUDIT_IN_MAIN_SLOT_WORK]` payload carries it as `persist_command`, and the pending-screens signal instructions name it. A report written by `wl audit-set` carries **no** `Audit content fingerprint (v…)` line in its text, but `wl` stores the child's schema-2 content digest in the audit **record** (`audit-show --json` → `audit.fingerprint`). `_resolve_stored_content_fingerprint` reads that record digest as an **additive fallback** to the embedded line, so the reuse gates (`_get_child_audit_verdict` and `_get_child_content_fresh_verdict`) accept and collect a session-persisted verdict with zero child `pi` calls — and the persist-overwrite guard skips a pending placeholder over it. The embedded line stays authoritative for runner-persisted reports (the strict v2/v3 content gate is unchanged), `--force` still re-audits every child, and a report with neither source remains fingerprint-less (legacy time-gate floor). Persisting **after** any comments/status changes on the child is still recommended for older `wl` builds, but no longer required for convergence.
 
 - **Same session (D1 + Phase 1 reuse).** The invoking session services the screens immediately after the first run and re-runs the parent. The first run succeeded, so its phase checkpoint was cleared; the re-run is not short-circuited by the content-fresh stored report because the pending-screens signal suppresses the freshness gate (see *Pending-screens exception* above), and the ordinary Phase 1 child-verdict pre-pass collects each serviced child (`reused_from`, `child_audit_ready`, **zero** child `pi` calls).
 - **Later session (D2 — checkpoint-resume re-resolution).** A previous session may die after completing the child orchestration (crash, in-process stall abort, bash-tool timeout), leaving a `phase1_children` (or `phase2`) checkpoint whose restored `child_results` still carry `MAIN_SLOT_PENDING_EVIDENCE`. Treating that phase as complete would replay the placeholders, re-derive the same pending list and rewrite the signal forever. `_run_phase_children` therefore calls `_re_resolve_pending_main_slot_children` after restoring the checkpoint state: a restored child carrying the pending marker is **not** resolved and is re-run through the same child-verdict reuse path (`_get_child_audit_verdict` → `_child_acs_from_own_audit`), so its freshly persisted audit is collected with zero `pi` calls. The refreshed `child_results` are written back with `mark_completed(PHASE_CHILDREN, …)` **before** Phase 2, so a later resume sees resolved children instead of replaying the placeholders again. Conservative by construction: a child with no stored audit, a stale stored audit (changed title/description) or under `--force` is left exactly as restored and stays pending, so the resume never fabricates a serviced state and `Ready to close: Yes` remains impossible while a genuine screen is outstanding.
@@ -1793,7 +1997,13 @@ surgical ruff config change, then re-scanned:
    flagged file+rule pairs only — no sweeping rule changes, no inline source
    suppressions, no `_RUFF_SEVERITY_MAP` / `_classify_ruff` edits.
 3. **Local commit** (`_commit_config_remediation`): `git add <config>` +
-   `git commit` (never `git push`), message referencing the work item.
+   `git commit` (never `git push`), message referencing the work item. A
+   refusal from `main_checkout_dev_commit_refusal` (audit launched from the
+   main checkout on `dev`) skips **only** this config edit and its commit — the
+   chore-tracking and waiver bookkeeping after the loop still runs, so a
+   passing audit reuses the CFP chores and never re-arms
+   `needsProducerReview` (`SA-0MX36XCJE0088IGL`) — see the
+   [main-checkout dev-commit guard](implement-skill-reference.md#main-checkout-dev-commit-guard-sa-0mwm8xzni0028sru).
 4. **Fingerprint re-hash** AFTER the commit (the item-data-only fingerprint is unaffected by the config commit, but the report's Remediation loop still records the re-hashed value for auditability — see ``fingerprint_after``).
 5. **Code-quality-only re-run**: `run_code_quality(fix=False, files=<the same
    resolved scope as the Phase 1 scan>)` — the pipeline is never restarted;
@@ -1871,17 +2081,22 @@ this skill.
 
 ### Per-call timing & token capture
 
-Every pi call records wall-clock duration (`elapsed_seconds`, all return paths)
-and, when the pi stream reports provider usage, the initial input-token count
-(`input_tokens`, from the `agent_end` message's usage block).
-`_call_pi_and_maybe_log` emits one line per call to stderr:
+Every pi call records wall-clock duration (`elapsed_seconds`, all return paths),
+the measured prompt size (`prompt_bytes` + `prompt_tokens_est`, captured before
+launch so it survives a provider error with no usage block) and, when the pi
+stream reports provider usage, the initial input-token count (`input_tokens`,
+from the `agent_end` message's usage block). `_call_pi_and_maybe_log` emits one
+line per call to stderr:
 
 ```text
-Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds> input_tokens=<n>
+Per-call timing: issue_id=<id> context=<context> elapsed_seconds=<seconds> input_tokens=<n> prompt_bytes=<b> prompt_tokens_est=<t>
 ```
 
 `input_tokens` makes the context-reduction bound (<10K initial input tokens per
-audit session) verifiable from the timing line alone.
+audit session) verifiable from the timing line alone; `prompt_bytes` /
+`prompt_tokens_est` make a failing prompt's size comparable with a succeeding
+one even when the failing stream carries no usage block (SA-0MWXYCEU800148UB,
+SA-0MWXYCG1R003ZWVT).
 
 ### Verification script
 
@@ -1986,3 +2201,72 @@ Tests: `skill/audit/tests/test_audit_runner_core.py`
 `TestGetPiSessionDir`, `TestPruneAuditSessions`,
 `TestResolveSessionRetentionDays`, `TestRunSessionCleanup`,
 `TestSessionCliFlags`).
+
+## Relocated from SKILL.md (SA-0MWY532JA001UNRS)
+
+Detail trimmed from the agent-facing `skill/audit/SKILL.md` during the
+2026-12 size reduction. The operational brief keeps the summary; this section
+preserves the exact implementation notes so nothing is lost. Sizes, section
+treatments and the no-instruction-lost evidence are recorded in
+[audit-skill-size-reduction-report.md](audit-skill-size-reduction-report.md).
+
+### Verified terminal transitions
+
+After each terminal `wl update` the runner reads the item back via
+`wl show <id> --json` and confirms the status/stage actually changed to the
+expected values (`completed`/`in_review`, `open`/`plan_complete`, or the
+restored pre-audit state). A `wl update` that exits 0 without applying is
+retried up to **3** times with short delays. If still unverified, the runner
+prints a loud diagnostic, best-effort restores the captured pre-audit state and
+exits **non-zero** — a passing audit can never leave an item stranded in its
+pre-audit stage silently.
+
+### Persistence ordering contract
+
+Any `wl comment add` that records an audit result MUST be ordered **before**
+`persist_audit.py` / `wl audit-set`. The persisted audit report is the record of
+the audit; no separate post-persist audit-result comment is needed. A comment
+added after `wl audit-set` bumps `workItem.updatedAt` via
+`touchWorkItemUpdatedAt()`, which can push `updatedAt` past `auditedAt + 60 s`
+and make `isAuditFresh` return stale for a just-persisted passed audit. If a
+post-persist comment is unavoidable, re-verify freshness via the
+content-fingerprint gate; the 30 s persistence-write tolerance on the legacy
+time gate covers the runner's own writes only.
+
+### Candidate-false-positive chore markers
+
+Each medium/low tracking chore records, in its description:
+
+- `CFP-Chore-Key: <linter>:<rule>:<file>:<line>` — the dedup key;
+- `Audit-Verification-Command:` — the exact `ruff check --isolated --select
+  <RULE> <path>` that reproduces the finding;
+- `Audit-Fingerprint:` — file hash + rule.
+
+The re-verification sweep re-runs the verification command and closes the chore
+once the finding stops reproducing. A finding the producer accepted once is
+recorded with `audit_waiver.py add <id> --rule <code> --file <path> [--line
+<n>] --justification "<why>"` (an `AUDIT-FP-WAIVER:` comment marker) and never
+creates a chore or blocks again.
+
+### Per-project suite extension (F2) — configuration shape
+
+`.pi/test-config.json` at the repo root overrides convention detection:
+
+```json
+{"suiteCommands": ["npm --silent test"], "timeoutPerCommand": 600}
+```
+
+Resolution order: extension file > npm-test convention (`npm --silent test`) >
+pytest (only when the repo declares a pytest suite) + node suite dirs
+(`tests/{unit,node,cli}` that exist).
+
+### Separate-process child parsing diagnostics
+
+The false-positive screen is implemented by `_screen_ruff_findings` in
+`audit_runner.py` (context `false-positive-screen`, child-screen timeout
+budget). When a separate-process child response cannot be parsed into a verdict
+array, the runner issues exactly one bounded JSON re-ask (`verdict_reask`);
+only on re-ask failure does it fall back to `partial`, and the explicit
+`child_ac_fallback` debug-log entry records the failing `phase` plus a
+truncated head+tail of the raw subprocess output (`raw_stdout_truncated`) so a
+genuine format mismatch is diagnosable without demoting a valid model response.

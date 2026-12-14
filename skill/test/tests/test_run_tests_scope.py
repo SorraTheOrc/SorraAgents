@@ -10,6 +10,10 @@ Tests cover:
 - TypeScript/vitest .test.ts / .spec.ts convention mapping
 - Named test groups honoured by the changed-file selector
 - Specific (not generic) fallback reasons
+- Repo-declared ``vitestCommandTemplate`` runner (byte-identical default,
+  ``--project`` unit/browser split)
+- Repo-declared ``fileCommands`` per-file-pattern routing (declared
+  precedence, quoting, sorting, group precedence and fail-closed behaviour)
 - CLI flag parsing
 """
 
@@ -40,6 +44,7 @@ _REPO_ROOT = _SCRIPT_DIR.parents[2]
 
 import run_tests
 from run_tests import (
+    CHANGED_SCOPE_DECLARATION_NO_RUNNABLE,
     CHANGED_SCOPE_GROUP_INCOMPLETE,
     CHANGED_SCOPE_NO_CHANGES,
     CHANGED_SCOPE_NO_GROUP,
@@ -653,6 +658,452 @@ class TestTypeScriptChangedScope:
 
         assert selection.commands is None
         assert selection.reason == CHANGED_SCOPE_NO_TOOLING
+
+
+# ---------------------------------------------------------------------------
+# Repo-declared vitest runner for changed-scope commands (MS-0MX94D6YF0090Z3A)
+# ---------------------------------------------------------------------------
+
+_TEMPLATE = "npx tsx core/scripts/vitest-run-with-retry.ts {args}"
+
+
+class TestVitestCommandTemplate:
+    """A repo can declare its own vitest runner for changed-scope commands."""
+
+    def test_no_template_default_is_byte_identical(self, tmp_path: Path) -> None:
+        """Without a template the command is exactly today's default."""
+        repo = _make_vitest_repo(tmp_path)
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/unit/utils.test.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/unit/utils.test.ts"]
+
+    def test_template_substitutes_sorted_file_list(self, tmp_path: Path) -> None:
+        """A declared template is used; {args} = --project <p> <sorted files>."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/cli/foo.test.ts", "tests/unit/utils.test.ts"},
+        )
+
+        # Both are unit-project files, so one templated command, sorted.
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project unit tests/cli/foo.test.ts tests/unit/utils.test.ts"
+            )
+        ]
+
+    def test_template_splits_unit_and_browser(self, tmp_path: Path) -> None:
+        """A mixed selection emits one templated command per project bucket."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+        (repo / "tests" / "cli" / "foo.browser.test.ts").write_text(
+            "import { test } from 'vitest';\n"
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/cli/foo.browser.test.ts",
+                "tests/unit/utils.test.ts",
+            },
+        )
+
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project browser tests/cli/foo.browser.test.ts"
+            ),
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project unit tests/unit/utils.test.ts"
+            ),
+        ]
+
+    def test_template_browser_only_emits_one_command(self, tmp_path: Path) -> None:
+        """A browser-only selection emits no empty unit bucket command."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": _TEMPLATE})
+        (repo / "tests" / "cli" / "foo.browser.test.ts").write_text(
+            "import { test } from 'vitest';\n"
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/cli/foo.browser.test.ts"},
+        )
+
+        assert cmds == [
+            (
+                "npx tsx core/scripts/vitest-run-with-retry.ts "
+                "--project browser tests/cli/foo.browser.test.ts"
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        "value",
+        [42, None, "", "   ", "npx tsx runner.ts"],  # non-string, blank, no {args}
+    )
+    def test_invalid_template_falls_back_to_default(
+        self, tmp_path: Path, value: object
+    ) -> None:
+        """Non-string, blank or {args}-less templates use the default command."""
+        repo = _make_vitest_repo(tmp_path, {"vitestCommandTemplate": value})
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/unit/utils.test.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/unit/utils.test.ts"]
+
+
+# ---------------------------------------------------------------------------
+# Repo-declared per-file-pattern command routing (SA-0MX6ONPCU004U5TI)
+# ---------------------------------------------------------------------------
+
+#: The consumer-side browser template from the parent brief: every matched
+#: browser file runs through the repo's retry / wall-clock-bound runner
+#: (MS-0MX4RNW9S000AGDF). Nothing repo-specific is hardcoded in the skill —
+#: the whole command arrives through the declaration.
+_BROWSER_RUNNER_TEMPLATE = (
+    "npx tsx core/scripts/vitest-run-with-retry.ts "
+    "--project browser --timeout-ms 2400000 {files}"
+)
+#: The same template with ``{files}`` resolved to the (empty) file list, so a
+#: case can pin the exact expected command without re-implementing the
+#: substitution under test.
+_BROWSER_RUNNER_PREFIX = (
+    "npx tsx core/scripts/vitest-run-with-retry.ts "
+    "--project browser --timeout-ms 2400000 "
+)
+
+#: A group whose ``paths`` deliberately exclude ``tests/cli/**``: a change set
+#: touching one file inside and one outside the group exercises the
+#: ``commands outside a matched group`` union path (SA-0MWA7OD8O001945I).
+_FILECOMMANDS_GROUP_CONFIG = {
+    "groups": {
+        "unit": {
+            "commands": ["npm --silent test -- tests/unit"],
+            "paths": ["tests/unit/**"],
+        },
+    },
+}
+
+
+def _write_filecommands(repo: Path, declaration: object) -> Path:
+    """Write the test skill's ``fileCommands`` declaration into *repo*."""
+    directory = repo / ".pi" / "skills_extensions" / "test"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "extension.json"
+    path.write_text(json.dumps({"fileCommands": declaration}), encoding="utf-8")
+    return path
+
+
+def _make_filecommands_repo(
+    tmp_path: Path,
+    declaration: object | None = None,
+    *,
+    config: dict | None = None,
+) -> Path:
+    """Create a vitest repo carrying a repo-declared ``fileCommands`` list.
+
+    The declaration is committed with the repo baseline so a case that does
+    not pass ``changed_files`` still sees only its own edit. ``declaration=None``
+    yields the undeclared baseline repo, byte-identical to ``_make_vitest_repo``.
+    """
+    repo = _make_vitest_repo(tmp_path, config)
+    if declaration is not None:
+        _write_filecommands(repo, declaration)
+        commit_all(repo, "declare fileCommands")
+    return repo
+
+
+class TestFileCommandsRouting:
+    """A repo can declare how each matching changed file is run.
+
+    Contract (SA-0MX6ONPCU004U5TI): an ordered ``fileCommands`` list of
+    ``pattern`` → ``command`` entries in
+    ``.pi/skills_extensions/test/extension.json``. ``{files}`` is replaced by
+    the shell-quoted, sorted selected paths; group commands stay first and are
+    never duplicated; an undeclared repo stays byte-identical.
+
+    The routing and validation cases below pin the active surface: a matched
+    file runs exactly the declared template with shell-quoted, sorted files,
+    the earliest declaration wins, unmatched files keep their convention
+    command, and a malformed declaration fails closed. The
+    ``*_requires_directory_segment`` case pins the inherited
+    ``fnmatch.fnmatchcase`` semantics so a consumer cannot silently expect a
+    different glob dialect.
+    """
+
+    def test_matched_file_uses_declared_template(self, tmp_path: Path) -> None:
+        """A matched changed file runs exactly the declared template."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        )
+
+        assert cmds == [_BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"]
+
+    def test_routes_file_outside_matched_group(self, tmp_path: Path) -> None:
+        """The outside-a-group union path also applies the declaration."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+            config=_FILECOMMANDS_GROUP_CONFIG,
+        )
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/unit/utils.test.ts", "tests/cli/foo.test.ts"},
+        )
+
+        # Group commands first, then the routed file-level command.
+        assert selection.commands == [
+            "npm --silent test -- tests/unit",
+            _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts",
+        ]
+        # The reason names the declaration when it contributed a command.
+        assert "declared fileCommands" in selection.reason
+        assert "routed 1 file(s)" in selection.reason
+
+    def test_template_quotes_and_sorts_files(self, tmp_path: Path) -> None:
+        """``{files}`` is shell-quoted per path and sorted deterministically."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+        (repo / "tests" / "cli" / "b.test.ts").write_text(
+            "import { test } from 'vitest';\n", encoding="utf-8"
+        )
+        (repo / "tests" / "cli" / "a b.test.ts").write_text(
+            "import { test } from 'vitest';\n", encoding="utf-8"
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            # Deliberately unordered and one path with a space.
+            changed_files={"tests/cli/b.test.ts", "tests/cli/a b.test.ts"},
+        )
+
+        assert cmds == [
+            _BROWSER_RUNNER_PREFIX + "'tests/cli/a b.test.ts' tests/cli/b.test.ts"
+        ]
+
+    def test_group_command_is_not_duplicated(self, tmp_path: Path) -> None:
+        """An identical group and declared command string is emitted once."""
+        resolved = _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+            config={
+                "groups": {
+                    "unit": {
+                        "commands": [resolved],
+                        "paths": ["tests/unit/**"],
+                    },
+                },
+            },
+        )
+
+        cmds = changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/unit/utils.test.ts", "tests/cli/foo.test.ts"},
+        )
+
+        assert cmds == [resolved]
+
+    def test_first_matching_pattern_wins(self, tmp_path: Path) -> None:
+        """The earliest declaration entry wins; the file is emitted once."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [
+                {"pattern": "tests/cli/*.test.ts", "command": "npx tsx first.ts {files}"},
+                {"pattern": "tests/**.test.ts", "command": "npx tsx second.ts {files}"},
+            ],
+        )
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        )
+
+        assert cmds == ["npx tsx first.ts tests/cli/foo.test.ts"]
+
+    def test_double_star_requires_a_directory_segment(
+        self, tmp_path: Path
+    ) -> None:
+        """``tests/**/`` needs a directory segment; a top-level file falls through.
+
+        The declaration matches with the same ``fnmatch.fnmatchcase``
+        semantics as a group's ``paths``, so ``tests/**/*.test.ts`` routes a
+        nested file but **not** ``tests/top.test.ts``. Pinning this keeps a
+        consumer from silently expecting shell-style recursive globbing and
+        mis-routing (or skipping) a top-level file (SA-0MX6RO3YJ009ABYU AC6).
+        """
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [
+                {
+                    "pattern": "tests/**/*.test.ts",
+                    "command": _BROWSER_RUNNER_TEMPLATE,
+                }
+            ],
+        )
+        (repo / "tests" / "top.test.ts").write_text(
+            "import { test } from 'vitest';\n", encoding="utf-8"
+        )
+
+        # A nested file matches ``**/`` and is routed through the template.
+        assert changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        ) == [_BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"]
+
+        # A top-level file has no directory segment for ``**/``, so it keeps
+        # the bare convention command rather than being mis-routed.
+        assert changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/top.test.ts"}
+        ) == ["npx --no-install vitest run tests/top.test.ts"]
+
+    def test_reason_names_declared_routing(self, tmp_path: Path) -> None:
+        """When a declaration routes a file the reason names the routing."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        )
+
+        assert selection.commands == [
+            _BROWSER_RUNNER_PREFIX + "tests/cli/foo.test.ts"
+        ]
+        assert "declared fileCommands" in selection.reason
+        assert "routed 1 file(s)" in selection.reason
+
+    def test_matched_pattern_without_runnable_command_falls_back(
+        self, tmp_path: Path
+    ) -> None:
+        """A pattern matching a changed file that yields no command fails closed.
+
+        ``src/orphan.ts`` is a selectable changed file matched by the declared
+        pattern, but it maps to no test file, so the declaration yields no
+        runnable command. The selector falls back to the full suite with the
+        declaration-specific reason instead of silently dropping the file
+        (SA-0MX6RO3YJ009ABYU AC7).
+        """
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "src/*.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+        (repo / "src" / "orphan.ts").write_text(
+            "export const orphan = 1;\n", encoding="utf-8"
+        )
+
+        selection = changed_scope_selection(
+            repo, base_ref="dev", changed_files={"src/orphan.ts"}
+        )
+
+        assert selection.commands is None
+        assert selection.reason == CHANGED_SCOPE_DECLARATION_NO_RUNNABLE
+
+    def test_unmatched_file_keeps_convention_command(self, tmp_path: Path) -> None:
+        """A file matching no declared pattern keeps today's command."""
+        repo = _make_filecommands_repo(
+            tmp_path,
+            [{"pattern": "tests/cli/*.test.ts", "command": _BROWSER_RUNNER_TEMPLATE}],
+        )
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.spec.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/cli/foo.spec.ts"]
+
+    def test_undeclared_selection_is_byte_identical(self, tmp_path: Path) -> None:
+        """No declaration ⇒ exactly today's bare ``vitest run`` commands."""
+        repo = _make_vitest_repo(tmp_path)
+
+        assert changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        ) == ["npx --no-install vitest run tests/cli/foo.test.ts"]
+        assert changed_scope_commands(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/cli/foo.test.ts", "tests/unit/utils.test.ts"},
+        ) == [
+            (
+                "npx --no-install vitest run "
+                "tests/cli/foo.test.ts tests/unit/utils.test.ts"
+            )
+        ]
+
+    def test_empty_declaration_is_noop(self, tmp_path: Path) -> None:
+        """An empty ``fileCommands`` list changes nothing."""
+        repo = _make_filecommands_repo(tmp_path, [])
+
+        cmds = changed_scope_commands(
+            repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+        )
+
+        assert cmds == ["npx --no-install vitest run tests/cli/foo.test.ts"]
+
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            "npx tsx runner.ts {files}",  # a string, not a list of entries
+            {"pattern": "tests/**", "command": "npx tsx runner.ts {files}"},
+            42,
+        ],
+    )
+    def test_non_list_declaration_raises(
+        self, tmp_path: Path, declaration: object
+    ) -> None:
+        """A non-list ``fileCommands`` value fails closed, naming the file."""
+        repo = _make_filecommands_repo(tmp_path, declaration)
+
+        with pytest.raises(run_tests.SkillExtensionError) as excinfo:
+            changed_scope_commands(
+                repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+            )
+
+        assert "extension.json" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "npx tsx runner.ts {files}",  # not an entry object
+            {"pattern": "tests/cli/*.test.ts"},  # no command
+            {"command": "npx tsx runner.ts {files}"},  # no pattern
+            {"pattern": "", "command": "npx tsx runner.ts {files}"},
+            {"pattern": 7, "command": "npx tsx runner.ts {files}"},
+            {"pattern": "tests/cli/*.test.ts", "command": ""},
+            # No {files} placeholder: would silently route nothing.
+            {"pattern": "tests/cli/*.test.ts", "command": "npx tsx runner.ts"},
+        ],
+    )
+    def test_malformed_entry_raises(self, tmp_path: Path, entry: object) -> None:
+        """A malformed entry fails closed instead of routing partially."""
+        repo = _make_filecommands_repo(tmp_path, [entry])
+
+        with pytest.raises(run_tests.SkillExtensionError) as excinfo:
+            changed_scope_commands(
+                repo, base_ref="dev", changed_files={"tests/cli/foo.test.ts"}
+            )
+
+        assert "extension.json" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

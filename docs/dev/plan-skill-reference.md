@@ -93,6 +93,29 @@ human checkpoint is never silently skipped. The returned `reason` names both
 the effort scale and the risk level that triggered the gate
 (SA-0MUYG0HE6001YTEM, SA-0MUIUTJJS008W06Y).
 
+## Pre-completion effort/risk guard (step 8.1)
+
+The plan skill includes a mandatory **pre-completion guard** (SKILL.md step 8.1)
+that runs before the **Finishing** step. It verifies that effort and risk
+estimates are present on the work item, catching accidental skips of the
+mandatory "Calculate Effort and Risk" step (SKILL.md step 8).
+
+- **Invocation:**
+  ```bash
+  python3 ./plan_helpers.py check-effort-risk <work-item-id>
+  ```
+  This CLI entry point calls `check_effort_risk()` which in turn invokes
+  `run_effort_and_risk()` to produce or retrieve the estimate.
+- **Validation:** the output must contain valid `effort.tshirt` and
+  `risk.level` values. An `error` key or missing values means the guard
+  has failed — the plan is **not complete** and the agent must return to
+  step 8.
+- **Rationale:** without effort/risk estimates, the plan-approval-gate
+  defaults to requesting producer approval (conservative), and downstream
+  dispatch logic cannot prioritise or schedule the item correctly.
+  This guard was added to prevent the common defect of agents skipping
+  step 8 (SA-0MXD6MDZ80052IT4).
+
 ## Autoplan effort/risk derivation and unknown fallback
 
 The autoplan pre-check (`run_effort_and_risk` / `make_autoplan_decision`)
@@ -176,6 +199,18 @@ the similarity test compares whole criteria and ignores such prefixes, so
 restating only the first line of a wrapped parent AC leaves the criterion
 uncovered. See SA-0MUG36DQ2008DH3L.
 
+**Labelled blocks are not criteria.** A bare bold label line inside the AC
+section (``**Key Files:**`` — a bold span alone on the line, with no list
+marker and no trailing prose) ends AC collection: the open entry is flushed and
+the label's bullet list is never collected. The `**Key Files:**` convention puts
+a source-file list inside the prose AC section, so without this boundary those
+file paths were extracted as criteria and the review reported phantom gaps (and
+`apply_coverage_review` created children titled after source files). The rule is
+label-agnostic and conservative — a bold-led bullet (`- **Title.** text`) and a
+bold span followed by prose stay inside their AC — and a later repeated
+`## Acceptance Criteria` heading re-enters the section. See
+WL-0MXAXO0PW002E4NT.
+
 ## AC coverage review: triage-generated children are excluded
 
 The AC coverage review (`run_coverage_review` / `apply_coverage_review` in
@@ -241,3 +276,121 @@ Behavior:
 
 - Q: "Should feature X be behind a feature flag?" Answer (product): "Yes, gradual rollout". Final: yes.
 - Q: "Can we reuse library Y?" Answer (eng): "Partially; requires adapter." Research: reviewed `libs/y` and PR #88.
+
+## Plan record: name the documentation surfaces
+
+The intake template always adds the boilerplate criterion *"All related
+documentation is updated to reflect the changes, including code comments,
+README, and any relevant wiki or docs site entries."* (see
+[intake-skill-reference.md](intake-skill-reference.md#finishing-output-template-full)).
+Most repositories have no wiki vault and no published docs site, so that
+wording is vacuous unless the plan record says what *does* count.
+
+When a plan (or a downstream docs child) inherits that criterion, the plan
+record must name the actual documentation surfaces explicitly. In this
+repository they are:
+
+- `docs/` — including `docs/dev/` — for developer and maintainer references;
+- `README.md` for user-facing orientation;
+- `AGENTS_GLOBAL.md` (installed as `~/.pi/agent/AGENTS.md`) for agent
+  guidance.
+
+There is **no** published docs site and **no** wiki vault, so the sweep for
+remaining references runs over `docs/`, `README.md` and `AGENTS_GLOBAL.md`.
+Recording this in the plan (the item's `## Plan` section, or a plan-record
+comment on the parent) prevents a later audit from reading the boilerplate as
+an unaddressed requirement (SA-0MWRSDFRL001MBVT).
+
+## Status lifecycle detail
+
+The claim-first and release-on-terminal discipline relocated from
+`skill/plan/SKILL.md`. Plan claims **without** an `assignee`, so it never sets a
+scheduling hold; terminal transitions release any claim the item already carried
+(the agent's workflow step-1 pre-claim), because `StatusLifecycle.update_status`
+enforces the [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)
+for direct durable writes as well as for the context manager.
+
+**Invariant:** actively worked ⇒ `in_progress`; release to `open` only at true
+handoff. No agent process may mutate a work item (create children, update
+description, wire deps, add completion comments) while it is `open`. Guard with
+`StatusLifecycle.require_claimed(<id>)` before any mutation and re-claim an
+in-session resume with `StatusLifecycle.ensure_claimed(<id>)`.
+
+Terminal transitions:
+
+- **On completion:** `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`.
+- **Pausing for producer input (genuine producer decisions only):** release to
+  `open` and mark needs-producer-review with `wl reviewed <work-item-id> true`.
+  **Handoff-only:** release only when the session genuinely ends and waits for an
+  open-ended producer reply with no in-session resume. An in-session resume
+  (interactive approval pane) keeps the item `in_progress`; a downtime run with
+  no interactive approver must hold `in_progress` or abort cleanly — never
+  release to `open` mid-run (the `open` window caused duplicate dispatch).
+- **On error/abort:** `StatusLifecycle.update_status(<work-item-id>, "open")` plus
+  a comment describing the failure.
+
+**Resume re-claim (in-session approval):** when a paused run resumes after
+producer approval in the same session, call `StatusLifecycle.ensure_claimed(<id>)`
+(idempotent re-claim) then `StatusLifecycle.require_claimed(<id>)` (guard, fails
+closed if still open) before any work-bearing step. The item must be
+`in_progress` continuously from approval through completion — never `open` in
+that window. Never leave an item `in_progress` when control returns to the
+operator: an orphaned `in_progress` item is invisible to `wl next` and blocks
+downstream work.
+
+## Duplicate-work detection procedure
+
+Applied while fetching/summarising, during child decomposition (Process step 0)
+and during the automated review. It prevents redundant work by comparing the
+current item (or a prospective child) against existing work:
+
+1. **Search:** `wl search <keywords> --json` with 3–6 keywords from the item's
+   title/description. For a child, search that child's title/ACs independently.
+2. **Review:** read each candidate's description and acceptance criteria.
+3. **Compare ACs** — are all ACs of the current item/child fully satisfied by the
+   existing item?
+   - **Yes (full duplicate):** close the item/child with
+     `wl close <id> --reason "Duplicate of <existing-item-id>: work already completed" --json`
+     and a comment naming the covering item.
+   - **No (partial overlap):** rewrite the description and ACs to address only
+     the differences/gaps, comment the rewrite, and link the items as related.
+   - **No (no overlap):** proceed normally with a note that the duplicate check
+     ran.
+4. **Idempotence:** re-running produces the same result; never re-close or
+   re-rewrite an already-handled item.
+
+## SKILL.md size-reduction report (SA-0MWY53ENB009QBHL)
+
+Parent epic: SA-0MWXB2WIY007JGC5. This child reduced
+`skill/plan/SKILL.md` without removing functional instructions; the operational
+contract now delegates relocated detail to this reference.
+
+| Measure | Value |
+|---|---|
+| Original size | 30,918 bytes (30.2 KB) |
+| New size | 17,992 bytes (17.6 KB) |
+| Reduction | 12,926 bytes (**41.8%**) |
+| Target | <18 KB — met |
+
+**Sections removed or extracted** (all detail preserved in this document or the
+shared skills):
+
+- `## Automated review on existing content (auto-complete path)` — removed; its
+  six review stages were a duplicate of Process step 6 and are now referenced
+  from the Pre-check skip path.
+- Appendix full contract and example — condensed in `SKILL.md`; the full text
+  lives in this document (see Appendix section).
+- Verbose status-lifecycle semantics — condensed; full text in
+  [Status lifecycle detail](#status-lifecycle-detail).
+- Duplicate-work detection step-by-step — condensed; full text in
+  [Duplicate-work detection procedure](#duplicate-work-detection-procedure).
+- Plan-approval gate, autoplan unknown-fallback, AC source/coverage and
+  `plan_helpers.py` import detail — condensed with pointers to the matching
+  sections above.
+- Work-item ID references in `SKILL.md`: **0** (none remained to strip).
+
+**Evidence no functional instruction was lost.** Every process step, gate,
+command, invariant and required phrase is retained; the full project test suite
+(including the plan contract tests, shared interview/routine-handoff tests,
+background-job, boilerplate, tool-output-budget and AC-table doc-contract
+suites) passes, and the skill-linter reports no findings for the file.

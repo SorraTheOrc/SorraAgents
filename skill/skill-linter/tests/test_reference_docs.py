@@ -79,9 +79,8 @@ def _sample_report() -> dict:
 def _cli_option_strings() -> set[str]:
     """Every option the CLI accepts, read from its public ``--help`` output."""
     buffer = io.StringIO()
-    with contextlib.suppress(SystemExit):
-        with contextlib.redirect_stdout(buffer):
-            lint_skills.main(["--help"])
+    with contextlib.suppress(SystemExit), contextlib.redirect_stdout(buffer):
+        lint_skills.main(["--help"])
     return set(re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", buffer.getvalue()))
 
 

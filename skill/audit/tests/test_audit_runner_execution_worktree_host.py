@@ -369,3 +369,479 @@ class TestSubmoduleNodeModulesLink:
     def test_missing_gitmodules_declares_no_paths(self, tmp_path):
         """AC2: a repo without submodules is unaffected."""
         assert audit_runner._declared_submodule_paths(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Pre-flight validation of the execution worktree (SA-0MWZAU93A0076S3D)
+#
+# In the 2026-11-27 audit run the F3 suite executed against an
+# ``audit-exec-*`` worktree that was missing/only partially populated: pytest
+# imported its ``tests/`` but could not import the package under test, and
+# that execution-environment failure was triaged as a real product failure.
+# ``_validate_execution_worktree`` is the pre-flight gate: a broken worktree
+# aborts F3 (no tests, no triage) and fails open to the partial verdict.
+# ---------------------------------------------------------------------------
+
+class TestValidateExecutionWorktree:
+    """Each failed check is detected and reported (AC1/AC4)."""
+
+    @staticmethod
+    def _ls_files_runner(stdout: str, returncode: int = 0):
+        def runner(cmd):
+            return SimpleNamespace(
+                returncode=returncode, stdout=stdout, stderr="",
+            )
+        return runner
+
+    def test_missing_path_is_rejected(self, tmp_path):
+        """AC4: a non-existent worktree path fails validation."""
+        missing = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-1"
+        ok, diagnostic = audit_runner._validate_execution_worktree(missing)
+        assert ok is False
+        assert str(missing) in diagnostic
+        assert "missing" in diagnostic.lower()
+
+    def test_missing_git_file_is_rejected(self, tmp_path):
+        """AC4: a directory without its ``.git`` file is not a worktree."""
+        path = tmp_path / "audit-exec-WL-2"
+        path.mkdir()
+        ok, diagnostic = audit_runner._validate_execution_worktree(path)
+        assert ok is False
+        assert ".git" in diagnostic
+        assert str(path) in diagnostic
+
+    def test_empty_tracked_tree_is_rejected(self, tmp_path):
+        """AC4: a registered-but-unpopulated worktree is detected."""
+        path = tmp_path / "audit-exec-WL-3"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner(""),
+        )
+        assert ok is False
+        assert "tracked" in diagnostic.lower()
+        assert str(path) in diagnostic
+
+    def test_unresolvable_suite_command_is_rejected(self, tmp_path, monkeypatch):
+        """AC4: a repo whose suite cannot be resolved aborts F3 — today that
+        run would execute zero commands and (pre-fix) still triage."""
+        path = tmp_path / "audit-exec-WL-4"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        monkeypatch.setattr(
+            audit_runner, "full_suite_commands", lambda root: [],
+        )
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("tests/test_x.py\n"),
+        )
+        assert ok is False
+        assert "suite" in diagnostic.lower()
+        assert str(path) in diagnostic
+
+    def test_valid_worktree_passes_without_a_diagnostic(self, tmp_path, monkeypatch):
+        """AC2: a populated worktree with a resolvable suite proceeds."""
+        path = tmp_path / "audit-exec-WL-5"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        monkeypatch.setattr(
+            audit_runner, "full_suite_commands",
+            lambda root: ["pytest -q -r a --disable-warnings"],
+        )
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("src/main.py\ntests/test_x.py\n"),
+        )
+        assert ok is True
+        assert diagnostic == ""
+
+    def test_git_probe_failure_is_fail_open(self, tmp_path):
+        """A failing ``git ls-files`` probe is a diagnostic, never a crash."""
+        path = tmp_path / "audit-exec-WL-6"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("", returncode=128),
+        )
+        assert ok is False
+        assert "probe" in diagnostic.lower()
+
+    def test_suite_resolution_error_is_fail_open(self, tmp_path, monkeypatch):
+        """A raising suite resolver is a diagnostic, never a crash."""
+        path = tmp_path / "audit-exec-WL-7"
+        path.mkdir()
+        (path / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+
+        def boom(root):
+            raise RuntimeError("suite resolution exploded")
+
+        monkeypatch.setattr(audit_runner, "full_suite_commands", boom)
+        ok, diagnostic = audit_runner._validate_execution_worktree(
+            path, runner=self._ls_files_runner("tracked\n"),
+        )
+        assert ok is False
+        assert "suite" in diagnostic.lower()
+        assert "exploded" in diagnostic
+
+
+class TestPhaseGateWorktreeValidation:
+    """``_phase_gate`` validates before F3 and fails open on a broken tree."""
+
+    @staticmethod
+    def _ctx(tmp_path: Path, *, run_tests: bool = True) -> audit_runner._AuditContext:
+        ctx = audit_runner._AuditContext(
+            issue_id="WL-WTVAL", persist=False, timeout=None,
+            parent_timeout=None, pi_bin="pi", model=None, model_source="local",
+            runner=lambda cmd: _ok(""),
+            json_mode=False, debug_log=None, force=True, worklog_dir=None,
+            batch_phase2=False, green_run=None, audit_children=False,
+            max_child_audits=None, run_tests=run_tests,
+            owning_root=str(tmp_path), description="", work_item={},
+        )
+        ctx.per_audit_project_root = str(tmp_path)
+        return ctx
+
+    def _phase_gate(self, ctx, owning: Path, create_result):
+        with (
+            mock.patch.object(
+                audit_runner, "_verify_launch_context", return_value=None,
+            ),
+            mock.patch.object(
+                audit_runner, "_resolve_owning_project_root",
+                return_value=owning,
+            ),
+            mock.patch.object(
+                audit_runner, "TARGET_PROJECT_ROOT", owning,
+            ),
+            mock.patch.object(
+                audit_runner, "_launch_checkout_divergence",
+                return_value=(False, [], ""),
+            ),
+            mock.patch.object(
+                audit_runner, "_create_execution_worktree",
+                return_value=create_result,
+            ),
+            mock.patch.object(
+                audit_runner, "_auto_green_run_outcome",
+                return_value=(
+                    None, None, audit_runner._FULL_SUITE_CACHE_MISS,
+                ),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_tests_via_test_skill",
+            ) as run_mock,
+            mock.patch.object(
+                audit_runner, "_write_audit_state_file",
+                return_value=str(owning / "state.json"),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_wl",
+                return_value={"workItem": {"status": "open", "stage": "open"}},
+            ),
+            mock.patch.object(
+                audit_runner, "_check_audit_freshness", return_value=None,
+            ),
+        ):
+            rc = audit_runner._phase_gate(ctx)
+        return rc, run_mock
+
+    def test_broken_worktree_skips_f3_and_records_the_diagnostic(self, tmp_path):
+        """AC1/AC3: no suite execution, no triage, diagnostic in evidence,
+        partial verdict path (``None`` = continue) and the path is retained
+        for teardown."""
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-WTVAL"
+        broken.mkdir(parents=True)  # registered path, but no .git → partial
+        ctx = self._ctx(tmp_path)
+
+        rc, run_mock = self._phase_gate(
+            ctx, tmp_path, (broken, f"execution worktree created at {broken}"),
+        )
+
+        assert rc is None, "a validation failure must fail open, never abort"
+        run_mock.assert_not_called()
+        assert ctx.execution_worktree == str(broken), (
+            "the created path must be retained so teardown still removes it"
+        )
+        assert "Execution worktree validation failed" in ctx.merge_gate_evidence
+        assert str(broken) in ctx.merge_gate_evidence
+        assert ".git" in ctx.merge_gate_evidence
+
+    def test_broken_worktree_falls_back_for_other_execution_consumers(
+        self, tmp_path,
+    ):
+        """AC3: an invalid worktree is not used as the execution base; other
+        consumers resolve the per-audit root (fail-open)."""
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-WTVAL"
+        broken.mkdir(parents=True)
+        ctx = self._ctx(tmp_path)
+
+        self._phase_gate(ctx, tmp_path, (broken, "created"))
+
+        assert ctx.execution_root == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# 6. Teardown on every exit path (SA-0MWZAUB14008EOZQ)
+#
+# The F3 execution worktree must never leak: teardown runs on the success,
+# red-suite, validation-abort and abort-signal paths, and a residual
+# ``audit-exec-<id>`` registration (a crashed ``worktree add`` or an earlier
+# run's leak) is swept so ``git worktree list`` is clean afterwards.
+# ---------------------------------------------------------------------------
+
+class TestTeardownEveryExitPath:
+    """``_remove_execution_worktree`` removes known + residual worktrees."""
+
+    @staticmethod
+    def _recording_runner(calls: list[list[str]]):
+        def runner(cmd):
+            calls.append(list(cmd))
+            return _ok("")
+        return runner
+
+    def test_empty_path_with_issue_id_sweeps_residual_registration(self, tmp_path):
+        """A creation/validation failure (no retained path) still removes the
+        canonical ``audit-exec-<id>`` registration and prunes (AC4)."""
+        calls: list[list[str]] = []
+        audit_runner._remove_execution_worktree(
+            tmp_path, self._recording_runner(calls), "",
+            issue_id="WL-LEAK",
+        )
+        canonical = (
+            tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-LEAK"
+        )
+        assert ["git", "worktree", "remove", "--force", str(canonical)] in calls
+        assert ["git", "worktree", "prune"] in calls
+
+    def test_known_path_and_issue_id_both_removed_then_pruned(self, tmp_path):
+        """The known path and the residual canonical path are both removed."""
+        calls: list[list[str]] = []
+        known = tmp_path / "elsewhere" / "audit-exec-WL-LEAK2"
+        audit_runner._remove_execution_worktree(
+            tmp_path, self._recording_runner(calls), str(known),
+            issue_id="WL-LEAK2",
+        )
+        canonical = (
+            tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-LEAK2"
+        )
+        assert ["git", "worktree", "remove", "--force", str(known)] in calls
+        assert ["git", "worktree", "remove", "--force", str(canonical)] in calls
+        # prune runs last, so `git worktree list` is clean.
+        assert calls[-1] == ["git", "worktree", "prune"]
+
+    def test_cleanup_active_execution_worktree_uses_the_published_context(
+        self, tmp_path, monkeypatch,
+    ):
+        """The signal-path helper removes the worktree recorded by
+        ``_phase_gate`` (AC4: abort-signal path)."""
+        calls: list[list[str]] = []
+        worktree = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-SIG"
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE",
+            {
+                "host_root": str(tmp_path),
+                "runner": self._recording_runner(calls),
+                "path": str(worktree),
+                "issue_id": "WL-SIG",
+            },
+        )
+        audit_runner._cleanup_active_execution_worktree()
+        assert ["git", "worktree", "remove", "--force", str(worktree)] in calls
+        assert ["git", "worktree", "prune"] in calls
+
+    def test_cleanup_active_execution_worktree_is_a_noop_without_context(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+        )
+        # Must never raise (the signal handler relies on it).
+        audit_runner._cleanup_active_execution_worktree()
+
+
+class TestAbortSignalTeardown:
+    """The SIGTERM/SIGINT handler removes the execution worktree before it
+    re-raises and terminates (SIGTERM skips ``finally``)."""
+
+    def test_abort_handler_invokes_the_worktree_cleanup(self, monkeypatch):
+        registered: dict = {}
+
+        def fake_signal(sig, handler):
+            registered[sig] = handler
+
+        killed: list = []
+        cleanup_calls: list = []
+        monkeypatch.setattr(audit_runner.signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            audit_runner.os, "kill", lambda pid, sig: killed.append(sig),
+        )
+        monkeypatch.setattr(
+            audit_runner, "_restore_work_item_status", lambda *a, **k: 0,
+        )
+        monkeypatch.setattr(
+            audit_runner, "_remove_audit_state_file", lambda *a, **k: None,
+        )
+
+        audit_runner._register_abort_signal_handlers(
+            "WL-ABORT", "open", "intake_complete", "/tmp/state.json",
+            execution_worktree_cleanup=lambda: cleanup_calls.append(True),
+        )
+        handler = registered[audit_runner.signal.SIGTERM]
+        handler(audit_runner.signal.SIGTERM, None)
+
+        assert cleanup_calls == [True], (
+            "the abort-signal path must remove the execution worktree"
+        )
+        assert killed, "the handler must re-raise the signal to terminate"
+
+    def test_abort_handler_swallows_a_cleanup_failure(self, monkeypatch):
+        registered: dict = {}
+
+        def fake_signal(sig, handler):
+            registered[sig] = handler
+
+        monkeypatch.setattr(audit_runner.signal, "signal", fake_signal)
+        monkeypatch.setattr(audit_runner.os, "kill", lambda pid, sig: None)
+        monkeypatch.setattr(
+            audit_runner, "_restore_work_item_status", lambda *a, **k: 0,
+        )
+        monkeypatch.setattr(
+            audit_runner, "_remove_audit_state_file", lambda *a, **k: None,
+        )
+
+        def boom():
+            raise RuntimeError("cleanup exploded")
+
+        audit_runner._register_abort_signal_handlers(
+            "WL-ABORT", "open", "intake_complete", "/tmp/state.json",
+            execution_worktree_cleanup=boom,
+        )
+        # A failing cleanup must never stop the handler re-raising.
+        handler = registered[audit_runner.signal.SIGTERM]
+        handler(audit_runner.signal.SIGTERM, None)
+
+
+class TestPhaseGatePublishesCleanupContext:
+    """``_phase_gate`` publishes the cleanup context before F3 runs."""
+
+    def test_phase_gate_records_the_worktree_for_signal_cleanup(
+        self, tmp_path, monkeypatch,
+    ):
+        ctx = audit_runner._AuditContext(
+            issue_id="WL-SIG2", persist=False, timeout=None,
+            parent_timeout=None, pi_bin="pi", model=None, model_source="local",
+            runner=lambda cmd: _ok(""), json_mode=False, debug_log=None,
+            force=True, worklog_dir=None, batch_phase2=False, green_run=None,
+            audit_children=False, max_child_audits=None, run_tests=True,
+            owning_root=str(tmp_path), description="", work_item={},
+        )
+        ctx.per_audit_project_root = str(tmp_path)
+        broken = tmp_path / ".worklog" / "worktrees" / "audit-exec-WL-SIG2"
+        broken.mkdir(parents=True)
+        monkeypatch.setattr(
+            audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+        )
+        with (
+            mock.patch.object(
+                audit_runner, "_verify_launch_context", return_value=None,
+            ),
+            mock.patch.object(
+                audit_runner, "_resolve_owning_project_root",
+                return_value=tmp_path,
+            ),
+            mock.patch.object(
+                audit_runner, "TARGET_PROJECT_ROOT", tmp_path,
+            ),
+            mock.patch.object(
+                audit_runner, "_launch_checkout_divergence",
+                return_value=(False, [], ""),
+            ),
+            mock.patch.object(
+                audit_runner, "_create_execution_worktree",
+                return_value=(broken, "created"),
+            ),
+            mock.patch.object(
+                audit_runner, "_auto_green_run_outcome",
+                return_value=(
+                    None, None, audit_runner._FULL_SUITE_CACHE_EMPTY,
+                ),
+            ),
+            mock.patch.object(
+                audit_runner, "_write_audit_state_file",
+                return_value=str(tmp_path / "state.json"),
+            ),
+            mock.patch.object(
+                audit_runner, "_run_wl",
+                return_value={"workItem": {"status": "open", "stage": "open"}},
+            ),
+            mock.patch.object(
+                audit_runner, "_check_audit_freshness", return_value=None,
+            ),
+        ):
+            try:
+                audit_runner._phase_gate(ctx)
+                recorded = audit_runner._ACTIVE_EXECUTION_WORKTREE
+            finally:
+                monkeypatch.setattr(
+                    audit_runner, "_ACTIVE_EXECUTION_WORKTREE", None,
+                )
+
+        assert recorded is not None
+        assert recorded["path"] == str(broken)
+        assert recorded["issue_id"] == "WL-SIG2"
+        assert recorded["host_root"] == str(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 7. End-to-end residual sweep from a real ``git worktree list``
+#    (SA-0MWZAU4LS007OPSQ, parent AC4)
+#
+# The unit tests above mock the runner. This one uses real git (the shared
+# ``git_sandbox`` fixture) to prove the property the parent AC actually cares
+# about: after a crashed run leaves an ``audit-exec-<id>`` *registration* with
+# no working directory, teardown leaves no such entry in ``git worktree list``.
+# ---------------------------------------------------------------------------
+
+class TestResidualSweepRealGit:
+    def test_crashed_registration_is_pruned_from_git_worktree_list(self, tmp_path):
+        import shutil
+        import subprocess
+
+        from audit.tests.fixtures.contaminated_launch import (
+            build_contaminated_launch_scenario,
+        )
+        from shared.git_sandbox import fixture_git_env
+
+        scenario = build_contaminated_launch_scenario(tmp_path / "scenario")
+        owning = scenario.dirty
+
+        def real_git_runner(cmd):
+            proc = subprocess.run(
+                list(cmd), cwd=str(owning), check=False, text=True,
+                capture_output=True, env=fixture_git_env(),
+            )
+            return SimpleNamespace(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        issue_id = "WL-LEAK-RESIDUAL"
+        worktree, evidence = audit_runner._create_execution_worktree(
+            owning, real_git_runner, issue_id,
+        )
+        assert worktree is not None, evidence
+
+        # Simulate a crashed/interrupted run: the working directory vanishes
+        # (SIGKILL skips ``finally``) but git's registration remains.
+        shutil.rmtree(worktree)
+        assert not worktree.exists()
+
+        # Teardown runs with no retained path but the item id: the canonical
+        # registration is swept and ``git worktree prune`` clears it.
+        audit_runner._remove_execution_worktree(
+            owning, real_git_runner, "", issue_id=issue_id,
+        )
+
+        listing = real_git_runner(["git", "worktree", "list", "--porcelain"])
+        assert f"audit-exec-{issue_id}" not in listing.stdout, (
+            "a residual audit-exec-* registration leaked into git worktree list"
+        )

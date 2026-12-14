@@ -140,7 +140,88 @@ Rules:
 `phase_drive` exports `IMPLEMENT_WORKTREE_PATH` (the absolute child worktree
 path) into each driven child session's environment, alongside the
 `IMPLEMENT_DRIVE_ACTIVE=1` recursion guard. It is the machine-checkable
-counterpart to the human instruction above.
+counterpart to the human instruction above — and it is **enforced**, not
+advisory (SA-0MX0G26S4001V4VR).
+
+### The chokepoint
+
+Every `implement.py` subcommand passes through one guard in `_main`, **before
+any phase runs** and therefore before the first mutation
+(`_enforce_driven_confinement` → `_confinement_verdict`). A driven child whose
+effective repository root is **not** its declared worktree is refused, and the
+message names the declared worktree, the offending root and the recovery rule:
+
+- the **main checkout** — the shared surface every other session's `finish`
+  scans;
+- a **sibling item's linked worktree** — that tree belongs to its own session,
+  and racing it is forbidden;
+- an **unrelated repository**, or a path outside any git work tree.
+
+A non-driven session (`IMPLEMENT_WORKTREE_PATH` unset) is a pass-through: the
+policy applies to driven children only. An **unusable** declaration — empty,
+relative, missing, or not a linked worktree — fails **closed** with an
+actionable message; a silently ignored declaration is exactly the defect this
+guard removes.
+
+### `confinement-check` (JSON policy query)
+
+```bash
+python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
+# {"allowed": true|false, "worktree": "<declared root>", "cwd": "<classified path>",
+#  "checkout_root": "<git root containing it>", "repo_root": "<main checkout>",
+#  "reason": "<why>"}
+```
+
+It always prints JSON and exits non-zero when the resolved path is outside the
+declared worktree. `--path` defaults to the current directory; a
+**not-yet-created** target (the pre-edit extension's use case) resolves through
+its nearest existing ancestor, so a write can be judged before it happens.
+
+`phase_start` invoked from inside a linked worktree records the verdict as
+`report["confinement"]` (`declared_root`, `actual_root`, `allowed`, `reason`)
+alongside the preserved `main_checkout_pre_check`
+(`{"verdict": "skipped", "reason": "inside a linked worktree"}`).
+
+### Pre-edit confinement (the extension)
+
+A stray `write`/`edit` never passes through `implement.py`, so the chokepoint
+above cannot stop it — only the after-the-fact placement scan notices, by which
+point the shared checkout is dirty. Driven children therefore load a bundled Pi
+extension with an explicit `-e <path>` (which `--no-extensions` does not
+disable):
+
+- `skill/implement/extensions/worktree_confinement.ts` — the Pi entry point:
+  one `tool_call` handler, `isToolCallEventType` for `write`/`edit`.
+- `skill/implement/extensions/worktree_confinement.js` — the judgement, with no
+  Pi imports (the same split as `pi-client/proxy-sse-signals`, so the plain
+  Node harness can drive it).
+
+It holds no path policy of its own: the target is normalised the way the
+built-in tools resolve it (relative paths against the session cwd, `~`, `@`
+and `file://` inputs) and the verdict comes from
+`implement.py confinement-check --path <target>`, so the rule is implemented
+and tested once, in Python. Fail modes are deliberate:
+
+| State | Behaviour |
+|---|---|
+| `IMPLEMENT_WORKTREE_PATH` unset | no-op; the checker is never spawned |
+| allowed target | no block |
+| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree) | block, naming the declared worktree **and** the refused path |
+| set but unusable, or the checker cannot run | **block** (fail closed) |
+| `bash` tool call | not inspected — a shell redirect cannot be classified; the placement scan and finish gate are the backstop |
+
+**Recovery:** a refused driven child re-targets the edit inside its own
+worktree (`$IMPLEMENT_WORKTREE_PATH`) and continues. It must not retry the
+write against the main checkout, and must not stash, commit or revert files it
+did not author.
+
+Both spawners pass the extension (`_default_session_spawner` and
+`_pane_session_spawner`) and report its resolved path as
+`confinement_extension`; `phase_drive` copies that into the child's
+`children_driven` entry. The path is resolved from `implement.py` itself, so
+the installed `~/.pi/agent/skills/implement` symlink works. Tests:
+`skill/implement/tests/test_worktree_confinement_extension.py` (Node harness
+over a stub `confinement-check`, skipped when `node` is absent).
 
 ## The state file: `repo_root` is the main checkout
 
@@ -349,40 +430,62 @@ never record a self-upstream.
 
 ## The placement guard
 
-`phase_parent`/`phase_drive` fail closed when a **non-terminal** child's
-worktree holds no work — no dirty files and **no commits ahead of** the parent
-HEAD (`dev`), however far *behind* it is — while another change surface holds
-changes: the main checkout (uncommitted changes outside `.worklog/`) **or a
-registered sibling worktree** of the same repository (another item's linked
-tree, which the stray child wrote into instead of its own). Both are evidence
-the child wrote outside its worktree. The failure names the offending
-surface(s) — the main-checkout paths, or the sibling root with both roots and
-the offending sibling paths — and does **not** advance the parent
-(SA-0MW5FIJNQ002Z24I). A fail-closed refusal mutates neither item's status: it
+`phase_parent`/`phase_drive` fail closed when a **non-terminal** child has
+written outside its own worktree. The tightened rule (parent
+SA-0MWRCSJK8000H9HA) is that **non-excluded main-checkout dirt is a violation
+even when the child's worktree also holds work** — dirty files *or* commits
+ahead of the parent HEAD (`dev`), however far *behind* the worktree is. That
+is the 2026-11-22 incident shape: an abandoned main-checkout edit plus a
+committed slice in the worktree. The worktree's own state no longer exempts
+the main checkout; it decides only *which* message is produced (one when the
+worktree holds work, one when it holds none).
+
+A **registered sibling worktree** of the same repository is the second
+surface (another item's linked tree, which the stray child wrote into instead
+of its own). The sibling branch keeps its original exemption: a dirty sibling
+is not evidence while the child's own worktree holds work, because sibling
+trees are legitimately mid-session dirty for other live items.
+
+The failure names the offending surface(s) — the main-checkout paths, or the
+sibling root with both roots and the offending sibling paths — does **not**
+advance the parent (SA-0MW5FIJNQ002Z24I), and tells the agent to move the edit
+into the worktree. A fail-closed refusal mutates neither item's status: it
 reports (comment + structured `placement_violation` fields) and stops the
 chain.
 
-The guard is deliberately precise: a legitimate child whose work is already in
-its worktree, a clean main checkout, `.worklog/`-only dirt, or a clean sibling
-tree never trigger it — the child's own worktree holding the work makes every
-other change surface unrelated (unrelated dirt never blocks). A child whose
-session died before writing anything is exempt too: `phase_drive` records the
-failure in `<worktree>/.worklog/spawn-failure.json`, so the foreign dirt is
-pre-existing and unrelated and the child is reported startable again (the next
-`drive` re-spawns it) rather than failing the chain closed
-(SA-0MWGZ8NWP009QD8G). The record is written on the budget-exhausted failure
-**and** immediately before an `infrastructure`-classified child is re-spawned
-on the retry budget, so the exemption applies from the moment of that
-classification: a transient provider failure never lets the re-run parent phase
-attribute a live sibling worktree's mid-flight work to the failed child
-(WL-0MWWBJJBD008TBPB). A **foreign
-repository checkout** — even one reachable by path — is never a sibling: only
-paths `git worktree list` registers for the child's own repository count
-(cross-checkout attribution). The ahead-count (rather than a HEAD comparison)
-is what keeps a behind-only worktree — a long-running drive whose branch fell
-behind after unrelated commits landed on `dev` — on the "no work" side of the
-guard and on the "implement next" side of `phase_parent`
-(SA-0MVRN5Q67005H3M5).
+### Preserved exemptions
+
+The tightened rule exempts only dirt that is genuinely not the child's. Each
+class below is pinned by a test and must survive any future tightening:
+
+| Exemption | Why it is not evidence |
+|---|---|
+| **Clean main checkout** | there is no foreign change surface at all |
+| **`.worklog/`-only dirt** | the worklog store's own bookkeeping, never source: `_classify_child_worktree` / `_has_worktree_changes` stay clean |
+| **Declared `ignoreDirtyPaths`** (per surface, `.pi/skills_extensions/implement/extension.json`) | read-only background state the project explicitly declares; additive, so undeclared dirt in the same tree still counts |
+| **Submodule noise** (e.g. the `core/node_modules` link farm) | a dirty gitlink whose only inner changes are expected-dirty paths is not a surface; a genuine inner edit still fails closed |
+| **Spawn-failure evidence** (`<worktree>/.worklog/spawn-failure.json`) | the session died before writing, so the dirt pre-dates it; the child is reported startable again (SA-0MWGZ8NWP009QD8G) |
+| **Behind-only worktree** (no dirty files, no commits ahead, however far behind) | still "no work" on the child's side; the ahead-count, not a HEAD comparison, keeps a long-running drive correct (SA-0MVRN5Q67005H3M5) |
+| **Sibling-surface exemption** | a dirty sibling is not evidence while the child's own worktree holds work; only a sibling holding the work *instead of* an empty child worktree triggers the sibling branch |
+
+Pre-existing **ambient** dirt is a time-based exemption on top of these: the
+session baseline (below) exempts what was already dirty before the child's
+session, while a baseline-less run reports every non-excluded path (fail
+closed).
+
+**Spawn-failure evidence** is the one exemption with a moving capture point:
+`phase_drive` records the failure in `<worktree>/.worklog/spawn-failure.json`
+so the foreign dirt is pre-existing and unrelated and the child is reported
+startable again (the next `drive` re-spawns it). The record is written on the
+budget-exhausted failure **and** immediately before an
+`infrastructure`-classified child is re-spawned on the retry budget, so the
+exemption applies from the moment of that classification: a transient provider
+failure never lets the re-run parent phase attribute a live sibling worktree's
+mid-flight work to the failed child (WL-0MWWBJJBD008TBPB).
+
+A **foreign repository checkout** — even one reachable by path — is never a
+sibling: only paths `git worktree list` registers for the child's own
+repository count (cross-checkout attribution).
 
 The guard only counts **live foreign surfaces**. A dirty sibling is evidence
 only when it could belong to a live session, so two classes are filtered out
@@ -413,13 +516,36 @@ drive` runs can therefore share one checkout without aborting each other's
 children with a false-positive placement violation
 (MS-0MX65PZJN008S1BM).
 
-The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive and
-symmetric: when `finish` runs from a cwd that resolves into a registered
-sibling worktree, that sibling's changes are checked as its own write surface
-(own worktree with no work + dirty sibling ⇒ refusal naming both roots), with
-the main-checkout scan unchanged for every other cwd — and the same live-surface
-filter applies, after the child's own worktree and the sibling's dirt have been
-checked.
+### The `cwd`/sibling asymmetry
+
+The finish-phase gate (`_worktree_placement_violation`) is cwd-sensitive in
+one direction only. `cwd` never short-circuits the guard: the main-checkout
+scan runs for **every** cwd, including the normal driven-child shape where
+`cwd` is the child's worktree — a child can write through an absolute path
+under the main checkout while its `cwd` looks correct. `cwd` only resolves
+*which* surface a **sibling** check targets: when it sits inside a registered
+sibling worktree, that sibling is checked as its own write surface (own
+worktree with no work + dirty sibling ⇒ refusal naming both roots) and the
+same live-surface filter applies, after the child's own worktree and the
+sibling's dirt have been checked.
+
+### Recovery
+
+A refusal names every offending path and both roots where they differ. Clear
+it without touching another session's work:
+
+- **Move the edit into the worktree** — copy the named paths in, then restore
+  the main checkout (`git -C <main> checkout -- <path>` for a tracked path,
+  or remove the untracked path). Re-run `implement.py finish` from the
+  worktree.
+- **Commit or stash it in the main checkout** — acceptable only for your own
+  work and only with operator permission; a committed or stashed path is no
+  longer uncommitted dirt, so the gate clears. Never stash, commit or revert
+  another session's changes (see [Recovery: the main checkout was
+  mutated](#recovery-the-main-checkout-was-mutated)).
+- **A sibling offender is that item's work** — never copy it into your
+  worktree. Let its session finish (or ask the operator to prune a stale
+  tree), then re-run.
 
 ### Ambient-dirt baselines: pre-existing dirt is never a placement violation
 
@@ -568,6 +694,64 @@ directory name carries no id (untagged scratch trees such as `wl-base-check`)
 is never guessed: such a tree is unreported here (fail-open) and keeps blocking
 the guard (fail-closed).
 
+#### Audit execution worktrees (`audit-exec-*`) and their reaper (SA-0MXL2DU2X0076MVO)
+
+Every audit runs its F3 suite in a throwaway `audit-exec-<id>` worktree
+under the host root's `.worklog/worktrees/` and removes it on every *normal*
+exit path — the success, red-suite, validation-abort and SIGTERM/SIGINT paths
+(`_remove_execution_worktree`, plus the abort handler's
+`_cleanup_active_execution_worktree`). A **SIGKILL or an external rc=124
+per-audit timeout reaches none of those**, so the directory *and* its
+`git worktree` registration persist. `git worktree prune` cannot help: it
+only clears registrations whose directory is gone. Measured 2026-12-12 after
+one ship session: 18 orphans, 391 MB, all 18 still registered — dead weight
+that can never serve a cache hit and slows every later `git worktree`
+operation.
+
+The **orphan reaper** (`_reap_orphaned_execution_worktrees`) is the bounded
+backstop, with two triggers:
+
+| Trigger | What it does |
+|---|---|
+| **Audit start** (`_phase_gate`, before the execution worktree is created) | reaps stale entries for the same host and records what it removed in the audit's merge-gate evidence |
+| **`scripts/hygiene_check.sh`** (`check_audit_exec_worktrees`) | reports the count, total size and each `audit-exec-*` path, in text and `--json` (`{"check":"audit_exec_worktrees","status":"notice","count":N,"total_bytes":B,"entries":[…],"remedy":…}`) — a notice that never changes the exit code |
+
+**Liveness rule (bounded, never guessed).** Creation writes a sidecar
+`audit-exec-<id>.owner.json` recording the owning `pid` and
+`created_at`. The reaper decides in this order:
+
+1. the worktree's issue id is the **current run's own** id → kept;
+2. the recorded pid is **provably dead** (`os.kill(pid, 0)` raises
+   `ProcessLookupError`, or the process is a zombie) → **reaped**
+   (`owner_dead`);
+3. the recorded pid **answers** → kept (`owner_alive`), however old the
+   directory is — a live owner *is* a live audit;
+4. no usable pid (no marker, unreadable marker, malformed pid) and the
+   directory is **older than** `EXECUTION_WORKTREE_MAX_AGE_DEFAULT`
+   (24 h) → **reaped** (`stale_older_than_max_age`); younger → kept.
+
+Each decision is logged on stderr with the target path and its reason, so an
+operator can see why a tree went (or stayed). The reaper is **idempotent and
+fail-soft**: with no candidates it makes no git calls and reports nothing; a
+per-target failure is logged and recorded in the run's report and never
+raised, and when the `git worktree list` registration probe itself fails the
+target is kept — the reaper never deletes a path it cannot classify. It
+removes a registered worktree with `git worktree remove --force` (then
+`git worktree prune`) and an unregistered leftover directory directly.
+
+It is a **backstop, never the only cleanup**: `cmd_issue`'s `finally`
+still removes the worktree itself on every normal exit (pinned by
+`skill/audit/tests/test_audit_runner_exec_worktree_reaper.py`). The existing
+orphans measured on 2026-12-12 were **not** deleted by that item — removal
+stays an explicit operator decision:
+
+```bash
+git worktree remove <path> && git worktree prune
+```
+
+Regression coverage: `skill/audit/tests/test_audit_runner_exec_worktree_reaper.py`
+and `tests/test_implement_stash_hygiene.py` (`TestAuditExecWorktreeReports`).
+
 ## The main checkout is a guarded surface
 
 A linked worktree shares one object store — and, in agent workflows, one
@@ -629,18 +813,19 @@ the main checkout is not the surface that session writes to.
 a finish blocks that item, and can block unrelated sibling items whose finish
 observes the same mutated checkout — the 2026-11 incident blocked the docs item
 AH-0MWEWYZLQ0078G0D until the main checkout was restored. Recovery is
-documented below ([Recovery: the main checkout was
-mutated](#recovery-the-main-checkout-was-mutated)): move the changes into the
-item's worktree, discard them, or ask the operator — never stash, commit or
-revert another session's work without explicit permission.
+documented below: move **your own** changes into the item's worktree, or for
+another session's work follow [Cross-item
+recovery](#cross-item-recovery) — never stash, commit, revert or discard
+another session's work without explicit permission.
 
 ### Refused or aborted mutations
 
 | Defect class | Enforcement point | Evidence |
 |---|---|---|
 | A test run mutates the guarded checkout, or the main checkout of a worktree-scoped run | outer `guarded_run_all` guard and the inner `live_repo_guard` plugin (both snapshot **every reachable checkout**) | `skill/shared/tests/test_git_sandbox.py` (`TestGuardedRoots`), `skill/test/tests/test_guarded_run_all.py`, `tests/test_live_repo_mutation_guard.py` |
-| A foreign mutation of the main checkout is observed by `finish` (deletion **or** modification) | finish main-checkout guard (`_snapshot_main_checkout` → `_verify_main_checkout` on every pre-push abort path — `build_failure`, `gate_failure`, `user_abort` — at `pre_push` and at `pre_worktree_removal`; the refactor verify is advisory): aborts loudly, names every offending path, the concurrent-actor evidence and `git checkout -- <path>`; the item stays `open` | `skill/implement/tests/test_finish_main_checkout_guard.py` |
+| A foreign mutation of the main checkout is observed by `finish` (deletion **or** modification) | finish main-checkout guard (`_snapshot_main_checkout` → `_verify_main_checkout` on every pre-push abort path — `build_failure`, `gate_failure`, `user_abort` — at `pre_push` and at `pre_worktree_removal`; the refactor verify is advisory): aborts loudly, names every offending path and the concurrent-actor evidence, and gives the cross-item recovery path (find the owning session, let it commit or finish, re-run; never restore, stash or discard it — [Cross-item recovery](#cross-item-recovery)); the item stays `open` | `skill/implement/tests/test_finish_main_checkout_guard.py` |
 | A foreign mutation of the main checkout exists **before** a start claims its item | pre-claim guard in `phase_start` (`_main_checkout_pre_check`): read-only snapshot + Key-Files-aware classification; refuses, names the offending paths, leaves the item `open` and unclaimed, creates no worktree | `skill/implement/tests/test_phase_start_main_checkout_guard.py` |
+| A driven child runs **any** `implement.py` subcommand from outside its declared worktree | confinement chokepoint in `_main` (`_enforce_driven_confinement`, before any phase/mutation): refuses with the declared root, the offending root and the recovery rule; unusable `IMPLEMENT_WORKTREE_PATH` values fail closed; `confinement-check` exposes the same policy as JSON | `skill/implement/tests/test_driven_confinement_guard.py` |
 | Two finishes operate on the same main checkout concurrently | per-checkout exclusive `flock` on `<main-checkout>/.worklog/locks/main-checkout.lock` (bounded wait, kernel-released, stale lock files never block): the second finish exits non-zero naming the holder, without touching the checkout or the work item | `skill/implement/tests/test_finish_main_checkout_lock.py` |
 | A concurrent finish's full-suite run serialises the others behind the lock | `finish` resolves the dev-push gate's tree-keyed verdict for the would-be-commit tree **before** taking the lock; the push serves it (`verdict=cached`) and the lock covers only commit → fast-forward → push → ancestry assertion (SA-0MWFJS3820032YB4) | `skill/implement/tests/test_finish_main_checkout_lock.py` |
 | A finish commit never reaches `origin/dev` (including the rebased replacement hash produced by non-fast-forward recovery) | post-push ancestry assertion (`git merge-base --is-ancestor <commit> refs/remotes/origin/dev`) fails closed: worktree + branch retained, item `open`, refusal comment posted | `tests/test_implement_finish_local_dev_verified_sync.py` |
@@ -690,13 +875,14 @@ executes a suite** (`verification["executed"] is False`). The dev-push pre-push
    (`_create_execution_worktree`, `ctx.execution_root`) and executes the suite
    there — never in the audited (main/launch) checkout. The worktree is
    removed after the run.
-3. **The isolated run's cache entries are grafted back.** Because the
-   execution worktree has no `.worklog`, its entries live under
-   `<git-dir>/test-cache` and vanish with the worktree. `mirror_cache_entries`
-   copies each missing entry into the main checkout's `.worklog/cache`
-   (never overwriting an existing entry — the dev-push hook's
-   `mirror_suite_cache` semantics), so read-only consumers and later audits
-   serve the verdict instead of re-executing.
+3. **The isolated run writes straight into the main checkout's cache.** Since
+   the cache namespace was unified (SA-0MVEJIRZ60017H4V) a linked worktree
+   resolves the main checkout's `.worklog/cache`, so the run's entries are
+   immediately visible to read-only consumers and later audits — no graft
+   needed. `mirror_cache_entries` (the historical graft for the split
+   namespace, where the execution worktree's `<git-dir>/test-cache` used to
+   vanish with the tree) is now a no-op for linked worktrees, kept as a
+   safety net for checkouts whose cache directories genuinely differ.
 4. **A verdict observed while its checkout moved is quarantined.**
    `run_cached` snapshots the guarded checkout around every executed run
    (`snapshot_own_checkout` / `compare_own_checkout_states`) and, when HEAD or
@@ -732,9 +918,76 @@ the trigger was. Residual risk: a mutation performed while no finish/guard is
 running stays undetected until the next hygiene check
 (`scripts/hygiene_check.sh`) or finish run notices it.
 
+## Cross-item recovery
+
+The finish main-checkout guard refuses to commit, fast-forward or push when the
+main checkout carries tracked-file changes this run did not make. In a
+multi-session checkout that dirt almost always belongs to a **concurrent
+session** that has not committed yet, so it is never yours to restore, stash or
+discard. This section is the recovery path for that **cross-item** case; the
+next section is the narrower pure-mutation case (a build/install artefact with
+no owning session).
+
+### The refusal
+
+`_main_checkout_guard_message()` reports the verify stage, every offending path
+(bounded to 20 lines plus `… and N more`), the `Concurrent actor evidence:`
+line and the cross-item recovery clause:
+
+> Recovery: these changes belong to another session …; never restore, stash or
+> discard them.
+
+The guard is read-only — it never edits, restores or stashes the offending
+path — and `finish` aborts before committing, fast-forwarding or pushing, so
+the work item stays `open`.
+
+### Identify the offending session
+
+Start from the `Concurrent actor evidence:` line:
+
+- **A named owner** (`work item WL-…`, a session, or a pid whose cwd is the
+  main checkout) is the session to wait for. A driven child is correlated to
+  its item by Key-Files overlap or by its `IMPLEMENT_WORKTREE_PATH` in
+  `/proc/<pid>/environ`.
+- **`unknown`** means the lookup was inconclusive. Find the owner yourself:
+  - `cat .worklog/worktrees/*/.implement_state.json` — every live session
+    records its `work_item_id`, `worktree_path` and `repo_root` there;
+  - `wl list --status in-progress` — a claimed item names its assignee;
+  - the main-checkout lock holder and live processes whose cwd is the main
+    checkout.
+
+### Wait, then re-run
+
+1. Take the refusal to the owning session (its pane or work item) and let it
+   commit its work through `implement.py finish`.
+2. Once that session has committed, or after the operator prunes a stale
+   session, the path is no longer uncommitted dirt and the guard passes.
+3. Re-run `implement.py finish <your-id>` from **your** worktree.
+
+### Never
+
+- Never `git checkout --` or `git restore` a path another session is working
+  on — restoring it destroys uncommitted work.
+- Never `git stash`, commit or revert another actor's changes.
+- Never copy a sibling worktree's work into your own tree.
+
+### Enforced routes and advisory routes
+
+| Route | Status | Enforcement |
+|---|---|---|
+| Any `implement.py` subcommand run by a driven child outside its declared worktree | **enforced** — refused before any phase runs (hence before the first mutation) | chokepoint `_enforce_driven_confinement` in `_main`; query it with `implement.py confinement-check --path <target>` |
+| A `write`/`edit` tool call targeting a path outside `IMPLEMENT_WORKTREE_PATH` | **enforced** — blocked before the write lands (fail closed on an unusable declaration) | bundled pre-edit extension (`skill/implement/extensions/worktree_confinement.ts`) |
+| A `bash` redirect (`>`/`cp`) writing outside the worktree | **advisory** — a shell redirect cannot be classified reliably | placement scan and finish main-checkout gate, after the fact |
+| A finish whose **own** changes were left in the main checkout (own-finish variant) | **advisory** — documented recovery, not a hard block | tracked by `SA-0MWRCSJK8000H9HA`; see [Recovery when work landed in the main checkout](#recovery-when-work-landed-in-the-main-checkout) |
+
 ## Recovery: the main checkout was mutated
 
-This mirrors exactly what the incident session did, in order:
+This mirrors exactly what the incident session did, in order. It applies **only
+when the mutation is not another session's work** — a pure build/install
+artefact or a deletion with no owning session. When the `Concurrent actor
+evidence:` line names a session (or says `unknown` while a live session exists),
+use [Cross-item recovery](#cross-item-recovery) instead: restoring another
+session's uncommitted work destroys it.
 
 1. **Inspect before touching anything** — confirm the change is pure:
 
@@ -744,8 +997,9 @@ This mirrors exactly what the incident session did, in order:
    git diff --stat                    # verify no local edits you need
    ```
 
-2. **Restore tracked deletions from HEAD** (never stash or reset — that can
-   strand another agent's work):
+2. **Restore tracked deletions from HEAD** (only for a pure mutation with no
+   owning session — never stash or reset, and never restore a path another
+   session is working on):
 
    ```bash
    git checkout -- packages/shared   # or an individual `git checkout -- <path>`
@@ -772,8 +1026,13 @@ This mirrors exactly what the incident session did, in order:
 
 ## Recovery when work landed in the main checkout
 
+This is the **own-work** variant: the changes are yours, left in the main
+checkout instead of your worktree. If the changes belong to another session,
+use [Cross-item recovery](#cross-item-recovery) instead — never copy or discard
+another actor's work.
+
 1. Read the failure message — it names the offending paths.
-2. Move those changes into the child's worktree:
+2. Move **your** changes into the child's worktree:
 
    ```bash
    cd /abs/path/to/main-checkout/.worklog/worktrees/wl-<WIP-id>-<slug>

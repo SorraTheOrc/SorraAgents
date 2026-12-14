@@ -1490,3 +1490,59 @@ class TestIntegrationWorktreeSubmoduleNodeModules:
         )
         assert host_root == owning
         assert "submodule node_modules symlinked into worktree" in evidence
+
+
+class TestProvisionWorktreeDependencies:
+    """SA-0MWQZGZ83001RSO6: audit worktrees get the root *and* vendored
+    ``node_modules`` trees, so a vendored-package suite resolves the same
+    dependency graph as the populated checkout."""
+
+    def test_vendored_node_modules_is_symlinked(self, tmp_path: Path) -> None:
+        host = tmp_path / "host"
+        (host / "node_modules").mkdir(parents=True)
+        vendored = host / ".pi" / "packages" / "pkg-a" / "node_modules"
+        vendored.mkdir(parents=True)
+        worktree = tmp_path / "worktree"
+        (worktree / ".pi" / "packages" / "pkg-a").mkdir(parents=True)
+
+        evidence = audit_runner._provision_worktree_dependencies(
+            worktree, host,
+        )
+
+        link = worktree / ".pi" / "packages" / "pkg-a" / "node_modules"
+        assert link.is_symlink()
+        assert link.resolve() == vendored.resolve()
+        assert any("node_modules symlinked" in line for line in evidence)
+        assert any("vendored node_modules" in line for line in evidence)
+
+    def test_root_node_modules_is_still_symlinked(self, tmp_path: Path) -> None:
+        host = tmp_path / "host"
+        (host / "node_modules").mkdir(parents=True)
+        (host / "node_modules" / "marker").write_text("x\n")
+        worktree = tmp_path / "worktree"
+        worktree.mkdir()
+
+        evidence = audit_runner._provision_worktree_dependencies(
+            worktree, host,
+        )
+
+        assert (worktree / "node_modules" / "marker").exists()
+        assert any("node_modules symlinked" in line for line in evidence)
+
+    def test_is_idempotent(self, tmp_path: Path) -> None:
+        host = tmp_path / "host"
+        (host / "node_modules").mkdir(parents=True)
+        (host / ".pi" / "packages" / "pkg-a" / "node_modules").mkdir(
+            parents=True
+        )
+        worktree = tmp_path / "worktree"
+        (worktree / ".pi" / "packages" / "pkg-a").mkdir(parents=True)
+
+        audit_runner._provision_worktree_dependencies(worktree, host)
+        # A second call must not fail on the already-present links.
+        evidence = audit_runner._provision_worktree_dependencies(worktree, host)
+        assert (worktree / "node_modules").is_symlink()
+        assert (
+            worktree / ".pi" / "packages" / "pkg-a" / "node_modules"
+        ).is_symlink()
+        assert not any("vendored node_modules" in line for line in evidence)

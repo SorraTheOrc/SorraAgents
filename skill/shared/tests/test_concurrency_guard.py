@@ -36,7 +36,9 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -46,11 +48,48 @@ SEMAPHORE_MODULE = "shared.process_semaphore"
 
 pytest.importorskip(SEMAPHORE_MODULE)
 
-from shared.process_semaphore import ENV_LOCK_DIR, Semaphore
+from shared.process_semaphore import (
+    DEFAULT_MAX_WORKERS,
+    ENV_LOCK_DIR,
+    ENV_MAX_WORKERS,
+    Semaphore,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_namespace(tmp_path, monkeypatch):
+    """Give every guard test a private semaphore namespace (AC3).
+
+    A retried or repeated pytest invocation receives a fresh ``tmp_path``, so
+    it can never inherit slot files left by an earlier run, and no guard test
+    touches the host-wide namespace other suites use. Deliberately does *not*
+    clear ``AUDIT_MAX_CONCURRENCY``: the worker harness itself must ignore an
+    ambient value (AC2), so clearing it here would mask the regression.
+    """
+    monkeypatch.setenv(ENV_LOCK_DIR, str(tmp_path / "semaphores"))
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a worker environment with no inherited env ceiling.
+
+    An ambient ``AUDIT_MAX_CONCURRENCY`` (exported by the shell, leaked by a
+    sibling test, or inherited from the agent session) must never reach a
+    guard worker: the worker template would let it override the explicit
+    ``SEM_MAX`` and silently widen the pool (SA-0MXIBOD9P0001SWF). Tests that
+    deliberately exercise the env-var path request it explicitly through
+    ``_run_workers(..., env_ceiling=...)``, which re-adds it together with the
+    ``SEM_USE_ENV_CEILING`` opt-in flag.
+    """
+    env = dict(os.environ)
+    env.pop(ENV_MAX_WORKERS, None)
+    if extra:
+        env.update(extra)
+    return env
+
 
 WORKER_TEMPLATE = r"""
 import json
@@ -68,14 +107,19 @@ max_workers = int(os.environ.get("SEM_MAX", "2"))
 timeout = float(os.environ.get("SEM_TIMEOUT", "30"))
 hold = float(os.environ.get("SEM_HOLD", "0.4"))
 env_ceiling = os.environ.get("AUDIT_MAX_CONCURRENCY")
+# The env ceiling only applies when the test asks for it explicitly, so an
+# ambient/leaked AUDIT_MAX_CONCURRENCY can never override SEM_MAX.
+use_env_ceiling = os.environ.get("SEM_USE_ENV_CEILING") == "1"
 
-result = {"acquired": None, "released": None, "error": None}
+result = {"acquired": None, "released": None, "error": None,
+          "lock_dir": None}
 try:
-    if env_ceiling:
-        sem = Semaphore(name)  # ceiling from env var
+    if use_env_ceiling and env_ceiling:
+        sem = Semaphore(name)  # ceiling explicitly requested from env var
     else:
         sem = Semaphore(name, max_workers=max_workers, timeout=timeout)
-    t0 = None
+    # Report the namespace the worker resolved so a test can assert isolation.
+    result["lock_dir"] = str(sem._slot_dir.parent)
     with sem:
         result["acquired"] = time.time()  # recorded AFTER acquire succeeds
         print(json.dumps(result), file=sys.stderr, flush=True)  # acquisition signal
@@ -89,26 +133,46 @@ sys.exit(0 if result["acquired"] is not None else 1)
 """
 
 
-def _run_workers(n, sem_name, max_workers=2, hold=0.4, timeout=30, env_ceiling=None):
+def _run_workers(
+    n,
+    sem_name,
+    max_workers=2,
+    hold=0.4,
+    timeout=30,
+    env_ceiling=None,
+    lock_dir=None,
+):
     """Launch *n* concurrent worker subprocesses sharing one semaphore.
+
+    Each invocation runs in its own semaphore namespace (a fresh
+    ``call-<uuid>`` subdirectory of the base lock dir) unless *lock_dir* is
+    given, so two batches in the same wall-clock second — a retry, or two
+    calls in one test — can never inherit each other's slot files
+    (SA-0MXIBOD9P0001SWF AC3).
 
     Returns a list of parsed result dicts (acquired/released timestamps).
     """
+    if lock_dir is None:
+        base = Path(
+            os.environ.get(ENV_LOCK_DIR) or tempfile.mkdtemp(prefix="guard-sem-")
+        )
+        lock_dir = base / f"call-{uuid.uuid4().hex[:12]}"
+    lock_dir = Path(lock_dir)
     procs = []
     for _ in range(n):
-        env = dict(os.environ)
-        env.update(
-            {
-                "REPO_ROOT": str(REPO_ROOT),
-                "SKILLS_ROOT": str(REPO_ROOT / "skill"),
-                "SEM_NAME": sem_name,
-                "SEM_MAX": str(max_workers),
-                "SEM_HOLD": str(hold),
-                "SEM_TIMEOUT": str(timeout),
-            }
-        )
+        extra = {
+            "REPO_ROOT": str(REPO_ROOT),
+            "SKILLS_ROOT": str(REPO_ROOT / "skill"),
+            "SEM_NAME": sem_name,
+            "SEM_MAX": str(max_workers),
+            "SEM_HOLD": str(hold),
+            "SEM_TIMEOUT": str(timeout),
+            ENV_LOCK_DIR: str(lock_dir),
+        }
         if env_ceiling is not None:
-            env["AUDIT_MAX_CONCURRENCY"] = str(env_ceiling)
+            extra[ENV_MAX_WORKERS] = str(env_ceiling)
+            extra["SEM_USE_ENV_CEILING"] = "1"
+        env = _child_env(extra)
         procs.append(
             subprocess.Popen(
                 [sys.executable, "-c", WORKER_TEMPLATE],
@@ -170,13 +234,23 @@ def test_active_never_exceeds_max():
 
 
 @pytest.mark.smoke
-def test_waiters_proceed_after_slot_frees():
-    """Workers beyond the ceiling must all complete within a bounded wait."""
-    name = f"guard-wait-{int(time.time())}"
-    results = _run_workers(4, name, max_workers=1, hold=0.3, timeout=30)
-    acquired = [r for r in results if r.get("acquired") is not None]
-    assert len(acquired) == 4, f"starvation/deadlock: {results}"
-    assert _max_concurrent(results) <= 1
+def test_waiters_proceed_after_slot_frees(monkeypatch):
+    """Workers beyond the ceiling must all complete within a bounded wait.
+
+    Ten consecutive batches run with an *ambient* ``AUDIT_MAX_CONCURRENCY``
+    above 1 (the leak path): the explicit ``max_workers=1`` must still bound
+    every batch (SA-0MXIBOD9P0001SWF AC1). Before the fix, the worker template
+    let the inherited env ceiling win, so two workers overlapped.
+    """
+    monkeypatch.setenv("AUDIT_MAX_CONCURRENCY", "4")
+    for attempt in range(10):
+        name = f"guard-wait-{int(time.time())}-{attempt}"
+        results = _run_workers(3, name, max_workers=1, hold=0.05, timeout=30)
+        acquired = [r for r in results if r.get("acquired") is not None]
+        assert len(acquired) == 3, f"starvation/deadlock: {results}"
+        assert _max_concurrent(results) <= 1, (
+            f"ambient env ceiling leaked into attempt {attempt}: {results}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +267,50 @@ def test_serialize_max_one():
     assert all(r.get("acquired") is not None for r in results)
 
 
+def test_ambient_env_ceiling_cannot_override_explicit_max_workers(monkeypatch):
+    """AC2: an inherited AUDIT_MAX_CONCURRENCY never widens the pool.
+
+    The parent pytest process exports 4 (the leak path: a shell export, a
+    sibling test, or the agent session). A batch that explicitly asks for
+    ``max_workers=1`` must still serialize at one active worker.
+    """
+    monkeypatch.setenv("AUDIT_MAX_CONCURRENCY", "4")
+    name = f"guard-ambient-{int(time.time())}"
+    results = _run_workers(3, name, max_workers=1, hold=0.15, timeout=30)
+    assert all(r.get("acquired") is not None for r in results), results
+    assert _max_concurrent(results) <= 1, f"ambient env ceiling won: {results}"
+
+
+def test_run_workers_invocations_use_isolated_namespaces(tmp_path, monkeypatch):
+    """AC3: two batches in the same second never share a semaphore namespace.
+
+    Both calls reuse one name built from ``int(time.time())`` (as every guard
+    test does) and the first batch creates two slots. The second batch asks
+    for a single worker: if it inherited the first batch's slot files it would
+    discover the extra slot and overlap. Each ``_run_workers`` invocation must
+    therefore own a fresh namespace under the test-scoped lock directory.
+    """
+    base = tmp_path / "locks"
+    monkeypatch.setenv(ENV_LOCK_DIR, str(base))
+    name = f"guard-retry-{int(time.time())}"
+    first = _run_workers(2, name, max_workers=2, hold=0.15, timeout=30)
+    second = _run_workers(3, name, max_workers=1, hold=0.15, timeout=30)
+
+    first_dirs = {r.get("lock_dir") for r in first if r.get("lock_dir")}
+    second_dirs = {r.get("lock_dir") for r in second if r.get("lock_dir")}
+    assert len(first_dirs) == 1, first
+    assert len(second_dirs) == 1, second
+    assert first_dirs != second_dirs, "two invocations shared a semaphore namespace"
+    assert all(str(d).startswith(str(base)) for d in first_dirs | second_dirs), (
+        f"worker namespace escaped the test-scoped lock dir {base}: "
+        f"{first_dirs | second_dirs}"
+    )
+    assert all(r.get("acquired") is not None for r in second), second
+    assert _max_concurrent(second) == 1, (
+        f"retried batch inherited slot files from the previous batch: {second}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # AC4: configurable ceiling via env var (AUDIT_MAX_CONCURRENCY)
 # ---------------------------------------------------------------------------
@@ -206,10 +324,11 @@ def test_env_ceiling_takes_effect():
     assert all(r.get("acquired") is not None for r in results)
 
 
-def test_env_ceiling_default_without_var():
+def test_env_ceiling_default_without_var(monkeypatch):
     """Without AUDIT_MAX_CONCURRENCY, Semaphore(name) uses the documented default."""
+    monkeypatch.delenv(ENV_MAX_WORKERS, raising=False)
     sem = Semaphore(f"guard-default-{int(time.time())}")
-    assert sem.max_workers > 0
+    assert sem.max_workers == DEFAULT_MAX_WORKERS
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +342,7 @@ def _launch_holder(sem_name, hold=3.0, max_workers=1):
     Returns (proc, env) so the caller can acquire while the holder runs.
     Blocks until the holder reports acquisition (bounded by 15s).
     """
-    env = dict(os.environ)
-    env.update(
+    env = _child_env(
         {
             "REPO_ROOT": str(REPO_ROOT),
             "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -308,8 +426,7 @@ def test_release_on_exception():
         "except RuntimeError:\n"
         "    print('released', flush=True)\n"
     )
-    env = dict(os.environ)
-    env.update({"REPO_ROOT": str(REPO_ROOT), "SEM_NAME": name})
+    env = _child_env({"REPO_ROOT": str(REPO_ROOT), "SEM_NAME": name})
     subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True
     )
@@ -322,8 +439,7 @@ def test_release_on_exception():
 def test_lock_released_after_worker_killed():
     """Killing a holder (SIGKILL) must not leave a stale lock (flock auto-release)."""
     name = f"guard-kill-{int(time.time())}"
-    env = dict(os.environ)
-    env.update(
+    env = _child_env(
         {
             "REPO_ROOT": str(REPO_ROOT),
             "SEM_NAME": name,
@@ -419,8 +535,7 @@ def _run_ordered_workers(n, sem_name, tmp_path, max_workers=1, hold=0.15, timeou
     for i in range(n):
         start_file = tmp_path / f"start-{i}"
         start_file.write_text("go", encoding="utf-8")
-        env = dict(os.environ)
-        env.update(
+        env = _child_env(
             {
                 "REPO_ROOT": str(REPO_ROOT),
                 "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -495,8 +610,7 @@ def test_killed_queued_waiter_does_not_hold_its_turn(tmp_path):
     name = f"guard-fifo-kill-{int(time.time())}"
     start = tmp_path / "start-kill"
     start.write_text("go", encoding="utf-8")
-    env = dict(os.environ)
-    env.update(
+    env = _child_env(
         {
             "REPO_ROOT": str(REPO_ROOT),
             "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -508,8 +622,7 @@ def test_killed_queued_waiter_does_not_hold_its_turn(tmp_path):
         }
     )
     # A holder takes (and keeps) the only slot.
-    holder_env = dict(os.environ)
-    holder_env.update(
+    holder_env = _child_env(
         {
             "REPO_ROOT": str(REPO_ROOT),
             "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -617,8 +730,7 @@ def test_fail_fast_acquires_free_slot_while_tickets_are_outstanding(tmp_path):
     name = f"guard-ff-free-{int(time.time())}"
 
     # A holder takes (and keeps) the only slot.
-    holder_env = dict(os.environ)
-    holder_env.update(
+    holder_env = _child_env(
         {
             "REPO_ROOT": str(REPO_ROOT),
             "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -651,8 +763,7 @@ def test_fail_fast_acquires_free_slot_while_tickets_are_outstanding(tmp_path):
         # A second waiter queues behind the holder (lowest outstanding ticket).
         start = tmp_path / "start-ff-free"
         start.write_text("go", encoding="utf-8")
-        queued_env = dict(os.environ)
-        queued_env.update(
+        queued_env = _child_env(
             {
                 "REPO_ROOT": str(REPO_ROOT),
                 "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -819,8 +930,7 @@ def test_low_ceiling_waiter_uses_higher_index_slot_created_by_another_process(
     holders = _hold_named_slots(name, ceiling=4, count=3)  # holds 0, 1, 2
     slot_dir = str(tmp_path / "locks" / name)
     try:
-        env = dict(os.environ)
-        env.update(
+        env = _child_env(
             {
                 "REPO_ROOT": str(REPO_ROOT),
                 "SKILLS_ROOT": str(REPO_ROOT / "skill"),
@@ -866,8 +976,7 @@ def test_low_ceiling_waiter_creates_no_slots_above_its_ceiling(
     holders = _hold_named_slots(name, ceiling=4, count=3)  # holds 0, 1, 2
     slot_dir = str(tmp_path / "locks" / name)
     try:
-        env = dict(os.environ)
-        env.update(
+        env = _child_env(
             {
                 "REPO_ROOT": str(REPO_ROOT),
                 "SKILLS_ROOT": str(REPO_ROOT / "skill"),

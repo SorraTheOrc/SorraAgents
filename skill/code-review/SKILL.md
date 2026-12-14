@@ -9,15 +9,12 @@ This skill guides the agent in conducting professional and thorough code reviews
 
 ## Workflow
 
-### 1. Review Target
+### 1. Preparation
 
-**Local Changes**: Target staged and unstaged changes in the working tree.
+Target staged and unstaged changes in the working tree. Identify them with
+`git status`, then read the diffs with `git diff` and `git diff --staged`.
 
-### 2. Preparation
-
-- **Identify Changes**: `git status` to check state; `git diff` and `git diff --staged` to read diffs.
-
-### 3. Analysis
+### 2. Analysis
 
 Evaluate changes against:
 
@@ -29,7 +26,7 @@ Evaluate changes against:
 - **Edge Cases & Error Handling**: Appropriate handling?
 - **Testability**: Adequately covered by tests? If the reviewed changes are expected to keep the full suite green, verify via the [test skill](../test/SKILL.md) (`/skill:test`) — run → triage → evaluate → loop until green — rather than ad-hoc test commands.
 
-### 4. Feedback
+### 3. Feedback
 
 **Summary**: High-level overview.
 **Findings**: Critical (bugs, security), Smells (quality/performance), Nitpicks (formatting, optional).
@@ -42,11 +39,10 @@ Provides **automated linting** via canonical Python scripts in `$(skill_path cod
 
 ### Pipeline
 
-1. **Language Detection** (`detection.py`) — Scans file extensions (`.py`→Python, `.ts`→TypeScript)
-2. **Linter Probing** (`detection.py`) — Checks linter availability (ruff, eslint)
-3. **Linting** (`linter_runner.py`) — Runs linters, parses JSON output
-4. **Severity Classification** (`linter_runner.py`) — Maps to critical/high/medium/low
-5. **Work Item Creation** (`create_quality_epics.py`) — Creates/reuses "Quality Improvement" epic
+`detection.py` scans file extensions (`.py`→Python, `.ts`→TypeScript) and
+probes linter availability (ruff, eslint); `linter_runner.py` runs the linters,
+parses JSON output and maps findings to critical/high/medium/low;
+`create_quality_epics.py` creates or reuses the "Quality Improvement" epic.
 
 ### Scripts
 
@@ -98,36 +94,19 @@ Via `$(skill_path audit)/scripts/audit_runner.py`: Critical/high findings block 
 ## Worklog context
 
 ```bash
-wl show SA-0MPYMFZXO0004ZU4 --json
+wl show <work-item-id> --json
 python3 $(skill_path code-review)/scripts/code_quality.py --path . --json
 ```
 
 Size every read and search per the shared [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
 
-End.
 
 
 ## Final step: standardized end-of-session report
 
-Render the canonical end-of-session report (helper: [`../report/SKILL.md`](../report/SKILL.md)) as the **last step**, replacing any ad-hoc end-of-session summary:
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
 
 ```bash
-python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
-  --skill-name code-review \
-  --headline "<1-3 sentence headline summary>" \
-  --ac "Code quality analysis performed | review notes | met" \
-  --ac "Findings documented with severity | review report | met" \
-  --ac "Recommendations provided and summarised | final response | met" \
-  [--producer-actions "<producer actions needed to complete the CURRENT stage; blocking only — omit for 'None needed'>"] \
-  [--notes "<freeform context/caveats/assumptions>"] \
-  [--next-action <review|plan|implement|...>]
+python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name code-review --headline "<1-3 sentence headline summary>" --ac "Code quality analysis performed | review notes | met" --ac "Findings documented with severity | review report | met" --ac "Recommendations provided and summarised | final response | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
 ```
 
-> **Note:** ACs record the *skill session's* own deliverables — not the work item's feature
-> acceptance criteria (surfaced in the Use Cases section). Passing feature ACs would render
-> the session as "Not ready to ship" even though it completed successfully.
-
-The script prints the rendered report to stdout — **paste it verbatim into
-your final response**, so the operator sees the report itself (not just the
-tool call), then close with: `<work-item-id>: <one-line summary>`. Do NOT
-re-summarize the report in a different format — the report is the summary. When the session ends in a terminal state with no open questions for the operator, end your final response with `</end_session>` on its own line as the very last line after the summary; if the session ends with questions for the operator, do not emit the marker.

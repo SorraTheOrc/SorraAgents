@@ -14,6 +14,56 @@ cross-referenced here rather than restated:
 This document is the reference for *how* that invariant is enforced across
 three layers, and what each layer guarantees (SA-0MW0F91KN004J06U).
 
+## The hold model: why is this item not dispatching?
+
+Three mechanisms can keep a work item out of `wl next`; only one is a
+**persistent** hold:
+
+| Mechanism | Set by | Effect | Cleared / released by |
+|---|---|---|---|
+| `assignee` (non-empty) | a session claim | `wl next` skips the item | every terminal outcome; `release_session_claim`; the TTL reaper (§1–§3) |
+| `startOn` in the future | `wl update <id> --start-on <iso>` | `wl list` / `wl next` exclude the item | `wl update <id> --start-on ""` once the time-based condition is met |
+| `needsProducerReview` | `wl update <id> --needs-producer-review true` | the only **persistent** hold | the producer clears the flag |
+
+### `startOn` — a time-based hold only
+
+`startOn` is the earliest instant the item may be worked on (default
+`createdAt`). It is only for a real, time-based dependency — an external event
+with a known date, a release/maintenance window, or a dependent system's
+availability — never for:
+
+* "not scheduled yet" (leave `startOn` at its default and use priority),
+* "deprioritised" (set `--priority`),
+* "waiting on another work item" (`wl dep add` or a `--parent` child),
+* "needs producer review" (`--needs-producer-review true`), or
+* "do not dispatch during this session" (hold the `assignee` claim).
+
+The full policy lives in
+[AGENTS_GLOBAL.md](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only).
+
+**Clearing obligation.** A hold must record its concrete clearing condition
+when it is set, in a comment carrying the marker
+`startOn clearing condition: <text>`; it must be cleared with
+`wl update <id> --start-on ""` — and a comment naming the satisfied condition
+— the moment that condition is met. A met-but-uncleared hold is a defect, not
+a neutral state.
+
+**Machine check.** `scripts/check_start_on_holds.py` (wired into
+`scripts/hygiene_check.sh`) reports every non-deleted item whose `startOn` is
+in the future and either exceeds a configurable horizon (default 90 days) or
+records no clearing condition. It is read-only and fail-open: an empty,
+missing or unreadable store reports `skipped` and exits `0`.
+
+**Motivating case (RCA).** `CG-0MWR0BG9H007AFNU` (*Engine gap: scene-space
+guard over the episode manifest*, Tableau-Card-Engine) was created on
+2026-11-21 with `startOn` set to **2027-06-01** and a comment promising to
+clear it "when the build epic is created". The precondition was satisfied
+within days — the build epic `CG-0MWNFVLYT003M7XF` and the backlog
+`CG-0MWPY2ECE002P2NH` both reached `in_review`/`completed` — but the hold
+remained set roughly six months later, hidden from `wl list` / `wl next`.
+Later sessions force-claimed it with `--force-start-on` instead of clearing
+it. The check above exists so this cannot recur silently.
+
 ## 0. The identities that appear in `assignee`
 
 Every non-empty assignee is a **claim** released on every terminal outcome.
