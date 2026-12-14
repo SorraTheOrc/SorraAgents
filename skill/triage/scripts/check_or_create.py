@@ -713,11 +713,10 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
 
     if match:
         issue_id = _get_id(match)
-        # Advance stage to intake_complete if still in idea or unset
-        current_stage = _get_field(match, "stage")
-        if not current_stage or current_stage == "idea":
-            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
-        # Enhance existing issue with new evidence
+        # Enhance existing issue with new evidence. The evidence comment and
+        # any dependency edge are recorded before the stage advance so the
+        # item never leaves idea without the evidence that motivated the
+        # advance (SA-0MXN5YIFL000KFNW).
         comment_lines = ["Additional evidence from triage helper:"]
         if stdout_excerpt:
             comment_lines += [
@@ -745,6 +744,13 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             emit_event(
                 "triage.issue.enhanced", {"issueId": issue_id, "heuristic": heuristic_name}
             )
+
+        # Advance stage to intake_complete LAST — the evidence comment and the
+        # dependency edge are both recorded before the item leaves idea (AC2).
+        current_stage = _get_field(match, "stage")
+        if not current_stage or current_stage == "idea":
+            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
+
         return {
             "issueId": issue_id,
             "created": False,
