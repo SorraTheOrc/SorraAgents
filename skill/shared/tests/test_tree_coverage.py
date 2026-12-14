@@ -2772,14 +2772,6 @@ class TestKeyFilesBlockCoverageReview:
 # 10. Parent-AC marker contract, Eight-stub replay and coverage-stub accounting
 # =========================================================================
 
-_MARKER_RED = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red tracer bullet: the parent-AC marker reader is not implemented yet "
-        "(WL-0MXMREJAL000B1OH)"
-    ),
-)
-
 _STUB_RED = pytest.mark.xfail(
     strict=True,
     reason=(
@@ -2804,7 +2796,6 @@ class TestParseParentAcMarkers:
     positions with a warning while keeping valid siblings in the same marker.
     """
 
-    @_MARKER_RED
     def test_single_position(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2813,7 +2804,6 @@ class TestParseParentAcMarkers:
         assert result["positions"] == [4]
         assert result["warnings"] == []
 
-    @_MARKER_RED
     def test_multiple_positions(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2822,7 +2812,6 @@ class TestParseParentAcMarkers:
         assert result["positions"] == [1, 4, 6]
         assert result["warnings"] == []
 
-    @_MARKER_RED
     def test_space_separated_tokens(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2830,7 +2819,6 @@ class TestParseParentAcMarkers:
 
         assert result["positions"] == [1, 4, 6]
 
-    @_MARKER_RED
     def test_hyphen_numeric_range(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2839,7 +2827,6 @@ class TestParseParentAcMarkers:
         assert result["positions"] == [1, 2, 3, 6]
         assert result["warnings"] == []
 
-    @_MARKER_RED
     def test_en_dash_numeric_range_with_plural_label(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2848,7 +2835,6 @@ class TestParseParentAcMarkers:
         assert result["positions"] == [1, 2, 3, 6]
         assert result["warnings"] == []
 
-    @_MARKER_RED
     def test_ac_prefixed_tokens(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2857,7 +2843,6 @@ class TestParseParentAcMarkers:
         assert result["positions"] == [1, 4]
         assert result["warnings"] == []
 
-    @_MARKER_RED
     def test_case_insensitive_label_with_optional_plural(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2869,7 +2854,6 @@ class TestParseParentAcMarkers:
             assert result["positions"] == [2], label
             assert result["warnings"] == [], label
 
-    @_MARKER_RED
     def test_marker_line_anywhere_in_description(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2882,7 +2866,6 @@ class TestParseParentAcMarkers:
 
         assert result["positions"] == [3]
 
-    @_MARKER_RED
     def test_out_of_range_position_warns_and_valid_siblings_still_apply(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2894,7 +2877,6 @@ class TestParseParentAcMarkers:
         assert result["warnings"]
         assert any("9" in warning for warning in result["warnings"])
 
-    @_MARKER_RED
     def test_unparseable_token_warns_and_valid_siblings_still_apply(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2906,7 +2888,6 @@ class TestParseParentAcMarkers:
         assert result["warnings"]
         assert any("banana" in warning for warning in result["warnings"])
 
-    @_MARKER_RED
     def test_absent_marker_returns_no_positions_and_no_warnings(self):
         from shared.tree_coverage import parse_parent_ac_markers
 
@@ -2921,7 +2902,6 @@ class TestParseParentAcMarkers:
 class TestMarkerCoverageIntegration:
     """Markers pre-seed coverage so a marker-covered parent creates no stubs."""
 
-    @_MARKER_RED
     def test_marker_covered_parent_proceeds_and_creates_no_stub_children(self):
         parent_acs = ["Parent criterion alpha", "Parent criterion beta"]
         children = [
@@ -2953,6 +2933,56 @@ class TestMarkerCoverageIntegration:
         assert result["action"] == "proceed"
         assert result["created_children"] == []
         assert apply_runner.created == []
+
+    def test_review_surfaces_marker_coverage_mapping(self):
+        parent_acs = ["Parent criterion alpha", "Parent criterion beta"]
+        children = [
+            {"id": "SA-C1", "title": "Feature one"},
+            {"id": "SA-C2", "title": "Feature two"},
+        ]
+        descriptions = {
+            "SA-P1": _ac_section(parent_acs),
+            "SA-C1": (
+                "**Covers parent AC:** 1\n\n"
+                + _ac_section(["Unrelated child work one"])
+            ),
+            "SA-C2": (
+                "**Covers parent AC:** 2\n\n"
+                + _ac_section(["Unrelated child work two"])
+            ),
+        }
+
+        review = run_coverage_review(
+            "SA-P1",
+            runner=_ProseRunner(descriptions, children={"SA-P1": children}),
+        )
+
+        mapping = {
+            entry["child_id"]: entry["positions"]
+            for entry in review["marker_coverage"]
+        }
+        assert mapping == {"SA-C1": [1], "SA-C2": [2]}
+        assert review["warnings"] == []
+
+    def test_marker_warnings_surface_in_review(self):
+        parent_acs = ["Parent criterion alpha"]
+        children = [{"id": "SA-C1", "title": "Feature one"}]
+        descriptions = {
+            "SA-P1": _ac_section(parent_acs),
+            "SA-C1": (
+                "**Covers parent AC:** 1, 9\n\n"
+                + _ac_section(["Unrelated child work"])
+            ),
+        }
+
+        review = run_coverage_review(
+            "SA-P1",
+            runner=_ProseRunner(descriptions, children={"SA-P1": children}),
+        )
+
+        assert review["recommendation"] == "proceed"
+        assert any("9" in warning for warning in review["warnings"])
+        assert review["marker_coverage"][0]["positions"] == [1]
 
 
 #: Live parent ACs of WL-0MXM21EC800532WG, verbatim from the worklog store.
@@ -3120,7 +3150,6 @@ class TestReplayWL0MXM21EC800532WG:
             ]
         return criteria
 
-    @_MARKER_RED
     def test_prose_replay_proceeds_and_creates_no_stub_children(self):
         """The eight-stub reproduction becomes a no-op under markers."""
         parent = _WL_0MXM21EC800532WG_PARENT_ID
@@ -3138,7 +3167,6 @@ class TestReplayWL0MXM21EC800532WG:
         assert result["created_children"] == []
         assert apply_runner.created == []
 
-    @_MARKER_RED
     def test_migrated_table_replay_proceeds_and_creates_no_stub_children(self):
         """The same fixture works when parent/child rows come from the table."""
         parent = _WL_0MXM21EC800532WG_PARENT_ID

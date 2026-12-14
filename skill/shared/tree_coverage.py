@@ -112,6 +112,21 @@ TRIAGE_EXCLUSION_REASON = (
     "triage-generated (test-failure tag); not a plan decomposition"
 )
 
+#: Bold label a planned child uses to declare which parent acceptance criteria
+#: it covers, e.g. ``**Covers parent AC:** 1, 4, 6``. The label is matched
+#: case-insensitively, accepts an optional plural ``ACs`` and an optional colon
+#: inside or after the bold span; the captured group is the rest of the line.
+_PARENT_AC_MARKER_LABEL_RE = re.compile(
+    r"\*\*\s*covers\s+parent\s+acs?\s*:?\s*\*\*\s*:?[ \t]*([^\n]*)",
+    re.IGNORECASE,
+)
+
+#: Optional ``AC`` prefix on a marker token (``AC1`` / ``AC 1``).
+_MARKER_AC_PREFIX_RE = re.compile(r"\bac\s*(?=\d)", re.IGNORECASE)
+
+#: Numeric range token in a marker (``1-3`` or the en-dash ``1–3``).
+_MARKER_RANGE_RE = re.compile(r"(\d+)\s*[-–]\s*(\d+)")
+
 #: Source marker for criteria read from the worklog ``acceptance_criteria``
 #: table through ``wl ac show <id> --json``.
 AC_SOURCE_TABLE = "table"
@@ -484,6 +499,101 @@ def is_triage_generated_child(child: dict) -> bool:
         # Defensive: accept a comma-separated string as well as a list.
         tags = [t.strip() for t in tags.split(",") if t.strip()]
     return TRIAGE_TAG in tags
+
+
+def _append_marker_position(
+    position: int,
+    ac_count: int | None,
+    positions: list[int],
+    warnings: list[str],
+) -> None:
+    """Validate and collect one 1-based marker position."""
+    if position < 1:
+        warnings.append(
+            f"parent AC marker position {position} is invalid (must be >= 1)"
+        )
+        return
+    if ac_count is not None and position > ac_count:
+        warnings.append(
+            f"parent AC marker position {position} is out of range "
+            f"(parent has {ac_count} acceptance criteria)"
+        )
+        return
+    positions.append(position)
+
+
+def parse_parent_ac_markers(
+    description: str,
+    ac_count: int | None = None,
+) -> dict[str, Any]:
+    """Parse declared parent-AC coverage from a child description.
+
+    A planned child declares which of its parent's acceptance criteria it
+    covers with a bold marker line::
+
+        **Covers parent AC:** 1, 4, 6
+
+    The label is case-insensitive and tolerates an optional plural ``ACs``.
+    Tokens may be comma or whitespace separated, carry an optional ``AC``
+    prefix (``AC1`` / ``AC 4``), or be an inclusive numeric range with a
+    hyphen or en dash (``1-3`` / ``1–3``). Positions are **1-based indices
+    into the parent's reviewed acceptance-criteria order** — the same order
+    ``run_coverage_review()`` reports as ``parent_acs`` (table rows when the
+    store is migrated, prose bullets otherwise), so one grammar works for
+    both stores.
+
+    Arguments:
+        description: The child work item's description text.
+        ac_count: Optional number of parent criteria. When supplied, a
+            position greater than ``ac_count`` is ignored with a warning
+            while valid siblings in the same marker still apply.
+
+    Returns:
+        A dict with ``positions`` (de-duplicated, sorted 1-based ints) and
+        ``warnings`` (diagnostics for out-of-range or unparseable tokens).
+        An absent marker yields empty positions and no warnings.
+    """
+    positions: list[int] = []
+    warnings: list[str] = []
+    if not isinstance(description, str) or not description:
+        return {"positions": [], "warnings": []}
+
+    for match in _PARENT_AC_MARKER_LABEL_RE.finditer(description):
+        value = match.group(1)
+        # Drop an optional ``AC`` prefix so ``AC1`` and ``AC 4`` become plain
+        # numbers, and collapse spaced ranges (``1 - 3``) before tokenising.
+        value = _MARKER_AC_PREFIX_RE.sub("", value)
+        value = _MARKER_RANGE_RE.sub(r"\1-\2", value)
+        for chunk in value.split(","):
+            for raw_token in chunk.split():
+                token = raw_token.strip(".;")
+                if not token:
+                    continue
+                range_match = re.fullmatch(r"(\d+)-(\d+)", token)
+                if range_match:
+                    start, end = (
+                        int(range_match.group(1)),
+                        int(range_match.group(2)),
+                    )
+                    if start > end or start < 1:
+                        warnings.append(
+                            f"invalid parent AC marker range: {raw_token!r}"
+                        )
+                        continue
+                    for position in range(start, end + 1):
+                        _append_marker_position(
+                            position, ac_count, positions, warnings
+                        )
+                elif re.fullmatch(r"\d+", token):
+                    _append_marker_position(
+                        int(token), ac_count, positions, warnings
+                    )
+                else:
+                    warnings.append(
+                        f"unparseable parent AC marker token: {raw_token!r}"
+                    )
+
+    return {"positions": sorted(set(positions)), "warnings": warnings}
 
 
 def extract_acceptance_criteria(description: str) -> list[str]:
@@ -975,6 +1085,7 @@ def compute_coverage(
     parent_acs: Any,
     child_acs_list: Any,
     similarity_threshold: float = 0.4,
+    precovered: dict[int, list[int]] | None = None,
 ) -> dict[str, Any]:
     """Compute whether child ACs collectively cover parent ACs.
 
@@ -996,6 +1107,9 @@ def compute_coverage(
         child_acs_list: One list of criteria (strings or rows) per child.
         similarity_threshold: Minimum Jaccard similarity to consider a prose AC
             covered (0.0–1.0). Defaults to 0.4.
+        precovered: Optional mapping of 0-based parent criterion index to the
+            child AC indices already known to cover it (parent-AC markers
+            pre-seed these entries before the similarity comparison runs).
 
     Returns:
         A dict with:
@@ -1019,12 +1133,15 @@ def compute_coverage(
         }
 
     parent_table = _side_is_table_backed(parent_rows)
+    precovered = precovered or {}
     coverage_map: dict[int, list[int]] = {}
     uncovered: list[str] = []
     met_criteria: list[dict[str, Any]] = []
 
     for p_idx, parent_row in enumerate(parent_rows):
-        covered_by: list[int] = []
+        # Marker-declared coverage is trusted over wording, so pre-seed the
+        # covering child indices before the similarity comparison runs.
+        covered_by: list[int] = list(precovered.get(p_idx, []))
 
         if parent_table and parent_row.get("status") == "met":
             met_criteria.append(
@@ -1038,21 +1155,22 @@ def compute_coverage(
             coverage_map[p_idx] = covered_by
             continue
 
-        for c_idx, child_acs in enumerate(child_acs_list):
-            child_rows = _normalise_criteria(child_acs)
-            child_table = _side_is_table_backed(child_rows)
-            for child_row in child_rows:
-                if parent_table and child_table:
-                    if _rows_share_identity(parent_row, child_row):
-                        covered_by.append(c_idx)
-                        break
-                else:
-                    score = jaccard_similarity(
-                        parent_row["text"], child_row["text"]
-                    )
-                    if score >= similarity_threshold:
-                        covered_by.append(c_idx)
-                        break
+        if not covered_by:
+            for c_idx, child_acs in enumerate(child_acs_list):
+                child_rows = _normalise_criteria(child_acs)
+                child_table = _side_is_table_backed(child_rows)
+                for child_row in child_rows:
+                    if parent_table and child_table:
+                        if _rows_share_identity(parent_row, child_row):
+                            covered_by.append(c_idx)
+                            break
+                    else:
+                        score = jaccard_similarity(
+                            parent_row["text"], child_row["text"]
+                        )
+                        if score >= similarity_threshold:
+                            covered_by.append(c_idx)
+                            break
 
         coverage_map[p_idx] = covered_by
         if not covered_by:
@@ -1273,6 +1391,9 @@ def run_coverage_review(
           - ``unresolvable_conflicts``: list of conflict descriptions
           - ``modified_criteria``: every ``modified`` parent/child criterion
             with its ``original_text`` and ``justification``
+          - ``marker_coverage``: per-child parent-AC marker mappings
+            (``child_id``, 1-based ``positions``, ``warnings``) for the audit
+            trail; positions are pre-seeded as covered before comparison
           - ``warnings``: non-fatal diagnostics (e.g. an unparseable AC section)
           - ``recommendation``: one of ``"proceed"``, ``"auto_close"``, or ``"stop"``
 
@@ -1335,6 +1456,7 @@ def run_coverage_review(
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
             "modified_criteria": modified_criteria,
+            "marker_coverage": [],
             "warnings": warnings,
             "recommendation": "proceed",
         }
@@ -1361,17 +1483,35 @@ def run_coverage_review(
     child_acs_flat: list[dict[str, Any]] = []
     child_acs_list: list[list[dict[str, Any]]] = []
     child_summary: list[dict] = []
+    marker_coverage: list[dict[str, Any]] = []
+    #: 0-based parent index -> child AC indices pre-seeded as covering it.
+    precovered: dict[int, list[int]] = {}
 
     evaluated_ids = {c["id"] for c in evaluated_children}
     for child in ordered_children:
         cid = child["id"]
         if cid in evaluated_ids:
+            c_idx = len(child_acs_list)
             c_acs = fetch_acceptance_criteria(cid, runner=runner)
             child_acs_list.append(c_acs)
             child_acs_flat.extend(c_acs)
             modified_criteria.extend(
                 _modified_criteria_entries([("child", cid, c_acs)])
             )
+            child_description = _fetch_item_description(cid, runner=runner)
+            marker_result = parse_parent_ac_markers(
+                child_description or "", ac_count=len(parent_rows)
+            )
+            if marker_result["positions"] or marker_result["warnings"]:
+                marker_coverage.append({
+                    "child_id": cid,
+                    "positions": marker_result["positions"],
+                    "warnings": marker_result["warnings"],
+                })
+                for position in marker_result["positions"]:
+                    precovered.setdefault(position - 1, []).append(c_idx)
+                for warning in marker_result["warnings"]:
+                    warnings.append(f"{cid}: {warning}")
             child_summary.append({
                 "id": cid,
                 "title": child.get("title", ""),
@@ -1404,6 +1544,7 @@ def run_coverage_review(
             AC_SECTION_UNPARSEABLE_MESSAGE,
             excluded_children=excluded_summary,
             modified_criteria=modified_criteria,
+            marker_coverage=marker_coverage,
         )
         return result
 
@@ -1426,12 +1567,16 @@ def run_coverage_review(
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
             "modified_criteria": modified_criteria,
+            "marker_coverage": marker_coverage,
             "warnings": warnings,
             "recommendation": "proceed",
         }
 
-    # Compute coverage
-    coverage = compute_coverage(parent_rows, child_acs_list)
+    # Compute coverage. Marker-declared coverage is pre-seeded so a marked
+    # parent AC counts as covered independent of the child's wording.
+    coverage = compute_coverage(
+        parent_rows, child_acs_list, precovered=precovered
+    )
 
     # Resolve gaps. ``compute_coverage`` already treats ``met`` parent criteria
     # as satisfied and id-matched table rows as covered; only the remaining
@@ -1486,6 +1631,7 @@ def run_coverage_review(
         "resolved_gaps": resolved_gaps,
         "unresolvable_conflicts": unresolvable_conflicts,
         "modified_criteria": modified_criteria,
+        "marker_coverage": marker_coverage,
         "warnings": warnings,
         "recommendation": recommendation,
     }
@@ -1498,6 +1644,7 @@ def _fail_closed_review(
     message: str,
     excluded_children: list[dict] | None = None,
     modified_criteria: list[dict[str, Any]] | None = None,
+    marker_coverage: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a fail-closed coverage-review result.
 
@@ -1520,6 +1667,7 @@ def _fail_closed_review(
         "resolved_gaps": [],
         "unresolvable_conflicts": [message],
         "modified_criteria": modified_criteria or [],
+        "marker_coverage": marker_coverage or [],
         "warnings": warnings,
         "recommendation": "stop",
     }
@@ -1664,6 +1812,25 @@ def _modified_criteria_note(review: dict[str, Any]) -> str:
     return "\nModified criteria:" + "".join(rendered)
 
 
+def _marker_coverage_note(review: dict[str, Any]) -> str:
+    """Render marker-declared coverage for the review comment.
+
+    Returns an empty string when no child declared a marker, so prose-only
+    comment bodies stay unchanged.
+    """
+    entries = review.get("marker_coverage") or []
+    rendered: list[str] = []
+    for entry in entries:
+        positions = entry.get("positions") or []
+        if not positions:
+            continue
+        joined = ", ".join(str(position) for position in positions)
+        rendered.append(f"\n- {entry.get('child_id')}: parent AC {joined}")
+    if not rendered:
+        return ""
+    return "\nMarker coverage:" + "".join(rendered)
+
+
 def apply_coverage_review(
     work_item_id: str,
     runner: Any | None = None,
@@ -1724,6 +1891,7 @@ def apply_coverage_review(
             f"{len(created_children)} gap(s): {gaps}"
         )
         body += _modified_criteria_note(review)
+        body += _marker_coverage_note(review)
         _add_comment_if_absent(work_item_id, body, runner=runner)
         return {
             "work_item_id": work_item_id,
@@ -1739,6 +1907,7 @@ def apply_coverage_review(
         f"{len(conflicts)} unresolved conflict(s): " + "; ".join(conflicts)
     )
     body += _modified_criteria_note(review)
+    body += _marker_coverage_note(review)
     _add_comment_if_absent(work_item_id, body, runner=runner)
     return {
         "work_item_id": work_item_id,
