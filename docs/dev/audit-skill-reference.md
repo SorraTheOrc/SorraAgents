@@ -564,6 +564,36 @@ effect on the output. It exists because the ship gates
 ``check-freshness <id> --json`` — accepting it keeps the CLI in sync with its
 callers instead of failing with ``unrecognised arguments: --json``.
 
+**Scope-aware verdict (WL-0MXMR0ZK800463B6).** The probe reaches the same
+scope-aware conclusion as the auditing path. It accepts ``--code-root DIR``
+(help documented on the subparser) with the ``AUDIT_CODE_ROOT`` env fallback,
+and derives the current scope through the shared ``_resolve_audit_scope_root``
+helper when no code root is supplied — the owning-project root, or the launch
+checkout when it is a checkout of the same git repository — so the probe and
+the auditing path resolve the same scope for the same inputs. The resolved
+scope is handed to ``_check_audit_freshness`` as ``current_scope``:
+
+- ``fresh: true`` only when the content fingerprint (or legacy time gate)
+  **and** the recorded scope both match; the recorded scope is compared by
+  **repository identity** (``git rev-parse --git-common-dir``), so a worktree
+  and its main checkout are the same scope.
+- On a scope mismatch the probe reports ``fresh: false`` with the gate's own
+  reason naming both the recorded and the current repository
+  (``audit scope changed: recorded <stored> (current scope: <current>)``).
+- A stored report that records no usable scope (legacy report, or an
+  ``<unavailable>`` top-level) is stale with
+  ``stored audit scope not recorded`` — an unprovable scope never reads fresh.
+- If no current scope can be resolved at all, the probe reports
+  ``fresh: false`` with ``audit scope could not be determined``.
+
+Every failure mode (git failure, vanished code root, ``wl`` failure, bad JSON)
+is swallowed into ``fresh: false`` inside the JSON contract — the probe never
+raises and always exits 0. The ship gate's ``queryContentFreshness()`` keeps
+invoking ``check-freshness <id> --json`` with no code-root argument; it stays
+fail-safe (a cross-repo item reads stale and the gate falls back to the
+conservative time gate) until the follow-up plumbs a code root from the
+release gate.
+
 **Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged content fingerprint (either accepted schema) AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. A **session-persisted** `wl audit-set --audit-file` report carries no embedded fingerprint line but stores the child's schema-2 digest in the audit **record**; `_resolve_stored_content_fingerprint` uses that record digest as an additive fallback, so such verdicts are reused too (SA-0MWWE4XQ8005WM3C). The time gate remains the legacy floor for fully fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
 
 ### Cross-repo byte parity (SA-0MX1UR45P0052NAN)

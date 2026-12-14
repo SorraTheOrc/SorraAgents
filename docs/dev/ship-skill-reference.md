@@ -184,7 +184,11 @@ still matches the work item, the time gate never overrides that verdict, so a
 The probe invocation is `audit_runner.py check-freshness <id> --json`; the
 runner accepts `--json` (its output is already a single JSON object), and the
 command string built by `queryContentFreshness()` is pinned to that accepted
-argument shape by tests on both sides. In-gate remediation inherits the same
+argument shape by tests on both sides. The probe is scope-aware since
+WL-0MXMR0ZK800463B6, but the release gate does not pass a code root yet: with
+no `--code-root` it derives the owning-project scope, so a cross-repo item
+reads stale and the gate falls back to the conservative time gate. Passing a
+code root from the release gate is a follow-up, not part of this slice. In-gate remediation inherits the same
 contract: when `audit_runner.py issue <id>` short-circuits on a content-fresh
 audit and leaves a passing-but-time-stale verdict, the shared
 `attemptAuditRemediation()` re-queries content freshness and reports the item

@@ -2482,6 +2482,10 @@ AUDIT_SCOPE_NOT_RECORDED_REASON = "stored audit scope not recorded"
 #: repository from the one the gate is evaluating (AC1). The full reason names
 #: both sides so an operator can see why the run re-screened.
 AUDIT_SCOPE_CHANGED_PREFIX = "audit scope changed: recorded "
+#: Reason the read-only probe reports when no current audit scope can be
+#: resolved at all (no explicit code root and no determinable owning root),
+#: WL-0MXMR0ZK800463B6 AC4: an undeterminable scope fails stale, never fresh.
+AUDIT_SCOPE_UNDETERMINED_REASON = "audit scope could not be determined"
 #: Placeholder the assembly prints when the worklog root cannot be resolved.
 #: It doubles as the STRUCTURED signal that the scope is unresolved
 #: (WL-0MXMR5V4C005IIDD).
@@ -2566,6 +2570,39 @@ def _same_audit_scope(recorded_top_level: str | None,
     if not recorded.is_absolute() or not current.is_absolute():
         return False
     return _same_git_repository(recorded, current)
+
+
+def _resolve_audit_scope_root(owning_root: Path | None,
+                               code_root: str | None = None) -> Path | None:
+    """Resolve the repository root an audit (or the probe) evaluates at.
+
+    The single scope-derivation helper shared by :func:`_phase_gate` (the
+    auditing path) and :func:`cmd_check_freshness` (the read-only probe), so
+    both resolve the same scope for the same inputs
+    (WL-0MXMR0ZK800463B6 AC1):
+
+    * an explicit ``--code-root`` flag or ``AUDIT_CODE_ROOT`` env var (see
+      :func:`_resolve_code_root`) selects that checkout, resolved to an
+      absolute real path;
+    * otherwise the worklog-owning project root (*owning_root*), except that
+      the launch checkout (``TARGET_PROJECT_ROOT``) is kept when it is a
+      checkout of the *same git repository* — a worktree launch still
+      resolves git against the worktree checkout (SA-0MSLLGDW00098UCC);
+    * ``None`` when no scope can be determined (no code root and no owning
+      root).
+
+    Pure resolution — no validation, no side effects, and no exception for a
+    missing path: the caller decides how to treat an unusable root, while the
+    freshness predicate fails stale for a vanished one.
+    """
+    resolved_code_root = _resolve_code_root(code_root)
+    if resolved_code_root is not None:
+        return Path(resolved_code_root).expanduser().resolve()
+    if owning_root is None:
+        return None
+    if _same_git_repository(TARGET_PROJECT_ROOT, owning_root):
+        return TARGET_PROJECT_ROOT
+    return owning_root
 
 
 def _audit_scope_stale_reason(raw_output: str | None,
@@ -3995,7 +4032,8 @@ def _resolve_stored_content_fingerprint(
 
 
 def cmd_check_freshness(issue_id: str,
-                        worklog_dir: str | None = None) -> int:
+                        worklog_dir: str | None = None,
+                        code_root: str | None = None) -> int:
     """Report whether a work item's stored audit is still fresh — read-only.
 
     Read-only companion to the audit pipeline (SA-0MUOO5W8J001DYTI): it never
@@ -4004,13 +4042,23 @@ def cmd_check_freshness(issue_id: str,
     release gates) can consume the persisted content fingerprint without
     duplicating the fingerprint logic in another language.
 
+    Scope-aware (WL-0MXMR0ZK800463B6, parent AC5): *code_root* (the
+    ``--code-root`` flag; ``AUDIT_CODE_ROOT`` is honoured as the fallback via
+    :func:`_resolve_code_root`) and the owning-project default are resolved
+    through :func:`_resolve_audit_scope_root` — the same derivation as the
+    auditing path — and handed to the freshness gate as ``current_scope``. A
+    stored report whose recorded ``## Audit Scope`` repository differs (or
+    that records no usable scope) is reported stale with the gate's own
+    reason (:func:`_audit_scope_stale_reason`), never fresh.
+
     Prints a single JSON object::
 
         {"workItemId", "fresh", "hasFingerprint", "auditedAt", "reason"}
 
-    Always exits 0 (fresh/stale/absent are all valid results); a lookup
-    failure is reported as ``fresh: false`` with the reason so the caller can
-    fail open to the normal time gate.
+    Always exits 0 (fresh/stale/absent are all valid results); every failure
+    mode (git failure, vanished root, ``wl`` failure, bad JSON) is swallowed
+    into ``fresh: false`` with the reason so the caller can fail open to the
+    normal time gate and the probe never raises.
     """
     runner = _default_runner
     audited_at = None
@@ -4032,21 +4080,40 @@ def cmd_check_freshness(issue_id: str,
             declared is not None
             and declared[0] in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS
         )
-        fresh_report = _check_audit_freshness(runner, issue_id,
-                                              worklog_dir=worklog_dir)
-        fresh = fresh_report is not None
-        if fresh:
-            reason = ("content fingerprint unchanged" if has_fingerprint
-                      else "within freshness window")
-        elif not audited_at:
+        if not audited_at:
+            fresh = False
             reason = "no stored audit"
-        elif has_fingerprint:
-            reason = "content changed"
-        elif declared is not None:
-            reason = "declared fingerprint schema unsupported"
         else:
-            reason = "stale (legacy audit, time gate)"
-    except RuntimeError as exc:
+            owning_root = _resolve_owning_project_root(
+                issue_id, worklog_dir=worklog_dir,
+            )
+            current_scope = _resolve_audit_scope_root(owning_root, code_root)
+            if current_scope is None:
+                fresh = False
+                reason = AUDIT_SCOPE_UNDETERMINED_REASON
+            else:
+                stale_reason: dict = {}
+                fresh_report = _check_audit_freshness(
+                    runner, issue_id, worklog_dir=worklog_dir,
+                    current_scope=current_scope,
+                    stale_reason_out=stale_reason,
+                )
+                fresh = fresh_report is not None
+                if fresh:
+                    reason = ("content fingerprint unchanged"
+                              if has_fingerprint
+                              else "within freshness window")
+                elif stale_reason.get("reason"):
+                    # The gate's own scope wording (mismatch names both
+                    # repositories; unrecorded reports the not-recorded text).
+                    reason = stale_reason["reason"]
+                elif has_fingerprint:
+                    reason = "content changed"
+                elif declared is not None:
+                    reason = "declared fingerprint schema unsupported"
+                else:
+                    reason = "stale (legacy audit, time gate)"
+    except Exception as exc:  # noqa: BLE001 -- AC4: the probe never raises
         fresh = False
         reason = f"freshness check failed: {exc}"
 
@@ -15891,11 +15958,8 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # `git -C <git_root>` when git_root differs from the launch root (AC1)
     # and stays byte-identical otherwise (zero regression for owning
     # launches).
-    git_root = owning_root
-    if _same_git_repository(TARGET_PROJECT_ROOT, owning_root):
-        git_root = TARGET_PROJECT_ROOT
-    if code_root_path is not None:
-        git_root = code_root_path
+    scope_root = _resolve_audit_scope_root(owning_root, code_root)
+    git_root = scope_root if scope_root is not None else owning_root
     # Per-audit target project root (SA-0MULGDABC001T11L): same resolution as
     # the git root — the owning root by default, the launch cwd when it is the
     # same git repository (owning or worktree checkout), the explicit code
@@ -22398,6 +22462,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_freshness.add_argument("issue_id", help="Work item id to check")
     p_freshness.add_argument("--worklog-dir", default=None,
                              help="Explicit .worklog directory to target (overrides auto-resolution)")
+    p_freshness.add_argument("--code-root", default=None, metavar="DIR",
+                             help=(
+                                 "Explicit code-repository root whose scope the stored "
+                                 "audit is checked against (the auditing path's "
+                                 "--code-root). Defaults to the owning-project root "
+                                 "(or the launch checkout when it is the same git "
+                                 "repository); env: AUDIT_CODE_ROOT. Read-only."
+                             ))
     # Accepted for compatibility with the documented ship-gate invocation
     # (``queryContentFreshness()`` in check-audit-gate.js builds
     # ``check-freshness <id> --json``). The subcommand already prints JSON, so
@@ -22514,7 +22586,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "check-freshness":
         # Read-only freshness probe (SA-0MUOO5W8J001DYTI): no pi, no worklog
         # mutation, no host audit slot.
-        return cmd_check_freshness(args.issue_id, worklog_dir=args.worklog_dir)
+        return cmd_check_freshness(args.issue_id,
+                                   worklog_dir=args.worklog_dir,
+                                   code_root=args.code_root)
 
     return 2
 
