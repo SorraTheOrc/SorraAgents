@@ -156,6 +156,19 @@ class TestDocumentedConstantsMatchCode:
     def test_work_item_id_pattern_is_documented_verbatim(self):
         assert lint_skills.WORK_ITEM_ID_RE.pattern in _doc_text()
 
+    def test_size_detector_constants_are_named_with_their_values(self):
+        text = _doc_text()
+        for name, value in (
+            ("CHARS_PER_TOKEN", lint_skills.CHARS_PER_TOKEN),
+            ("DEFAULT_MAX_CODE_LINES", lint_skills.DEFAULT_MAX_CODE_LINES),
+            (
+                "DEFAULT_TEMPLATE_MIN_SKILLS",
+                lint_skills.DEFAULT_TEMPLATE_MIN_SKILLS,
+            ),
+        ):
+            assert name in text, f"reference must name {name}"
+            assert str(value) in text, f"reference must document {name}={value}"
+
     def test_every_workflow_comment_rule_label_is_documented(self):
         text = _doc_text()
         for label, _pattern in lint_skills.WORKFLOW_COMMENT_RULES:
@@ -202,6 +215,12 @@ class TestDocumentedSchemaMatchesReport:
             lint_skills.KIND_NEAR_DUPLICATE,
             lint_skills.KIND_NONESSENTIAL_ID,
             lint_skills.KIND_WORKFLOW_COMMENT,
+            lint_skills.KIND_DOCUMENTED_ELSEWHERE,
+            lint_skills.KIND_TEMPLATE_SECTION,
+            lint_skills.KIND_OVERSIZED_CODE_BLOCK,
+            lint_skills.KIND_COMMENTED_OUT_CODE,
+            lint_skills.KIND_BODY_DESCRIPTION_DUPLICATE,
+            lint_skills.KIND_REFERENCE_DOC_CREEP,
         ):
             assert kind in text, f"finding kind {kind!r} is undocumented"
 

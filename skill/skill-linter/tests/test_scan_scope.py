@@ -169,12 +169,18 @@ class TestScanConfig:
         assert config.near_ratio == lint_skills.NEAR_DUPLICATE_RATIO
         assert config.include_near is False
         assert config.allow_ids == ()
+        assert config.max_code_lines == lint_skills.DEFAULT_MAX_CODE_LINES
+        assert config.template_min_skills == lint_skills.DEFAULT_TEMPLATE_MIN_SKILLS
 
     def test_invalid_thresholds_are_rejected_loudly(self):
         with pytest.raises(ValueError, match="min_lines"):
             lint_skills.ScanConfig(min_lines=1)
         with pytest.raises(ValueError, match="near_ratio"):
             lint_skills.ScanConfig(near_ratio=1.5)
+        with pytest.raises(ValueError, match="max_code_lines"):
+            lint_skills.ScanConfig(max_code_lines=0)
+        with pytest.raises(ValueError, match="template_min_skills"):
+            lint_skills.ScanConfig(template_min_skills=1)
 
     def test_scan_uses_the_configured_thresholds(self):
         text = (
@@ -253,7 +259,7 @@ class TestScanPaths:
         findings = lint_skills.scan_paths(tmp_path)
 
         assert {finding.kind for finding in findings} == {
-            lint_skills.KIND_DUPLICATE,
+            lint_skills.KIND_DOCUMENTED_ELSEWHERE,
             lint_skills.KIND_NONESSENTIAL_ID,
             lint_skills.KIND_WORKFLOW_COMMENT,
         }
