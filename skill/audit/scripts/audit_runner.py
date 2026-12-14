@@ -2717,6 +2717,166 @@ def _detect_cross_repo_scope_error(
     )
 
 
+def _scope_evidence_owner_root(path: str, audited_root: Path) -> Path | None:
+    """Resolve the git top-level of the repository a touched *path* escapes to.
+
+    Bounded, read-only companion of :func:`_path_is_outside_root`
+    (WL-0MXMR5E3Q002UXD0): follows a symlink out of *audited_root*, walks up
+    to the nearest existing ancestor when the leaf is absent, and asks git for
+    that ancestor's top-level so the abort message can name the likely owning
+    repository. Returns ``None`` on any failure, or when the top-level IS the
+    audited root (the caller then suggests the generic ``--code-root``
+    remedy instead of naming a bogus owner). Never raises.
+    """
+    try:
+        resolved = (audited_root / Path(path).expanduser()).resolve()
+    except (OSError, ValueError):
+        return None
+    probe = resolved if resolved.is_dir() else resolved.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        owner = Path(proc.stdout.strip()).resolve()
+    except OSError:
+        return None
+    return None if owner == audited_root else owner
+
+
+def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
+    """Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0).
+
+    Additive pre-flight beside :func:`_detect_cross_repo_scope_error`: when
+    the merge gate resolved NO commits/branch for the item (the documented
+    fail-open branch, signalled structurally by
+    ``ctx.merge_gate_no_evidence``) **and** the item's touched-file set
+    carries POSITIVE out-of-scope evidence, the audit would read the wrong
+    repository and must fail loudly instead of publishing a confident — but
+    wrong-tree — verdict.
+
+    Positive evidence (the only shapes that abort):
+
+    * a touched path resolves outside the effective audited root
+      (:func:`_path_is_outside_root` — symlink-resolving, same-repo
+      checkouts inside), or
+    * a touched path is held by a sibling project root
+      (:func:`_sibling_project_roots` / :func:`_sibling_repo_holds_path`), or
+    * the item names a commit sha absent from the audited repository
+      (``ctx.integration_absent_shas``).
+
+    An unresolvable or merely missing path is NO evidence (fail open), so a
+    same-repo docs/admin item that legitimately has no merge-gate evidence
+    keeps auditing normally. Evaluated against the EFFECTIVE audited root —
+    ``--code-root`` when supplied, else the worklog owning root — so a
+    correct explicit code root suppresses the guard (no regression of
+    WL-0MWZI6QJ1004FKHI).
+
+    Returns an ``Audit scope error`` message naming the touched paths, the
+    audited root, the likely owning repository(ies) and the suggested
+    ``--code-root`` re-run; ``None`` to proceed.
+    """
+    if not ctx.merge_gate_no_evidence:
+        return None
+    audited_root: Path | None = None
+    if ctx.code_root:
+        audited_root = Path(ctx.code_root)
+    elif ctx.owning_root:
+        audited_root = Path(ctx.owning_root)
+    if audited_root is None:
+        return None
+    try:
+        audited_root = audited_root.resolve()
+    except OSError:
+        audited_root = Path(audited_root)
+
+    touched = _resolve_touched_files(
+        ctx.runner, ctx.issue_id, work_item=ctx.work_item,
+        comments=ctx.comments,
+    ) or []
+
+    outside: list[tuple[str, Path | None]] = []
+    sibling_held: list[tuple[Path, str]] = []
+    for path in touched:
+        if _path_is_outside_root(path, audited_root):
+            outside.append(
+                (path, _scope_evidence_owner_root(path, audited_root))
+            )
+        for candidate in _sibling_project_roots():
+            try:
+                candidate_resolved = candidate.resolve()
+            except OSError:
+                continue
+            if candidate_resolved == audited_root:
+                continue
+            if _sibling_repo_holds_path(candidate, path):
+                sibling_held.append((candidate_resolved, path))
+
+    absent_shas = list(ctx.integration_absent_shas)
+    if not outside and not sibling_held and not absent_shas:
+        return None
+
+    owners: list[Path] = []
+    for _path, owner in outside:
+        if owner is not None and owner not in owners:
+            owners.append(owner)
+    for candidate, _path in sibling_held:
+        if candidate not in owners:
+            owners.append(candidate)
+
+    details: list[str] = []
+    if outside:
+        details.append(
+            "touched path(s) resolving outside the audited root: "
+            + ", ".join(
+                f"{path} -> {owner}" if owner is not None else path
+                for path, owner in outside
+            )
+        )
+    if sibling_held:
+        details.append(
+            "touched path(s) held by a sibling project: "
+            + ", ".join(
+                f"{path} (in {candidate})"
+                for candidate, path in sibling_held
+            )
+        )
+    if absent_shas:
+        details.append(
+            "commit sha(s) named by the item but absent from the audited "
+            "repository: " + ", ".join(absent_shas)
+        )
+
+    message = (
+        "Audit scope error: the merge gate resolved no commits or branch "
+        f"for {ctx.issue_id}, and the item's touched-file set carries "
+        f"positive evidence that the audited root ({audited_root}) is not "
+        "the repository that holds the work — " + "; ".join(details) + ". "
+    )
+    if owners:
+        message += (
+            "Likely owning repository(ies): "
+            + ", ".join(str(owner) for owner in owners) + ". "
+        )
+    remedy_root = (
+        str(owners[0]) if owners
+        else "<repository holding the item's files>"
+    )
+    message += (
+        f"Re-run the audit with an explicit --code-root {remedy_root} naming "
+        "the repository that holds the item's files (or launch the audit "
+        "from that project)."
+    )
+    return message
+
+
 def _project_top_levels(project_root: Path) -> list[str]:
     """Return the tracked top-level paths of *project_root* (git ls-files).
 
@@ -13610,7 +13770,24 @@ class _AuditContext:
     integration. Cherry-pick integration creates NEW shas; captured so the
     stale-audit-base guard can verify the delivered commit against local
     HEAD."""
+    merge_gate_no_evidence: bool = False
+    """True when the merge gate resolved NO commits AND NO branch for the
+    item (the documented evidence-less fail-open branch).
 
+    Read by the scope-evidence guard (WL-0MXMR5E3Q002UXD0) so the trigger is
+    a STRUCTURED signal set by the gate — never a match on the
+    human-readable ``merge_gate_evidence`` string, which a wording change
+    could silently disable.
+    """
+    integration_absent_shas: list[str] = field(default_factory=list)
+    """Commit shas named by the item that the audited repository cannot
+    resolve to a commit object (WL-0MXMR5E3Q002UXD0).
+
+    The named-but-absent scope-evidence shape: a sha recorded in the item's
+    description/comments that ``_commit_object_exists`` drops. Populated by
+    :func:`_resolve_item_integration_evidence`; empty when every named sha
+    exists (or none were named).
+    """
     def record_script_failure(self, script_name: str, exc: Exception) -> None:
         """Record a script execution failure (first failure wins)."""
         if self.script_failure is not None:
@@ -13768,7 +13945,18 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     # (SA-0MTQAF62U0085BEV AC2). Fail-open when the owning repo is unknown —
     # integration is not attempted in that case anyway.
     if owning_root is not None and commits:
-        commits = [c for c in commits if _commit_object_exists(ctx, c)]
+        verified: list[str] = []
+        absent: list[str] = []
+        for candidate in commits:
+            if _commit_object_exists(ctx, candidate):
+                verified.append(candidate)
+            else:
+                absent.append(candidate)
+        # Retain the dropped candidates as the named-but-absent scope signal
+        # (WL-0MXMR5E3Q002UXD0): the scope-evidence guard reads a structured
+        # field, never the human-readable merge-gate evidence string.
+        ctx.integration_absent_shas = absent
+        commits = verified
 
     return commits, branch
 
@@ -15137,6 +15325,10 @@ def _phase_merge_gate(ctx: _AuditContext) -> int | None:
         # and unintegratable).
         if (not commits and not branch) or not baseline_ok:
             if not commits and not branch:
+                # Structured signal for the scope-evidence guard
+                # (WL-0MXMR5E3Q002UXD0): the guard reads this flag, never a
+                # match on the human-readable evidence string.
+                ctx.merge_gate_no_evidence = True
                 reason = "no commits/branch resolvable for this item"
             else:
                 reason = (
@@ -17315,6 +17507,17 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     merge_gate_rc = _phase_merge_gate(ctx)
     if merge_gate_rc is not None:
         return None
+
+    # Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0): evaluated immediately
+    # after the merge gate — where the structured "no merge-gate evidence"
+    # signal is known — and BEFORE any Phase 1 model call. An evidence-less
+    # item whose touched-file set carries positive out-of-scope evidence would
+    # otherwise publish a confident verdict about a tree it never touched.
+    # ``AuditScopeError`` reuses the existing handler (non-zero exit, no
+    # persisted report, pre-audit lifecycle restored).
+    scope_evidence_error = _detect_scope_evidence_error(ctx)
+    if scope_evidence_error:
+        raise AuditScopeError(scope_evidence_error)
 
     # Capture the content fingerprint at audit time (SA-0MSKB6US1009CNHT,
     # SA-0MVIDI8E00063OOP): a sha256 over the item's own title + description
