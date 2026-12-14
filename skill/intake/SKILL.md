@@ -70,6 +70,17 @@ released item is never left on a scheduling hold — see the
 [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)
 (canonical wording; cross-referenced, not restated).
 
+**Advance-last rule.** The terminal stage advance is the **last** work-item
+mutation of the session — nothing (no comment, no estimate) follows it. The
+autoplan pre-check posts its decision comment **before** its terminal advance
+(step 11), and step 12 Finishing advances only after the coverage gate, the
+description update and effort/risk.
+
+**`intake_complete` means "brief complete".** It is the precondition for the
+effort_and_risk estimator (SA-0MMRKK51Y17XTWH6) — the brief, the effort/risk
+estimate and the autoplan pre-check are done and the item is ready for
+planning — **not** a completion claim (audit finding 5).
+
 **`startOn` is not a parking mechanism.** A session must not set `startOn`
 except for a real, time-based dependency (an external dated event, a
 release/maintenance window, or a dependent system's availability), and must
@@ -231,8 +242,10 @@ Write the final draft to the work item description:
 python3 $(skill_path intake)/scripts/intake.py finish <work-item-id> --description-file .worklog/tmp/intake-draft-<title>-<work-item-id>.md
 ```
 
-**AC coverage verification:** After updating the description, run the
-AC coverage review. It is a **verdict-only gate** and never advances the stage
+**AC coverage verification (agent-run, separate from `intake.py`):** After
+updating the description, run the AC coverage review yourself — `intake.py
+finish` only applies the description file and advances the stage; it does
+**not** call `apply_coverage_review` (audit finding 10). It is a **verdict-only gate** and never advances the stage
 (there is no `target_stage`, no `advanced` key); the stage advance is deferred
 to the **last** work-item mutation of the session (step 12 Finishing), after
 effort/risk and the autoplan pre-check. Both sides are read through
@@ -275,12 +288,22 @@ advance so planning runs — the **fail-safe** path. `no_op` (already
 `plan_complete` or later) writes nothing, so re-runs never regress or duplicate.
 Safe to re-run at any time.
 
+**Ordering (advance last):** on the `skip` path the decision comment is posted
+**before** the terminal `plan_complete` advance, so the advance is the last
+`wl` mutation of the autoplan flow; a re-run after a failed advance retries it
+without duplicating the comment (SA-0MXN5YBS900141B0).
+
 ### 12. Finishing (must do as the final step only)
 
 - If the autoplan pre-check returned `unchanged` (planning is required), advance
 the stage now — this is the session's **last** work-item mutation, after the
 coverage gate, the description update and effort/risk:
   `StatusLifecycle.update_status(<work-item-id>, "open", stage="intake_complete")`
+
+  `intake_complete` means **brief complete** — the precondition for the
+  effort_and_risk estimator (SA-0MMRKK51Y17XTWH6), not a completion claim
+  (audit finding 5). Nothing may mutate the item after this advance ("advance
+  last").
 - `wl sync` to sync changes. On a repo with **no commits yet** `wl sync` fails (unborn HEAD) — create an initial commit (`git commit --allow-empty -m "chore: initial"`) or use `wl sync --no-push`. See `docs/dev/worklog-sync.md`.
 - `wl show <work-item-id>` (not `--json`); remove the temp draft file.
 - Output a structured summary (`# Objective`, `# Acceptance Criteria`, `# Effort and Risk`; full template in [docs/dev/intake-skill-reference.md](../../docs/dev/intake-skill-reference.md)). The AC list always includes at least one testing/validation criterion; "All related documentation is updated..."; and "Full project test suite must pass with the new changes." CHANGELOG.md is **excluded** (managed by the ship release pipeline); do not include CI/CD pipeline tests.

@@ -24,8 +24,9 @@ effort/risk estimate and *before* the finishing step. It consumes the
 canonical decision logic from ``skill/plan/plan_helpers.py`` (no duplicated
 threshold constants) and applies the fail-safe rules:
 
-* decision ``skip`` → advance the stage to ``plan_complete`` with status
-  ``open`` and the assignee released (no separate ``/plan`` session needed);
+* decision ``skip`` → record the decision comment, then advance the stage to
+  ``plan_complete`` with status ``open`` and the assignee released (no
+  separate ``/plan`` session needed); the advance is the flow's last mutation;
 * decision ``plan``/``error``/unknown estimate → leave the stage untouched so
   planning still runs (never skip silently);
 * the item is already at ``plan_complete`` or later → no-op (never regress).
@@ -257,8 +258,10 @@ def cmd_autoplan(item_id: str) -> dict:
 
     Behaviour (fail-safe by design):
 
-    * ``skip`` → advance ``stage=plan_complete`` with ``status=open`` and the
-      assignee released, and record the decision as a comment (AC2);
+    * ``skip`` → record the decision as a comment, then advance
+      ``stage=plan_complete`` with ``status=open`` and the assignee released;
+      the comment precedes the advance, so the advance is the flow's last
+      mutation (AC2, SA-0MXN5YBS900141B0);
     * ``plan`` / ``error`` / unknown effort-risk → leave the stage untouched so
       planning still runs (AC3);
     * the item is already at ``plan_complete`` or later → no-op, never regress
@@ -333,12 +336,15 @@ def cmd_autoplan(item_id: str) -> dict:
         }
 
     # Decision ``skip``: planning is not required, so advance past it.
+    # Post the decision comment FIRST: the stage advance is the flow's last
+    # mutation ("advance last", SA-0MXN5YBS900141B0), and a failed advance is
+    # then retryable on re-run — the comment marker keeps it from duplicating.
+    _append_autoplan_comment(item_id, outcome, effort, risk)
     # Direct durable write (not a StatusLifecycle exit): the explicit
     # ``assignee=""`` releases the claim per the assignee-release invariant.
     StatusLifecycle.update_status(
         item_id, "open", stage="plan_complete", assignee=""
     )
-    _append_autoplan_comment(item_id, outcome, effort, risk)
     LOG.info(
         "Intake autoplan pre-check advanced %s to plan_complete (effort=%s risk=%s)",
         item_id, effort, risk,
@@ -469,7 +475,9 @@ def _append_autoplan_comment(
     A deterministic hash marker derived from the decision values is embedded in
     the comment; a comment carrying the same marker means the record already
     exists and nothing is posted. Comment failures are logged and swallowed —
-    the stage transition is the primary effect and must not be lost.
+    the stage transition is the primary effect and must not be lost. Callers
+    post this **before** the stage advance so the advance stays the flow's
+    last mutation.
 
     Args:
         item_id: The work item ID.
