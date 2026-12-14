@@ -73,7 +73,7 @@ assignee (SA-0MW7QTAHW0030FGV):
 | Identity | Written by | Meaning | Released? |
 |---|---|---|---|
 | `Map` (`WORKLOG_PRODUCER_ASSIGNEE`, `PRODUCER_ASSIGNEE_DEFAULT`) | the producer / intake creation | the producer identity — a claim while a session is active | yes — every terminal outcome, the session backstop and the TTL reaper |
-| `dispatcher` (`DISPATCHER_ASSIGNEE_DEFAULT`) | the herdr downtime dispatcher, when it auto-dispatches an item | "an agent is on it" | yes — every terminal outcome, and the TTL reaper |
+| the dispatcher-claim family: legacy `dispatcher` (`DISPATCHER_ASSIGNEE_DEFAULT`) and the skill-derived `Audit (D)` / `Implement (D)` / `Plan (D)` / `Intake (D)` / `Risk-effort (D)` (`DISPATCHER_CLAIM_ASSIGNEES`) | the herdr downtime dispatcher, when it auto-dispatches an item | "an agent is on it" | yes — every terminal outcome, and the TTL reaper |
 | any other value (`implement`, `plan`, `audit`, …) | an agent session | an agent claim | yes — every terminal outcome, and the TTL reaper |
 
 An item also counts as held when it carries `needsProducerReview`. That flag
@@ -84,20 +84,28 @@ after its claim is released.
 The dispatcher originally claimed with `Map`. An auto-dispatched claim was then
 indistinguishable from the producer identity: sessions preserved it, the reaper
 never reaped it, and the item was stranded as a scheduling hold with no agent
-working (WL-0MVR8GDJ3008WY3Y was the first casualty). The identity is now its
-own value, single-sourced on both sides of the split:
+working (WL-0MVR8GDJ3008WY3Y was the first casualty). The identity is now a
+closed family — the skill it started in the claim (e.g. `Implement (D)`, the
+`(D)` marker recording who set the claim) plus the legacy `dispatcher` literal
+still carried by in-flight items — single-sourced on both sides of the split:
 
 - Python: `skill/shared/claim_release.py` (`DISPATCHER_ASSIGNEE_DEFAULT`,
+  `DISPATCHER_CLAIM_ASSIGNEES`, `DISPATCHER_CLAIM_FAMILY`,
   `is_dispatcher_assignee`, `should_release_assignee`);
-- TypeScript: `DISPATCHER_ASSIGNEE` in ContextHub's
-  `packages/herdr/src/index.claim.ts`, which also makes the dispatch gates
-  (`isAssigneeHeld`) and the all-held-window attribution treat the claim as
-  free rather than held.
+- TypeScript: `DISPATCHER_ASSIGNEE` / `dispatcherClaimAssignees` /
+  `isDispatcherAssignee` in ContextHub's
+  `packages/herdr/src/assignee-identities.ts`, which also makes the dispatch
+  gates (`isAssigneeHeld`) and the all-held-window attribution treat the claim
+  as free rather than held.
 
-A `dispatcher` claim therefore behaves exactly like an agent claim here: it is
-never a protected hold and never a bypass of any gate. A `Map` claim behaves
-the same way for release purposes — leaving it behind after a run strands the
-item, which is why every terminal outcome releases it.
+Both predicates normalise the same way (trim the ends, collapse internal
+whitespace, casefold), so the Python and TypeScript sides agree on the whole
+value set. A dispatcher claim therefore behaves exactly like an agent claim
+here: it is never a protected hold and never a bypass of any gate. The legacy
+`dispatcher` value stays readable (deprecated for new writes) until in-flight
+items age out. A `Map` claim behaves the same way for release purposes —
+leaving it behind after a run strands the item, which is why every terminal
+outcome releases it.
 
 ## 1. The lifecycle transition (`StatusLifecycle`)
 
@@ -122,7 +130,7 @@ The decision uses the one predicate,
 the backstops below can never disagree about what a claim is.
 
 **Released:** every non-empty assignee, including the producer identity
-`Map` and the `dispatcher` claim (§0). **Preserved:** the
+`Map` and every member of the dispatcher-claim family (§0). **Preserved:** the
 `needsProducerReview` flag — the sole persistent hold. A release never clears
 it, so a review item remains observable for the producer after its assignee is
 released.
@@ -293,10 +301,12 @@ through `wl show` to prove the item was dispatchable again.
 - `tests/test_effort_and_risk_e2e_status.py` — the direct-write release
   against a real `wl` store (pre-claim → run → empty assignee, status/stage
   preserved).
-- `skill/shared/tests/test_claim_release.py` — predicate, session backstop,
-  interrupting signal (real store), reaper release/idempotence/preservation,
-  the `dispatcher` claim identity (released, never protected), and the release
-  of the producer identity `Map` on both a normal and a
+- `skill/shared/tests/test_claim_release.py` — predicate (the full
+  dispatcher-claim family: accepted and rejected values, case and whitespace
+  normalisation), session backstop, interrupting signal (real store), reaper
+  release/idempotence/preservation, the `dispatcher` and `Implement (D)` claim
+  identities (released, never protected, review flag preserved), and the
+  release of the producer identity `Map` on both a normal and a
   `needsProducerReview` item.
 - `skill/shared/tests/test_worklog_sync.py` — the post-sync reaper hook.
 - `skill/report/tests/test_render_report.py` — the end-of-session backstop.

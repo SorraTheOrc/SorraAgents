@@ -194,6 +194,17 @@ SA-0MT4DFE8Y004J8SP):
 > `docs/dev/assignee-release.md`. `project_agents` and `skills_prose` are
 > unchanged. Conscious, recorded revision — the ratchet stays.
 
+> **Dispatcher claim family bump (2026-12-14, SA-0MXNBZ02M007VUDG /
+> WL-0MXL332W9005IV3T):** the "Assignee release invariant" claim paragraph
+> now names the whole dispatcher-claim family — the skill-derived
+> `Audit (D)` / `Implement (D)` / `Plan (D)` / `Intake (D)` / `Risk-effort (D)`
+> values plus the legacy `dispatcher` literal — adding 297 B to
+> `AGENTS_GLOBAL.md` (`global_agents 18039` → `18336`; `total 24801` →
+> `25098`); `project_agents` and `skills_prose` are unchanged. The family is
+> one closed predicate shared with the TypeScript `isDispatcherAssignee`, so
+> it is mandatory always-read content; the thresholds were regenerated to the
+> accepted surface. Conscious, recorded revision — the ratchet stays.
+
 ### Implement SKILL.md body gate (SA-0MVYDCUWA001Z8K0)
 
 The implement skill's `SKILL.md` is inlined verbatim into **every**

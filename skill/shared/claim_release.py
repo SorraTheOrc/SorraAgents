@@ -43,10 +43,15 @@ released on every terminal outcome**. The producer's persistent hold is the
   for release purposes: a lingering ``Map`` after a skill run is
   indistinguishable from a stranded claim, so it is released like any other
   assignee (SA-0MW7QTAHW0030FGV);
-* ``dispatcher`` (:data:`DISPATCHER_ASSIGNEE_DEFAULT`) — the herdr downtime
-  dispatcher's claim, recorded when it auto-dispatches a work item
-  (WL-0MW51OB1Y0073TLG). It means "an agent is on it", **not** "the producer
-  parked it", so it is released exactly like an agent claim;
+* the dispatcher-claim family (:data:`DISPATCHER_CLAIM_FAMILY`) — the legacy
+  ``dispatcher`` literal (:data:`DISPATCHER_ASSIGNEE_DEFAULT`) plus the
+  skill-derived ``Audit (D)`` / ``Implement (D)`` / ``Plan (D)`` /
+  ``Intake (D)`` / ``Risk-effort (D)`` values the herdr downtime dispatcher
+  writes when it auto-dispatches a work item (WL-0MXL32NYG009SOTL; Python side
+  SA-0MXNBZ02M007VUDG). Every member means "an agent is on it", **not** "the
+  producer parked it", so it is released exactly like an agent claim; the
+  legacy ``dispatcher`` value stays readable (deprecated for new writes) until
+  in-flight items age out;
 * any other value — an agent identity (``implement``, ``plan``, …): released.
 
 The dispatcher used to claim with ``Map``, which made an auto-dispatched claim
@@ -115,15 +120,55 @@ PRODUCER_ASSIGNEE_ENV = "WORKLOG_PRODUCER_ASSIGNEE"
 #: ``needsProducerReview`` is the sole persistent-hold signal.
 PRODUCER_ASSIGNEE_DEFAULT = "Map"
 
-#: The herdr downtime dispatcher's claim identity (WL-0MW51OB1Y0073TLG).
+#: The herdr downtime dispatcher's LEGACY claim identity (WL-0MW51OB1Y0073TLG).
 #:
 #: Deliberately NOT the producer sentinel: ``dispatcher`` is a claim ("an agent
 #: is on it"), so :func:`should_release_assignee` releases it and
-#: :func:`reap_stale_claims` reaps it like any other agent claim. The
-#: TypeScript counterpart is ``DISPATCHER_ASSIGNEE`` in the herdr claim module
-#: (ContextHub, ``packages/herdr/src/index.claim.ts``); both sides must name the
-#: same value.
+#: :func:`reap_stale_claims` reaps it like any other agent claim. **Deprecated
+#: for new writes** (WL-0MXL32NYG009SOTL / SA-0MXNBZ02M007VUDG): the dispatcher
+#: now writes a skill-derived member of :data:`DISPATCHER_CLAIM_ASSIGNEES`, but
+#: this legacy value stays readable as a member of the claim family until
+#: in-flight items age out. The TypeScript counterpart is ``DISPATCHER_ASSIGNEE``
+#: in ContextHub's ``packages/herdr/src/assignee-identities.ts``; both sides
+#: must name the same value.
 DISPATCHER_ASSIGNEE_DEFAULT = "dispatcher"
+
+#: Skill-derived dispatcher claims, one per dispatched skill kind
+#: (WL-0MXL32NYG009SOTL): the skill name in title case, a single space, then
+#: the ``(D)`` marker that records *who set the claim*. This tuple MUST match
+#: the TypeScript ``dispatcherClaimAssignees`` map in ContextHub's
+#: ``packages/herdr/src/assignee-identities.ts`` — the two sides are one
+#: closed family, so a new tier cannot ship on only one side.
+DISPATCHER_CLAIM_ASSIGNEES = (
+    "Audit (D)",
+    "Implement (D)",
+    "Plan (D)",
+    "Intake (D)",
+    "Risk-effort (D)",
+)
+
+#: The whole dispatcher-claim family: the legacy literal plus every
+#: skill-derived ``* (D)`` value. Membership is compared through
+#: :func:`_normalise_claim`, so callers never re-derive the family inline.
+DISPATCHER_CLAIM_FAMILY = (
+    DISPATCHER_ASSIGNEE_DEFAULT,
+    *DISPATCHER_CLAIM_ASSIGNEES,
+)
+
+
+def _normalise_claim(assignee: str) -> str:
+    """Normalise an assignee for dispatcher-family comparison.
+
+    Mirrors the TypeScript ``normaliseClaim``: trim the ends, collapse internal
+    whitespace runs (spaces, tabs, newlines) to one space, and casefold.
+    """
+    return " ".join(assignee.split()).casefold()
+
+
+#: Pre-normalised family membership set (built once, like the TS ``Set``).
+_DISPATCHER_CLAIM_FAMILY_NORMALISED = frozenset(
+    _normalise_claim(member) for member in DISPATCHER_CLAIM_FAMILY
+)
 
 #: Environment variable overriding the reaper TTL (hours).
 REAPER_TTL_ENV = "WORKLOG_CLAIM_REAPER_TTL_HOURS"
@@ -200,10 +245,19 @@ def is_producer_assignee(assignee: object) -> bool:
 
 
 def is_dispatcher_assignee(assignee: object) -> bool:
-    """True when *assignee* names the auto-dispatcher's claim."""
+    """True when *assignee* names ANY member of the auto-dispatcher's claim.
+
+    The family is the legacy ``dispatcher`` literal plus the skill-derived
+    ``Audit (D)`` / ``Implement (D)`` / ``Plan (D)`` / ``Intake (D)`` /
+    ``Risk-effort (D)`` values (:data:`DISPATCHER_CLAIM_FAMILY`), matched
+    case-insensitively with surrounding and internal whitespace tolerated — the
+    same normalisation as the TypeScript ``isDispatcherAssignee`` in
+    ContextHub's ``packages/herdr/src/assignee-identities.ts``. A non-string
+    (``None`` included) is never a claim.
+    """
     if not isinstance(assignee, str):
         return False
-    return assignee.strip().casefold() == DISPATCHER_ASSIGNEE_DEFAULT.casefold()
+    return _normalise_claim(assignee) in _DISPATCHER_CLAIM_FAMILY_NORMALISED
 
 
 def is_deleted(item: dict[str, Any]) -> bool:
@@ -219,7 +273,8 @@ def should_release_assignee(item: dict[str, Any]) -> bool:
     The single predicate shared by every release path (the lifecycle
     transition, the session backstop and the reaper). **Every** non-empty
     assignee is released, including the producer identity ``Map`` and the
-    auto-dispatcher's ``dispatcher`` claim: the producer decided that ``Map``
+    auto-dispatcher's claim (any member of :data:`DISPATCHER_CLAIM_FAMILY`):
+    the producer decided that ``Map``
     is not a persistent hold, so a lingering ``Map`` after a skill run is
     indistinguishable from a stranded claim and would block dispatch
     (SA-0MW7QTAHW0030FGV). ``needsProducerReview`` is the sole persistent hold
