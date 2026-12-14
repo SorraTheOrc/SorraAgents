@@ -2465,6 +2465,89 @@ def _actually_read_attestation(read_root: Path | None) -> str:
     )
 
 
+#: ``## Audit Scope`` report heading and the recorded-top-level line prefix
+#: (LP-0MVZ6R5H8007NYLR AC4): every persisted report records the git
+#: top-level of the root its model session actually read.
+_AUDIT_SCOPE_HEADING = "## Audit Scope"
+_AUDIT_SCOPE_TOP_LEVEL_PREFIX = "Git top-level:"
+#: Fail-safe marker :func:`_actually_read_attestation` emits when the read
+#: root has no git identity; it records nothing a comparison can use.
+_AUDIT_SCOPE_UNAVAILABLE = "<unavailable>"
+
+
+def _extract_recorded_audit_scope(raw_output: str | None) -> str | None:
+    """Return the ``Git top-level:`` path a persisted report recorded.
+
+    The recorded-scope counterpart of :func:`_actually_read_attestation`.
+    Reports assembled today carry a ``## Audit Scope`` block, but legacy and
+    manual reports predate it. Only a ``Git top-level:`` line *inside* that
+    section counts (the attestation line is not, by itself, the recorded
+    scope), and the section ends at the next ``## `` heading.
+
+    Returns the recorded path, or ``None`` when the report records no usable
+    scope: no block (legacy report), an unparseable block (including a
+    repeated heading), the ``<unavailable>`` fail-safe marker, or an empty
+    value. ``None`` means "not recorded", never "the current checkout" —
+    the caller owns the staleness policy.
+    """
+    if not raw_output:
+        return None
+    in_scope = False
+    for line in raw_output.splitlines():
+        stripped = line.strip()
+        if not in_scope:
+            if stripped == _AUDIT_SCOPE_HEADING:
+                in_scope = True
+            continue
+        if stripped.startswith("## "):
+            return None  # the next section ends the scope block
+        if not stripped.startswith(_AUDIT_SCOPE_TOP_LEVEL_PREFIX):
+            continue
+        value = stripped[len(_AUDIT_SCOPE_TOP_LEVEL_PREFIX):].strip()
+        if not value or value == _AUDIT_SCOPE_UNAVAILABLE:
+            return None
+        return value
+    return None
+
+
+def _same_audit_scope(recorded_top_level: str | None,
+                      current_root: Path | str | None) -> bool:
+    """True when a recorded audit scope names *current_root*'s repository.
+
+    Compares **repository identity** via :func:`_same_git_repository`
+    (``git rev-parse --git-common-dir``), never the recorded
+    ``--show-toplevel`` string. This is the worktree-parity rule: an audit
+    run in a worktree of the audited repository
+    (``<root>/.worklog/worktrees/…``) records the worktree's top-level — a
+    *different path* from the main checkout's, yet the same repository. A
+    string comparison would mark that honest audit stale; identity is the
+    parity that matters, and it equally accepts the other direction (a main
+    checkout reading an audit recorded from its worktree).
+
+    Returns ``True`` only when both sides resolve to the same repository.
+    Any unusable input — no recorded scope, a non-absolute or marker value,
+    a vanished root, or any git failure — returns ``False`` (fail stale,
+    never fail fresh): an unprovable match must re-run the audit.
+
+    Read-only and cheap: at most one local ``git rev-parse
+    --git-common-dir`` query per side, no ``wl`` invocation, no persistence,
+    no model call.
+    """
+    if not recorded_top_level or not current_root:
+        return False
+    try:
+        recorded = Path(recorded_top_level).expanduser()
+        current = Path(current_root).expanduser()
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return False
+    # A recorded ``--show-toplevel`` is always an absolute real path; a
+    # marker (``<unavailable>``), a relative fragment or garbage cannot be
+    # compared meaningfully — fail stale without a git query.
+    if not recorded.is_absolute() or not current.is_absolute():
+        return False
+    return _same_git_repository(recorded, current)
+
+
 def _verify_launch_context(issue_id: str,
                            worklog_dir: str | None = None) -> str | None:
     """Return a fatal error only when the item's owner is undeterminable.

@@ -1573,6 +1573,24 @@ Source listing: docs, skill, src, tests
   persisted report — not merely in stdout. The section is the single intended
   report delta for a same-repo run; the file-scope manifest, HEAD attestation
   and verdict are byte-for-byte unchanged (`TestSameRepoCodeRootByteForByte`).
+- **Recorded-scope read/compare helpers (WL-0MXMR0W88007BG61):**
+  `_extract_recorded_audit_scope` reads the `Git top-level:` value back out of
+  a persisted report's `## Audit Scope` block — only a line *inside* the
+  section counts, and a legacy report with no block, an unparseable block, an
+  empty value or the `<unavailable>` marker reads as "not recorded"
+  (`None`). `_same_audit_scope` compares a recorded top-level with a current
+  root by **repository identity** (`git rev-parse --git-common-dir` via
+  `_same_git_repository`), never by a `--show-toplevel` string: a worktree of
+  the audited repository compares equal to its main checkout in both
+  directions, while two unrelated checkouts, a vanished root or any git
+  failure compare `False` (fail stale). Both helpers are read-only and cheap
+  (at most one local git query per side, no `wl` invocation, no persistence,
+  no model call), and the `audit_show_response(..., scope_top_level=…)`
+  fixture models a matching path (the default sentinel), a different path,
+  `None` (no block) and `"<unavailable>"`. **Not yet wired into the freshness
+  gate:** `_check_audit_freshness` keeps its signature and behaviour in this
+  slice, so existing freshness/fingerprint tests keep their meaning; treating
+  a scope mismatch as stale is a later slice.
 - **Diagnostic, not a verdict:** the section records scope; it never affects
   the `Ready to close:` header or any AC verdict. A cross-repo report whose
   scope names the code repository is distinguishable from a mis-scoped one
