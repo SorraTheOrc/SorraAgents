@@ -2603,6 +2603,44 @@ def _audit_scope_stale_reason(raw_output: str | None,
     )
 
 
+def _stored_audit_scope_precheck(runner: Runner, issue_id: str,
+                                 current_scope: Path | str | None,
+                                 worklog_dir: str | None = None) -> str | None:
+    """Return why a stored audit cannot be reused at *current_scope*.
+
+    The pre-F3 ordering probe (WL-0MXMR0YMH0051QMK, parent AC3). ``_phase_gate``
+    calls it BEFORE the green-run/F3 suite resolution so a scope correction — a
+    corrected re-audit pointed at another repository with ``--code-root`` —
+    never pays for a full-suite execution whose evidence the freshness decision
+    then discards (the observed 91-minute run that reprinted another
+    repository's stale verdict).
+
+    The wording is the gate's own (:func:`_audit_scope_stale_reason`), so the
+    printed diagnostic and the freshness gate can never drift apart, and the
+    decision is the gate's too: a non-``None`` reason means "the gate will not
+    reuse the stored report", which is why the caller may skip the suite work
+    without changing the verdict.
+
+    Read-only and cheap: one ``wl audit-show`` plus at most one local
+    ``git rev-parse --git-common-dir`` query per side, no persistence and no
+    model call. Any lookup failure returns ``None`` — the probe must never
+    fabricate staleness; the freshness gate reaches the same conclusion (or
+    re-screens) on its own fetch.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", issue_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return None
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not isinstance(audit, dict):
+        return None  # No stored audit — nothing to scope-compare.
+    raw_output = audit.get("rawOutput")
+    if not raw_output:
+        return None  # No stored report text — no scope was recorded.
+    return _audit_scope_stale_reason(raw_output, current_scope)
+
+
 def _verify_launch_context(issue_id: str,
                            worklog_dir: str | None = None) -> str | None:
     """Return a fatal error only when the item's owner is undeterminable.
@@ -16008,6 +16046,42 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
         "issue_id": issue_id,
     }
 
+    # ------------------------------------------------------------------
+    # WL-0MXMR0YMH0051QMK (parent AC3): take the SCOPE decision BEFORE the
+    # green-run/F3 suite resolution below. The freshness gate used to be
+    # evaluated only after the suite had run, so a corrected re-audit
+    # (``--code-root B`` over a report recorded at A) paid ~90 minutes of
+    # suite evidence that a stale-verdict reprint then discarded.
+    #
+    # Read-only probe (:func:`_stored_audit_scope_precheck`): one
+    # ``wl audit-show`` and at most two local ``git rev-parse`` queries, no
+    # execution, no persistence. A non-None reason means the freshness gate
+    # will not reuse the stored report, so the suite work is pointless —
+    # skip it and let the run re-screen in this same invocation. The verdict
+    # is still the gate's (it receives ``current_scope`` below), so this
+    # reorders evidence collection; it never changes a verdict.
+    #
+    # Scope boundary (documented): the probe resolves the scope only when the
+    # run carries an EXPLICIT code root (``--code-root`` /
+    # ``AUDIT_CODE_ROOT``) — the scope-correction scenario this slice exists
+    # for. A run with no explicit code root keeps the pre-existing
+    # item-data-only meaning at the gate (the cross-repo default-scope work is
+    # WL-0MXMGGFT900783BE), and ``--force`` never consults freshness at all.
+    # ------------------------------------------------------------------
+    scope_precheck_reason: str | None = None
+    current_scope: str | None = str(per_audit_root) if ctx.code_root else None
+    if not force and current_scope is not None:
+        scope_precheck_reason = _stored_audit_scope_precheck(
+            runner, issue_id, current_scope, worklog_dir=worklog_dir,
+        )
+        if scope_precheck_reason is not None:
+            print(
+                f"Audit scope pre-check: {scope_precheck_reason}. Skipping the "
+                f"F3 suite resolution — the stored audit is not reused and "
+                f"this run re-screens against {current_scope}.",
+                file=sys.stderr,
+            )
+
     # Resolve the operator-attested green test run (if any). The attestation
     # is external evidence: the runner NEVER executes the test suite itself
     # (the read-only mandate otherwise remains in force).
@@ -16030,7 +16104,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # augments the operator path (AC7) — a valid --green-run takes precedence.
     auto_green_run_sha = None
     test_skill_run_sha = None
-    if green_run_sha is None:
+    # ``scope_precheck_reason is not None`` (WL-0MXMR0YMH0051QMK): the scope
+    # already disproves reuse, so no green-run query and no F3 execution —
+    # the freshness decision makes no test-skill invocation.
+    if green_run_sha is None and scope_precheck_reason is None:
         auto_block, auto_sha, auto_status = _auto_green_run_outcome(
             runner, cwd=str(per_audit_root),
         )
@@ -16265,7 +16342,15 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                                               worklog_dir=worklog_dir,
                                               work_item=wi,
                                               audit_sink=prior_audit_sink,
-                                              required_strict=ctx.strict)
+                                              required_strict=ctx.strict,
+                                              # WL-0MXMR0YMH0051QMK: an explicit
+                                              # code root makes the recorded
+                                              # scope part of the decision, so
+                                              # the gate itself (not just the
+                                              # pre-check above) can never
+                                              # reprint another repository's
+                                              # report.
+                                              current_scope=current_scope)
         prior_audit = prior_audit_sink or None
         if fresh_report is not None:
             # D1 (SA-0MW2J7NGP006CIEG AC1): a stored report whose own header
