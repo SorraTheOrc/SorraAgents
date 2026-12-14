@@ -37,6 +37,7 @@ from shared.tests.ac_table_fixtures import (
     migrated_payload,
 )
 from shared.tree_coverage import (
+    COVERAGE_COMMENT_MARKER,
     apply_coverage_review,
     compute_coverage,
     extract_acceptance_criteria,
@@ -1582,8 +1583,8 @@ class TestTriageGeneratedChildExemption:
             assert entry["excluded"] is True
             assert entry["ac_count"] == 0
 
-    def test_triage_only_children_advance_stage(self):
-        """``apply_coverage_review`` advances a triage-only parent (AC1)."""
+    def test_triage_only_children_proceed_without_advancing_stage(self):
+        """A triage-only parent proceeds without a stage write (AC1/AC2)."""
         children = [
             {
                 "id": "SA-02",
@@ -1598,11 +1599,10 @@ class TestTriageGeneratedChildExemption:
         }
         result = apply_coverage_review(
             "SA-01",
-            target_stage="plan_complete",
             runner=self._make_runner(children, descriptions),
         )
         assert result["action"] == "proceed"
-        assert result["advanced"] is True
+        assert "advanced" not in result
         assert result["conflicts"] == []
 
     # -- AC2: genuine feature children still coverage-checked -------------
@@ -2450,14 +2450,96 @@ class TestRunNotBeforeChildrenVisibility:
         """``apply_coverage_review`` creates no child when the gated child covers."""
         runner = self._runner()
 
-        result = apply_coverage_review(
-            "SA-01", target_stage="plan_complete", runner=runner
-        )
+        result = apply_coverage_review("SA-01", runner=runner)
 
         assert result["action"] == "proceed"
         assert result["created_children"] == []
         assert runner.created == []
-        assert runner.advanced is True
+        assert "advanced" not in result
+        assert runner.advanced is False
+
+
+# =========================================================================
+# 8b. The coverage review is a pure gate (verdict only, no stage write)
+# =========================================================================
+
+
+class TestCoverageReviewIsAPureGate:
+    """AC1/AC2/AC3: the review reports its verdict and never writes the stage.
+
+    ``apply_coverage_review`` used to take ``target_stage`` and advance the item
+    on ``proceed``/``auto_close``, which let a plan reach ``plan_complete``
+    before its children, estimates and plan comment existed. It is a
+    verdict-only gate now: the plan/intake skills advance the stage themselves
+    as their last work-item mutation.
+    """
+
+    _COVERING_PARENT = (
+        "## Acceptance Criteria\n"
+        "- Support user authentication via OAuth login\n"
+    )
+    _GAP_PARENT = (
+        "## Acceptance Criteria\n"
+        "- Support user authentication via OAuth login\n"
+    )
+    _STOP_PARENT = "## Acceptance Criteria\n- System must encrypt all data at rest\n"
+    _UNRELATED_CHILD = "## Acceptance Criteria\n- User can view profile\n"
+
+    def _runner(
+        self, parent_description: str, child_description: str
+    ) -> "_ProseRunner":
+        return _ProseRunner(
+            {"SA-01": parent_description, "SA-02": child_description},
+            children={"SA-01": [{"id": "SA-02", "title": "Child"}]},
+        )
+
+    def test_proceed_records_the_verdict_without_a_stage_write(self):
+        runner = self._runner(self._COVERING_PARENT, self._COVERING_PARENT)
+
+        result = apply_coverage_review("SA-01", runner=runner)
+
+        assert result["action"] == "proceed"
+        assert result["review"]["recommendation"] == "proceed"
+        assert "advanced" not in result
+        assert runner.advanced is False
+
+    def test_auto_close_records_the_verdict_without_a_stage_write(self):
+        runner = self._runner(
+            self._GAP_PARENT, "## Acceptance Criteria\n- OAuth support\n"
+        )
+
+        result = apply_coverage_review("SA-01", runner=runner)
+
+        assert result["action"] == "auto_close"
+        assert len(result["created_children"]) == 1
+        assert "advanced" not in result
+        assert runner.advanced is False
+        assert any(
+            COVERAGE_COMMENT_MARKER in body and "auto-closed" in body
+            for body in runner.comments
+        )
+
+    def test_stop_records_the_verdict_without_a_stage_write(self):
+        runner = self._runner(self._STOP_PARENT, self._UNRELATED_CHILD)
+
+        result = apply_coverage_review("SA-01", runner=runner)
+
+        assert result["action"] == "stop"
+        assert result["created_children"] == []
+        assert "advanced" not in result
+        assert runner.advanced is False
+        assert any(
+            COVERAGE_COMMENT_MARKER in body and "stopped" in body
+            for body in runner.comments
+        )
+
+    def test_target_stage_argument_is_removed_from_the_contract(self):
+        runner = self._runner(self._COVERING_PARENT, self._COVERING_PARENT)
+
+        with pytest.raises(TypeError):
+            apply_coverage_review(
+                "SA-01", target_stage="plan_complete", runner=runner
+            )
 
 
 # =========================================================================
@@ -2658,12 +2740,12 @@ class TestKeyFilesBlockCoverageReview:
     def test_apply_creates_no_file_path_titled_child(self):
         runner = self._runner()
 
-        result = apply_coverage_review(
-            "SA-01", target_stage="plan_complete", runner=runner
-        )
+        result = apply_coverage_review("SA-01", runner=runner)
 
         assert result["action"] == "proceed"
         assert result["created_children"] == []
         assert runner.created == []
+        assert "advanced" not in result
+        assert runner.advanced is False
         assert not any(title.startswith("Close coverage gap:") for title in runner.created)
         assert not any("tree_coverage.py" in title for title in runner.created)

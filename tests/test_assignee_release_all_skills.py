@@ -61,7 +61,7 @@ if str(REPO_ROOT) not in sys.path:
 from audit.scripts import audit_runner, verify_context_reduction
 from intake.scripts import intake
 from refactor.scripts import refactor
-from shared import status_lifecycle, tree_coverage
+from shared import status_lifecycle
 
 from skill.implement.scripts import implement
 
@@ -1317,11 +1317,6 @@ def _exercise_effort_and_risk(store: FakeWorklogStore, tmp_path: Path) -> None:
         effort_and_risk_run_skill.main()
 
 
-def _exercise_tree_coverage(store: FakeWorklogStore, tmp_path: Path) -> None:
-    """Advance the stage through tree coverage's shared lifecycle helper."""
-    tree_coverage._advance_stage("SA-MATRIXRO", "plan_complete", runner=store.runner)
-
-
 READ_ONLY_CALLERS: tuple[ReadOnlyCaller, ...] = (
     ReadOnlyCaller(
         name="find-related read-only analysis",
@@ -1337,11 +1332,6 @@ READ_ONLY_CALLERS: tuple[ReadOnlyCaller, ...] = (
         name="effort-and-risk estimate wrapper",
         source="effort-and-risk/scripts/run_skill.py",
         exercise=_exercise_effort_and_risk,
-    ),
-    ReadOnlyCaller(
-        name="tree-coverage stage advance",
-        source="shared/tree_coverage.py",
-        exercise=_exercise_tree_coverage,
     ),
 )
 
@@ -1387,10 +1377,10 @@ def test_read_only_callers_never_acquire_an_assignee(
 # ---------------------------------------------------------------------------
 
 #: The read-only callers whose lifecycle can *release* a pre-existing claim.
-#: All four run a terminal status transition: the two ``restore_on_exit``
-#: lifecycles through the context manager, and ``effort-and-risk`` /
-#: ``tree-coverage`` through the direct ``update_status`` choke point
-#: (SA-0MW0F91KN004J06U).
+#: All three run a terminal status transition: the two ``restore_on_exit``
+#: lifecycles through the context manager, and ``effort-and-risk`` through the
+#: direct ``update_status`` choke point (SA-0MW0F91KN004J06U). The AC-coverage
+#: gate no longer writes a stage (SA-0MXN5Y46N007SN78), so it is not a row.
 EXTERNALLY_PRE_CLAIMED_ROWS: tuple[ReadOnlyCaller, ...] = (
     ReadOnlyCaller(
         name="find-related read-only analysis (externally pre-claimed)",
@@ -1406,11 +1396,6 @@ EXTERNALLY_PRE_CLAIMED_ROWS: tuple[ReadOnlyCaller, ...] = (
         name="effort-and-risk estimate wrapper (externally pre-claimed)",
         source="effort-and-risk/scripts/run_skill.py",
         exercise=_exercise_effort_and_risk,
-    ),
-    ReadOnlyCaller(
-        name="tree-coverage stage advance (externally pre-claimed)",
-        source="shared/tree_coverage.py",
-        exercise=_exercise_tree_coverage,
     ),
 )
 

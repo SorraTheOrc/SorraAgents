@@ -284,7 +284,7 @@ through `wl show` to prove the item was dispatchable again.
   pre-claimed agent assignee** (the workflow pre-claim) and the **producer
   identity `Map`** (the stranded case from SA-0MW7QTAHW0030FGV). It includes
   the prose-only `plan` row and the read-only callers that release through a
-  direct `update_status` (`effort-and-risk`, `tree_coverage._advance_stage`).
+  direct `update_status` (`effort-and-risk`).
 - `skill/shared/test_status_lifecycle.py` — the widened lifecycle release
   (externally set claim, failure/rollback, `restore_on_exit`), the release of
   the producer identity `Map`, `needsProducerReview` flag preservation, **and**

@@ -231,20 +231,23 @@ Write the final draft to the work item description:
 python3 $(skill_path intake)/scripts/intake.py finish <work-item-id> --description-file .worklog/tmp/intake-draft-<title>-<work-item-id>.md
 ```
 
-**AC coverage verification:** After updating the description, run and apply the
-AC coverage review. Both sides are read through `fetch_acceptance_criteria`
-(table first, prose fallback); table-backed criteria are matched by row
-identity, and a parent `met` row never counts as a gap (status is advisory —
-it can only remove a gap, never gate closure):
+**AC coverage verification:** After updating the description, run the
+AC coverage review. It is a **verdict-only gate** and never advances the stage
+(there is no `target_stage`, no `advanced` key); the stage advance is deferred
+to the **last** work-item mutation of the session (step 12 Finishing), after
+effort/risk and the autoplan pre-check. Both sides are read through
+`fetch_acceptance_criteria` (table first, prose fallback); table-backed criteria
+are matched by row identity, and a parent `met` row never counts as a gap
+(status is advisory — it can only remove a gap, never gate closure):
 
 ```python
 from skill.shared.tree_coverage import apply_coverage_review
-result = apply_coverage_review(<work-item-id>, target_stage="intake_complete")
+result = apply_coverage_review(<work-item-id>)
 ```
 
-`result["action"]` in (`"proceed"`, `"auto_close"`) → stage set to
-`intake_complete` (`status=open`). `result["action"] == "stop"` → **do NOT
-advance**; the item is left `open` with a conflict comment.
+`result["action"]` in (`"proceed"`, `"auto_close"`) → coverage is complete;
+continue to step 10. `result["action"] == "stop"` → **do NOT advance**; the item
+is left `open` with a conflict comment (SA-0MXN5Y46N007SN78).
 
 ### 10. Calculate Effort and Risk (agent responsibility; must follow)
 
@@ -267,12 +270,17 @@ python3 $(skill_path intake)/scripts/intake.py autoplan <work-item-id>
 Outcomes (JSON `action`): `advanced` (helper returned `skip` — effort Extra
 Small/Small **and** risk Low) advances to `plan_complete` with `status=open`,
 releases the assignee and records the decision; do **not** run `/skill:plan`.
-`unchanged` (plan/error/unknown) keeps `intake_complete` so planning runs —
-the **fail-safe** path. `no_op` (already `plan_complete` or later) writes
-nothing, so re-runs never regress or duplicate. Safe to re-run at any time.
+`unchanged` (plan/error/unknown) leaves the stage untouched for the Finishing
+advance so planning runs — the **fail-safe** path. `no_op` (already
+`plan_complete` or later) writes nothing, so re-runs never regress or duplicate.
+Safe to re-run at any time.
 
 ### 12. Finishing (must do as the final step only)
 
+- If the autoplan pre-check returned `unchanged` (planning is required), advance
+the stage now — this is the session's **last** work-item mutation, after the
+coverage gate, the description update and effort/risk:
+  `StatusLifecycle.update_status(<work-item-id>, "open", stage="intake_complete")`
 - `wl sync` to sync changes. On a repo with **no commits yet** `wl sync` fails (unborn HEAD) — create an initial commit (`git commit --allow-empty -m "chore: initial"`) or use `wl sync --no-push`. See `docs/dev/worklog-sync.md`.
 - `wl show <work-item-id>` (not `--json`); remove the temp draft file.
 - Output a structured summary (`# Objective`, `# Acceptance Criteria`, `# Effort and Risk`; full template in [docs/dev/intake-skill-reference.md](../../docs/dev/intake-skill-reference.md)). The AC list always includes at least one testing/validation criterion; "All related documentation is updated..."; and "Full project test suite must pass with the new changes." CHANGELOG.md is **excluded** (managed by the ship release pipeline); do not include CI/CD pipeline tests.

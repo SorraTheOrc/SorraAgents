@@ -889,8 +889,7 @@ explicit durable write:
 **Direct terminal writes release too.** `StatusLifecycle.update_status` — the
 shared choke point every skill status write uses — releases any claim whenever
 the transition leaves the active-work status (`in-progress`). A prose-only
-skill (`plan`), the AC-coverage stage advance
-(`tree_coverage._advance_stage`) and a captured-status restore
+skill (`plan`), the intake autoplan advance and a captured-status restore
 (`effort-and-risk`) therefore cannot reintroduce the hold by omitting an
 explicit `assignee=""`. Every non-empty assignee — including the producer
 identity `Map` — is released; `needsProducerReview` is the sole persistent

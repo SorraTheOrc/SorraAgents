@@ -93,13 +93,13 @@ shared [plan_helpers.py](plan_helpers.py) decision logic.
      directly. Run the **automated review stages** (defined under **Process
      step 6**) against the **existing content** (description and any existing
      children), conservatively fixing only clearly-needed, unambiguous gaps.
-     Output a summary of what each stage checked/found, then mark the item
-     complete and record a summary comment:
-     ```python
-     StatusLifecycle.update_status(work_item_id, "open", stage="plan_complete")
-     ```
+     Output a summary of what each stage checked/found, then record a summary
+     comment and advance the stage **last**:
      ```bash
      wl comment add <work-item-id> --author "plan" --comment "Auto-plan completed with review: effort and risk below threshold. Review summary: [what each stage checked and any changes]" --json
+     ```
+     ```python
+     StatusLifecycle.update_status(work_item_id, "open", stage="plan_complete")
      ```
    - **If `decision == "error"`** (could not fetch; NO writes made) or **the CLI
      fails** (non-zero exit, invalid JSON): default to full planning and log a warning.
@@ -139,8 +139,8 @@ on `false`, proceed to steps 5-6. Semantics:
    - A concise plan block exists → treat as sufficient.
 
    If planning is not needed:
-   - `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
    - `wl comment add <work-item-id> --author Map --comment "Plan auto-complete: sufficiently sized/defined for direct implementation." --json`
+   - then advance the stage **last**: `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
 
    When borderline, err toward auto-complete. Ask only when decomposition is clearly needed.
 
@@ -211,16 +211,24 @@ on `false`, proceed to steps 5-6. Semantics:
    5. **Acceptance & testability review** — ACs pass/fail and testable.
    6. **Polish & handoff review** — plan copy-pasteable and easy to execute.
 
-   **AC coverage review (final step):**
+   **AC coverage review (final step — verdict-only gate):**
 
    ```python
    from skill.shared.tree_coverage import apply_coverage_review
-   result = apply_coverage_review(<work-item-id>, target_stage="plan_complete")
+   result = apply_coverage_review(<work-item-id>)
    ```
 
+   The gate **never advances the stage** (no `target_stage`, no `advanced`
+   key). It records its verdict in `result["action"]` and the coverage comment:
+
    - `proceed` → parent ACs covered; continue to Step 7.
-   - `auto_close` → unambiguous gaps were closed by covering children; a comment records what was auto-closed.
-   - `stop` → unresolvable conflicts; **do NOT advance the stage** — leave `open` with a comment naming the conflicts and uncovered ACs.
+   - `auto_close` → unambiguous gaps were closed by covering children; a comment records what was auto-closed; continue to Step 7.
+   - `stop` → unresolvable conflicts; leave `open` with a comment naming the conflicts and uncovered ACs. Do not advance the stage.
+
+   The stage advance is deferred to the **last** work-item mutation of the
+   session (Finishing), after children, effort/risk and the "Planning Complete"
+   comment. A stage write here would mark the plan complete before that work
+   exists (SA-0MXN5Y46N007SN78).
 
    `test-failure`-tagged children (triage incident fixes) are excluded from the
    comparison and listed in `result["review"]["excluded_children"]`; tag-less
@@ -235,7 +243,10 @@ on `false`, proceed to steps 5-6. Semantics:
    - `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
    - Add dependency edges: `wl dep add <DependentId> <PrereqId>` (implementation depends on its test-authoring item).
    - Idempotent: reuse a child with the same canonical name.
-   - `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`; then `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
+
+   Do **not** advance the stage here. The "Planning Complete" comment and the
+   `plan_complete` advance happen in Finishing, after effort/risk (step 8) and
+   its pre-completion guard (step 8.1) have passed.
 
 8. Calculate Effort and Risk (agent responsibility; **mandatory — cannot skip**)
 
@@ -308,7 +319,12 @@ on `false`, proceed to steps 5-6. Semantics:
 
 ## 8. Finishing (final step only)
 
-- `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`, then `wl sync`.
+All planning work is complete and step 8.1 has passed. The stage advance is the
+**last** work-item mutation of the session, so record the plan comment first:
+
+- `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`
+- then advance: `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
+- `wl sync` (not a work-item mutation).
 - Display the item with `wl show <work-item-id>` (not `--json`).
 - End with: "This completes the Plan process for <work-item-id>".
 

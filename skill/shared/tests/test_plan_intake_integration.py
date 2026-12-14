@@ -9,11 +9,11 @@ patched — only the process cwd is redirected into the temp project.
 Coverage:
 
   - AC1: multi-level tree fetch and dependency-respecting ordering using real
-    ``wl dep`` edges, plus stage advancement via ``apply_coverage_review``.
+    ``wl dep`` edges, plus the verdict-only coverage gate (no stage advance).
   - AC2: per-child intake (via the real intake script) plus coverage
     computation across children.
-  - AC3: auto-close of an unambiguous gap creates a covering child and advances
-    the stage.
+  - AC3: auto-close of an unambiguous gap creates a covering child without
+    advancing the stage.
   - AC4: an unresolvable conflict leaves the item open with a comment and does
     not advance the stage.
   - AC5: re-running the review/apply step is idempotent.
@@ -170,18 +170,18 @@ class TestTreeIterationIntegration:
             "real wl dependency edge must order child_b before child_a"
         )
 
-    def test_apply_advances_stage_when_covered(self, eco_project):
+    def test_apply_reports_verdict_without_advancing_stage(self, eco_project):
         _, store = eco_project
         parent = _create(store, "Parent", ["Feature A login"])
         _create(store, "Child", ["Feature A login"], parent=parent)
 
-        result = apply_coverage_review(parent, target_stage="plan_complete")
+        result = apply_coverage_review(parent)
 
         assert result["action"] == "proceed"
-        assert result["advanced"] is True
+        assert "advanced" not in result
         wi = _show(store, parent)
         assert wi["status"] == "open"
-        assert wi["stage"] == "plan_complete"
+        assert wi["stage"] != "plan_complete"
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ class TestIntakeIntegration:
 
 
 class TestCoverageMutationIntegration:
-    def test_auto_close_creates_child_and_advances(self, eco_project):
+    def test_auto_close_creates_child_without_advancing(self, eco_project):
         _, store = eco_project
         parent = _create(
             store, "Parent", ["Support user authentication via OAuth login"]
@@ -228,17 +228,17 @@ class TestCoverageMutationIntegration:
         assert review["recommendation"] == "auto_close"
         assert review["resolved_gaps"]
 
-        result = apply_coverage_review(parent, target_stage="plan_complete")
+        result = apply_coverage_review(parent)
 
         assert result["action"] == "auto_close"
-        assert result["advanced"] is True
+        assert "advanced" not in result
         assert len(result["created_children"]) == 1
 
-        # The new child covers the parent AC and the stage advanced.
+        # The new child covers the parent AC, but the gate did not advance.
         assert run_coverage_review(parent)["coverage"]["fully_covered"] is True
         wi = _show(store, parent)
         assert wi["status"] == "open"
-        assert wi["stage"] == "plan_complete"
+        assert wi["stage"] != "plan_complete"
         comments = _comment_bodies(store, parent)
         assert any(
             "[tree-coverage-review]" in c and "auto-closed" in c
@@ -254,10 +254,10 @@ class TestCoverageMutationIntegration:
 
         assert run_coverage_review(parent)["recommendation"] == "stop"
 
-        result = apply_coverage_review(parent, target_stage="plan_complete")
+        result = apply_coverage_review(parent)
 
         assert result["action"] == "stop"
-        assert result["advanced"] is False
+        assert "advanced" not in result
         assert result["created_children"] == []
 
         wi = _show(store, parent)
@@ -284,9 +284,9 @@ class TestCoverageReviewIdempotence:
         )
         _create(store, "Child", ["User can view profile"], parent=parent)
 
-        first = apply_coverage_review(parent, target_stage="plan_complete")
+        first = apply_coverage_review(parent)
         comments_after_first = _comment_bodies(store, parent)
-        second = apply_coverage_review(parent, target_stage="plan_complete")
+        second = apply_coverage_review(parent)
         comments_after_second = _comment_bodies(store, parent)
 
         assert first["action"] == second["action"] == "stop"
@@ -300,11 +300,11 @@ class TestCoverageReviewIdempotence:
         )
         _create(store, "Child", ["OAuth support"], parent=parent)
 
-        first = apply_coverage_review(parent, target_stage="plan_complete")
+        first = apply_coverage_review(parent)
         assert first["action"] == "auto_close"
         children_after_first = {c["id"] for c in _children(store, parent)}
 
-        second = apply_coverage_review(parent, target_stage="plan_complete")
+        second = apply_coverage_review(parent)
 
         assert second["action"] == "proceed"
         assert second["created_children"] == []

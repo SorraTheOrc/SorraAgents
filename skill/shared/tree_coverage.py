@@ -82,7 +82,7 @@ _parent_dir = os.path.dirname(_skill_dir)  # .../skills/
 if _parent_dir not in sys.path:
     sys.path.insert(0, _parent_dir)
 
-from shared.status_lifecycle import StatusLifecycle, resolve_worklog_flags
+from shared.status_lifecycle import resolve_worklog_flags
 
 logger = logging.getLogger("tree_coverage")
 
@@ -1642,24 +1642,6 @@ def _create_coverage_child(
     return item.get("id") if isinstance(item, dict) else None
 
 
-def _advance_stage(
-    work_item_id: str,
-    target_stage: str | None,
-    runner: Any | None = None,
-) -> bool:
-    """Advance *work_item_id* to *target_stage* (status ``open``).
-
-    Returns True when a stage was set. Uses :class:`StatusLifecycle` so the
-    transition follows the shared lifecycle rules.
-    """
-    if not target_stage:
-        return False
-    StatusLifecycle.update_status(
-        work_item_id, "open", stage=target_stage, runner=runner
-    )
-    return True
-
-
 def _modified_criteria_note(review: dict[str, Any]) -> str:
     """Render ``modified`` criteria for the review comment.
 
@@ -1684,21 +1666,22 @@ def _modified_criteria_note(review: dict[str, Any]) -> str:
 
 def apply_coverage_review(
     work_item_id: str,
-    target_stage: str | None = None,
     runner: Any | None = None,
 ) -> dict[str, Any]:
-    """Apply the AC coverage review, mutating the worklog where needed.
+    """Apply the AC coverage review: record the verdict, mutate no stage.
 
     Deterministic implementation of the plan/intake skills' "final AC coverage
-    review" step:
+    review" step. It is a **pure gate**: every verdict path records its outcome
+    in the returned dict and the coverage comment and performs **no stage
+    write**, so the calling skill advances the stage itself as the session's
+    last work-item mutation (after its children, estimates and plan comment
+    exist).
 
-      - ``proceed``    — coverage is complete; when *target_stage* is given the
-        item is advanced to that stage (status ``open``).
+      - ``proceed``    — coverage is complete; nothing is mutated.
       - ``auto_close`` — unambiguous gaps are closed by creating a child whose
-        AC restates the uncovered parent AC; a comment records the closure and
-        the item is advanced to *target_stage*.
-      - ``stop``       — unresolvable conflicts are recorded in a comment and
-        the item is **not** advanced (left ``open``).
+        AC restates the uncovered parent AC; a comment records the closure.
+      - ``stop``       — unresolvable conflicts are recorded in a comment; the
+        item is left untouched.
 
     Idempotent: re-running does not create duplicate children or comments, and
     a fully covered tree reports ``proceed``. ``modified`` criteria found in the
@@ -1707,24 +1690,21 @@ def apply_coverage_review(
 
     Arguments:
         work_item_id: The reviewed work item (parent node).
-        target_stage: Stage to set on success (``plan_complete`` for the plan
-            skill, ``intake_complete`` for intake). ``None`` sets no stage.
         runner: Optional test runner.
 
     Returns:
         A dict with ``action`` (``proceed``/``auto_close``/``stop``),
-        ``advanced`` (bool), ``created_children`` (IDs), ``conflicts``, and the
-        raw ``review``.
+        ``created_children`` (IDs), ``conflicts``, and the raw ``review``. The
+        verdict is reported, never applied: there is no stage write and no
+        ``advanced`` key.
     """
     review = run_coverage_review(work_item_id, runner=runner)
     recommendation = review["recommendation"]
 
     if recommendation == "proceed":
-        advanced = _advance_stage(work_item_id, target_stage, runner=runner)
         return {
             "work_item_id": work_item_id,
             "action": "proceed",
-            "advanced": advanced,
             "created_children": [],
             "conflicts": [],
             "review": review,
@@ -1745,11 +1725,9 @@ def apply_coverage_review(
         )
         body += _modified_criteria_note(review)
         _add_comment_if_absent(work_item_id, body, runner=runner)
-        advanced = _advance_stage(work_item_id, target_stage, runner=runner)
         return {
             "work_item_id": work_item_id,
             "action": "auto_close",
-            "advanced": advanced,
             "created_children": created_children,
             "conflicts": [],
             "review": review,
@@ -1765,7 +1743,6 @@ def apply_coverage_review(
     return {
         "work_item_id": work_item_id,
         "action": "stop",
-        "advanced": False,
         "created_children": [],
         "conflicts": conflicts,
         "review": review,
