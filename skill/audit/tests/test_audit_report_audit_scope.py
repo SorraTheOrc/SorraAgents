@@ -27,8 +27,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -228,7 +226,7 @@ class TestPersistedReportAuditScope:
 
 # ---------------------------------------------------------------------------
 # Unresolved-scope statement (WL-0MXMR5V4C005IIDD, red-first child
-# WL-0MXMR5A7I0044DF3).
+# WL-0MXMR5A7I0044DF3; implementation landed here).
 #
 # The ``## Audit Scope`` section must state, in the reader's own words, when
 # the scope could not be verified — including today's consequence-free
@@ -236,13 +234,10 @@ class TestPersistedReportAuditScope:
 # partly absent from the audited root. The statement is additive: the existing
 # ``Code root:`` / ``Worklog root:`` lines stay byte-identical.
 #
-# Red-first convention (see test_audit_runner_producer_review.py): until the
-# implementation child lands the new assertions are guarded by an imperative
-# ``pytest.xfail`` naming it, so the suite stays green (xfailed) instead of
-# red. Once it lands the markers fire no more.
+# The red-first ``pytest.xfail`` guards the test child installed were removed
+# when the implementation landed, so a regression is RED rather than silently
+# xfailed.
 # ---------------------------------------------------------------------------
-
-_IMPLEMENT_REPORT = "WL-0MXMR5V4C005IIDD"
 
 #: The stable phrase the unresolved-scope statement must carry (the child
 #: contract: "an explicit 'scope could not be verified' statement").
@@ -258,6 +253,18 @@ _PARTLY_ABSENT_DESCRIPTION = (
     "## Key Files\n"
     "- `admin/registry.txt`\n"
     "- `docs/missing-guide.md`\n"
+)
+
+#: A docs/admin item whose only Key File exists nowhere: the touched set is
+#: wholly absent from the audited root AND the cross-repo fixture's owning
+#: repo holds no merge-gate evidence for the item, so BOTH unresolved reasons
+#: apply while the run still fails open (no positive out-of-scope evidence).
+_NO_EVIDENCE_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the registry is documented.\n"
+    "\n"
+    "## Key Files\n"
+    "- `docs/only-missing.md`\n"
 )
 
 
@@ -296,11 +303,6 @@ class TestUnresolvedScopeStatement:
         # The placeholder line is retained (additive contract) ...
         assert "<unknown worklog root>" in section, section
         # ... and carries an explicit consequence naming the reason.
-        if _UNRESOLVED_PHRASE not in section.lower():
-            pytest.xfail(
-                "unresolved-scope statement not implemented yet "
-                f"({_IMPLEMENT_REPORT}): {section!r}"
-            )
         assert _UNRESOLVED_PHRASE in section.lower(), section
         assert "worklog" in section.lower(), (
             "the unresolved statement must name the worklog-root reason: "
@@ -339,13 +341,120 @@ class TestUnresolvedScopeStatement:
             "persisted report must contain a '## Audit Scope' section:\n"
             + report
         )
-        if _UNRESOLVED_PHRASE not in section.lower():
-            pytest.xfail(
-                "unresolved-scope statement not implemented yet "
-                f"({_IMPLEMENT_REPORT}): {section!r}"
-            )
         assert _UNRESOLVED_PHRASE in section.lower(), section
         assert "absent" in section.lower(), (
             "the unresolved statement must name the absent-touched-files "
             f"reason: {section!r}"
         )
+
+    def test_no_merge_gate_evidence_emits_unresolved_statement(
+        self, tmp_path,
+    ):
+        """No resolvable merge-gate evidence plus no touched file present in
+        the audited root is an unresolved scope: the persisted section states
+        so and names the merge-gate reason.
+        """
+        worklog_a, repo_a, _repo_b = _make_cross_repo_pair(tmp_path)
+        with mock.patch(
+            "shared.status_lifecycle.SIBLING_SCAN_ROOT",
+            tmp_path / "projects",
+        ):
+            rc, persist_calls = _persisted_report(
+                worklog_dir=worklog_a,
+                git_root=repo_a,
+                description=_NO_EVIDENCE_DESCRIPTION,
+                code_root=None,
+            )
+
+        assert rc == 0, "no positive out-of-scope evidence must fail open"
+        assert persist_calls, "the run must persist exactly one report"
+        _issue_id, report, _kwargs = persist_calls[-1]
+
+        section = _audit_scope_section(report)
+        assert section is not None, (
+            "persisted report must contain a '## Audit Scope' section:\n"
+            + report
+        )
+        assert _UNRESOLVED_PHRASE in section.lower(), section
+        assert "merge gate" in section.lower(), (
+            "the unresolved statement must name the merge-gate reason: "
+            f"{section!r}"
+        )
+
+    def test_unresolved_statement_is_additive_after_scope_lines(
+        self, tmp_path,
+    ):
+        """The existing scope lines stay byte-identical and in order; the
+        unresolved statement is appended as its own trailing line (additive
+        only — report-hash/parity contracts are undisturbed).
+        """
+        worklog_a, repo_a, _repo_b = _make_cross_repo_pair(tmp_path)
+        with mock.patch(
+            "shared.status_lifecycle.SIBLING_SCAN_ROOT",
+            tmp_path / "projects",
+        ):
+            rc, persist_calls = _persisted_report(
+                worklog_dir=worklog_a,
+                git_root=repo_a,
+                description=_PARTLY_ABSENT_DESCRIPTION,
+                code_root=None,
+            )
+
+        assert rc == 0
+        assert persist_calls, "the run must persist exactly one report"
+        _issue_id, report, _kwargs = persist_calls[-1]
+
+        section = _audit_scope_section(report)
+        assert section is not None, report
+        lines = [line for line in section.splitlines() if line.strip()]
+        prefixes = [
+            "Code root: ",
+            "Worklog root: ",
+            "Actually read root: ",
+            "Git top-level: ",
+            "Source listing: ",
+            "Scope verification: ",
+        ]
+        assert len(lines) == len(prefixes), (
+            "the unresolved statement must add exactly one line after the "
+            f"existing scope lines: {lines!r}"
+        )
+        for line, prefix in zip(lines, prefixes):
+            assert line.startswith(prefix), (
+                f"scope line order/content changed: expected {prefix!r} at "
+                f"{line!r} ({lines!r})"
+            )
+        assert _UNRESOLVED_PHRASE in lines[-1].lower(), lines[-1]
+
+    def test_statement_bounds_named_absent_paths(self):
+        """The absent-path list is bounded and deterministic: at most
+        ``_UNRESOLVED_SCOPE_MAX_PATHS`` paths are named, the remainder is
+        counted, and a fully-evidenced run emits no statement at all.
+        """
+        absent = [f"docs/missing-{index}.md" for index in range(7)]
+        ctx = SimpleNamespace(
+            issue_id="OSL-1",
+            merge_gate_no_evidence=True,
+            scope_touched_total=7,
+            scope_touched_absent=absent,
+        )
+        statement = audit_runner._unresolved_scope_statement(
+            ctx, worklog_root_known=True,
+        )
+
+        assert statement is not None, "an absent touched set is unresolved"
+        for path in absent[:audit_runner._UNRESOLVED_SCOPE_MAX_PATHS]:
+            assert path in statement, statement
+        for path in absent[audit_runner._UNRESOLVED_SCOPE_MAX_PATHS:]:
+            assert path not in statement, statement
+        assert "(+2 more)" in statement, statement
+
+        resolved_ctx = SimpleNamespace(
+            issue_id="OSL-1",
+            merge_gate_no_evidence=False,
+            scope_touched_total=1,
+            scope_touched_absent=[],
+        )
+        assert audit_runner._unresolved_scope_statement(
+            resolved_ctx, worklog_root_known=True,
+        ) is None, "a fully-evidenced run must emit no unresolved statement"

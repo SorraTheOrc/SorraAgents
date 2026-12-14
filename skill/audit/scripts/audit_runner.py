@@ -2482,6 +2482,17 @@ AUDIT_SCOPE_NOT_RECORDED_REASON = "stored audit scope not recorded"
 #: repository from the one the gate is evaluating (AC1). The full reason names
 #: both sides so an operator can see why the run re-screened.
 AUDIT_SCOPE_CHANGED_PREFIX = "audit scope changed: recorded "
+#: Placeholder the assembly prints when the worklog root cannot be resolved.
+#: It doubles as the STRUCTURED signal that the scope is unresolved
+#: (WL-0MXMR5V4C005IIDD).
+_AUDIT_SCOPE_UNKNOWN_WORKLOG = "<unknown worklog root>"
+
+#: Additive unresolved-scope statement (WL-0MXMR5V4C005IIDD): the line prefix,
+#: the stable phrase a report reader can search for, and the bounded number of
+#: absent touched paths the statement names before eliding the remainder.
+_UNRESOLVED_SCOPE_PREFIX = "Scope verification:"
+_UNRESOLVED_SCOPE_PHRASE = "could not be verified"
+_UNRESOLVED_SCOPE_MAX_PATHS = 5
 
 
 def _extract_recorded_audit_scope(raw_output: str | None) -> str | None:
@@ -2841,10 +2852,23 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
     except OSError:
         audited_root = Path(audited_root)
 
-    touched = _resolve_touched_files(
+    touched_resolved = _resolve_touched_files(
         ctx.runner, ctx.issue_id, work_item=ctx.work_item,
         comments=ctx.comments,
-    ) or []
+    )
+    touched = touched_resolved or []
+    # Record the absence facts for the persisted report's additive
+    # unresolved-scope statement (WL-0MXMR5V4C005IIDD): the same resolver
+    # call feeds both the abort decision and the reader-visible statement, so
+    # the report spends no second git call and can never disagree with the
+    # guard.
+    ctx.scope_touched_total = (
+        None if touched_resolved is None else len(touched)
+    )
+    ctx.scope_touched_absent = [
+        path for path in touched
+        if not _touched_file_present(path, audited_root)
+    ]
 
     outside: list[tuple[str, Path | None]] = []
     sibling_held: list[tuple[Path, str]] = []
@@ -2919,6 +2943,91 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
         "from that project)."
     )
     return message
+
+
+def _touched_file_present(path: str, audited_root: Path) -> bool:
+    """True when touched-file *path* exists in *audited_root*.
+
+    Bounded, read-only existence probe for the unresolved-scope statement
+    (WL-0MXMR5V4C005IIDD): a repo-relative touched path is joined to the
+    audited root, an absolute one is used as given (``exists()`` follows
+    symlinks). Any ``OSError`` reads as absent — the statement only ever
+    makes the report more cautious.
+    """
+    try:
+        candidate = Path(path).expanduser()
+        probe = candidate if candidate.is_absolute() else audited_root / candidate
+        return probe.exists()
+    except OSError:
+        return False
+
+
+def _unresolved_scope_statement(ctx: _AuditContext, *,
+                                worklog_root_known: bool) -> str | None:
+    """Build the additive ``## Audit Scope`` unresolved-scope statement.
+
+    WL-0MXMR5V4C005IIDD: a persisted report must never read as "correctly
+    scoped" by omission. When the scope could not be verified, the persisted
+    ``## Audit Scope`` section states so explicitly and names the reason(s):
+
+    * the worklog root is unresolved (the consequence-free
+      ``Worklog root: <unknown worklog root>`` line);
+    * the merge gate resolved no commits or branch for the item and no
+      touched file resolves inside the audited root (nothing ties the item
+      to the repository being read);
+    * some of the item's touched files are absent from the audited root
+      (``N of M`` absent — bounded to
+      :data:`_UNRESOLVED_SCOPE_MAX_PATHS` named paths).
+
+    The absent/merge-gate reasons are read from the STRUCTURED facts the
+    scope-evidence guard recorded (``ctx.scope_touched_total`` /
+    ``ctx.scope_touched_absent`` / ``ctx.merge_gate_no_evidence``), never by
+    re-deriving the touched set — one git call, and the report can never
+    disagree with the guard that decided to proceed.
+
+    Returns a single deterministic line, or ``None`` for a fully-evidenced
+    run (no report noise for the normal case). Additive only: the caller keeps
+    the existing ``Code root:`` / ``Worklog root:`` / attestation lines
+    byte-identical and in order.
+    """
+    reasons: list[str] = []
+    if not worklog_root_known:
+        reasons.append(
+            "the worklog root is unresolved "
+            f"(Worklog root: {_AUDIT_SCOPE_UNKNOWN_WORKLOG})"
+        )
+
+    if ctx.merge_gate_no_evidence:
+        total = ctx.scope_touched_total
+        absent = list(ctx.scope_touched_absent)
+        if not total:
+            reasons.append(
+                "the merge gate resolved no commits or branch for "
+                f"{ctx.issue_id} and the touched-file set could not be "
+                "determined"
+            )
+        elif len(absent) == total:
+            reasons.append(
+                "the merge gate resolved no commits or branch for "
+                f"{ctx.issue_id} and none of the {total} touched file(s) "
+                "resolves inside the audited root"
+            )
+        if absent and total:
+            shown = ", ".join(absent[:_UNRESOLVED_SCOPE_MAX_PATHS])
+            hidden = len(absent) - _UNRESOLVED_SCOPE_MAX_PATHS
+            if hidden > 0:
+                shown += f" (+{hidden} more)"
+            reasons.append(
+                f"{len(absent)} of {total} touched file(s) absent from the "
+                f"audited root: {shown}"
+            )
+
+    if not reasons:
+        return None
+    return (
+        f"{_UNRESOLVED_SCOPE_PREFIX} {_UNRESOLVED_SCOPE_PHRASE} — "
+        + "; ".join(reasons) + "."
+    )
 
 
 def _project_top_levels(project_root: Path) -> list[str]:
@@ -13872,6 +13981,22 @@ class _AuditContext:
     human-readable ``merge_gate_evidence`` string, which a wording change
     could silently disable.
     """
+    scope_touched_total: int | None = None
+    """Number of touched-file paths the scope-evidence guard resolved
+    (WL-0MXMR5V4C005IIDD); ``None`` when the set could not be determined.
+
+    Recorded by :func:`_detect_scope_evidence_error` on the evidence-less
+    (merge-gate fail-open) branch — the only branch where absence is
+    meaningful — so the persisted ``## Audit Scope`` statement reuses the
+    guard's single resolver call instead of spending a second git call.
+    """
+    scope_touched_absent: list[str] = field(default_factory=list)
+    """Touched-file paths absent from the effective audited root
+    (WL-0MXMR5V4C005IIDD), in resolver order (already sorted).
+
+    Bounded at report assembly by the unresolved-scope statement; read only
+    together with :attr:`scope_touched_total`.
+    """
     integration_absent_shas: list[str] = field(default_factory=list)
     """Commit shas named by the item that the audited repository cannot
     resolve to a commit object (WL-0MXMR5E3Q002UXD0).
@@ -19615,10 +19740,20 @@ def _phase_report(ctx: _AuditContext) -> int:
             ctx.per_audit_project_root
             if ctx.per_audit_project_root else str(TARGET_PROJECT_ROOT)
         )
+        worklog_root_known = True
         try:
             worklog_root = str(Path(worklog_dir).resolve().parent)
         except (TypeError, ValueError):  # pragma: no cover - defensive
-            worklog_root = "<unknown worklog root>"
+            worklog_root = _AUDIT_SCOPE_UNKNOWN_WORKLOG
+            worklog_root_known = False
+        # Additive unresolved-scope statement (WL-0MXMR5V4C005IIDD): a report
+        # must never read as "correctly scoped" by omission, so an unresolved
+        # run says the scope could not be verified — with its reasons — after
+        # the existing scope lines. Additive only (the lines above stay
+        # byte-identical and in order) and silent for a fully-evidenced run.
+        unresolved_scope = _unresolved_scope_statement(
+            ctx, worklog_root_known=worklog_root_known,
+        )
         audit_scope = (
             "## Audit Scope\n\n"
             f"Code root: {code_root}\n"
@@ -19633,6 +19768,7 @@ def _phase_report(ctx: _AuditContext) -> int:
                 Path(ctx.per_audit_project_root)
                 if ctx.per_audit_project_root else None
             )
+            + (f"\n{unresolved_scope}" if unresolved_scope else "")
         )
 
         def _assemble_report() -> str:

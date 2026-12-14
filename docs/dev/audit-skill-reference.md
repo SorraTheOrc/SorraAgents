@@ -1595,6 +1595,31 @@ Source listing: docs, skill, src, tests
   the `Ready to close:` header or any AC verdict. A cross-repo report whose
   scope names the code repository is distinguishable from a mis-scoped one
   whose scope names only the worklog owner.
+- **Unresolved-scope statement (WL-0MXMR5V4C005IIDD):** a report must never
+  read as *correctly scoped* by omission, so when the scope could not be
+  verified the section gains one additive trailing line beginning
+  `Scope verification: could not be verified — …` and naming every reason
+  that applies:
+  - the worklog root is unresolved (the consequence-free
+    `Worklog root: <unknown worklog root>` line);
+  - the merge gate resolved no commits or branch for the item **and** no
+    touched file resolves inside the audited root (nothing ties the item to
+    the repository being read);
+  - `N of M` touched file(s) are absent from the audited root (at most five
+    paths named, the remainder counted as `(+K more)`).
+
+  The absent/merge-gate facts are the **structured** signals the
+  scope-evidence guard recorded (`_AuditContext.merge_gate_no_evidence`,
+  `scope_touched_total`, `scope_touched_absent`) from its single
+  touched-file resolver call, so the report never spends a second git call
+  and never disagrees with the guard that let the run proceed. The statement
+  is **additive only**: `Code root:`, `Worklog root:` and the actually-read
+  attestation stay byte-identical and in order, a fully-evidenced run emits
+  nothing (no report noise), and it never changes the verdict or exit code
+  (the guard alone aborts, with `Audit scope error`). Built by
+  `_unresolved_scope_statement`; covered by
+  `skill/audit/tests/test_audit_report_audit_scope.py`
+  (`TestUnresolvedScopeStatement`).
 - Parsed by the report-format contract test
   `skill/audit/tests/test_audit_report_audit_scope.py`
   (`TestPersistedReportAuditScope`).
