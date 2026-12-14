@@ -1355,6 +1355,92 @@ content from the worklog by supplying an explicit **code-repository root**:
   any Phase 1 model call. When the touched set is empty/undeterminable the
   check is skipped (fail open) and the FILE SCOPE manifest coverage check
   remains the backstop.
+- **Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0) — additive.** The
+  pre-flight above answers "is the item's touched set entirely absent from the
+  owning repo?"; `_detect_scope_evidence_error()` answers a different question
+  and leaves `_detect_cross_repo_scope_error()`'s absent-file contract
+  unchanged. It runs immediately after the merge gate, when the gate resolved
+  **no** commits *and* no branch for the item — signalled by the structured
+  `_AuditContext.merge_gate_no_evidence` flag, never by matching the
+  human-readable "no commits/branch resolved" evidence string, so a wording
+  change cannot silently disable the guard — **and** the item's touched-file
+  set carries **positive evidence** that the audited root does not hold the
+  work:
+  - a touched path resolving outside the audited root
+    (`_path_is_outside_root` — symlink-resolving, same-repository worktrees
+    inside),
+  - a touched path held by a sibling project root (`_sibling_project_roots`
+    / `_sibling_repo_holds_path`), or
+  - a commit sha named by the item that the audited repository cannot resolve
+    to a commit object (`_AuditContext.integration_absent_shas`, retained by
+    `_resolve_item_integration_evidence` instead of being dropped).
+
+  It **fails closed only on positive evidence**: a path that is merely missing
+  or unresolvable is *no* evidence and keeps today's fail-open, so a same-repo
+  docs/admin item that legitimately carries no merge-gate evidence audits
+  exactly as before. The guard evaluates against the **effective audited root**
+  (`--code-root` when supplied, else the worklog owning root), so a correct
+  explicit code root **suppresses** it and the WL-0MWZI6QJ1004FKHI
+  no-abort-with-code-root contract is preserved; a code root that does not hold
+  the item's files still aborts (operator error worth surfacing). The abort
+  raises `AuditScopeError`, reusing the existing handler: non-zero exit,
+  **zero** `pi` calls, no persisted report, pre-audit lifecycle restored and
+  `needsProducerReview` untouched (a scope error is a launch error, not a
+  producer decision). Its message names the touched paths, the audited root,
+  the likely owning repository(ies) and the suggested `--code-root <repo>`
+  re-run. When the guard lets a run proceed but the scope stayed unresolved,
+  the report still records it — see the *unresolved-scope statement* under
+  *Audit Scope in the report* below.
+
+**Symlinked `skill/**` makes the default scope silently wrong
+(WL-0MXMR5XSF002KKJF).** The failure mode above is the loud one — the item's
+files are simply absent. The quiet variant is a path that escapes the
+repository *through a symlink*. The recorded case is ContextHub's
+`skill/shared -> ~/.pi/agent/skills/shared` → the SorraAgents checkout, so the
+Key File `skill/shared/tree_coverage.py` **exists** in the worklog owner's root
+while its content, its git history and its tests live in SorraAgents. Read the
+shape generically: any symlinked `skill/**`, `packages/**` or vendored
+directory that leaves the owning repository — any path escaping the repository
+through a symlink — makes the default worklog-owner scope silently wrong,
+because:
+
+- **Existence is not evidence.** A touched path existing in the owning root
+  does not prove the scope is correct: `_detect_cross_repo_scope_error()`
+  skips as soon as *any* touched path exists there, and a symlink satisfies
+  that probe. Classify with `_path_is_outside_root()` (which resolves
+  symlinks) instead of an existence check.
+- **No git-derived evidence contradicts it.** The path is *untracked* in the
+  owning repository (`git ls-files -- <path>` returns nothing), so the file
+  scope manifest, the HEAD attestation and the merge gate all resolve to "no
+  evidence" rather than to a contradiction — the merge gate records "no
+  commits/branch resolved for the item" and, before WL-0MXMR5E3Q002UXD0,
+  fail-opens.
+- **The verdict reads as a real rejection.** The audit publishes a specific,
+  plausible, fully-cited `Ready to close: No` about a tree the item never
+  touched. Recorded incident (WL-0MXMGGFT900783BE): an item delivered in
+  SorraAgents was demoted `completed`/`in_review` → `open`/`plan_complete`
+  with `needsProducerReview` because a documentation Key File was "absent from
+  this checkout" — true of ContextHub, false of the repository holding the
+  work.
+
+**Detection signal — read the three together, never individually:**
+
+1. a Key File that exists in the audited root but resolves through a symlink
+   out of it (`readlink -f <path>`, or `_path_is_outside_root()` reporting it
+   *outside*);
+2. the same path untracked in the owning repository (`git ls-files`);
+3. a merge gate that resolved no commits/branch for the item — historically an
+   unevidenced "Merge gate: no commits/branch resolved" line only, and from
+   WL-0MXMR5V4C005IIDD an explicit
+   `Scope verification: could not be verified — …` line in the persisted
+   report's `## Audit Scope` section.
+
+**Remedy.** Re-run with `--code-root <repo>` naming the repository that holds
+the item's files — for the recorded case
+`--code-root /home/rgardler/projects/SorraAgents`. Since WL-0MXMR5E3Q002UXD0
+the same mis-scoped launch fails loudly instead of returning a plausible `No`:
+`Audit scope error: …` naming the touched paths, the audited root, the likely
+owning repository and the suggested re-run, with **zero** `pi` calls.
 - **Read-only.** The option only *selects* a scope for read-only git queries
   and test-cache reads; the runner never fetches, checks out or mutates the
   code repository. The read-only audit mandate is preserved.
