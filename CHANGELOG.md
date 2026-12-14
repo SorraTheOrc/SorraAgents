@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.3.1 (2026-12-14)
+> **Release focus:** This release focuses on making audits and test runs more reliable and accurate, eliminating false failures caused by cross-repo mix-ups, missing dependencies, leftover files, and broken test environments. It also improves performance and hygiene by cleaning up stray checkouts and edits, speeding up skill loading, and sharing test results across checkouts.
+### Features
+- Killed or timed-out audits no longer leave behind disk-hogging checkouts that slow things down. (SA-0MXL2DU2X0076MVO)
+- New child panes now show which work item they're running as soon as they open. (SA-0MWUVMYU40071COY)
+- Skills now load faster and use less memory, keeping sessions smoother. (SA-0MWXB2WIY007JGC5)
+- Future-dated items now always mean a real wait, and expired holds get flagged instead of hiding work. (SA-0MWW2NW5A000LO4E)
+- Stray sessions can no longer block other players' finishes, and errors now name the culprit. (SA-0MX0A8T5O0082QCM)
+- Test results are now shared between all checkouts, so release audits no longer re-run suites that already passed. (SA-0MVEJIRZ60017H4V)
+- Docs now explain how to fix stopped runs caused by temporary provider outages. (SA-0MWLDZIS500136UK)
+- Changed-file test runs now catch edits in extra source types instead of silently skipping them. (SA-0MX25CSFW0046M3M)
+### Bug Fixes
+- Audits now always check the right project, so releases won't be blocked by false failures. (SA-0MXAB1OPN004CDWX)
+- Planning now always estimates effort and risk, so you'll see fewer unnecessary approval requests. (SA-0MXD6MDZ80052IT4)
+- Cross-repo audits no longer report phantom lint errors for files that actually exist. (SA-0MXEJXX4B001T5HA)
+- Concurrency limits now stay reliable regardless of your environment settings. (SA-0MXIBOD9P0001SWF)
+- Tests now run reliably without false failures from leftover files. (SA-0MXEP3ZN300103MI)
+- Cross-repo audits now report accurate results instead of falsely failing on missing-file errors. (SA-0MWQZGQVH003JWG1)
+- Audits no longer fail finished work due to missing dependencies in the test environment. (SA-0MWQZGZ83001RSO6)
+- Audits no longer block unrelated work with false test failures from broken test environments. (SA-0MWZ6YI77001T6NX)
+- Audits on large items now explain failures clearly, so you know whether to retry or resize. (SA-0MWV3N94G007H6A9)
+- Stray edits left in the main checkout are now caught, so work can't silently pollute the repo. (SA-0MWRCSJK8000H9HA)
+- Cross-repo audits now check the right code, so finished work is no longer wrongly flagged as incomplete. (SA-0MWVZYS4S0006OCN)
+- Audits now cover only the item you asked for, so results can't mix in another project's work. (SA-0MWWE4OI1006OC42)
+### Other
+- Audit tooling stays clean so releases aren't blocked by false alarms. (SA-0MXAANQD4005IUG1)
+- Audit refusals no longer skip chore tracking, keeping progress records accurate. (SA-0MX36XLLO0098LYJ)
+
 ## v0.3.0 (2026-12-04)
 > **Release focus:** This release focuses on making audits and releases more reliable by reusing existing test results instead of re-running everything, and by preventing duplicate or parallel finishes from being falsely reported as infrastructure failures. It also improves work item tracking with clearer skill indicators and acceptance criteria IDs, while ensuring releases block on build errors and finish cleanly.
 ### Features

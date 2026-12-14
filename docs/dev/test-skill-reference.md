@@ -4,7 +4,9 @@ Deep implementation-reference detail relocated from `skill/test/SKILL.md`
 (relocation tracked by SA-0MSLK7SAE0032V9K). The SKILL.md is the agent-facing
 operational brief; this document preserves the full implementation reference
 for maintainers. Workflow semantics are unchanged — every command documented
-here is still valid.
+here is still valid. The size-reduction record (original/new size, sections
+relocated, evidence no instruction was lost) is in
+[test-skill-skill-md-trim-report.md](test-skill-skill-md-trim-report.md).
 
 ## Test execution policy and conformance gate (SA-0MTYIMWQP0020ZUC)
 
@@ -64,7 +66,10 @@ skill's read-only `query_cached(..., cwd=TARGET_PROJECT_ROOT)` continues to
 hit the same entries because both resolve the same project root.
 
 - **Storage**: `<repo>/.worklog/cache/` (fallback `<repo>/.git/test-cache/`,
-  resolved worktree-aware). Gitignored; never committed.
+  resolved worktree-aware). A linked worktree resolves its **main checkout's**
+  cache (SA-0MVEJIRZ60017H4V), so a run inside a worktree writes/reads the
+  same store the main checkout's pre-push hook, post-push verification and
+  the audit skill query. Gitignored; never committed.
 - **Invalidation**: git-state fingerprint (HEAD sha + the **content** of
   every dirty tracked/untracked path, not just the `git status --porcelain`
   path list) + 2-hour TTL. Any content change — including a second edit to a
@@ -118,6 +123,18 @@ hit the same entries because both resolve the same project root.
   audit runner whose PATH lacks the user-local bin directory). The path stays
   clean for callers that already have the directory configured (no duplicate
   entry).
+- **Bytecode isolation for spawned suite runs (SA-0MXES24RM009A26A)**: the
+  same runner (`_default_runner`) spawns every suite command with
+  `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPYCACHEPREFIX` pointed at a per-run
+  directory under the system temp dir (`bytecode_isolated_env`), removing that
+  directory when the run returns. A suite subprocess therefore never reads or
+  writes `__pycache__` inside the checkout it is testing: stale in-tree
+  bytecode left by an earlier run — of this worktree or of another one whose
+  test modules share a basename (e.g. `skill/shared/tests/test_queue.py` in
+  every worktree) — can no longer be consulted by the child interpreter and
+  surface as pytest's `import file mismatch` / `ImportError` during
+  collection. A `PYTHONPYCACHEPREFIX` the caller configured itself is
+  preserved.
 - **`node_modules/.bin` PATH augmentation for suite commands
   (SA-0MWWKLY8M009PD78)**: every suite command `run_tests.py` spawns through
   `_run_cmd` gets the checkout's absolute `<repo>/node_modules/.bin`
@@ -644,6 +661,36 @@ classifier and by `implement.py`'s finish gate. A non-zero result served
 **from cache** is classified too — its stored exit code and output are enough,
 and its elapsed time is reported as `null` (see below).
 
+#### Execution-environment suppression (SA-0MWZAUA3G002CRAF)
+
+A suite run that executed nothing has no verdict to triage. Two explicit
+signals identify it — a `command_not_found` notice (the suite binary could not
+be spawned) or an empty command set (`commands=0`, `no_commands_executed`) —
+and both are treated as **execution-environment** conditions, never as test
+failures:
+
+* `_run_tests_via_test_skill` records the signal on the run's
+  `execution_environment` field (`notice_code` + `reason`) and skips triage
+  entirely — no critical `test-failure` item is created or linked, and the
+execution-dependent ACs stay partial.
+* The triage helper `check_or_create` suppresses the same payloads before any
+  `wl` lookup or mutation: `detect_phantom` recognises a `notice_code` in
+  `EXECUTION_ENVIRONMENT_NOTICE_CODES` (`command_not_found`,
+  `no_commands_executed`, `no_suites_detected`) or an explicit
+  `execution_environment: true` flag and returns `suppressed: True` with
+  `created: False`. Because suppression fires before creation, an
+  execution-environment failure is **never parented to the item under audit**
+  and never adds a blocking dependency to it — it is surfaced as an audit
+  diagnostic only.
+
+Suppression is deliberately conservative: it keys on the explicit runner
+notice, never on inferred output similarity. A genuine red suite — parsed
+test failures with no execution-environment signal — still triages exactly as
+before (`test-failure` items, `parent_work_item_id` parenting and blocking
+dependency inclusive), so a real regression on a stable checkout is never
+swallowed. `tests/test_triage_phantom_suppression.py` pins the
+suppressed-without-any-wl-call and no-parenting behaviour.
+
 #### Diagnostic fact fields
 
 Every `run_suite` result (and therefore every `run_all` per-suite entry)
@@ -909,7 +956,13 @@ runner's auto-execution path, and its read-only cache classification):
 1. **`.pi/test-config.json` extension file** (repo root) — overrides
    convention detection entirely: `{"suiteCommands": ["..."], "timeoutPerCommand": 600}`.
    Use it for bespoke suites (e.g. a monorepo package command) that
-   conventions would miss. `timeoutPerCommand` overrides the audit runner's
+   conventions would miss. The same file accepts an optional
+   `vitestCommandTemplate` used only by changed-scope vitest selection (see
+   *Changed-file → test selection*); it never affects the full suite. An
+   optional `sourceExtensions` list extends the changed-scope **selectable
+   source vocabulary** only (see *Repo-declared source extensions* below); it
+   never affects the full suite.
+   `timeoutPerCommand` overrides the audit runner's
    default per-command timeout (600s, `AUDIT_TEST_SKILL_RUN_TIMEOUT` code
    constant — not an env var). A pinned `suiteCommands` list is returned
    **verbatim** — the hidden skill-test command is never appended to it; when
@@ -1239,6 +1292,64 @@ python3 ./scripts/run_tests.py --type unit --json    # fast implementation feedb
 python3 ./scripts/run_tests.py --type full --json    # release/audit evidence
 ```
 
+#### Per-file command routing (`fileCommands`) (SA-0MX6ONPCU004U5TI)
+
+Changed-scope selection can route each matching selected test file through a
+repo-declared command instead of the convention command. The declaration is an
+ordered array of `{pattern, command}` objects in the same
+`.pi/skills_extensions/test/extension.json` (read through the shared
+`load_extension`, so unknown sibling keys stay additive, exactly as the `types`
+read already tolerates them):
+
+```json
+{
+  "fileCommands": [
+    {
+      "pattern": "tests/**/*.test.ts",
+      "command": "npx my-runner run {files}"
+    }
+  ]
+}
+```
+
+**Routing decision.** `file_commands_declaration()` reads and validates the
+declaration once per selection; `_route_declared_files()` then assigns each
+selected path to the **earliest** declaration whose `pattern` matches it
+(`_first_matching_declaration()`, `fnmatch.fnmatchcase` — the same matcher a
+group's `paths` uses, so `tests/**/*.test.ts` needs a directory segment and
+does not match `tests/top.test.ts`). Declaration order is therefore
+precedence, and a file is routed **exactly once**. Every declaration that
+matched contributes one command, in declaration order, with each `{files}`
+placeholder replaced by its matched paths **sorted** and individually
+**shell-quoted** (`shlex.quote`), so a path containing a space is emitted as a
+single quoted argument. A file matched by no declaration keeps its convention
+command, and a declaration whose pattern matches nothing contributes no
+command.
+
+**Precedence with groups.** Declared group `commands` are emitted first (the
+group union of §2), then the file-level commands (declaration order, followed
+by convention commands). `_union_commands()` de-duplicates the concatenation,
+so a declared command identical to a matched group command appears once. When
+the declaration contributes a command, the changed-scope reason names it
+(`; declared fileCommands routed N file(s)`).
+
+**Validation and error behaviour.** A present declaration is validated in full
+before any command is produced; every malformed form raises
+`SkillExtensionError` naming `extension.json` (never a silent no-op and never a
+partially applied route). The rejected shapes are:
+
+- `fileCommands` is not a JSON array (for example a single string or object);
+- an entry is not a JSON object;
+- `pattern` or `command` is missing, not a string, or blank;
+- `command` omits the `{files}` placeholder (it would route nothing).
+
+An absent extension, an absent `fileCommands` key and an empty array are all
+no-ops: selection is byte-for-byte the undeclared result. If a declaration
+matches a *selectable* changed file but yields no runnable command (for example
+a source path that maps to no test), the selection fails closed to the full
+suite with `CHANGED_SCOPE_DECLARATION_NO_RUNNABLE` rather than silently
+skipping the file.
+
 ### 2. Scope-aware execution (SA-0MT6BYQHB008DOGC)
 
 `run_tests.py` supports execution **scope** so full-suite evidence is only
@@ -1305,22 +1416,84 @@ evidence.
    that import the changed module (deterministic, no heuristic coverage
    tools).
 
-**TypeScript import-graph expansion is deliberately descoped
-(SA-0MVL7YOMJ006UMDO, OPEN QUESTION 1 default).** The TypeScript side uses
-only the conservative stem convention (`src/foo.ts` → `foo.test.ts` /
-`foo.spec.ts` anywhere in the repo), plus a declared `groups` entry. A
-trustworthy TS import graph needs a resolver for `tsconfig` paths and
-package aliases; a wrong graph narrows the run and hides breakage, whereas
-the stem convention can only ever *under*-match (and then fall back to the
-full suite). The full-suite gate at the dev push still covers whatever a
-narrowed selection misses, so under-matching costs time, not correctness.
-Consequence: a changed `src/foo.ts` whose tests are named differently (e.g.
-`tests/cli/commands.test.ts` importing it) falls back to the full suite
-unless a `groups` entry matches the path.
+**TypeScript import-graph expansion is implemented
+(SA-0MWHUVI5J005RQHZ, superseding the SA-0MVL7YOMJ006UMDO descope).** Editing a
+`.ts`/`.tsx` module selects the tests that import it — directly or
+transitively — following static `import`/`export … from` statements (barrel
+re-exports included) and the TypeScript `x.js` → `x.ts`/`x.tsx` specifier
+convention, using the same BFS shape as the Python expansion. Only static
+statements are followed: dynamic `import()`/`require()` and path aliases are
+not resolved, and a change set with no `.ts`/`.tsx` files never walks the TS
+graph, so TypeScript-less repos pay nothing. Over-match is preferred to
+under-match; the full-suite gate at the dev push still covers whatever a
+narrowed selection misses.
 
 Selected test files are passed explicitly (`pytest tests/test_foo.py ...`,
 `node --test ...`, or `vitest run tests/unit/foo.test.ts`), so a scoped run
 is deterministic and cache-keyed distinctly from the full suite.
+
+**Repo-declared vitest runner (`vitestCommandTemplate`, MS-0MX94D6YF0090Z3A).**
+When a source-only change selects vitest files but no `groups` `paths` match,
+the file-level fallback otherwise emits a bare `node_modules/.bin/vitest run
+<files>`, which bypasses a repo's own retry / wall-clock-bound runner. A repo
+can declare that wrapper in `.pi/test-config.json`:
+
+```json
+{ "vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}" }
+```
+
+A valid template is a non-blank string containing `{args}`. It is used for the
+convention-mapped vitest selection: `{args}` is replaced by the shell-quoted,
+sorted file list, and a mixed selection is split by the repo-wide
+`*.browser.test.ts` convention into one templated command per bucket —
+`{args}` = `--project browser <browser files>` / `--project unit <unit files>`
+— so browser tests go through the retry runner with its stage-specific bound.
+The template must **not** embed `--project` (the skill injects it); a template
+that does receives a duplicate flag, so authors must omit it. Absent,
+non-string, blank or `{args}`-less values are ignored and the historical
+single `node_modules/.bin/vitest run <files>` (or `npx --no-install vitest`)
+command is emitted byte-identically. `suiteCommands`, `timeoutPerCommand` and
+`groups` are unchanged and independent of this key.
+
+**Repo-declared source extensions (`sourceExtensions`, SA-0MX25CSFW0046M3M).**
+The changed-scope selectable vocabulary is `TRACKED_SOURCE_EXTENSIONS` —
+`.py`, `.mjs`, `.js`, `.ts`, `.tsx` — plus any suffixes a repo declares:
+
+```json
+{
+  "sourceExtensions": [".rs"],
+  "groups": {
+    "rust": {
+      "commands": ["cargo test --manifest-path rust/Cargo.toml"],
+      "paths": ["rust/**"]
+    }
+  }
+}
+```
+
+Selectability is what the fail-closed guard keys on: when a group matches but a
+changed file lies **outside** every matched group's `paths` and maps to no
+test, `_selectable_changed()` decides whether the run fails closed
+(`CHANGED_SCOPE_GROUP_INCOMPLETE`) or drops the file. In the example above a
+change touching `rust/src/graph/foo.rs` **and** the root `build.rs` matches the
+`rust` group; `build.rs` is outside `rust/**`, so without `.rs` in the
+vocabulary it is not selectable and no fallback fires — the Cargo build-script
+edit never reaches the changed-scope run. Declaring `.rs` makes it selectable
+and the selection fails closed to the full suite instead. The same vocabulary
+gates the whole-change-set branch, so a `.rs`-only change set stops reporting
+`CHANGED_SCOPE_NO_SOURCE` and reaches the group fallback reasons.
+
+Suffixes are accepted with or without a leading dot (`"rs"` and `".rs"` are
+equivalent, normalised to `.rs`; surrounding whitespace is stripped). The
+vocabulary is resolved per `project_root`
+(`selectable_source_extensions(project_root)`), never from a global, so a
+monorepo package's declaration applies to that package's run. An absent key, a
+non-list value and malformed entries (non-strings, blank strings, path
+fragments such as `a/b`, or a bare `.`) are ignored rather than raising, and a
+malformed entry never suppresses a well-formed neighbour. With the key absent
+the vocabulary is exactly the historical default, so selection is byte-for-byte
+unchanged. Duplicates and already-tracked suffixes are harmless — the
+effective set is de-duplicated in declaration order.
 
 **Deleted / non-existent paths (LP-0MTZYRTNF0092JKW).** A deleted or
 renamed-away test file still appears in `git diff` even though it is absent

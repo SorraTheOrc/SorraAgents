@@ -21,7 +21,9 @@ source of truth, F2 AC4):
      script, no pytest config, no node suite dirs — F2 AC2)
 
 The optional ``timeoutPerCommand`` in ``.pi/test-config.json`` overrides the
-per-command timeout (F2 AC1).
+per-command timeout (F2 AC1). The optional ``sourceExtensions`` list extends
+the changed-scope source vocabulary beyond ``.py``/``.mjs``/``.js``/``.ts``/
+``.tsx`` (SA-0MX25CSFW0046M3M).
 
 Results are cached per-repo (see skill/test_cache.py) by default so repeated
 verification at the same git state is served without re-executing the suite.
@@ -119,6 +121,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import contextvars
+import fnmatch
 import json
 import logging
 import os
@@ -444,6 +447,9 @@ _NODE_NOT_OK_RE = re.compile(r"^not ok\s+\d+\s*-\s*(.+)$", re.MULTILINE)
 # Scope-aware test selection
 # ---------------------------------------------------------------------------
 
+#: Default changed-scope source vocabulary. A repo may extend it with the
+#: optional ``sourceExtensions`` key in ``.pi/test-config.json`` — see
+#: :func:`selectable_source_extensions` (SA-0MX25CSFW0046M3M).
 TRACKED_SOURCE_EXTENSIONS = (".py", ".mjs", ".js", ".ts", ".tsx")
 
 #: TypeScript/TSX source extensions scanned by the import-graph expansion
@@ -1064,6 +1070,14 @@ CHANGED_SCOPE_NO_SOURCE = "no changed source or test files"
 CHANGED_SCOPE_NO_GROUP = "no matching group and no convention-matched test files"
 CHANGED_SCOPE_NO_TESTS = "no convention-matched test files"
 CHANGED_SCOPE_NO_TOOLING = "selected test files have no runnable suite tooling"
+#: A repo-declared ``fileCommands`` pattern matched a selectable changed file
+#: but produced no runnable command: the matched file was not selected as a
+#: test (no convention mapping) and no other declaration routed it. The
+#: selection fails closed to the full suite naming the declaration, so a
+#: mis-routed file is never silently skipped (SA-0MX6RO3YJ009ABYU).
+CHANGED_SCOPE_DECLARATION_NO_RUNNABLE = (
+    "declared fileCommands matched changed files but yielded no runnable command"
+)
 #: A group matched, but the change set also touches files its ``paths`` spec
 #: does not cover and no file-level command could be resolved for them, so a
 #: group-only command set would silently skip them (SA-0MWA7OD8O001945I).
@@ -1144,17 +1158,20 @@ def _union_commands(*command_lists: list[str]) -> list[str]:
     return merged
 
 
-def _selectable_changed(changed: set[str]) -> set[str]:
+def _selectable_changed(changed: set[str], project_root: Path) -> set[str]:
     """Return changed paths that can drive test selection.
 
-    A path is selectable when it is itself a recognised test file or a
-    tracked source extension. Documentation/config-only change sets return
-    an empty set (nothing to map to tests).
+    A path is selectable when it is itself a recognised test file or its
+    suffix is in :func:`selectable_source_extensions` — the tracked vocabulary
+    plus any repo-declared ``sourceExtensions`` resolved from *project_root*.
+    Documentation/config-only change sets return an empty set (nothing to map
+    to tests).
     """
+    extensions = selectable_source_extensions(project_root)
     return {
         path
         for path in changed
-        if _is_test_file(Path(path)) or Path(path).suffix in TRACKED_SOURCE_EXTENSIONS
+        if _is_test_file(Path(path)) or Path(path).suffix in extensions
     }
 
 
@@ -1192,6 +1209,45 @@ def repo_uses_vitest(project_root: Path | None = None) -> bool:
     return False
 
 
+#: Placeholder in a repo-declared ``vitestCommandTemplate`` replaced by the
+#: shell-quoted, sorted file list (prefixed with the per-bucket project flag).
+VITEST_ARGS_PLACEHOLDER = "{args}"
+
+#: The repo-wide classifier for the vitest browser stage: ``*.browser.test.ts``
+#: (mirrors ``vite.config.ts`` project routing and the retry runner). A
+#: declared template splits the selection into browser and unit buckets on
+#: this suffix so each templated command carries the ``--project`` the retry
+#: runner needs for its stage-specific bound (MS-0MX94D6YF0090Z3A).
+BROWSER_TEST_SUFFIX = ".browser.test.ts"
+
+
+def _is_browser_test_file(path: str) -> bool:
+    """True when *path* follows the repo-wide ``*.browser.test.ts`` convention."""
+    return path.endswith(BROWSER_TEST_SUFFIX)
+
+
+def _vitest_command_template(root: Path) -> str | None:
+    """Return the repo-declared ``vitestCommandTemplate``, or ``None``.
+
+    Read from ``.pi/test-config.json``. The value is used only when it is a
+    non-blank string containing the ``{args}`` placeholder; a non-string,
+    blank or ``{args}``-less value falls back to the default command rather
+    than erroring, so existing repos stay byte-identical. The template must
+    not embed ``--project``: the skill injects it per bucket (see the test
+    skill's SKILL.md and reference docs).
+    """
+    config = _read_test_config(Path(root).resolve())
+    if not config:
+        return None
+    template = config.get("vitestCommandTemplate")
+    if not isinstance(template, str):
+        return None
+    template = template.strip()
+    if not template or VITEST_ARGS_PLACEHOLDER not in template:
+        return None
+    return template
+
+
 def _vitest_test_command(root: Path, files: list[str]) -> str | None:
     """Build a ``vitest run <files>`` command, or None when vitest is absent."""
     if not files or not repo_uses_vitest(root):
@@ -1207,6 +1263,110 @@ def _vitest_test_command(root: Path, files: list[str]) -> str | None:
     return f"{executable} run {file_args}"
 
 
+def _vitest_test_commands(root: Path, files: list[str]) -> list[str]:
+    """Build the vitest command(s) for *files*; empty when vitest is absent.
+
+    No ``vitestCommandTemplate`` → exactly one legacy command, byte-identical
+    to the historical ``node_modules/.bin/vitest run <files>`` (or
+    ``npx --no-install vitest run <files>``) form.
+
+    A declared template → one templated command per ``--project`` bucket,
+    split by the ``*.browser.test.ts`` convention: browser files run under
+    ``--project browser`` and everything else under ``--project unit``, with
+    ``{args}`` replaced by ``--project <project> <sorted files>``. This lets
+    a source-only change route every selected browser test through the
+    repo's retry / wall-clock-bound runner instead of a bare ``vitest``
+    invocation (MS-0MX94D6YF0090Z3A).
+    """
+    if not files or not repo_uses_vitest(root):
+        return []
+    template = _vitest_command_template(root)
+    if template is None:
+        default_cmd = _vitest_test_command(root, files)
+        return [default_cmd] if default_cmd is not None else []
+    ordered = sorted(files)
+    browser = [f for f in ordered if _is_browser_test_file(f)]
+    unit = [f for f in ordered if not _is_browser_test_file(f)]
+    commands: list[str] = []
+    for project, bucket in (("browser", browser), ("unit", unit)):
+        if not bucket:
+            continue
+        file_args = " ".join(shlex.quote(f) for f in bucket)
+        commands.append(
+            template.replace(
+                VITEST_ARGS_PLACEHOLDER, f"--project {project} {file_args}"
+            )
+        )
+    return commands
+
+
+def _first_matching_declaration(
+    path: str, declarations: list[FileCommandDeclaration]
+) -> int | None:
+    """Return the index of the earliest declaration whose pattern matches *path*.
+
+    ``fnmatch.fnmatchcase`` is the same matcher :func:`_paths_match_spec`
+    uses for group ``paths``, so a ``**/`` declaration keeps the existing
+    semantics (it requires at least one directory segment) and a consumer
+    cannot silently expect a different glob dialect. Declaration order is
+    precedence: the earliest match wins and the file is routed exactly once.
+
+    Returns:
+        The matching declaration's index, or ``None`` when none matches.
+    """
+    for index, declaration in enumerate(declarations):
+        if fnmatch.fnmatchcase(path, declaration.pattern):
+            return index
+    return None
+
+
+def _route_declared_files(
+    selected: set[str], declarations: list[FileCommandDeclaration]
+) -> tuple[list[str], set[str]]:
+    """Build the repo-declared commands for *selected* and the files they route.
+
+    A selected file is grouped under the **earliest** declaration whose
+    pattern matches it (see :func:`_first_matching_declaration`); each
+    declaration then contributes one command, in declaration order, with its
+    ``{files}`` placeholder replaced by the shell-quoted, sorted file list.
+    Because a file is assigned to exactly one declaration and removed from the
+    convention candidate set by the caller, it is never emitted twice.
+
+    Returns:
+        ``(commands, routed_files)`` — the declared commands and the set of
+        selected files they cover. A file matched by no declaration is absent
+        from ``routed_files`` so the caller emits its convention command.
+    """
+    by_declaration: dict[int, list[str]] = {}
+    routed: set[str] = set()
+    for path in sorted(selected):
+        index = _first_matching_declaration(path, declarations)
+        if index is None:
+            continue
+        by_declaration.setdefault(index, []).append(path)
+        routed.add(path)
+
+    commands: list[str] = []
+    for index in sorted(by_declaration):
+        declaration = declarations[index]
+        file_args = " ".join(shlex.quote(f) for f in by_declaration[index])
+        commands.append(
+            declaration.command.replace(FILES_PLACEHOLDER, file_args)
+        )
+    return commands, routed
+
+
+def _declared_route_count(
+    files: Iterable[str], declarations: list[FileCommandDeclaration]
+) -> int:
+    """Count how many *files* a declared ``fileCommands`` pattern routes."""
+    return sum(
+        1
+        for f in files
+        if _first_matching_declaration(f, declarations) is not None
+    )
+
+
 def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
     """Build runnable commands for *selected* test files, grouped by tooling.
 
@@ -1216,17 +1376,31 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
 
     Files are always passed explicitly so a scoped run is deterministic and
     cache-keyed distinctly from the full suite.
+
+    A repo-declared ``fileCommands`` declaration is applied first: a selected
+    file matching a pattern is routed through that declaration's command
+    (``{files}`` replaced by the shell-quoted, sorted matches) instead of the
+    convention command, with the earliest declaration winning and the file
+    emitted exactly once. Unmatched files keep their convention command. The
+    declaration is validated once per call, so a malformed declaration fails
+    closed here before any command is produced (SA-0MX6RO32A003DQQE,
+    SA-0MX6RO3YJ009ABYU).
     """
+    declarations = file_commands_declaration(root)
     commands: list[str] = []
 
+    declared_commands, routed = _route_declared_files(selected, declarations)
+    commands.extend(declared_commands)
+    remaining = selected - routed
+
     pytest_files = sorted(
-        f for f in selected if f.endswith(".py") and (root / f).is_file()
+        f for f in remaining if f.endswith(".py") and (root / f).is_file()
     )
     if pytest_files and repo_has_pytest_suite(root):
         file_args = " ".join(shlex.quote(f) for f in pytest_files)
         commands.append(canonicalize_quiet_test_command(f"pytest {file_args}"))
 
-    node_files = sorted(f for f in selected if f.endswith(".mjs"))
+    node_files = sorted(f for f in remaining if f.endswith(".mjs"))
     if node_files:
         # Group by node suite dir (tests/node, tests/cli, tests/unit) so we
         # emit one node --test command per dir, mirroring full_suite_commands.
@@ -1242,12 +1416,10 @@ def _commands_for_selected_tests(root: Path, selected: set[str]) -> list[str]:
 
     js_ts_files = sorted(
         f
-        for f in selected
+        for f in remaining
         if f.endswith((".ts", ".tsx", ".js")) and not f.endswith(".mjs")
     )
-    vitest_cmd = _vitest_test_command(root, js_ts_files)
-    if vitest_cmd is not None:
-        commands.append(vitest_cmd)
+    commands.extend(_vitest_test_commands(root, js_ts_files))
 
     return commands
 
@@ -1320,7 +1492,7 @@ def changed_scope_selection(
                     if (root / f).exists()
                 }
                 extra_cmds = _commands_for_selected_tests(root, uncovered_selected)
-                if not extra_cmds and _selectable_changed(uncovered):
+                if not extra_cmds and _selectable_changed(uncovered, root):
                     # The matched groups cannot prove coverage of those files
                     # and no file-level command exists for them: fail closed
                     # to the full suite instead of silently dropping a changed
@@ -1343,10 +1515,17 @@ def changed_scope_selection(
                     f" + {len(uncovered_selected)} changed test file(s) "
                     "outside the matched group(s)"
                 )
+                routed = _declared_route_count(
+                    uncovered_selected, file_commands_declaration(root)
+                )
+                if routed:
+                    reason += (
+                        f"; declared fileCommands routed {routed} file(s)"
+                    )
             return ChangedScopeSelection(commands, reason, group_names)
 
     groups_declared = _read_groups(root) is not None
-    if not _selectable_changed(changed):
+    if not _selectable_changed(changed, root):
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_SOURCE)
 
     # 2. Convention mapping. The existence filter never emits a command that
@@ -1354,12 +1533,27 @@ def changed_scope_selection(
     selected = {f for f in map_changed_to_tests(root, changed) if (root / f).exists()}
     commands = _commands_for_selected_tests(root, selected)
     if commands:
-        return ChangedScopeSelection(
-            commands, f"selected {len(selected)} affected test file(s)"
+        reason = f"selected {len(selected)} affected test file(s)"
+        routed = _declared_route_count(
+            selected, file_commands_declaration(root)
         )
+        if routed:
+            reason += f"; declared fileCommands routed {routed} file(s)"
+        return ChangedScopeSelection(commands, reason)
 
     if selected:
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_TOOLING)
+
+    # A declaration may match a selectable changed file that resolves to no
+    # selected test (so no command was produced). Fail closed to the full
+    # suite naming the declared routing rather than the generic "no tests"
+    # cause, so the file is never silently skipped (SA-0MX6RO3YJ009ABYU).
+    declarations = file_commands_declaration(root)
+    if declarations and _declared_route_count(
+        _selectable_changed(changed, root), declarations
+    ):
+        return ChangedScopeSelection(None, CHANGED_SCOPE_DECLARATION_NO_RUNNABLE)
+
     if groups_declared:
         return ChangedScopeSelection(None, CHANGED_SCOPE_NO_GROUP)
     return ChangedScopeSelection(None, CHANGED_SCOPE_NO_TESTS)
@@ -1718,6 +1912,48 @@ def _read_test_config(project_root: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+#: Optional repo-declared source suffixes in ``.pi/test-config.json``.
+#: ``TRACKED_SOURCE_EXTENSIONS`` is the default vocabulary; a repo whose
+#: sources use other suffixes (``.rs``, ``.go``, ``.kt`` …) declares them here
+#: so a changed file outside every test group still fails the changed-scope
+#: selection closed instead of being silently dropped
+#: (SA-0MX25CSFW0046M3M).
+SOURCE_EXTENSIONS_KEY = "sourceExtensions"
+
+#: A declared suffix must look like one after normalisation: a leading dot
+#: followed by extension characters. Junk entries are ignored, never raised.
+_SOURCE_EXTENSION_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+
+
+def selectable_source_extensions(project_root: Path | None = None) -> tuple[str, ...]:
+    """Return the effective changed-scope source suffix vocabulary.
+
+    ``TRACKED_SOURCE_EXTENSIONS`` plus any repo-declared ``sourceExtensions``
+    suffixes from ``.pi/test-config.json``. Declared suffixes are accepted with
+    or without a leading dot and normalised to ``.<suffix>``; an absent key, a
+    non-list value or a malformed entry (non-string, blank, path fragment) is
+    ignored, so a project without the key keeps the historical vocabulary byte
+    for byte (SA-0MX25CSFW0046M3M).
+    """
+    root = Path(project_root or REPO_ROOT).resolve()
+    declared: list[str] = []
+    config = _read_test_config(root)
+    if config is not None:
+        raw = config.get(SOURCE_EXTENSIONS_KEY)
+        if isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, str):
+                    continue
+                suffix = entry.strip()
+                if suffix and not suffix.startswith("."):
+                    suffix = f".{suffix}"
+                if _SOURCE_EXTENSION_RE.match(suffix):
+                    declared.append(suffix)
+    if not declared:
+        return TRACKED_SOURCE_EXTENSIONS
+    return tuple(dict.fromkeys((*TRACKED_SOURCE_EXTENSIONS, *declared)))
+
+
 def extension_suite_commands(project_root: Path | None = None) -> list[str] | None:
     """The extension file's ``suiteCommands`` list, or None when absent.
 
@@ -1855,8 +2091,6 @@ def _paths_match_spec(changed_file: str, paths_spec: list[str]) -> bool:
 
     Uses :func:`fnmatch.fnmatchcase` for the matching.
     """
-    import fnmatch
-
     for pattern in paths_spec:
         if fnmatch.fnmatchcase(changed_file, pattern):
             return True
@@ -2117,6 +2351,94 @@ def local_test_types(project_root: Path | None = None) -> dict[str, list[str]] |
             )
         normalized[key] = commands
     return normalized
+
+
+#: Placeholder in a repo-declared ``fileCommands`` command template, replaced
+#: by the shell-quoted, sorted file list the pattern matched.
+FILES_PLACEHOLDER = "{files}"
+
+
+class FileCommandDeclaration(NamedTuple):
+    """One repo-declared per-file-pattern command template.
+
+    ``pattern`` is matched against changed test paths with the group-``paths``
+    semantics (``fnmatch.fnmatchcase``); ``command`` is the command template
+    whose ``{files}`` placeholder is replaced by the matching files.
+    """
+
+    pattern: str
+    command: str
+
+
+def file_commands_declaration(
+    project_root: Path | None = None,
+) -> list[FileCommandDeclaration]:
+    """Return the repo-declared ordered ``fileCommands`` entries, or ``[]``.
+
+    Reads ``<project_root>/.pi/skills_extensions/test/extension.json`` through
+    the shared loader (SA-0MX6RO32A003DQQE). Unknown keys are tolerated,
+    exactly as the ``types`` read is, so a new key never breaks an existing
+    extension. An absent extension, an absent ``fileCommands`` key or an empty
+    list is a no-op returning ``[]``.
+
+    The returned order is precedence: the routing decision in
+    :func:`_route_declared_files` assigns each selected path to the earliest
+    declaration whose ``pattern`` matches it, and replaces that declaration's
+    ``{files}`` placeholder with the path list (sorted and shell-quoted).
+    Entry order therefore changes which declaration runs a file.
+
+    A present declaration is validated in full before anything is returned:
+    every malformed form raises :class:`SkillExtensionError` naming the
+    extension file, so a declaration typo can never become a silent no-op or
+    a partially applied route.
+
+    Raises:
+        SkillExtensionError: the declaration is not a list, an entry is not an
+            object, ``pattern``/``command`` is missing, non-string or blank,
+            or ``command`` omits the ``{files}`` placeholder.
+    """
+    root = Path(project_root or REPO_ROOT).resolve()
+    ext = load_extension(TEST_SKILL_NAME, root)
+    if not ext.present:
+        return []
+    data_path = ext.data_path or (ext.directory / DATA_FILENAME)
+    raw_commands = ext.data.get("fileCommands")
+    if raw_commands is None:
+        # Extension present but no file-level routing declared.
+        return []
+    if not isinstance(raw_commands, list):
+        raise SkillExtensionError(
+            f"Invalid fileCommands declaration in {data_path}: 'fileCommands' "
+            "must be a JSON array of {pattern, command} objects."
+        )
+    declarations: list[FileCommandDeclaration] = []
+    for index, entry in enumerate(raw_commands):
+        if not isinstance(entry, dict):
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: expected "
+                f"a JSON object with 'pattern' and 'command', got "
+                f"{type(entry).__name__}."
+            )
+        pattern = entry.get("pattern")
+        command = entry.get("command")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'pattern' "
+                "must be a non-empty string."
+            )
+        if not isinstance(command, str) or not command.strip():
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'command' "
+                "must be a non-empty string."
+            )
+        if FILES_PLACEHOLDER not in command:
+            raise SkillExtensionError(
+                f"Invalid fileCommands entry #{index} in {data_path}: 'command' "
+                f"must contain the {FILES_PLACEHOLDER} placeholder, otherwise "
+                "the declaration would route nothing."
+            )
+        declarations.append(FileCommandDeclaration(pattern, command))
+    return declarations
 
 
 def extension_file(project_root: Path | None = None) -> Path:

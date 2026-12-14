@@ -153,13 +153,46 @@ SA-0MT4DFE8Y004J8SP):
 
 ```json
 {
-  "global_agents": 16268,
-  "project_agents": 3875,
-  "skills_prose": 2339,
-  "skill_implement_md": 22500,
-  "total": 22482
+  "global_agents": 18039,
+  "project_agents": 4271,
+  "skills_prose": 2580,
+  "skill_implement_md": 15064,
+  "total": 24801
 }
 ```
+
+> **Driven-child confinement brief note (2026-12-11, SA-0MX0G26S4001V4VR):** the
+> implement brief now states that `IMPLEMENT_WORKTREE_PATH` is **enforced** by a
+> single `implement.py` chokepoint ahead of every phase (plus the
+> `confinement-check` JSON policy query), because the variable was previously
+> written but never read — a driven child that strayed to the shared checkout
+> was only caught after its session ended. That added 903 B
+> (`skill_implement_md` `14161` → `15064`, a component excluded from `total`);
+> the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#driven-child-confinement-enforcement-implement_worktree_path-sa-0mx0g26s4001v4vr).
+> Conscious, recorded revision — the ratchet stays.
+
+> **Submodule re-sync brief note (2026-12-10, RISE-0MX62RNN4006XX1M):** the
+> implement brief now states that a created *and* resumed worktree re-syncs its
+> submodule checkouts to the gitlinks `HEAD` records (and again after the
+> finish recovery rebase), because a rebase rewrites the superproject tree but
+> never a submodule working tree — the false full-suite red that followed was
+> hand-diagnosed and hand-repaired. That added 675 B (`skill_implement_md`
+> `13486` → `14161`, a component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#worktree-submodule-re-sync-rise-0mx62rnn4006xx1m).
+> Conscious, recorded revision — the ratchet stays.
+
+> **startOn hold policy (2026-12-08, SA-0MWW2NW5A000LO4E):** the mandatory
+> [`startOn` policy](../../AGENTS_GLOBAL.md#starton-real-time-based-dependencies-only)
+> section (definition, dispatch exclusion, legitimate uses, anti-patterns,
+> clearing obligation) added 1,648 B to `AGENTS_GLOBAL.md`
+> (`global_agents 16391` → `18039`; `total 23242` → `24801`), and the
+> implement brief's cross-reference added 263 B (`skill_implement_md 13223` →
+> `13486`). Both are mandatory always-read brief content for a rule whose
+> absence already hid a live item for ~6 months, so the thresholds were
+> regenerated to the accepted surface after moving the RCA depth to
+> `docs/dev/assignee-release.md`. `project_agents` and `skills_prose` are
+> unchanged. Conscious, recorded revision — the ratchet stays.
 
 ### Implement SKILL.md body gate (SA-0MVYDCUWA001Z8K0)
 
@@ -167,8 +200,9 @@ The implement skill's `SKILL.md` is inlined verbatim into **every**
 `/skill:implement` invocation, so its byte size is a per-turn cost separate
 from the startup surface above. It regrew ~5× after the F5 trim (15,447 B
 budget → 99,749 B by 2026-11-07), so it now has its own measured component
-and threshold: `skill_implement_md: 22500` (AC1/AC4; raised from 20,000 — see
-the revision note below). The component is reported by `measure_context.py`
+and threshold: `skill_implement_md: 13223` (AC1/AC4; the 23,829 B body was
+reduced by the 2026-12 size reduction — see the revision note below). The
+component is reported by `measure_context.py`
 and is **excluded from `total`** — it is not startup context, and the
 pre-push hook enforces it alongside the startup thresholds.
 
@@ -205,15 +239,26 @@ pre-push hook enforces it alongside the startup thresholds.
 > implementing. The body grew to **23,829 B**, so the committed
 > `skill_implement_md` threshold was revised to **23,840 B** and the
 > `SKILL_IMPLEMENT_MD_CAP` to **23,950 B**. Conscious, recorded revision.
+>
+> **Size reduction (2026-12, SA-0MWY541XK002SV8V):** the brief was condensed
+> from **23,719 B to 13,223 B** (−44.2 %; target < 13 KB met) with no
+> functional instruction removed: every gate, rule, flag and doc-test-pinned
+> phrase stays in the brief, and the pre-condensation body is archived
+> verbatim in the
+> [implement reference](implement-skill-reference.md#appendix--pre-condensation-implement-brief-sa-0mwy541xk002sv8v).
+> The committed `skill_implement_md` threshold ratchets down to **13,223 B**
+> (the measured body). `SKILL_IMPLEMENT_MD_CAP` stays 23,950 B as the outer
+> ceiling; a future increase above the measured body is a conscious, recorded
+> budget revision.
 
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):
 
 | Component | Before (2026-11-07) | After | Notes |
 |---|---|---|---|
-| `skill/implement/SKILL.md` body | 99,749 B / ~24,937 tok | **22,249 B / ~5,562 tok** | ≥78% cut; ≤22,500 B gate (AC1, revised by SA-0MW74IL6B001AMQN and SA-0MUUI6ZCX001RO8V) |
+| `skill/implement/SKILL.md` body | 99,749 B / ~24,937 tok | **13,223 B / ~3,306 tok** | ≥86% cut from 99,749 B; 13,223 B gate (AC1, revised by SA-0MW74IL6B001AMQN, SA-0MUUI6ZCX001RO8V and SA-0MWY541XK002SV8V) |
 | System prompt (AGENTS_GLOBAL + project AGENTS + skills prose) | ~21,080 B / ~5,270 tok | ~21,274 B / ~5,318 tok | unchanged by this item |
-| **Cold implement turn (body + system)** | **~30,200 tok** | **~10,300 tok** | the intake-measured P50 was ~24–25k before further growth |
+| **Cold implement turn (body + system)** | **~30,200 tok** | **~8,650 tok** | the intake-measured P50 was ~24–25k before further growth |
 
 The deep reference prose was relocated **verbatim** to
 `docs/dev/implement-skill-reference.md` (appendix "relocated SKILL.md prose"),
@@ -422,10 +467,11 @@ and `--thresholds FILE` combine; inline `--threshold` wins for duplicate keys.
 > `HEAD`) when the worktree cannot hold the pushed commit, and its
 > `dev-push gate evidence` line records the resolved `root`/`head`/`pushed` and
 > whether the full-suite entry was `cached`, `executed` or `no-evidence`.
-> Because a worktree's test cache is private to it, the hook's
-> `mirror_suite_cache` copies its entries into the main checkout's
-> `.worklog/cache` so post-push verification and the audit skill (F3) still see
-> the pushed commit's green full-suite entry.
+> Because a linked worktree now shares the main checkout's cache namespace
+> (SA-0MVEJIRZ60017H4V), the worktree's pre-push gate entries are written
+> directly into the main checkout's `.worklog/cache` so post-push verification
+> and the audit skill (F3) see them without the hook's `mirror_suite_cache`
+> copy (which remains as a no-op safety net).
 >
 > The hook is only **active** when git dispatches to it. Two supported
 > mechanisms satisfy this: (a) `core.hooksPath` points at `.githooks`

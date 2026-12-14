@@ -755,3 +755,92 @@ class TestDebrisWorktreeReports:
         )
         assert dirty.returncode == 1
         assert "Hygiene check completed with warnings" in dirty.stdout
+
+
+# ===========================================================================
+# Tests: audit-exec-* worktree reporting (SA-0MXL2DU2X0076MVO AC5)
+#
+# A killed or timed-out audit leaves its ``audit-exec-<id>`` execution
+# worktree (and its git registration) behind — ``git worktree prune`` cannot
+# clear it because the directory still exists. The audit runner reaps such
+# orphans at audit start; ``hygiene_check.sh`` reports whatever is left —
+# count, total size and each path — so the accumulation is visible and a
+# leftover is removed only by an explicit operator decision. Reporting only:
+# the notice never changes the exit code.
+# ===========================================================================
+
+
+class TestAuditExecWorktreeReports:
+    """AC5: `hygiene_check.sh` reports audit-exec-* count and size."""
+
+    @staticmethod
+    def _seed_audit_exec(host: Path, name: str, size: int = 2048) -> Path:
+        """A dead ``audit-exec-*`` checkout directory with *size* bytes of
+        evidence (never a registered worktree — the reported leftovers may
+        be either)."""
+        orphan = host / ".worklog" / "worktrees" / name
+        (orphan / "evidence").mkdir(parents=True)
+        (orphan / "evidence" / "dead.log").write_bytes(b"x" * size)
+        return orphan
+
+    def test_json_reports_count_size_and_paths(self, tmp_path: Path) -> None:
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        orphan = self._seed_audit_exec(repo, "audit-exec-SA-ORPHAN0001")
+
+        result = _run_hygiene(
+            repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        entry = _json_checks(result.stdout)["audit_exec_worktrees"][0]
+        assert entry["status"] == "notice"
+        assert entry["count"] == 1
+        assert entry["total_bytes"] >= 2048
+        assert [item["path"] for item in entry["entries"]] == [str(orphan)]
+        assert "git worktree remove" in entry["remedy"]
+        # Reporting only: the orphan is untouched and the exit code is 0.
+        assert orphan.exists()
+        assert result.returncode == 0
+
+    def test_text_report_names_count_size_and_removal_hint(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        orphan = self._seed_audit_exec(repo, "audit-exec-SA-ORPHAN0002")
+
+        result = _run_hygiene(
+            repo, bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        assert str(orphan) in result.stdout
+        assert "1 audit-exec-* execution worktree(s)" in result.stdout
+        assert "KB" in result.stdout
+        assert "git worktree remove" in result.stdout
+        assert orphan.exists()
+
+    def test_clean_checkout_reports_no_audit_exec_worktrees(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+
+        result = _run_hygiene(
+            repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        entry = _json_checks(result.stdout)["audit_exec_worktrees"][0]
+        assert entry["status"] == "ok"
+        assert entry["count"] == 0
+        assert entry["total_bytes"] == 0
+        assert result.returncode == 0
+
+    def test_a_notice_never_changes_the_exit_code(self, tmp_path: Path) -> None:
+        """The existing exit-code contract stays authoritative: a leftover
+        audit worktree alone is a notice, not a warning."""
+        repo = _seed_hygiene_repo(tmp_path / "repo")
+        self._seed_audit_exec(repo, "audit-exec-SA-ORPHAN0003")
+
+        result = _run_hygiene(
+            repo, bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        assert result.returncode == 0
+        assert "Hygiene check completed with warnings" not in result.stdout

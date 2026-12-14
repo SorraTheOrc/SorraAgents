@@ -8,11 +8,11 @@ description: "Analyse recent pi session logs for agent-confusion patterns and au
 ## Overview
 
 Analyse the last 20 pi session logs (`~/.pi/agent/sessions/<project-slug>/*.jsonl`)
-of the project from which the skill is invoked, detect repeated agent
-confusion patterns (shell quoting mistakes, missing Python imports, skill
-invocation confusion, permission issues, self-correction loops), and file
-actionable skill-improvement recommendations as worklog comments + child work
-items — without implementing them.
+of the invoking project, detect repeated agent-confusion patterns (shell
+quoting mistakes, missing Python imports, skill-invocation confusion,
+permission issues, self-correction loops), and file actionable
+skill-improvement recommendations as worklog comments + child work items —
+without implementing them.
 
 **Hybrid design:** deterministic heuristics extract distilled signals (tool
 call distributions, thinking-keyword hits, tool-result errors, retry
@@ -22,12 +22,9 @@ are never sent to the model and never persisted.
 
 ## When To Use
 
-1. An operator/producer asks for a review of recent agent behaviour in this
-   project.
-2. As a periodic hygiene pass to catch recurring skill-invocation or shell
-   quoting problems before they block other work.
-3. When the same failure pattern appears repeatedly in sessions and needs a
-   tracked improvement item.
+1. An operator/producer asks for a review of recent agent behaviour.
+2. As a periodic hygiene pass to catch recurring skill-invocation or shell-quoting problems.
+3. When the same failure pattern appears repeatedly and needs a tracked item.
 
 ## Inputs
 
@@ -105,45 +102,25 @@ python3 $(skill_path agent-log-review)/scripts/agent_log_review.py --parent-id S
 
 ## Bundled Resources
 
-- `scripts/agent_log_review.py` — parser, heuristic extractors, LLM
-  classification, report rendering, worklog integration and the CLI.
-- `tests/test_agent_log_review.py` + `tests/conftest.py` — offline unit and
-  mocked-subprocess integration tests (no real `pi` or `wl` calls).
+- `scripts/agent_log_review.py` — parser, heuristic extractors, LLM classification, report rendering, worklog integration and the CLI.
+- `tests/test_agent_log_review.py` + `tests/conftest.py` — offline unit and mocked-subprocess integration tests (no real `pi` or `wl` calls).
 
 ## Privacy & Redaction
 
-- Only distilled signals (counts + capped excerpts) are sent to the model —
-  never raw log content.
-- Secrets (`sk-…` keys, `Bearer …` tokens, `.ssh`/`.env` paths) are redacted
-  from every prompt, report and comment via `redact_secrets()`.
-- Nothing is persisted outside `.worklog/tmp/`; worklog writes are limited to
-  the `--parent-id` comment + child creation.
+- Only distilled signals (counts + capped excerpts) reach the model — never raw log content.
+- Secrets (`sk-…` keys, `Bearer …` tokens, `.ssh`/`.env` paths) are redacted from every prompt, report and comment via `redact_secrets()`.
+- Nothing is persisted outside `.worklog/tmp/`; worklog writes are limited to the `--parent-id` comment + child creation.
 
 ## References
 
 - Maintainer reference: [docs/dev/agent-log-review-skill-reference.md](../../docs/dev/agent-log-review-skill-reference.md).
 - Tool output: [tool-output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
-- Epic: SA-0MUEKTJRD0010CGC (children SA-0MV6U4PW4007R7FE → SA-0MV6UHXBS00019UE).
 
 ## Final step: standardized end-of-session report
 
-Render the canonical end-of-session report (helper: [`../report/SKILL.md`](../report/SKILL.md)) as the **last step**, replacing any ad-hoc end-of-session summary:
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
 
 ```bash
-python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
-  --skill-name agent-log-review \
-  --headline "<1-3 sentence headline summary>" \
-  --ac "Recent session logs analysed | analysed logs | met" \
-  --ac "Agent-confusion patterns identified | findings list | met" \
-  --ac "Skill-improvement work items filed | wl create | met" \
-  [--producer-actions "<producer actions needed to complete the CURRENT stage; blocking only — omit for 'None needed'>"] \
-  [--notes "<freeform context/caveats/assumptions>"] \
-  [--next-action <review|plan|implement|...>]
+python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name agent-log-review --headline "<1-3 sentence headline summary>" --ac "Recent session logs analysed | analysed logs | met" --ac "Agent-confusion patterns identified | findings list | met" --ac "Skill-improvement work items filed | wl create | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
 ```
 
-> **Note:** ACs record the *skill session's* own deliverables — not the work item's feature
-> acceptance criteria (surfaced in the Use Cases section). Passing feature ACs would render
-> the session as "Not ready to ship" even though it completed successfully.
-
-The script prints the rendered report to stdout — **paste it verbatim into
-your final response**, then close with: `<work-item-id>: <one-line summary>`. Do NOT re-summarize the report in a different format — the report is the summary.

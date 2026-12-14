@@ -11,6 +11,12 @@ signal — a ``state_changed_during_run`` notice, a ``notice_code`` in
 ``suppressed: True`` with the reason. Suppression is deliberately conservative:
 a genuine failure on a stable checkout still creates/updates an item exactly as
 before.
+
+The same contract covers **execution-environment** failures (SA-0MWZAUA3G002CRAF):
+a suite that could not be executed at all (``notice_code`` ``command_not_found``
+or ``no_commands_executed``, or an explicit ``execution_environment: true``
+flag) has no verdict to triage, so it must never mint or enhance a
+``test-failure`` item — not even a child of the item under audit.
 """
 from __future__ import annotations
 
@@ -23,7 +29,12 @@ import triage.scripts.check_or_create as cc
 @pytest.fixture()
 def isolated_wl(monkeypatch):
     """Replace every wl-mutating call and record what triage tried to do."""
-    state = {"list_calls": 0, "create_calls": 0, "comment_calls": 0}
+    state = {
+        "list_calls": 0,
+        "create_calls": 0,
+        "comment_calls": 0,
+        "dep_calls": 0,
+    }
 
     def fake_list():
         state["list_calls"] += 1
@@ -36,9 +47,13 @@ def isolated_wl(monkeypatch):
     def fake_comment(issue_id, comment):
         state["comment_calls"] += 1
 
+    def fake_dependency(parent_id, child_id):
+        state["dep_calls"] += 1
+
     monkeypatch.setattr(cc, "list_critical_issues", fake_list)
     monkeypatch.setattr(cc, "create_issue", fake_create)
     monkeypatch.setattr(cc, "add_comment", fake_comment)
+    monkeypatch.setattr(cc, "add_dependency", fake_dependency)
     return state
 
 
@@ -71,6 +86,67 @@ def test_detect_phantom_ignores_a_normal_failure():
     """No explicit signal means a normal, triageable failure."""
     assert cc.detect_phantom({"test_name": "test_x", "stdout_excerpt": "boom"}) is None
     assert cc.detect_phantom({"notice_code": "suite_timeout"}) is None
+
+
+# ---------------------------------------------------------------------------
+# Execution-environment suppression (SA-0MWZAUA3G002CRAF)
+# ---------------------------------------------------------------------------
+
+
+def test_detect_phantom_recognises_command_not_found_notice():
+    facts = cc.detect_phantom({"notice_code": "command_not_found"})
+    assert facts is not None
+    assert facts["notice_code"] == "command_not_found"
+
+
+def test_detect_phantom_recognises_no_commands_executed_notice():
+    facts = cc.detect_phantom({"notice_code": "no_commands_executed"})
+    assert facts is not None
+    assert facts["notice_code"] == "no_commands_executed"
+
+
+def test_detect_phantom_recognises_execution_environment_flag():
+    facts = cc.detect_phantom({"execution_environment": True})
+    assert facts is not None
+    assert facts["notice_code"] == "execution_environment"
+
+
+def test_execution_environment_codes_are_a_subset_of_phantom_codes():
+    """The new codes live in the shared suppression contract."""
+    assert "command_not_found" in cc.EXECUTION_ENVIRONMENT_NOTICE_CODES
+    assert "no_commands_executed" in cc.EXECUTION_ENVIRONMENT_NOTICE_CODES
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"notice_code": "command_not_found"},
+        {"notice_code": "no_commands_executed"},
+        {"execution_environment": True},
+    ],
+)
+def test_execution_environment_payload_suppressed_without_any_wl_call(
+    isolated_wl, payload,
+):
+    """An execution-environment payload never touches wl (no item, no parent)."""
+    result = cc.check_or_create(
+        {
+            "test_name": "tests/test_x.py::test_x",
+            "parent_work_item_id": "SA-AUDITED",
+            **payload,
+        }
+    )
+
+    assert result["suppressed"] is True
+    assert result["created"] is False
+    assert result["issueId"] is None
+    assert result["matchedId"] is None
+    assert isolated_wl == {
+        "list_calls": 0,
+        "create_calls": 0,
+        "comment_calls": 0,
+        "dep_calls": 0,
+    }, isolated_wl
 
 
 # ---------------------------------------------------------------------------

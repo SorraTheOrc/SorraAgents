@@ -6,8 +6,8 @@ Asserts the observable deliverables of the rollout in two halves:
   exists, documents the five core points, and carries the required sections and
   traceability;
 - the reference-inventory half (SA-0MWJYHX6D008ZYE6) — every listed skill,
-  `AGENTS_GLOBAL.md` and the four dev skill-reference docs reference the shared
-  doc individually, and no skill/reference doc recommends a bare `cat` over a
+  `AGENTS_GLOBAL.md` and the dev skill-reference docs reference the shared doc
+  individually, and no skill/reference doc recommends a bare `cat` over a
   generated artefact.
 """
 from __future__ import annotations
@@ -152,6 +152,7 @@ REQUIRED_REFERENCE_DOCS = (
     "audit-skill-reference.md",
     "plan-skill-reference.md",
     "ship-skill-reference.md",
+    "find-related-skill-reference.md",
 )
 
 GLOBAL_AGENTS = REPO_ROOT / "AGENTS_GLOBAL.md"
@@ -218,13 +219,16 @@ class TestDevReferenceDocReferences:
             "skill/shared/tool-output-budget.md"
         )
 
-    def test_no_find_related_reference_doc_created(self):
-        # Deliberate scope decision: find-related/SKILL.md is untrimmed, so no
-        # relocated-detail doc exists or should be manufactured (parent Appendix Q1).
+    def test_find_related_reference_doc_is_created(self):
+        # find-related/SKILL.md is now trimmed (SA-0MWY547WQ0005NPV), so the
+        # relocated-detail doc exists; it must carry the shared tool-output
+        # reference like every other trimmed skill's reference doc.
         path = _reference_doc("find-related-skill-reference.md")
-        assert not path.exists(), (
-            "docs/dev/find-related-skill-reference.md must not be created"
+        assert path.exists(), (
+            "docs/dev/find-related-skill-reference.md must exist now that "
+            "find-related/SKILL.md is trimmed"
         )
+        assert "tool-output-budget" in _text(path)
 
 
 class TestSharedDocNamesPatterns:

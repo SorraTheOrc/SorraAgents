@@ -568,6 +568,103 @@ describe('audit staleness — Step 2 shares Step 3.7 semantics', () => {
     assert.equal(report.blockingItems[0].reason, 'Audit verdict: not ready to close');
   });
 
+  describe('repository-external evidence (WL-0MX8WKFOG0056BZF AC3)', () => {
+    const permissiveBudget = () => ({
+      canAttempt: () => true,
+      record: () => {},
+      clampedTimeoutMs: () => 600000,
+      describe: () => 'test-budget',
+    });
+    const ROOT = '/home/dev/projects/audited-repo';
+    const externalVerdict = () => JSON.stringify({
+      success: true,
+      workItemId: FRESH_ITEM.id,
+      audit: {
+        readyToClose: false,
+        auditedAt: '2026-09-04T09:59:55Z',
+        rawOutput:
+          'Ready to close: No\n\nsrc/commands/sync.ts does not exist '
+          + '(src/ contains only TheRising* game modules in '
+          + '/home/dev/projects/tce-the-rising/src).',
+      },
+    });
+
+    test('helper flags an external path and ignores internal/relative ones', async () => {
+      const mod = await import(MODULE_PATH);
+      assert.deepEqual(
+        mod.evidenceCitesExternalRepoPath(
+          'src/commands/sync.ts missing; only /home/dev/projects/tce-the-rising/src here',
+          ROOT,
+        ),
+        ['/home/dev/projects/tce-the-rising/src'],
+      );
+      assert.deepEqual(
+        mod.evidenceCitesExternalRepoPath(
+          `src/commands/sync.ts exists at ${ROOT}/src/commands/sync.ts`,
+          ROOT,
+        ),
+        [],
+        'a path inside the audited root is never external',
+      );
+      assert.deepEqual(
+        mod.evidenceCitesExternalRepoPath(
+          'src/commands/sync.ts is missing', ROOT,
+        ),
+        [],
+        'a repo-relative citation is never external',
+      );
+    });
+
+    test('re-runs once and unblocks when a contaminated No flips to Yes', async () => {
+      const mod = await import(MODULE_PATH);
+      let remediationCalls = 0;
+      let auditShowCalls = 0;
+      const report = await mod.checkAuditReadyToClose({
+        getCandidateItemsFn: () => [FRESH_ITEM],
+        runAuditShow: () => {
+          auditShowCalls += 1;
+          return auditShowCalls === 1
+            ? externalVerdict()
+            : JSON.stringify({
+              audit: { readyToClose: true, auditedAt: '2026-09-05T11:00:00Z' },
+            });
+        },
+        runAuditCommand: () => { remediationCalls += 1; return ''; },
+        resolveAuditRunnerFn: () => '/tmp/fake-audit_runner.py',
+        createRemediationBudgetFn: permissiveBudget,
+        getRepoRootFn: () => ROOT,
+      });
+      assert.equal(
+        remediationCalls, 1,
+        'exactly one bounded re-run for an external-path verdict',
+      );
+      assert.equal(report.hasBlockingItems, false);
+      assert.equal(report.remediatedItems.length, 1);
+      assert.match(
+        report.remediatedItems[0].reason, /external-path verdict/i,
+      );
+    });
+
+    test('reports both verdicts before blocking when the re-run also fails', async () => {
+      const mod = await import(MODULE_PATH);
+      let remediationCalls = 0;
+      const report = await mod.checkAuditReadyToClose({
+        getCandidateItemsFn: () => [FRESH_ITEM],
+        runAuditShow: () => externalVerdict(),
+        runAuditCommand: () => { remediationCalls += 1; return ''; },
+        resolveAuditRunnerFn: () => '/tmp/fake-audit_runner.py',
+        createRemediationBudgetFn: permissiveBudget,
+        getRepoRootFn: () => ROOT,
+      });
+      assert.equal(remediationCalls, 1, 'a single bounded re-run is spent');
+      assert.equal(report.hasBlockingItems, true);
+      assert.match(
+        report.blockingItems[0].reason,
+        /reproduced after one bounded re-run/i,
+      );
+    });
+  });
+
   test('still auto-remediates a missing audit (regression)', async () => {
     const mod = await import(MODULE_PATH);
     let remediationCalls = 0;

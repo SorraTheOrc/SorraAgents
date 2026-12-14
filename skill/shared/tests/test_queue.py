@@ -31,6 +31,7 @@ from shared.queue import (
     Priority,
     PriorityQueue,
     QueueEntry,
+    _queue_file,
     _sanitize_name,
 )
 
@@ -255,6 +256,90 @@ def test_rank_updates_after_head_admission():
     assert pq.rank("low") == 2
     pq.remove("high")
     assert pq.rank("low") == 1
+
+
+# ---------------------------------------------------------------------------
+# dequeue_matching — filtered dequeue (SA-0MWY4MDMY004DPMT AC1)
+# ---------------------------------------------------------------------------
+
+
+def test_dequeue_matching_returns_first_matching_entry():
+    """Only the matching entry is removed; every sibling stays queued."""
+    pq = PriorityQueue("unit-match-basic", max_depth=10, timeout=5.0)
+    pq.enqueue("other-1", Priority.CRITICAL, project_root="/proj/b")
+    pq.enqueue("target", Priority.LOW, project_root="/proj/a")
+    pq.enqueue("other-2", Priority.HIGH, project_root="/proj/b")
+
+    entry = pq.dequeue_matching(lambda e: e.project_root == "/proj/a", timeout=0)
+
+    assert entry is not None
+    assert entry.item_id == "target"
+    assert sorted(e.item_id for e in pq._list_entries()) == ["other-1", "other-2"]
+
+
+def test_dequeue_matching_returns_none_when_no_entry_matches():
+    """No match leaves the queue untouched and returns None."""
+    pq = PriorityQueue("unit-match-none", max_depth=10, timeout=5.0)
+    pq.enqueue("a", Priority.HIGH, project_root="/proj/b")
+    pq.enqueue("b", Priority.LOW, project_root="/proj/b")
+
+    assert pq.dequeue_matching(
+        lambda e: e.project_root == "/proj/a", timeout=0) is None
+    assert sorted(e.item_id for e in pq._list_entries()) == ["a", "b"]
+    assert len(pq) == 2
+
+
+def test_dequeue_matching_empty_queue_returns_none(pq):
+    """A matching predicate on an empty queue is a benign None."""
+    assert pq.dequeue_matching(lambda e: True, timeout=0) is None
+
+
+def test_dequeue_matching_respects_priority_order_among_matches():
+    """Among several matches the standard (priority, timestamp) order wins."""
+    pq = PriorityQueue("unit-match-order", max_depth=10, timeout=5.0)
+    base = time.monotonic()
+    pq.enqueue("low-match", Priority.LOW, project_root="/proj/a",
+               timestamp=base)
+    pq.enqueue("high-match", Priority.HIGH, project_root="/proj/a",
+               timestamp=base + 1.0)
+    pq.enqueue("critical-other", Priority.CRITICAL, project_root="/proj/b")
+
+    entry = pq.dequeue_matching(
+        lambda e: e.project_root == "/proj/a", timeout=0)
+
+    assert entry is not None
+    assert entry.item_id == "high-match"
+    # The higher-priority foreign entry was NOT stolen.
+    assert pq.peek(timeout=0).item_id == "critical-other"
+    assert pq.rank("low-match") == 2
+
+
+def test_dequeue_matching_leaves_skipped_entry_files_byte_identical():
+    """Skipped entries are never rewritten or dropped (queue preservation)."""
+    pq = PriorityQueue("unit-match-preserve", max_depth=10, timeout=5.0)
+    pq.enqueue("keep", Priority.MEDIUM, project_root="/proj/b")
+    keep_file = pq._queue_dir / _queue_file("keep")
+    before = keep_file.read_bytes()
+
+    pq.enqueue("take", Priority.LOW, project_root="/proj/a")
+    assert pq.dequeue_matching(
+        lambda e: e.project_root == "/proj/a", timeout=0) is not None
+
+    assert keep_file.exists()
+    assert keep_file.read_bytes() == before
+
+
+def test_dequeue_matching_is_idempotent_when_repeated():
+    """A second call after the match was taken returns None and keeps the rest."""
+    pq = PriorityQueue("unit-match-repeat", max_depth=10, timeout=5.0)
+    pq.enqueue("only", Priority.MEDIUM, project_root="/proj/a")
+    pq.enqueue("keep", Priority.LOW, project_root="/proj/b")
+
+    first = pq.dequeue_matching(lambda e: e.project_root == "/proj/a", timeout=0)
+    assert first is not None and first.item_id == "only"
+    assert pq.dequeue_matching(
+        lambda e: e.project_root == "/proj/a", timeout=0) is None
+    assert [e.item_id for e in pq._list_entries()] == ["keep"]
 
 
 # ---------------------------------------------------------------------------

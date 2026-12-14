@@ -30,28 +30,43 @@ Evidence sources, in priority order, each optional:
    records a live pid and a work item that is not this run's own.
 4. Live processes whose ``/proc/<pid>/cwd`` resolves to the main checkout
    (Linux only; bounded to :data:`MAX_PROCESS_EVIDENCE`). These name a session
-   (pid) rather than a work item.
+   (pid) rather than a work item. A process that also carries
+   ``IMPLEMENT_WORKTREE_PATH`` in its ``/proc/<pid>/environ`` correlates with
+   the candidate owning that worktree, so a stray session writing the shared
+   checkout from a driven child is attributed to its item.
 
-A source that yields more than one distinct owner is **ambiguous**: the helper
-returns :data:`UNKNOWN` rather than guessing, and does not fall through to a
-lower-priority source (a lock holder cannot disambiguate two active siblings).
-A source that yields nothing is skipped. Only when no source names a single
-owner does the helper fall back to live-process evidence, and only when that is
-absent too is the result :data:`UNKNOWN`.
+A source that yields more than one distinct owner is **ambiguous**. When the
+caller supplies the guard's ``offending_paths`` the helper **ranks** the
+candidates of that source instead of declining outright: a candidate
+correlates when (a) a live process writing the main checkout carries its
+worktree in ``IMPLEMENT_WORKTREE_PATH`` (pid evidence), or (b) the offending
+paths overlap the Key Files of its claimed item — parsed by the same shared
+parser the dirty-tree classifier uses, through bounded ``wl show`` lookups
+capped at :data:`DEFAULT_WL_LOOKUP_LIMIT`. The single best score wins; a tie,
+no correlation at all, or contradictory signals still return :data:`UNKNOWN`
+(never a confidently wrong name), and no source falls through to a
+lower-priority one. Without ``offending_paths`` the previous behaviour is
+unchanged: several candidates decline rather than guess. Only when no source
+names a single owner does the helper fall back to live-process evidence, and
+only when that is absent too is the result :data:`UNKNOWN`.
 
-The helper is read-only: it reads state files and the lock file's diagnostic
-metadata and runs at most one bounded ``wl`` command. It performs no writes and
-does no work in the per-test guard path — callers invoke it only when building
-the finished-run note or a failure message (WL-0MWR1OYAJ000UVJS Constraints).
+The helper is read-only: it reads state files, the lock file's diagnostic
+metadata, ``/proc`` files and work item descriptions, and runs at most
+:data:`DEFAULT_WL_LOOKUP_LIMIT` bounded ``wl`` lookups. It performs no writes
+and does no work in the per-test guard path — callers invoke it only when
+building the finished-run note or a failure message
+(WL-0MWR1OYAJ000UVJS Constraints).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import re
 import subprocess
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -82,8 +97,17 @@ DEFAULT_WL_LOOKUP_LIMIT = 50
 #: Upper bound on ``/proc`` cwd matches reported.
 MAX_PROCESS_EVIDENCE = 8
 
+#: The environment variable a driven child session carries its worktree in
+#: (``implement.py``'s ``WORKTREE_ENV``). Read from ``/proc/<pid>/environ`` so a
+#: live process writing the main checkout can be correlated with its item.
+WORKTREE_ENV = "IMPLEMENT_WORKTREE_PATH"
+
 #: Injectable command runner: ``(cmd, timeout) -> CompletedProcess``.
 WlRunner = Callable[[list[str], float], subprocess.CompletedProcess]
+
+#: Cached shared Key-Files parser (loaded once, package import or by file).
+_KEY_FILES_HELPER: Any | None = None
+_KEY_FILES_HELPER_LOADED = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +117,9 @@ class ActorCandidate:
     work_item_id: str
     description: str
     source: str
+    #: The candidate's worktree when the source records one (state files do),
+    #: used to correlate a live process with its owning item.
+    worktree: Path | None = None
 
 
 def describe_concurrent_actor(
@@ -100,6 +127,7 @@ def describe_concurrent_actor(
     *,
     own_worktree: str | os.PathLike[str] | None = None,
     own_work_item_id: str | None = None,
+    offending_paths: Sequence[str] | None = None,
     worklog_dir: str | os.PathLike[str] | None = None,
     wl_timeout: float = DEFAULT_WL_LOOKUP_TIMEOUT_SECONDS,
     wl_limit: int = DEFAULT_WL_LOOKUP_LIMIT,
@@ -115,21 +143,29 @@ def describe_concurrent_actor(
         own_work_item_id: The caller's own work item id, excluded from every
             source (including the main-checkout lock, which the caller holds
             while finishing). ``""`` is treated as no exclusion.
+        offending_paths: The guard's offending paths (``"<path> [<code>]"``
+            entries are tolerated). When supplied, a source with several
+            candidate owners is **ranked** by correlation (Key-Files overlap
+            and live-process worktree evidence) instead of declining outright;
+            the single best score wins and a tie/no-signal stays ``unknown``.
+            When omitted, the previous decline-on-ambiguity behaviour is
+            unchanged.
         worklog_dir: The initialised ``.worklog`` store to query. When omitted,
             ``<repo_root>/.worklog`` is used **only when it exists** — an absent
             store skips the claimed-item source rather than resolving an
             unrelated ambient store (which would make a hermetic fixture name
             an unrelated live session).
-        wl_timeout: Hard timeout for the single ``wl`` lookup, in seconds.
-        wl_limit: Upper bound on rows requested from the ``wl`` lookup.
+        wl_timeout: Hard timeout for each bounded ``wl`` lookup, in seconds.
+        wl_limit: Upper bound on rows requested from the claim lookup **and** on
+            the number of correlation ``wl show`` lookups.
         wl_runner: Optional injectable runner for tests.
         include_process_scan: Set ``False`` to disable the ``/proc`` scan (used
             by hermetic tests that must not see the host's own processes).
 
     Returns:
-        A human-readable evidence string naming the single likely owner (with a
-        ``pid`` clause when a live process is also visible), a ``pid`` clause
-        when only a live session is visible, or :data:`UNKNOWN`.
+        A human-readable evidence string naming the single likely owner (with the
+        correlation signal and a ``pid`` clause when available), a ``pid``
+        clause when only a live session is visible, or :data:`UNKNOWN`.
     """
     root = _resolve(repo_root)
     if root is None:
@@ -137,6 +173,7 @@ def describe_concurrent_actor(
 
     own_worktree_path = _resolve(own_worktree) if own_worktree else None
     own_id = str(own_work_item_id or "").strip()
+    paths = _normalise_offending_paths(offending_paths)
 
     sources: tuple[Callable[[], list[ActorCandidate]], ...] = (
         lambda: _state_file_candidates(root, own_worktree_path, own_id),
@@ -160,7 +197,21 @@ def describe_concurrent_actor(
             candidates = []
         unique = _unique_by_id(candidates)
         if len(unique) > 1:
-            # Several candidate owners: attribution declines rather than guess.
+            if paths is not None:
+                ranked = _rank_candidates(
+                    unique,
+                    paths,
+                    repo_root=root,
+                    worklog_dir=worklog_dir,
+                    wl_timeout=wl_timeout,
+                    wl_limit=wl_limit,
+                    wl_runner=wl_runner,
+                    include_process_scan=include_process_scan,
+                )
+                if ranked is not None:
+                    return ranked
+            # Several candidate owners and no decisive correlation: attribution
+            # declines rather than guess.
             return UNKNOWN
         if len(unique) == 1:
             evidence = unique[0].description
@@ -316,7 +367,9 @@ def _state_file_candidate(
     if started_at:
         detail += f", started {started_at}"
     detail += ")"
-    return ActorCandidate(work_item_id, detail, "state-file")
+    return ActorCandidate(
+        work_item_id, detail, "state-file", worktree=worktree
+    )
 
 
 def _claimed_item_candidates(
@@ -437,6 +490,221 @@ def _lock_holder_candidates(
 
 
 # ---------------------------------------------------------------------------
+# Candidate correlation (SA-0MX0G2M2J006XYQV)
+# ---------------------------------------------------------------------------
+# Several parallel driven sessions are the normal mode, so "more than one
+# candidate" must not by itself mean ``unknown``. When the caller supplies the
+# guard's offending paths, candidates are ranked by two independent, read-only
+# signals and only a single best scorer is named; anything inconclusive (a tie,
+# no correlation, contradictory signals) still returns ``UNKNOWN``.
+
+
+def _normalise_offending_paths(
+    offending_paths: Sequence[str] | None,
+) -> list[str] | None:
+    """Normalise guard entries (``"<path> [<code>]"``) to plain paths.
+
+    ``None`` is preserved so callers can distinguish "no correlation requested"
+    (the previous decline-on-ambiguity contract) from "correlate against this
+    list". Rename entries are reduced to their destination path.
+    """
+    if offending_paths is None:
+        return None
+    normalised: list[str] = []
+    for entry in offending_paths:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        if " -> " in text:
+            text = text.split(" -> ", 1)[1].strip()
+        # Strip a trailing status code suffix ("path [ M]").
+        text = re.sub(r"\s*\[[^\]]*\]$", "", text).strip()
+        text = text.removeprefix("./")
+        if text:
+            normalised.append(text)
+    return normalised
+
+
+def _rank_candidates(
+    candidates: list[ActorCandidate],
+    offending_paths: list[str],
+    *,
+    repo_root: Path,
+    worklog_dir: str | os.PathLike[str] | None,
+    wl_timeout: float,
+    wl_limit: int,
+    wl_runner: WlRunner | None,
+    include_process_scan: bool,
+) -> str | None:
+    """Render the single best-correlating candidate, or ``None`` when ambiguous.
+
+    Correlation signals, each optional:
+
+    * **Key-Files overlap** — the offending paths overlap the Key Files of the
+      candidate's claimed item. Scored by the number of overlapping paths.
+    * **pid evidence** — a live process whose cwd is the main checkout carries
+      the candidate's worktree in ``IMPLEMENT_WORKTREE_PATH`` (a driven child
+      that strayed into the shared checkout). Scored as one point.
+
+    Returns ``None`` when the best score is zero or shared by more than one
+    candidate: an inconclusive correlation must never name a wrong actor.
+    """
+    pid_map = (
+        _live_process_worktree_pids(repo_root) if include_process_scan else {}
+    )
+    overlaps = _candidate_key_file_overlaps(
+        candidates,
+        offending_paths,
+        _worklog_store(repo_root, worklog_dir),
+        wl_timeout=wl_timeout,
+        wl_limit=wl_limit,
+        wl_runner=wl_runner,
+    )
+
+    scored: list[tuple[int, ActorCandidate, list[str]]] = []
+    for candidate in candidates:
+        score = 0
+        signals: list[str] = []
+        matched = overlaps.get(candidate.work_item_id) or []
+        if matched:
+            score += len(matched)
+            signals.append("key-file overlap: " + ", ".join(matched[:3]))
+        pids = pid_map.get(candidate.worktree) if candidate.worktree else None
+        if pids:
+            score += 1
+            signals.append(_render_pids(pids))
+        scored.append((score, candidate, signals))
+
+    if not scored:
+        return None
+    best = max(entry[0] for entry in scored)
+    if best <= 0:
+        return None
+    winners = [entry for entry in scored if entry[0] == best]
+    if len(winners) != 1:
+        return None
+    _, candidate, signals = winners[0]
+    detail = candidate.description
+    if signals:
+        detail += "; " + "; ".join(signals)
+    return detail
+
+
+def _candidate_key_file_overlaps(
+    candidates: list[ActorCandidate],
+    offending_paths: list[str],
+    store: Path | None,
+    *,
+    wl_timeout: float,
+    wl_limit: int,
+    wl_runner: WlRunner | None,
+) -> dict[str, list[str]]:
+    """Per-candidate offending paths that overlap its item's Key Files.
+
+    One bounded ``wl show <id> --json`` lookup per candidate, capped at
+    *wl_limit* (``DEFAULT_WL_LOOKUP_LIMIT``) and each bounded by *wl_timeout*,
+    so correlation can never become an unbounded probe. The Key Files come from
+    the shared parser the dirty-tree classifier uses. Every failure — a missing
+    store/parser, a timeout, a malformed payload — degrades to "no overlap",
+    which can only make the result more conservative (``unknown``).
+    """
+    helper = _key_files_helper()
+    if helper is None or store is None or not offending_paths:
+        return {}
+    runner = wl_runner or _default_wl_runner
+    lookup_limit = max(0, int(wl_limit))
+    overlaps: dict[str, list[str]] = {}
+    for candidate in candidates[:lookup_limit]:
+        description = _wl_show_description(
+            store,
+            candidate.work_item_id,
+            runner=runner,
+            timeout=wl_timeout,
+        )
+        if not description:
+            continue
+        key_files = helper.extract_key_files_from_description(description)
+        matched = helper.overlapping_paths(offending_paths, key_files)
+        if matched:
+            overlaps[candidate.work_item_id] = matched
+    return overlaps
+
+
+def _wl_show_description(
+    store: Path,
+    work_item_id: str,
+    *,
+    runner: WlRunner,
+    timeout: float,
+) -> str:
+    """The work item's description from one bounded ``wl show`` lookup.
+
+    Read-only by contract: a failed, timed-out or malformed lookup yields ``""``
+    rather than raising into the verdict path.
+    """
+    command = [
+        "wl",
+        "--worklog-dir",
+        str(store),
+        "show",
+        str(work_item_id),
+        "--json",
+    ]
+    try:
+        proc = runner(command, max(0.1, float(timeout)))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    if getattr(proc, "returncode", 1) != 0:
+        return ""
+    try:
+        payload = json.loads(getattr(proc, "stdout", "") or "")
+    except (TypeError, ValueError):
+        return ""
+    item = payload.get("workItem") if isinstance(payload, dict) else None
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("description") or "")
+
+
+def _key_files_helper() -> Any | None:
+    """The shared Key-Files parser, loaded once; ``None`` when unavailable.
+
+    ``concurrent_actor`` is imported both as ``shared.concurrent_actor`` and by
+    file location (``live_repo_guard`` arms itself without touching
+    ``sys.path``), so the package import is tried first and the sibling module
+    is loaded by file location as the fallback. A load failure is fail-open:
+    correlation then has no Key-Files signal and declines on ambiguity.
+    """
+    global _KEY_FILES_HELPER, _KEY_FILES_HELPER_LOADED
+    if _KEY_FILES_HELPER_LOADED:
+        return _KEY_FILES_HELPER
+    _KEY_FILES_HELPER_LOADED = True
+    module: Any | None = None
+    try:
+        from . import key_files  # type: ignore[import-not-found]
+
+        module = key_files
+    except Exception:  # noqa: BLE001 - fall back to a file-location load
+        module = None
+    if module is not None:
+        _KEY_FILES_HELPER = module
+        return _KEY_FILES_HELPER
+    path = Path(__file__).resolve().parent / "key_files.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_concurrent_actor_key_files", path
+        )
+        if spec is None or spec.loader is None:  # pragma: no cover - defensive
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:  # noqa: BLE001 - fail-open, see docstring
+        return None
+    _KEY_FILES_HELPER = module
+    return _KEY_FILES_HELPER
+
+
+# ---------------------------------------------------------------------------
 # Live-process evidence
 # ---------------------------------------------------------------------------
 
@@ -473,6 +741,43 @@ def _live_process_pids(repo_root: Path) -> list[int]:
 def _render_pids(pids: list[int]) -> str:
     """Render live-process evidence as a single human-readable clause."""
     return "; ".join(f"pid {pid} with cwd in the main checkout" for pid in pids)
+
+
+def _live_process_worktree_pids(repo_root: Path) -> dict[Path, list[int]]:
+    """Live main-checkout processes grouped by the worktree they record.
+
+    Reuses :func:`_live_process_pids` for the cwd signal: only processes
+    actually writing the shared checkout can be evidence, which is exactly the
+    stray-session incident shape. A process's worktree comes from its inherited
+    ``IMPLEMENT_WORKTREE_PATH``, so a driven child that ``cd``-ed into the main
+    checkout is still attributed to its own item. Never raises: an unreadable
+    ``/proc`` entry simply yields no signal.
+    """
+    grouped: dict[Path, list[int]] = {}
+    for pid in _live_process_pids(repo_root):
+        worktree = _process_worktree(pid)
+        if worktree is None:
+            continue
+        grouped.setdefault(worktree, []).append(pid)
+    return grouped
+
+
+def _process_worktree(pid: int) -> Path | None:
+    """The worktree a live process records in its environment, if any."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    prefix = f"{WORKTREE_ENV}=".encode()
+    for entry in raw.split(b"\0"):
+        if not entry.startswith(prefix):
+            continue
+        try:
+            value = entry[len(prefix):].decode("utf-8", "surrogateescape")
+        except (LookupError, ValueError):  # pragma: no cover - defensive
+            return None
+        return _resolve(value)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -514,10 +819,21 @@ def _worklog_store(
 
 
 def _unique_by_id(candidates: list[ActorCandidate]) -> list[ActorCandidate]:
-    """Collapse duplicate owner ids, preserving the first description seen."""
+    """Collapse duplicate owner ids, preserving the first description seen.
+
+    A candidate's worktree is filled in when a later duplicate from another
+    source (e.g. a claim) carries one this candidate lacks, so pid correlation
+    can still use it.
+    """
     unique: dict[str, ActorCandidate] = {}
     for candidate in candidates:
-        unique.setdefault(candidate.work_item_id, candidate)
+        existing = unique.get(candidate.work_item_id)
+        if existing is None:
+            unique[candidate.work_item_id] = candidate
+        elif existing.worktree is None and candidate.worktree is not None:
+            unique[candidate.work_item_id] = replace(
+                existing, worktree=candidate.worktree
+            )
     return list(unique.values())
 
 

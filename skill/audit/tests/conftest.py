@@ -173,6 +173,19 @@ def _neutralise_execution_worktree_git():
             audit_runner, "_launch_checkout_divergence",
             return_value=(False, [], ""),
         ),
+        # SA-0MXL2DU2X0076MVO: the orphan reaper scans
+        # ``<host>/.worklog/worktrees`` — for a flow test that resolves the
+        # live framework checkout as its owning root that is the REAL
+        # worktree root, so a real reaper would mutate the host repository
+        # mid-suite. Neutralise it to an empty report; the dedicated
+        # ``test_audit_runner_exec_worktree_reaper.py`` re-enables the real
+        # function against an offline git sandbox.
+        mock.patch.object(
+            audit_runner, "_reap_orphaned_execution_worktrees",
+            return_value={
+                "reaped": [], "skipped": [], "errors": [], "pruned": False,
+            },
+        ),
     ):
         yield
 

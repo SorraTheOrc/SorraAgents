@@ -288,6 +288,197 @@ def test_verify_records_actor_evidence_on_failure(tmp_path):
     assert "work item WL-SIBLING" in guard["verifies"][0]["actor_evidence"]
 
 
+def _write_initialised_store(repo: Path) -> None:
+    """Mark *repo*'s ``.worklog`` store initialised so the helper may query it."""
+    store = repo / ".worklog"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "initialized").write_text("", encoding="utf-8")
+
+
+def _key_files_runner(descriptions: dict[str, str]):
+    """A stub ``wl show`` runner returning each item's description."""
+
+    def runner(command: list[str], _timeout: float) -> subprocess.CompletedProcess:
+        assert "show" in command, command
+        item_id = command[command.index("show") + 1]
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "success": True,
+                    "workItem": {
+                        "id": item_id,
+                        "description": descriptions.get(item_id, ""),
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    return runner
+
+
+def test_verify_threads_offending_paths_to_the_actor_helper(tmp_path):
+    """The guard's offending paths reach the shared helper (SA-0MX0G2M2J006XYQV)."""
+    repo = git_sandbox.init_repo(tmp_path / "main")
+    target = repo / "packages" / "shared.ts"
+    target.parent.mkdir()
+    target.write_text("export {}\n", encoding="utf-8")
+    git_sandbox.commit_all(repo, "seed")
+    own = tmp_path / "own-worktree"
+    own.mkdir()
+    baseline = implement._snapshot_main_checkout(str(repo))
+    target.unlink()
+    seen: dict = {}
+
+    def spy(repo_root, **kwargs):
+        seen["repo_root"] = repo_root
+        seen.update(kwargs)
+        return "work item WL-SIBLING-B (key-file overlap: packages/shared.ts)"
+
+    with patch.object(implement, "_describe_concurrent_actor", spy):
+        guard: dict = {"verifies": [], "verdict": "pass"}
+        violations = implement._verify_main_checkout(
+            guard,
+            baseline,
+            repo_root=str(repo),
+            worktree_path=str(own),
+            own_churn=[],
+            expected_dirty=(),
+            stage="pre_push",
+            work_item_id="WL-SELF",
+        )
+
+    assert violations == ["packages/shared.ts [ D]"]
+    assert seen["offending_paths"] == ["packages/shared.ts [ D]"]
+    assert seen["own_work_item_id"] == "WL-SELF"
+    assert "WL-SIBLING-B" in guard["verifies"][0]["actor_evidence"]
+
+
+def test_guard_message_names_the_correlated_actor_with_two_sibling_sessions(
+    tmp_path,
+):
+    """Two live siblings still yield the correlating name in the abort message.
+
+    AC1/AC5: with several driven sessions in progress the finish guard's
+    failure names the actor whose Key Files cover the offending path, instead of
+    ``Concurrent actor evidence: unknown``. Only the ``wl`` boundary is stubbed;
+    discovery, ranking and message rendering are the production code.
+    """
+    repo = git_sandbox.init_repo(tmp_path / "main")
+    _write_initialised_store(repo)
+    _write_sibling_state(repo, "WL-SIBLING-A")
+    _write_sibling_state(repo, "WL-SIBLING-B")
+    target = repo / "packages" / "shared.ts"
+    target.parent.mkdir()
+    target.write_text("export {}\n", encoding="utf-8")
+    git_sandbox.commit_all(repo, "seed")
+    own = tmp_path / "own-worktree"
+    own.mkdir()
+    baseline = implement._snapshot_main_checkout(str(repo))
+    target.unlink()
+
+    real = implement._describe_concurrent_actor
+    runner = _key_files_runner(
+        {
+            "WL-SIBLING-A": "## Key Files\n- docs/unrelated.md\n",
+            "WL-SIBLING-B": "## Key Files\n- packages/shared.ts\n",
+        }
+    )
+
+    def correlated(repo_root, **kwargs):
+        return real(repo_root, wl_runner=runner, **kwargs)
+
+    with patch.object(implement, "_describe_concurrent_actor", correlated):
+        guard: dict = {"verifies": [], "verdict": "pass"}
+        violations = implement._verify_main_checkout(
+            guard,
+            baseline,
+            repo_root=str(repo),
+            worktree_path=str(own),
+            own_churn=[],
+            expected_dirty=(),
+            stage="pre_push",
+            work_item_id="WL-SELF",
+        )
+        actor = guard["verifies"][0]["actor_evidence"]
+        message = implement._main_checkout_guard_message(
+            str(repo), violations, actor, "pre_push"
+        )
+
+    assert "work item WL-SIBLING-B" in actor
+    assert "key-file overlap: packages/shared.ts" in actor
+    assert "WL-SIBLING-A" not in actor
+    assert "Concurrent actor evidence: work item WL-SIBLING-B" in message
+    assert "packages/shared.ts [ D]" in message
+    assert "these changes belong to another session (work item WL-SIBLING-B" in message
+    assert "never restore, stash or discard" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+
+
+def test_guard_message_names_the_actor_and_never_advises_discarding():
+    """A named actor is carried into the cross-item recovery clause."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        ["docs/dev/x.md [ M]"],
+        "work item WL-OWNER (session 01a2)",
+        "pre_push",
+    )
+
+    assert "these changes belong to another session (work item WL-OWNER" in message
+    assert "Identify the owning pane/work item" in message
+    assert "let it commit or finish" in message
+    assert "re-run `implement.py finish`" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+    assert "stash" in message  # only the prohibition, never the advice
+    assert "never restore, stash or discard them" in message
+
+
+def test_guard_message_unknown_actor_says_how_to_find_the_owner():
+    """``unknown`` attribution still gives a non-destructive owner lookup."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        ["docs/dev/x.md [ M]"],
+        "unknown",
+        "pre_push",
+    )
+
+    assert "these changes belong to another session" in message
+    assert "`.worklog/worktrees/*/.implement_state.json`" in message
+    assert "`wl list --status in-progress`" in message
+    assert "let it commit or finish" in message
+    assert "re-run `implement.py finish`" in message
+    assert "never restore, stash or discard them" in message
+    assert "git checkout --" not in message
+    assert "git restore" not in message
+
+
+def test_guard_message_keeps_the_existing_contract():
+    """The loud-abort contract outside the recovery clause is unchanged."""
+    message = implement._main_checkout_guard_message(
+        "/main",
+        [f"path-{i}.ts [ M]" for i in range(25)],
+        "unknown",
+        "pre_push",
+    )
+
+    assert (
+        "Main-checkout mutation detected (pre_push verify): tracked-file "
+        "changes in the main checkout at /main were NOT made by this finish "
+        "run. Aborting instead of silently committing, fast-forwarding or "
+        "pushing them."
+        in message
+    )
+    assert "Offending paths:" in message
+    assert "path-19.ts [ M]" in message
+    assert "path-20.ts [ M]" not in message
+    assert "… and 5 more" in message
+    assert "Concurrent actor evidence: unknown" in message
+
+
 def test_annotate_excluded_churn_notes_appends_unknown_explicitly(tmp_path):
     """The actor second signal is always labelled, ``unknown`` included."""
     repo = git_sandbox.init_repo(tmp_path / "main")
@@ -382,19 +573,36 @@ def _cleanup_result() -> dict:
 
 
 @contextlib.contextmanager
-def _finish_harness(tmp_path):
+def _finish_harness(
+    tmp_path,
+    *,
+    worktree: Path | None = None,
+    repo_root: Path | None = None,
+    stub_placement_guard: bool = True,
+    stub_run_cmd: bool = True,
+):
     """Patch every external boundary of ``phase_finish`` (no real git).
 
     Mirrors ``test_finish_no_diff_status._mocked_phase_finish`` so the two
     files stay consistent; additionally lets callers patch
     ``_snapshot_main_checkout`` by accepting ``extra_patches``.
+
+    The third-party regression tests (SA-0MX0G20JU0073C5Q) drive the *real*
+    placement gate and the *real* main-checkout snapshots against a hermetic
+    git sandbox, so they need three opt-outs: ``worktree``/``repo_root``
+    place the harness in that sandbox, ``stub_placement_guard=False`` leaves
+    :func:`implement._worktree_placement_violation` real, and
+    ``stub_run_cmd=False`` leaves :func:`implement.run_cmd` (the git plumbing
+    every guard reads through) real. Every other boundary stays stubbed, as
+    in the neighbouring abort tests.
     """
-    worktree = str(tmp_path / "wt")
-    Path(worktree).mkdir(parents=True, exist_ok=True)
+    worktree_path = Path(worktree) if worktree is not None else tmp_path / "wt"
+    worktree_path.mkdir(parents=True, exist_ok=True)
+    worktree = str(worktree_path)
     state = implement.ImplementState(
         work_item_id="WL-TEST",
         worktree_path=worktree,
-        repo_root=str(tmp_path / "main"),
+        repo_root=str(repo_root) if repo_root is not None else str(tmp_path / "main"),
         parent_branch="dev",
     )
     update_status = MagicMock()
@@ -407,31 +615,30 @@ def _finish_harness(tmp_path):
             patch.object(implement, "_discover_worktree", return_value=worktree)
         )
         stack.enter_context(patch.object(implement, "read_state", return_value=state))
-        stack.enter_context(
-            patch.object(implement, "_worktree_placement_violation", return_value=None)
-        )
-        stack.enter_context(patch.object(implement, "run_build", return_value=_build_result()))
+        if stub_placement_guard:
+            stack.enter_context(
+                patch.object(
+                    implement, "_worktree_placement_violation", return_value=None
+                )
+            )
+        run_build = MagicMock(return_value=_build_result())
+        stack.enter_context(patch.object(implement, "run_build", run_build))
         # ``phase_finish`` runs its gate against the would-be-commit tree
         # (``run_gate_suite``, SA-0MVQHVGFR006W8LG) and stages the change set
         # in the real index through ``stage_tested_tree`` once green. Both act
         # on a real git repository; this harness drives ``phase_finish`` from a
         # bare temp directory, so both boundaries are stubbed green (the gate's
         # own behaviour is covered by ``test_finish_gate_*.py``).
-        stack.enter_context(
-            patch.object(
-                implement,
-                "run_gate_suite",
-                return_value=(
-                    _tests_result(),
-                    {
-                        "tree": "abc1234",
-                        "scope": "changed",
-                        "cached": False,
-                        "index_unchanged": True,
-                    },
-                ),
-            )
-        )
+        run_gate_suite = MagicMock(return_value=(
+            _tests_result(),
+            {
+                "tree": "abc1234",
+                "scope": "changed",
+                "cached": False,
+                "index_unchanged": True,
+            },
+        ))
+        stack.enter_context(patch.object(implement, "run_gate_suite", run_gate_suite))
         stack.enter_context(
             patch.object(
                 implement,
@@ -444,13 +651,13 @@ def _finish_harness(tmp_path):
             )
         )
         stack.enter_context(patch.object(implement, "run_tests", return_value=_tests_result()))
-        stack.enter_context(patch.object(implement, "git_commit", return_value=True))
+        git_commit = MagicMock(return_value=True)
+        stack.enter_context(patch.object(implement, "git_commit", git_commit))
         stack.enter_context(
             patch.object(implement, "git_get_commit_hash", return_value="abc1234")
         )
-        stack.enter_context(
-            patch.object(implement, "git_push_to_dev", return_value=True)
-        )
+        git_push_to_dev = MagicMock(return_value=True)
+        stack.enter_context(patch.object(implement, "git_push_to_dev", git_push_to_dev))
         # The post-push ancestry assertion (Step 6a) resolves against the
         # stubbed main checkout; model a published commit so the terminal
         # path is exercised (the assertion's own fail-closed behaviour has
@@ -473,7 +680,10 @@ def _finish_harness(tmp_path):
         # push itself; it has dedicated coverage in
         # ``skill/implement/tests/test_implement_push_from_worktree.py``.
         stack.enter_context(patch.object(implement, "_assert_push_subject"))
-        stack.enter_context(patch.object(implement, "run_cmd", side_effect=_fake_run_cmd))
+        if stub_run_cmd:
+            stack.enter_context(
+                patch.object(implement, "run_cmd", side_effect=_fake_run_cmd)
+            )
         stack.enter_context(patch.object(implement, "_record_finish_own_churn", return_value=[]))
         stack.enter_context(
             patch.object(
@@ -499,6 +709,10 @@ def _finish_harness(tmp_path):
         yield {
             "update_status": update_status,
             "wl_add_comment": wl_add_comment,
+            "run_build": run_build,
+            "run_gate_suite": run_gate_suite,
+            "git_commit": git_commit,
+            "git_push_to_dev": git_push_to_dev,
             "extra": extra,
             "stack": stack,
         }
@@ -534,7 +748,8 @@ def test_finish_aborts_on_foreign_deletion_naming_path(tmp_path):
 
     assert report["success"] is False
     assert "packages/shared/src/database.ts" in report["message"]
-    assert "git checkout --" in report["message"]
+    assert "never restore, stash or discard" in report["message"]
+    assert "git checkout --" not in report["message"]
     assert "unknown" in report["message"] or "actor" in report["message"]
 
     # The item is released to open — the LAST status write is ``open``; a
@@ -897,7 +1112,7 @@ def test_gate_json_abort_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -924,7 +1139,7 @@ def test_gate_retries_exhausted_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -951,7 +1166,7 @@ def test_build_failure_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -978,7 +1193,7 @@ def test_user_abort_verifies_main_checkout(tmp_path):
     assert guard_comments, _comment_bodies(mocks)
     assert any(
         _FOREIGN_DELETION in body
-        and "git checkout --" in body
+        and "never restore, stash or discard" in body
         and "Concurrent actor evidence:" in body
         for body in guard_comments
     ), guard_comments
@@ -1008,3 +1223,263 @@ def test_clean_gate_abort_records_passing_failure_verify(tmp_path):
     assert _guard_abort_comments(mocks) == []
     assert report["message"].startswith("Test run 1/")
     _assert_released_to_open(mocks, expect_status_write=False)
+
+
+# ---------------------------------------------------------------------------
+# Third-party dirty main checkout (SA-0MX0G20JU0073C5Q — regression tests)
+# ---------------------------------------------------------------------------
+#
+# ``finish`` must never sweep another session's uncommitted work into this
+# item's commit, fast-forward or push. Two abort layers are pinned here, both
+# against real, hermetic git repositories (a main checkout, ``origin`` and the
+# finishing worktree):
+#
+# * the Step-0.5 **placement gate** refuses main-checkout dirt that appeared
+#   since the finishing item's session baseline *before* the build, so no
+#   commit can be created;
+# * the Step-5b **main-checkout guard** refuses a mutation that lands *while*
+#   finish runs (the 2026-11-28 incident shape) before the push.
+#
+# In both cases the third party's tracked file is left byte-for-byte
+# untouched: the guard aborts loudly and never reverts, stashes or commits
+# another actor's work. Two live sibling sessions (their
+# ``.implement_state.json`` present) model the parallel driven sessions of the
+# incident; the tests do not assert *which* sibling is named — disambiguating
+# multi-candidate attribution is the sibling item SA-0MX0G2M2J006XYQV's
+# contract, and attribution never changes the verdict.
+
+THIRD_PARTY_WORK_ITEM = "WL-TEST"  # the finishing item the harness drives
+_THIRD_PARTY_CLEAN = "export const x = 1;\n"
+_THIRD_PARTY_DIRTY = "export const x = 2; // written by a sibling session\n"
+
+
+def _third_party_sandbox(tmp_path: Path) -> dict:
+    """Hermetic ``origin``/``dev``/worktree sandbox for the regression tests.
+
+    The finishing worktree (``wl-WL-TEST``) holds **uncommitted** work, so a
+    finish run that failed to abort would create a commit; the main checkout
+    starts clean and its session baseline is recorded here — exactly as
+    ``implement.py start`` records it before a session writes.
+    """
+    remote = git_sandbox.init_bare_remote(tmp_path / "origin.git")
+    main = git_sandbox.init_repo(tmp_path / "main", default_branch="dev")
+    (main / "src").mkdir()
+    (main / "src" / "app.ts").write_text(_THIRD_PARTY_CLEAN, encoding="utf-8")
+    (main / ".gitignore").write_text(".worklog/\n.pi/\n", encoding="utf-8")
+    git_sandbox.commit_all(main, "base commit")
+    git_sandbox.add_remote(main, "origin", str(remote))
+    git_sandbox.run_git(main, ["push", "-q", "origin", "dev"], check=True)
+    git_sandbox.run_git(
+        remote, ["symbolic-ref", "HEAD", "refs/heads/dev"], check=True
+    )
+
+    branch = f"wl-{THIRD_PARTY_WORK_ITEM}"
+    wt = git_sandbox.add_worktree(
+        main, tmp_path / branch, branch, base="dev"
+    )
+    (wt / "tests").mkdir()
+    (wt / "tests" / "child-work.txt").write_text(
+        "child work\n", encoding="utf-8"
+    )
+
+    baseline = implement.record_session_baseline(
+        main, wt, THIRD_PARTY_WORK_ITEM, "dev"
+    )
+    assert baseline is not None, "the finishing item's session baseline must record"
+    return {"remote": remote, "main": main, "wt": wt, "branch": branch}
+
+
+def _two_live_sibling_sessions(main: Path) -> list[Path]:
+    """Two live sibling sessions: their state files are present in the store."""
+    return [
+        _write_sibling_state(main, "WL-SIBLING-A"),
+        _write_sibling_state(main, "WL-SIBLING-B"),
+    ]
+
+
+def _git_stdout(repo: Path, *args: str) -> str:
+    """Run a read-only git query and return its stripped stdout."""
+    return git_sandbox.run_git(repo, list(args), check=True).stdout.strip()
+
+
+def _write_third_party_change(main: Path) -> Path:
+    """Modify the main checkout's tracked file — work belonging to neither."""
+    target = main / "src" / "app.ts"
+    target.write_text(_THIRD_PARTY_DIRTY, encoding="utf-8")
+    return target
+
+
+def _assert_third_party_work_untouched(
+    main: Path, target: Path, *, expected_bytes: bytes
+) -> None:
+    """The offending file is byte-for-byte intact; nothing was reset/stashed.
+
+    The guard may only *abort loudly*: reverting, stashing or committing
+    another actor's uncommitted work would destroy a concurrent session's
+    work (the parent constraint).
+    """
+    assert target.read_bytes() == expected_bytes
+    status = git_sandbox.run_git(main, ["status", "--porcelain=v1"]).stdout
+    assert "src/app.ts" in status, status
+    assert _git_stdout(main, "stash", "list") == ""
+    # The main checkout's own branch never moved: the third party's tracked
+    # modification was never committed by this run.
+    assert _git_stdout(main, "diff", "--name-only", "HEAD") == "src/app.ts"
+
+
+def _assert_never_pushed(
+    sandbox: dict, mocks, *, dev_before: str, origin_before: str
+) -> None:
+    """`dev` was not fast-forwarded and `origin` was not pushed."""
+    assert mocks["git_push_to_dev"].call_count == 0
+    assert _git_stdout(sandbox["main"], "rev-parse", "refs/heads/dev") == dev_before
+    assert (
+        _git_stdout(sandbox["remote"], "rev-parse", "refs/heads/dev")
+        == origin_before
+    )
+
+
+def test_finish_refuses_third_party_dirty_main_checkout_before_commit(
+    tmp_path: Path, monkeypatch
+):
+    """AC1/AC4/AC5: a third party's dirty main checkout aborts *before* commit.
+
+    Characterisation of the landed behaviour: the Step-0.5 placement gate sees
+    a main-checkout path that changed since the finishing item's session
+    baseline and refuses before the build, so this item's finish can create no
+    commit, cannot fast-forward local ``dev`` and cannot push ``origin``. No
+    stubbed boundary is reached, which is asserted directly rather than
+    inferred from the report.
+    """
+    sandbox = _third_party_sandbox(tmp_path)
+    main, wt = sandbox["main"], sandbox["wt"]
+    _two_live_sibling_sessions(main)
+    target = _write_third_party_change(main)
+    before_bytes = target.read_bytes()
+    before_status = git_sandbox.run_git(main, ["status", "--porcelain=v1"]).stdout
+    before_worktree_commits = _git_stdout(wt, "rev-list", "--count", "HEAD")
+    dev_before = _git_stdout(main, "rev-parse", "refs/heads/dev")
+    origin_before = _git_stdout(sandbox["remote"], "rev-parse", "refs/heads/dev")
+
+    # ``phase_finish`` resolves the main checkout from the process cwd (its
+    # placement gate takes no ``repo_root``); the finishing session's cwd is
+    # its own worktree.
+    monkeypatch.chdir(wt)
+    with _finish_harness(
+        tmp_path,
+        worktree=wt,
+        repo_root=main,
+        stub_placement_guard=False,
+        stub_run_cmd=False,
+    ) as mocks:
+        report = implement.phase_finish(
+            THIRD_PARTY_WORK_ITEM, json_output=True, no_refactor=True
+        )
+
+    assert report["success"] is False, report["message"]
+    assert report["worktree_enforcement"] is True
+    assert report["steps"]["worktree_placement"] == {
+        "success": False,
+        "reason": "placement_violation",
+    }
+    # AC3: the abort names the offending main-checkout path (absolute form,
+    # with the repo-relative suffix recognisable).
+    assert "src/app.ts" in report["message"], report["message"]
+    assert str(main) in report["message"], report["message"]
+
+    # AC4: nothing was committed anywhere — the build/gate/commit/push
+    # boundaries were never reached.
+    assert mocks["run_build"].call_count == 0
+    assert mocks["run_gate_suite"].call_count == 0
+    assert mocks["git_commit"].call_count == 0
+    assert _git_stdout(wt, "rev-list", "--count", "HEAD") == before_worktree_commits
+    _assert_never_pushed(
+        sandbox, mocks, dev_before=dev_before, origin_before=origin_before
+    )
+    # AC5: the third party's work is untouched, still dirty and unstashed.
+    _assert_third_party_work_untouched(main, target, expected_bytes=before_bytes)
+    assert (
+        git_sandbox.run_git(main, ["status", "--porcelain=v1"]).stdout
+        == before_status
+    )
+    # Both sibling sessions survive; the guard touched neither.
+    for sibling in (
+        main / ".worklog" / "worktrees" / "wl-WL-SIBLING-A",
+        main / ".worklog" / "worktrees" / "wl-WL-SIBLING-B",
+    ):
+        assert (sibling / implement.STATE_FILE_NAME).exists(), sibling
+
+    _assert_released_to_open(mocks)
+    assert _guard_abort_comments(mocks) == []
+
+
+def test_third_party_mutation_during_finish_aborts_pre_push_without_pushing(
+    tmp_path: Path, monkeypatch
+):
+    """AC1/AC3: a concurrent write during the run aborts at the pre-push guard.
+
+    The 2026-11-28 incident shape: the sibling session writes the main
+    checkout while this item's gate runs, so the write is invisible to the
+    Step-0.5 placement gate but caught by the Step-5b main-checkout guard. The
+    guard aborts loudly naming the path, and the third party's file, local
+    ``dev`` and ``origin`` are all left untouched. Characterisation, not a
+    desired-change test: this item's own commit already exists by then, so
+    the pinned promise is that it is never *pushed* onto foreign work.
+    """
+    sandbox = _third_party_sandbox(tmp_path)
+    main, wt = sandbox["main"], sandbox["wt"]
+    _two_live_sibling_sessions(main)
+    target = main / "src" / "app.ts"
+    before_bytes = target.read_bytes()
+    dev_before = _git_stdout(main, "rev-parse", "refs/heads/dev")
+    origin_before = _git_stdout(sandbox["remote"], "rev-parse", "refs/heads/dev")
+
+    def gate_runs_while_a_sibling_writes(*_args, **_kwargs):
+        """The concurrent session's write lands mid-run, during the gate."""
+        _write_third_party_change(main)
+        return (
+            _tests_result(),
+            {
+                "tree": "abc1234",
+                "scope": "changed",
+                "cached": False,
+                "index_unchanged": True,
+            },
+        )
+
+    monkeypatch.chdir(wt)
+    with _finish_harness(
+        tmp_path,
+        worktree=wt,
+        repo_root=main,
+        stub_placement_guard=False,
+        stub_run_cmd=False,
+    ) as mocks, patch.object(
+        implement, "run_gate_suite", side_effect=gate_runs_while_a_sibling_writes
+    ):
+        report = implement.phase_finish(
+            THIRD_PARTY_WORK_ITEM, json_output=True, no_refactor=True
+        )
+
+    assert report["success"] is False, report["message"]
+    # AC3: the main-checkout-mutation failure names the offending path.
+    assert "Main-checkout mutation detected (pre_push verify)" in report["message"]
+    assert "src/app.ts" in report["message"], report["message"]
+    guard = report["steps"]["main_checkout_guard"]
+    assert guard["verdict"] == "fail"
+    failing = [v for v in guard["verifies"] if v["verdict"] == "fail"]
+    assert failing and failing[0]["stage"] == "pre_push"
+    assert failing[0]["offending"] == ["src/app.ts [ M]"]
+
+    # AC4: the push and the local-``dev`` advance are never reached.
+    _assert_never_pushed(
+        sandbox, mocks, dev_before=dev_before, origin_before=origin_before
+    )
+    # AC5: the concurrent write is left byte-for-byte untouched.
+    _assert_third_party_work_untouched(
+        main, target, expected_bytes=_THIRD_PARTY_DIRTY.encode("utf-8")
+    )
+    assert target.read_bytes() != before_bytes  # it was never reverted
+    _assert_released_to_open(mocks)
+    guard_comments = _guard_abort_comments(mocks)
+    assert any("src/app.ts" in body for body in guard_comments), guard_comments

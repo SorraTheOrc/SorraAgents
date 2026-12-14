@@ -121,7 +121,7 @@ def _make_repo(tmp_path):
 ```
 
 The regression guard fails the suite if a test mutates the live checkout:
-see the [test skill](../test/SKILL.md#live-repo-mutation-guard-detect-only)
+see the [test skill](../test/SKILL.md#1c-live-repo-mutation-guard-detect-only)
 and [`tests/test_live_repo_mutation_guard.py`](../../tests/test_live_repo_mutation_guard.py).
 
 ### 9. Leaking Temp Artefacts

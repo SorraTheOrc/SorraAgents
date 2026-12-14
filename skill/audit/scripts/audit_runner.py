@@ -90,6 +90,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
@@ -159,6 +160,9 @@ try:
     )
     from shared.timing import Timer as SharedTimer
     from shared.tree_coverage import fetch_acceptance_criteria
+    from shared.worktree_deps import (
+        ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
+    )
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 from test.scripts.run_tests import (
@@ -378,16 +382,37 @@ values are ignored with a warning.
 AUDIT_BATCH_TIMEOUT_DEFAULT = 1800.0
 """Default wall-clock budget (seconds) for one batch-drain window (AC3)."""
 AUDIT_BATCH_MIN_QUEUE_DEPTH = 2
-"""Queue-depth threshold that activates batch mode.
+"""Queue-depth threshold for an explicitly requested batch drain.
 
-When the batch queue holds at least this many pending work items, an
-``issue`` audit that completes successfully drains additional queued
-items within the same dispatch window instead of stopping after a
-single item. Below this threshold the runner is backward compatible:
-it processes only its own single item (AC1 trigger).
+When a drain has been explicitly requested (``--batch-drain`` on an
+``issue`` run, or the standalone ``batch`` subcommand) and the batch
+queue holds at least this many pending work items, the drain processes
+multiple items within the same dispatch window. Below this threshold a
+drain processes at most the single queued item (backward compatible
+single-item behaviour, AC1 trigger).
+
+This threshold is NEVER a trigger on its own: a plain ``issue <id>`` run
+audits only that item (and its children) regardless of how backlogged
+the shared queue is (SA-0MWY4MA1G0079P5S).
 """
 AUDIT_BATCH_DISABLE_ENV = "AUDIT_BATCH_DRAIN"
-"""Opt-out env var: set to ``0`` to disable automatic post-audit drain.
+"""Hard-disable env var for an explicitly requested post-audit drain.
+
+Set to ``0`` to block a ``--batch-drain`` request (or any other explicit
+drain request). This is ONLY an opt-out for an already-requested drain
+— it is never a trigger, and any other value (including ``1``) does not
+enable an implicit drain (SA-0MWY4MA1G0079P5S).
+"""
+
+_UNSCOPED = object()
+"""Sentinel: ``_batch_drain_cycle`` was not given a project scope.
+
+The default value of the ``scope_root`` parameter. Passing it (or omitting
+``scope_root``) keeps the historical, cross-project drain used by the
+explicit ``batch`` subcommand. Passing a project root string scopes the
+drain to entries stamped with that root; passing ``None`` means the audited
+item's owning root could not be determined, so the drain audits nothing and
+reports every queued entry as a skip (SA-0MWY4MDMY004DPMT AC2/AC4).
 """
 
 # ---------------------------------------------------------------------------
@@ -1824,8 +1849,18 @@ def _evidence_has_infra_failure_markers(ac_results: list[dict],
     return False
 
 
-def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=False, text=True, capture_output=True)
+def _default_runner(cmd: Sequence[str],
+                    **kwargs: object) -> subprocess.CompletedProcess:
+    # ``**kwargs`` (notably ``cwd=``) is forwarded so a caller that pins the
+    # subprocess cwd — the linter runner's ``_invoke_pinned`` — is honoured
+    # instead of silently falling back to the inherited launch directory.
+    # Without this, a cross-repo audit launched from the worklog owner ran
+    # ruff in the launch checkout and fabricated ``E902`` ghost findings
+    # (SA-0MWVZYS4S0006OCN AC3; the pin added by SA-0MWQZGQVH003JWG1 was
+    # defeated by a runner that dropped ``cwd``).
+    return subprocess.run(
+        cmd, check=False, text=True, capture_output=True, **kwargs,
+    )
 
 
 def _cwd_aware_runner(git_root: Path,
@@ -1848,10 +1883,14 @@ def _cwd_aware_runner(git_root: Path,
     if git_root == launch_root:
         return base
 
-    def _run(cmd: Sequence[str]) -> subprocess.CompletedProcess:
+    def _run(cmd: Sequence[str],
+             **kwargs: object) -> subprocess.CompletedProcess:
         if cmd and cmd[0] == "git":
             cmd = ["git", "-C", str(git_root)] + list(cmd[1:])
-        return base(cmd)
+        # Forward ``cwd=``/other kwargs so the linter's pinned-cwd invocation
+        # (``_invoke_pinned``) reaches the base runner instead of being
+        # dropped here (SA-0MWVZYS4S0006OCN AC3).
+        return base(cmd, **kwargs)
 
     return _run
 
@@ -1971,6 +2010,19 @@ fallback** for residual consumers: the per-audit target root published in
 (SA-0MULGDABC001T11L).
 """
 
+
+_ACTIVE_EXECUTION_WORKTREE: dict | None = None
+"""Cleanup context for the in-flight F3 execution worktree
+(SA-0MWZAUB14008EOZQ).
+
+Set by ``_phase_gate`` as soon as the execution worktree is created (even a
+worktree whose pre-flight validation fails is retained), and cleared by
+``cmd_issue``'s finally. The SIGTERM/SIGINT abort handler — which skips
+``finally`` blocks because it re-raises the signal — and the residual
+registration sweep read it so an interrupted or crashed run never leaks an
+``audit-exec-*`` worktree. Holds ``host_root`` (str), ``runner``, ``path``
+(str, may be empty when creation failed) and ``issue_id``.
+"""
 
 _ACTIVE_AUDIT_ROOT: Path | None = None
 """Per-audit target project root, published for deep helpers.
@@ -2128,7 +2180,9 @@ def _restore_work_item_status(issue_id: str, original_status: str,
 
 def _register_abort_signal_handlers(
         issue_id: str, original_status: str, original_stage: str,
-        state_path: str, worklog_dir: str | None = None) -> Callable[[], None]:
+        state_path: str, worklog_dir: str | None = None,
+        execution_worktree_cleanup: Callable[[], None] | None = None,
+        ) -> Callable[[], None]:
     """Register signal handlers for SIGTERM and SIGINT.
 
     The handlers restore the pre-audit status and then re-raise the
@@ -2166,6 +2220,13 @@ def _register_abort_signal_handlers(
             )
         with contextlib.suppress(Exception):
             _remove_audit_state_file(state_path)
+        # Remove the F3 execution worktree on the abort-signal path
+        # (SA-0MWZAUB14008EOZQ): SIGTERM does not run ``finally`` blocks, so
+        # the audit's normal teardown would otherwise leak it. Best-effort —
+        # a cleanup failure must never stop the signal re-raise.
+        if execution_worktree_cleanup is not None:
+            with contextlib.suppress(Exception):
+                execution_worktree_cleanup()
         # Restore the default disposition BEFORE re-signalling so the
         # re-raised signal terminates the process instead of recursing
         # into this handler.
@@ -2279,6 +2340,131 @@ def _same_git_repository(root_a: Path, root_b: Path) -> bool:
         return False
 
 
+def _path_is_outside_root(path: str, root: Path) -> bool:
+    """True when *path* resolves outside the audited repository *root*.
+
+    Fail-closed evidence/scope probe (WL-0MX8WKFOG0056BZF AC2): a path that
+    resolves outside the audited repository must never be admitted as
+    evidence for its ACs — that is how an audit of one repository came to
+    cite a sibling project's sources (the "TheRising modules" shape).
+
+    A "repo-external" judgement is made against the **per-audit target
+    root**, not string prefixes: a legitimate worktree of the same git
+    repository (``<root>/.worklog/worktrees/…``) or an explicit
+    ``--code-root`` is *inside*. When *path* and *root* are checkouts of the
+    same git repository (:func:`_same_git_repository`) the path is inside;
+    git failures degrade to the path-containment comparison so the probe
+    never raises.
+
+    Returns ``False`` (fail open) when *path* cannot be interpreted.
+    """
+    try:
+        candidate = Path(path).expanduser()
+    except (OSError, ValueError):
+        return False
+    try:
+        root_resolved = Path(root).resolve()
+    except OSError:
+        root_resolved = Path(root)
+    try:
+        resolved = (
+            candidate.resolve() if candidate.is_absolute()
+            else (root_resolved / candidate).resolve()
+        )
+    except OSError:
+        return False
+    if resolved == root_resolved or root_resolved in resolved.parents:
+        return False
+    # A same-repository checkout (e.g. a worktree under .worklog/worktrees)
+    # is inside even though it is not a path descendant of *root*.
+    probe = resolved if resolved.is_dir() else resolved.parent
+    try:
+        if _same_git_repository(root_resolved, probe):
+            return False
+    except Exception:  # noqa: BLE001, S110 -- containment is best-effort
+        pass
+    return True
+
+
+#: Matches absolute filesystem paths and home-relative (``~/...``) paths in
+#: free-text evidence. The negative lookbehind ``(?<![\w./-])`` stops a mid-path
+#: slash (the ``/commands`` in ``src/commands``) being mistaken for an absolute
+#: path, so a repo-relative citation is never misclassified as external.
+#: Deliberately permissive otherwise: a false positive only costs one bounded
+#: re-run (AC3), never a wrong verdict.
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?<![\w./-])(?:~|/)[^\s\"'`()\[\]{}<>|,;]+"
+)
+
+
+def _evidence_cites_external_path(text: str, root: Path) -> list[str]:
+    """Return repo-external paths cited in *text* (evidence).
+
+    Used by the bounded re-run trigger (WL-0MX8WKFOG0056BZF AC3): when a
+    ``Ready to close: No`` verdict's evidence cites a path outside the
+    audited repository root, the verdict is suspect and the audit is re-run
+    once. Only absolute (``/…``) and home-relative (``~/…``) citations are
+    considered — a repo-relative citation is always in scope by definition.
+    Returns a de-duplicated, order-preserving list (empty when clean).
+    """
+    if not text:
+        return []
+    hits: list[str] = []
+    for match in _EVIDENCE_PATH_RE.findall(text):
+        citation = match.rstrip(".:;)]}")
+        if not citation or citation in hits:
+            continue
+        if not citation.startswith(("/", "~")):
+            continue
+        try:
+            if _path_is_outside_root(citation, root):
+                hits.append(citation)
+        except Exception:  # noqa: BLE001, S112 -- never abort a run on parsing
+            continue
+    return hits
+
+
+def _actually_read_attestation(read_root: Path | None) -> str:
+    """Build the ``Actually read`` attestation block for the audit report.
+
+    WL-0MX8WKFOG0056BZF AC1: every persisted report records the code root the
+    model session was *actually* pinned to — ``git rev-parse
+    --show-toplevel`` run from that root plus a bounded top-level source
+    listing (reusing :func:`_project_top_levels`) — so a contaminated read is
+    visible to a report reader rather than only the *configured* root being
+    stated. The block is bounded and deterministic (no full file walk) and
+    degrades to explicit ``<unavailable>``/``<empty>`` markers on git failure
+    so the report never lies by omission.
+    """
+    if read_root is None:
+        return (
+            "Actually read root: <unavailable>\n"
+            "Git top-level: <unavailable>\n"
+            "Source listing: <empty>"
+        )
+    root = Path(read_root)
+    top: str | None = None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False, timeout=30,
+            env=git_env_for_repo(root),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            top = proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = None
+    try:
+        listing = _project_top_levels(root)
+    except Exception:  # noqa: BLE001 -- attestation is best-effort, never fatal
+        listing = []
+    return (
+        f"Actually read root: {root}\n"
+        f"Git top-level: {top if top else '<unavailable>'}\n"
+        f"Source listing: {', '.join(listing) if listing else '<empty>'}"
+    )
+
+
 def _verify_launch_context(issue_id: str,
                            worklog_dir: str | None = None) -> str | None:
     """Return a fatal error only when the item's owner is undeterminable.
@@ -2383,6 +2569,7 @@ def _detect_cross_repo_scope_error(
     work_item: dict,
     owning_root: Path,
     comments: Sequence[dict] | None = None,
+    code_root: str | Path | None = None,
 ) -> str | None:
     """Cross-repo detection (AC2, LP-0MWDDRU1P0067SUV; implementation
     LP-0MWDDRWBG0013CS1): an item whose resolved touched-file set is
@@ -2392,16 +2579,18 @@ def _detect_cross_repo_scope_error(
     Returns an ``Audit scope error``-style message naming the sibling
     candidate(s), or ``None`` to fail open / skip:
 
+    - ``code_root`` is supplied (explicit ``--code-root`` or ``AUDIT_CODE_ROOT``
+      — the caller has already scoped the audit to the correct repo, so the
+      cross-repo *abort* must not fire); the touched set is still resolved
+      (identical git probes) so a same-repo audit's git command stream stays
+      byte-for-byte unchanged with and without the flag
+      (LP-0MWDDRUMH002LRZR);
     - touched set empty/undeterminable (``_resolve_touched_files`` returned
       nothing) — the detection is skipped entirely and the existing
       ``_validate_file_scope_manifest`` coverage check stays the backstop;
     - ANY touched path exists in the owning repo (same-repo launch — zero
       cost, the check only runs when the touched set is entirely absent);
     - git/IO failures (never a false abort).
-
-    Once the ``--code-root`` option lands (LP-0MWDDRVQ7005KOHN), callers
-    must skip this detection when an explicit code root is supplied — it is
-    only correct for the no-explicit-code-root case.
     """
     touched = _resolve_touched_files(
         runner, issue_id, work_item=work_item, comments=comments,
@@ -2413,6 +2602,17 @@ def _detect_cross_repo_scope_error(
         if any((owning / p).exists() for p in touched):
             return None
     except OSError:
+        return None
+    # Skip the cross-repo ABORT when an explicit code root is supplied: the
+    # caller has already scoped the audit to the correct repository
+    # (LP-0MWDDRVQ7005KOHN / SA-0MWVZYS4S0006OCN Defect 2). This sits AFTER
+    # the touched-file resolution and the owning-repo existence check so a
+    # same-repo audit — whose touched files all exist in the owning repo —
+    # issues the identical git probes with and without the flag, keeping the
+    # git command stream byte-for-byte unchanged (LP-0MWDDRUMH002LRZR). An
+    # empty string is treated as "no code root" so a caller forwarding
+    # ``ctx.code_root`` verbatim still fails closed.
+    if code_root:
         return None
     holders: list[Path] = []
     for candidate in _sibling_project_roots():
@@ -3269,6 +3469,46 @@ def _extract_content_fingerprint(report_text: str) -> tuple[int, str] | None:
         if match:
             return int(match.group(1)), match.group(2)
     return None
+
+
+def _resolve_stored_content_fingerprint(
+    raw_output: str, audit: dict | None,
+) -> tuple[int, str] | None:
+    """Resolve a stored audit's content fingerprint for the reuse gates.
+
+    Two storage shapes must both be honoured (SA-0MWWE4XQ8005WM3C):
+
+    * **Runner-persisted** reports embed an authoritative versioned line
+      (``Audit content fingerprint (vN): <digest>``); that embedded line is
+      always used first and keeps the strict v2/v3 content gate unchanged.
+    * **Session-persisted** reports written with the documented
+      ``wl audit-set <child> --ready-to-close <yes|no> --audit-file <report>``
+      command carry **no** embedded line, but ``wl`` stores the item's
+      schema-2 content digest over its own title + description in the audit
+      RECORD (``audit-show --json`` → ``audit.fingerprint``). Read that as an
+      **additive fallback** so a serviced in-main-slot child verdict is
+      reused instead of being re-screened and clobbered.
+
+    A report with neither an embedded line nor a record digest stays
+    fingerprint-less, preserving the legacy time-gate floor exactly as
+    before. Returns ``(schema, digest)`` or ``None``.
+    """
+    declared = _extract_content_fingerprint(raw_output)
+    if declared is not None:
+        return declared
+    if not isinstance(audit, dict):
+        return None
+    record_fp = audit.get("fingerprint")
+    if not isinstance(record_fp, str) or not record_fp:
+        return None
+    # ``wl audit-set`` computes its digest from the item's title + description
+    # only — the schema-2 formula. Honour an explicit schema if a future
+    # ``wl`` records one, but default to schema 2 (the documented formula).
+    record_schema = audit.get("fingerprintSchema")
+    if (not isinstance(record_schema, int)
+            or record_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS):
+        record_schema = 2
+    return record_schema, record_fp
 
 
 def cmd_check_freshness(issue_id: str,
@@ -5240,6 +5480,29 @@ def _format_test_failure_mode_section(evaluation: dict | None, *, strict: bool,
     return "\n".join(header) + ""
 
 
+def _execution_environment_diagnostic(test_run: dict) -> str:
+    """Render an execution-environment failure as an audit diagnostic.
+
+    A suite that could not be executed at all (a missing command, an empty
+    command set, a timeout, or a runner error) has no verdict to triage, so it
+    is surfaced as a diagnostic only — never a ``test-failure`` item, and never
+    a child of the item under audit (SA-0MWZAUA3G002CRAF).
+
+    Returns the diagnostic text, or ``""`` when ``test_run`` carries no
+    execution-environment failure.
+    """
+    detail = test_run.get("execution_environment")
+    if not detail:
+        return ""
+    reason = detail.get("reason") or "the suite could not be executed"
+    code = detail.get("notice_code") or "execution_environment"
+    return (
+        f"Test suite execution environment failure [{code}]: {reason}. "
+        "No tests executed, so no test-failure triage was performed — this is "
+        "a diagnostic only, not a product failure."
+    )
+
+
 def _run_tests_via_test_skill(
     cwd: str | Path,
     timeout: int = AUDIT_TEST_SKILL_RUN_TIMEOUT,
@@ -5285,6 +5548,12 @@ def _run_tests_via_test_skill(
       triaged   — triage helper results per failure
       suppressed_phantoms — mixed-tree verdicts that were NOT triaged, each
                   with the notice code and the suppression reason
+      execution_environment — a diagnostic dict when the suite could not be
+                  executed at all (a missing command, an empty command set, a
+                  timeout, or a runner error). Such a run yields no verdict to
+                  triage, so triage is skipped and the caller surfaces this as
+                  an audit diagnostic only (SA-0MWZAUA3G002CRAF). ``None`` for
+                  an executed run.
       notice    — error string when the suite could not be executed at all
     """
     project_root = Path(cwd or TARGET_PROJECT_ROOT).resolve()
@@ -5313,6 +5582,20 @@ def _run_tests_via_test_skill(
     #: skipped, so the suppression reason is visible in the run report
     #: (WL-0MVSPZ1FH000RWET AC3).
     suppressed_phantoms: list[dict] = []
+    #: Failures proven to be artefacts of the isolated execution worktree
+    #: (a dependency present in the populated checkout but missing from the
+    #: worktree). They keep the run red — no green evidence — but are never
+    #: triaged, so they cannot mint a phantom ``test-failure`` child
+    #: (SA-0MWQZGZ83001RSO6).
+    suppressed_infrastructure: list[dict] = []
+    #: Execution-environment diagnostic (SA-0MWZAUA3G002CRAF): set when the
+    #: suite could not be executed at all — a command was not found, the
+    #: command set resolved to nothing (commands=0), a command timed out, or
+    #: the runner raised. Such a run has no verdict to triage, so triage is
+    #: skipped entirely and the failure is surfaced as a diagnostic only.
+    #: Deliberately distinct from ``state_changed`` (a mixed-tree verdict),
+    #: which has its own suppression contract.
+    execution_environment: dict | None = None
     notice = ""
     for command in full_suite_commands(project_root):
         try:
@@ -5334,12 +5617,27 @@ def _run_tests_via_test_skill(
             )
         except FileNotFoundError as exc:
             notice = f"command not found: {exc.filename}"
+            execution_environment = {
+                "notice_code": "command_not_found",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         except subprocess.TimeoutExpired:
             notice = f"suite command timed out after {timeout}s: {command}"
+            execution_environment = {
+                "notice_code": "suite_timeout",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         except Exception as exc:  # noqa: BLE001 -- fail-closed: never crash the audit
             notice = f"suite execution error: {exc}"
+            execution_environment = {
+                "notice_code": "suite_execution_error",
+                "reason": notice,
+                "suite_command": command,
+            }
             break
         results.append(run)
         output = f"{run.get('stdout', '')}\n{run.get('stderr', '')}"
@@ -5389,18 +5687,65 @@ def _run_tests_via_test_skill(
         and not state_changed
     )
 
+    # Nothing executed and no earlier error: an empty command set (e.g. the
+    # suite resolver found nothing) is itself an execution-environment failure,
+    # never a green run and never a verdict to triage (SA-0MWZAUA3G002CRAF).
+    if not results and not notice:
+        notice = "no suite commands executed (suite resolution returned no command)"
+        execution_environment = {
+            "notice_code": "no_commands_executed",
+            "reason": notice,
+        }
+
     # Triage failures per the test skill (AC4) — never silently ignored.
+    # An execution-environment failure yields no trustworthy verdict: skip
+    # triage entirely (the diagnostic is surfaced by the caller) so a broken
+    # runner can never mint a phantom ``test-failure`` item
+    # (SA-0MWZAUA3G002CRAF).
     # Deduplicate by test_name and enforce a hard cap to prevent runaway
     # triage loops when parse_pytest_failures over-produces records
     # (SA-0MUMC6LGE005UQNS).
-    if failures:
+    if failures and execution_environment is None:
+        # Partition infrastructure failures BEFORE any triage (and therefore
+        # before any ``wl`` mutation): a failure whose evidence proves it is an
+        # artefact of the isolated execution worktree (a dependency present in
+        # the populated checkout but absent from the worktree) must never mint
+        # a critical ``test-failure`` child (SA-0MWQZGZ83001RSO6). The run
+        # stays red — infrastructure failures yield no green evidence.
+        product_failures: list[dict] = []
+        try:
+            from shared.test_infra import classify_infrastructure_failure
+        except ImportError:  # pragma: no cover - partial skill install
+            classify_infrastructure_failure = None
+        for failure in failures:
+            verdict = None
+            if classify_infrastructure_failure is not None:
+                try:
+                    verdict = classify_infrastructure_failure(
+                        failure,
+                        worktree_root=project_root,
+                        main_checkout_root=mirror_to,
+                    )
+                except Exception:  # noqa: BLE001 -- classification must fail open
+                    verdict = None
+            if verdict is None:
+                product_failures.append(failure)
+                continue
+            suppressed_infrastructure.append({**failure, **verdict})
+            print(
+                "notice: [missing_dependency_in_worktree] "
+                f"{failure.get('test_name', '<unknown>')} — "
+                f"{verdict['reason']}; not triaged.",
+                file=sys.stderr,
+            )
+        failures_to_triage = product_failures
         try:
             from triage.scripts.check_or_create import check_or_create
         except ImportError:
             check_or_create = None
         seen: set[str] = set()
         triaged_calls = 0
-        for failure in failures:
+        for failure in failures_to_triage:
             test_name = failure.get("test_name", "")
             if test_name in seen:
                 continue  # dedup — only triage each distinct test once
@@ -5469,14 +5814,19 @@ def _run_tests_via_test_skill(
     print(
         f"Test skill run completed: success={success} commands={len(results)} "
         f"failures={len(failures)} triaged={len(triaged)} "
+        f"suppressed_infrastructure={len(suppressed_infrastructure)} "
         f"state_changed={len(state_changed)} "
         f"suppressed_phantoms={len(suppressed_phantoms)} "
+        f"execution_environment={(execution_environment or {}).get('notice_code') or 'none'} "
         f"notice={notice or 'none'}",
         file=sys.stderr,
     )
     # Graft the entries this run wrote into the caller's cache before the
-    # isolated worktree (and its <git-dir>/test-cache) is removed
-    # (WL-0MVSPZ1FH000RWET). Fail-soft: cache plumbing never changes a verdict.
+    # isolated worktree is removed (WL-0MVSPZ1FH000RWET). A linked worktree
+    # resolves the main checkout's cache directly since the namespace was
+    # unified (SA-0MVEJIRZ60017H4V), so this is a no-op there — kept as a
+    # safety net for checkouts whose cache directories genuinely differ.
+    # Fail-soft: cache plumbing never changes a verdict.
     if mirror_to is not None:
         try:
             mirror_cache_entries(project_root, mirror_to)
@@ -5501,6 +5851,12 @@ def _run_tests_via_test_skill(
         "state_changed_during_run": state_changed,
         # Mixed-tree verdicts suppressed from triage (WL-0MVSPZ1FH000RWET AC3).
         "suppressed_phantoms": suppressed_phantoms,
+        # Infrastructure verdicts suppressed from triage (SA-0MWQZGZ83001RSO6):
+        # present-in-checkout dependencies missing from the isolated worktree.
+        "suppressed_infrastructure": suppressed_infrastructure,
+        # Execution-environment diagnostic (SA-0MWZAUA3G002CRAF): the caller
+        # surfaces this in the audit report as a diagnostic only.
+        "execution_environment": execution_environment,
         "notice": notice,
     }
 
@@ -5961,22 +6317,28 @@ def _resolve_batch_timeout() -> float:
 
 
 def _batch_drain_should_run(depth: int) -> bool:
-    """Decide whether batch drain activates for a given pending depth.
+    """Decide whether an explicitly requested batch drain runs at this depth.
 
-    Batch mode activates when the batch queue holds at least
+    A drain runs when the batch queue holds at least
     ``AUDIT_BATCH_MIN_QUEUE_DEPTH`` (2) pending work items; below that the
-    runner processes only its own single item (backward compatible).
+    drain processes only its own single item (backward compatible).
     (SA-0MTG5TP5Z008QBL5 AC1 trigger).
+
+    This predicate is consulted ONLY for an explicitly requested drain
+    (``--batch-drain`` or the ``batch`` subcommand); a plain ``issue`` run
+    never reaches it (SA-0MWY4MA1G0079P5S).
     """
     return depth >= AUDIT_BATCH_MIN_QUEUE_DEPTH
 
 
 def _batch_drain_enabled() -> bool:
-    """Opt-out check for the automatic post-audit batch drain.
+    """Hard-disable check for an explicitly requested post-audit drain.
 
-    Automatic drain is ON by default (trigger = queue depth)
-    (SA-0MTG5TP5Z008QBL5 AC1); ``AUDIT_BATCH_DRAIN=0`` disables it so
-    operators/CI can keep strict single-item behavior.
+    Returns False only when ``AUDIT_BATCH_DRAIN=0``; any other value keeps
+    an explicitly requested drain available. This is NEVER a trigger: an
+    ``issue`` run drains only when the operator passed ``--batch-drain``
+    (``batch_drain is True``), so the env var alone cannot enable a drain
+    (SA-0MWY4MA1G0079P5S).
     """
     return os.environ.get(AUDIT_BATCH_DISABLE_ENV, "1") != "0"
 
@@ -5985,10 +6347,13 @@ def _log_batch_metrics(metrics: dict) -> None:
     """Emit the batch-drain metrics line to stderr (AC5).
 
     Fields: ``batch_start``, ``batch_end``, ``items_processed``,
-    ``queue_remaining``, ``items_included``, and the additive per-project map
+    ``queue_remaining``, ``items_included``, the additive per-project map
     ``projects_included`` (AC4 of LP-0MW96A9GW009KVF7: which repositories
-    contributed to this window). Every batch run (even a zero-item run)
-    emits exactly one line so the dispatcher can observe window utilization.
+    contributed to this window), and the project-scope skip counters
+    ``skipped_foreign`` / ``skipped_unattributed`` (SA-0MWY4MDMY004DPMT
+    AC3: entries left queued because they belong to another project or
+    carry no owning root). Every batch run (even a zero-item run) emits
+    exactly one line so the dispatcher can observe window utilization.
     """
     _projects = metrics.get("projects_included") or {}
     projects_summary = " ".join(
@@ -6001,7 +6366,9 @@ def _log_batch_metrics(metrics: dict) -> None:
         f"items_processed={metrics.get('items_processed', 0)} "
         f"queue_remaining={metrics.get('queue_remaining', 0)} "
         f"items_included={metrics.get('items_included', [])} "
-        f"projects_included={_projects}{' ' + projects_summary if projects_summary else ''}",
+        f"projects_included={_projects}{' ' + projects_summary if projects_summary else ''} "
+        f"skipped_foreign={metrics.get('skipped_foreign', 0)} "
+        f"skipped_unattributed={metrics.get('skipped_unattributed', 0)}",
         file=sys.stderr,
     )
 
@@ -6088,11 +6455,34 @@ def _discovered_project_root(item_id: str,
     return str(owning)
 
 
+def _project_roots_match(entry_root: str | None,
+                         scope_root: str | None) -> bool:
+    """True when *entry_root* and *scope_root* denote the same checkout.
+
+    Compares resolved paths so equivalent spellings (``/a/b`` vs
+    ``/a/./b``) match. A ``None`` on either side never matches: a rootless
+    legacy entry cannot be proven to belong to the audited item, and a
+    ``None`` scope means ownership itself is undeterminable. The queue
+    stamps the resolved root at enqueue time, so a plain resolved-path
+    comparison is expected to be exact; if a worktree/symlink divergence
+    ever surfaces, this is the single place to widen the comparison
+    (SA-0MWY4MDMY004DPMT AC2/AC4).
+    """
+    if not entry_root or not scope_root:
+        return False
+    try:
+        return Path(entry_root).resolve() == Path(scope_root).resolve()
+    except (OSError, ValueError):
+        # Defensive: never let an unparseable path break the drain.
+        return str(entry_root) == str(scope_root)
+
+
 def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
                        max_items: int | None = None,
                        timeout: float | None = None,
                        worklog_dir: str | None = None,
-                       skip_ids: frozenset[str] = frozenset()) -> dict:
+                       skip_ids: frozenset[str] = frozenset(),
+                       scope_root: object = _UNSCOPED) -> dict:
     """Drain up to N queued work items in priority order within a budget.
 
     The batch-drain loop (SA-0MTG5TP5Z008QBL5):
@@ -6115,10 +6505,27 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
          the wall-clock *timeout* (AC3) elapses — whichever comes first.
          Remaining items stay queued for the next window.
 
+    Project scoping (SA-0MWY4MDMY004DPMT AC2/AC4): *scope_root* is one of
+
+      * ``_UNSCOPED`` (the default) — the historical cross-project drain used
+        by the explicit ``batch`` subcommand: every entry is eligible.
+      * a project-root string — only entries stamped with that owning root
+        (``_project_roots_match``) are dequeued; foreign entries and rootless
+        legacy entries are left untouched for their own project's drain.
+      * ``None`` — ownership of the audited item could not be determined, so
+        nothing can be proven in scope and the drain audits nothing (every
+        remaining entry is reported as a skip).
+
+    Skipped entries are never dropped: the scoped dequeue
+    (:meth:`PriorityQueue.dequeue_matching`) removes only the matching entry
+    file, so repeated runs leave the queue byte-for-byte equivalent and a
+    skipped entry can still be drained later by its own project or by
+    ``audit_runner.py batch``.
+
     Returns a metrics dict ``{batch_start, batch_end, items_processed,
-    queue_remaining, items_included}`` plus the additive per-project map
-    ``projects_included`` (AC4: which repositories contributed to this
-    window) and emits the AC5 metrics line. Errors from a single item's audit
+    queue_remaining, items_included, projects_included, skipped_foreign,
+    skipped_unattributed}`` and emits the AC5 metrics line. The skip counters
+    are non-zero only for a scoped drain. Errors from a single item's audit
     are caught per-item (logged, item still counted as processed) so one bad
     item never aborts the window.
     """
@@ -6132,12 +6539,27 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
     projects_included: dict[str, list[str]] = {}
     seen: set[str] = set()
 
+    scoped = scope_root is not _UNSCOPED
+    scope_str = None if (not scoped or scope_root is None) else str(scope_root)
+
+    def _in_scope(entry) -> bool:
+        if not scoped:
+            return True
+        if scope_str is None:
+            # Ownership undeterminable: no entry can be proven to belong.
+            return False
+        return _project_roots_match(
+            getattr(entry, "project_root", None), scope_str)
+
     while items_processed < max_items:
         if time.time() - batch_start >= timeout:
             break
-        entry = queue.dequeue(timeout=0)
+        if scoped:
+            entry = queue.dequeue_matching(_in_scope, timeout=0)
+        else:
+            entry = queue.dequeue(timeout=0)
         if entry is None:
-            break  # queue empty — window done
+            break  # no (matching) entry left — window done
         item_id = entry.item_id
         # Defensive: only drain work-item ids, never admission tickets,
         # the caller's own primary item, or duplicates.
@@ -6158,7 +6580,17 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
             )
         items_processed += 1
 
-    queue_remaining = len(queue)
+    remaining_entries = queue._list_entries()
+    queue_remaining = len(remaining_entries)
+    skipped_foreign = 0
+    skipped_unattributed = 0
+    if scoped:
+        for entry in remaining_entries:
+            root = getattr(entry, "project_root", None)
+            if not root:
+                skipped_unattributed += 1
+            elif scope_str is None or not _project_roots_match(root, scope_str):
+                skipped_foreign += 1
     batch_end = time.time()
     metrics = {
         "batch_start": batch_start_ts,
@@ -6167,6 +6599,8 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
         "queue_remaining": queue_remaining,
         "items_included": items_included,
         "projects_included": projects_included,
+        "skipped_foreign": skipped_foreign,
+        "skipped_unattributed": skipped_unattributed,
     }
     _log_batch_metrics(metrics)
     return metrics
@@ -6762,6 +7196,23 @@ def _resolve_child_in_main_slot(cli_value: bool | None = None) -> bool:
     return True
 
 
+def _child_persist_command(child_id: str) -> str:
+    """The exact command a session runs to persist a serviced child screen.
+
+    The documented in-main-slot resume cycle is: perform the emitted
+    ``[AUDIT_IN_MAIN_SLOT_WORK]`` screen, persist the child audit with this
+    command, then re-run the parent to collect the verdict. ``wl audit-set``
+    stores the item's schema-2 content fingerprint in the audit RECORD (not
+    the report text), which the reuse gates read as an additive fallback —
+    so following this command alone converges the cycle
+    (SA-0MWWE4XQ8005WM3C).
+    """
+    return (
+        f"wl audit-set {child_id} --ready-to-close <yes|no> "
+        "--audit-file <path-to-report>"
+    )
+
+
 def _emit_in_main_slot_work(phase_label: str, child_id: str, payload: dict) -> None:
     """Emit one in-main-slot child-audit work item to stderr.
 
@@ -6954,18 +7405,194 @@ def _phase_label(context: str) -> str:
     return context or "unknown phase"
 
 
+_PROMPT_BYTES_PER_TOKEN_EST = 4
+"""Bytes-per-token divisor of the ``prompt_tokens_est`` estimate.
+
+A widely used rule of thumb for English/code text is ~4 UTF-8 bytes per
+model token. The estimate is deliberately cheap and deterministic — it is a
+size *signal* for the per-call timing line, not a billed token count — so an
+operator can compare a failing prompt with a succeeding one from the log alone
+(SA-0MWXYCEU800148UB AC2). The contract matches the C1 fixture's
+``estimate_prompt_tokens`` (``ceil(bytes / 4)``).
+"""
+
+
+def _measure_prompt(prompt: str) -> dict:
+    """Measure an outgoing prompt's size in bytes and estimated tokens.
+
+    The measurement is taken from the prompt text itself *before* the pi
+    subprocess is launched, so it survives every return path — including a
+    provider error whose stream carries no ``agent_end`` usage block, where
+    the stream-derived ``input_tokens`` measurement is necessarily absent
+    (SA-0MWXYCEU800148UB AC1/AC3).
+
+    Returns:
+        ``{"prompt_bytes": <utf-8 byte length>,
+        "prompt_tokens_est": <ceil(bytes / 4)>}``.
+    """
+    prompt_bytes = len(prompt.encode("utf-8"))
+    divisor = _PROMPT_BYTES_PER_TOKEN_EST
+    return {
+        "prompt_bytes": prompt_bytes,
+        "prompt_tokens_est": (prompt_bytes + divisor - 1) // divisor,
+    }
+
+
+_PROMPT_SIZE_OVERFLOW_TOKENS_EST = 4_000
+"""Estimated-prompt-token size at which a provider error is diagnosed as a
+context/size problem rather than proxy capacity (SA-0MWXYCG1R003ZWVT).
+
+The value is documented against measured prompts, not guessed:
+
+* the 2026-11-24 failing large-parent Phase 2 prompt measured 19,478 bytes
+  ≈ 4,870 estimated tokens (the C1 ``large_parent_phase2`` fixture records
+  exactly that measurement), and its failures took ~90–108 s over 2
+  attempts;
+* ordinary Phase 2 prompts used by the same suite measure 2,000 bytes ≈ 500
+  estimated tokens.
+
+4,000 estimated tokens (≈16 KB) sits below the measured incident prompt and
+well above ordinary prompts, so the incident is classified ``context_overflow``
+while an ordinary prompt keeps the legacy capacity/slot remediation. The
+threshold is a *diagnostic* boundary: it never truncates a prompt or an
+acceptance criterion, and it does not change the bounded retry policy.
+
+Operator-facing contract (fields, timing line, debug-log fields and remediation
+selection): ``docs/dev/audit-skill-reference.md``, *Size-aware provider-error
+diagnosis* (SA-0MWXYCICF0088O41).
+"""
+
+#: Provider-error causes reported by the diagnosis (SA-0MWXYCG1R003ZWVT).
+_PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW = "context_overflow"
+_PROVIDER_ERROR_CAUSE_CAPACITY = "capacity"
+_PROVIDER_ERROR_CAUSE_PROMPT_SHAPE = "prompt_shape"
+
+#: A provider error that exhausts its retry budget faster than this, with an
+#: unrecognised (neither size- nor capacity-flavoured) message, cannot be
+#: capacity contention — a capacity stall takes tens of seconds, as the
+#: incident's ~90 s attempts show — so it points at the request shape.
+_PROMPT_SHAPE_FAST_FAIL_SECONDS = 1.0
+
+#: Message fragments that name proxy/slot/transient capacity trouble. They
+#: keep the existing capacity diagnosis and remediation (SA-0MW0LROWQ000JVTM).
+_CAPACITY_ERROR_MARKERS = (
+    "connection",
+    "rate limit",
+    "429",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "overloaded",
+    "timeout",
+    "capacity",
+)
+
+#: Message fragments that name a context/size limit even when no prompt-size
+#: measurement is available (e.g. a proxy 400).
+_CONTEXT_OVERFLOW_ERROR_MARKERS = (
+    "context length",
+    "context window",
+    "context_length_exceeded",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "request too large",
+    "request entity too large",
+)
+
+#: Message fragments that name a malformed/unparseable request or response.
+_PROMPT_SHAPE_ERROR_MARKERS = (
+    "malformed",
+    "invalid json",
+    "unexpected end",
+    "unparseable",
+    "empty response",
+    "empty completion",
+    "no choices",
+)
+
+
+def _classify_provider_error_cause(
+    provider_error: str,
+    *,
+    prompt_bytes: int | None = None,
+    prompt_tokens_est: int | None = None,
+    attempts: int | None = None,
+    elapsed_seconds: float | None = None,
+) -> str:
+    """Classify a provider error into a cause (SA-0MWXYCG1R003ZWVT AC1).
+
+    Maps the measured prompt size, the retry provenance (``attempts`` /
+    ``elapsed_seconds``) and the provider message onto one of
+    ``context_overflow`` / ``capacity`` / ``prompt_shape``. Precedence:
+
+    1. a known prompt size at/above :data:`_PROMPT_SIZE_OVERFLOW_TOKENS_EST`
+       is ``context_overflow`` (never misreported as capacity);
+    2. a message naming a context/size limit is ``context_overflow``;
+    3. a message naming a malformed/unparseable request or response is
+       ``prompt_shape``;
+    4. a message naming proxy/slot capacity trouble is ``capacity``;
+    5. an otherwise-unrecognised failure that exhausted more than one attempt
+       in under :data:`_PROMPT_SHAPE_FAST_FAIL_SECONDS` is ``prompt_shape``
+       (instant rejection of the request shape, not contention);
+    6. otherwise ``capacity``.
+
+    The precedence and the per-cause remediation are documented for operators
+    in ``docs/dev/audit-skill-reference.md`` (*Size-aware provider-error
+    diagnosis*, SA-0MWXYCICF0088O41).
+    """
+    tokens = prompt_tokens_est
+    if tokens is None and prompt_bytes is not None:
+        divisor = _PROMPT_BYTES_PER_TOKEN_EST
+        tokens = (int(prompt_bytes) + divisor - 1) // divisor
+    if tokens is not None and tokens >= _PROMPT_SIZE_OVERFLOW_TOKENS_EST:
+        return _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW
+    message = (provider_error or "").lower()
+    if any(marker in message for marker in _CONTEXT_OVERFLOW_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW
+    if any(marker in message for marker in _PROMPT_SHAPE_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE
+    if any(marker in message for marker in _CAPACITY_ERROR_MARKERS):
+        return _PROVIDER_ERROR_CAUSE_CAPACITY
+    if (
+        attempts is not None
+        and attempts > 1
+        and elapsed_seconds is not None
+        and float(elapsed_seconds) < _PROMPT_SHAPE_FAST_FAIL_SECONDS
+    ):
+        return _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE
+    return _PROVIDER_ERROR_CAUSE_CAPACITY
+
+
 def _provider_error_evidence(provider_error: str, context: str, model: str,
                              attempts: int | None = None,
-                             elapsed_seconds: float | None = None) -> str:
+                             elapsed_seconds: float | None = None,
+                             prompt_bytes: int | None = None,
+                             prompt_tokens_est: int | None = None) -> str:
     """Build actionable provider-error evidence (SA-0MW0LROWQ000JVTM AC2).
 
     Names the observed error, the model/provider, the phase, the attempt
-    count and the elapsed seconds, then states the concrete remediation so an
-    exhausted provider-error path is never a bare ``"Connection error."``
-    line. The stable ``Pi provider error: <message>`` prefix is preserved for
-    downstream consumers (the report's provider-error count greps it — see
+    count, the elapsed seconds and — when measured — the prompt size, then
+    states the remediation that matches the classified cause
+    (SA-0MWXYCG1R003ZWVT): an oversized/context-limited prompt yields
+    size-aware recovery guidance and never the capacity-only clause, while an
+    ordinary-size capacity/transient failure keeps the existing slot
+    guidance. The stable ``Pi provider error: <message>`` prefix is preserved
+    for downstream consumers (the report's provider-error count greps it — see
     :func:`_build_issue_json`).
+
+    The legacy no-size capacity path emits exactly the pre-existing text, so
+    consumers and tests of that shape are unaffected.
     """
+    cause = _classify_provider_error_cause(
+        provider_error,
+        prompt_bytes=prompt_bytes,
+        prompt_tokens_est=prompt_tokens_est,
+        attempts=attempts,
+        elapsed_seconds=elapsed_seconds,
+    )
     parts = [f"Pi provider error: {provider_error.rstrip('.')}."]
     parts.append(f"Provider: {model}.")
     parts.append(f"Phase: {_phase_label(context)}.")
@@ -6973,11 +7600,37 @@ def _provider_error_evidence(provider_error: str, context: str, model: str,
         parts.append(f"Attempts: {attempts}.")
     if elapsed_seconds is not None:
         parts.append(f"Elapsed: {float(elapsed_seconds):.1f}s.")
-    parts.append(
+    if prompt_bytes is not None and prompt_tokens_est is not None:
+        parts.append(
+            f"Prompt size: {int(prompt_bytes)} bytes "
+            f"(~{int(prompt_tokens_est)} estimated tokens)."
+        )
+    capacity_remediation = (
         "Manual review required. Remediation: re-run when the proxy pool has "
         "capacity, or set AUDIT_MAX_CONCURRENCY=1 to serialize concurrent "
         "audits, or re-run with --force."
     )
+    if cause == _PROVIDER_ERROR_CAUSE_CONTEXT_OVERFLOW:
+        parts.append(f"Cause: {cause}.")
+        parts.append(
+            "Manual review required. Remediation: the prompt is at or beyond "
+            "the context-size boundary, so serializing concurrency will not "
+            "help; reduce the request size — deep-analyse children "
+            "individually (or in smaller batches) instead of the whole parent "
+            "in one call, trim the parent description / persisted audit-report "
+            "evidence block, or re-run against a model with a larger context "
+            "window — or re-run with --force once the request fits."
+        )
+    elif cause == _PROVIDER_ERROR_CAUSE_PROMPT_SHAPE:
+        parts.append(f"Cause: {cause}.")
+        parts.append(
+            "Manual review required. Remediation: the failure is neither "
+            "capacity nor size — the request shape is suspect. Inspect the "
+            "assembled prompt (malformed or unparseable payload) and re-run "
+            "with --force after fixing it."
+        )
+    else:
+        parts.append(capacity_remediation)
     return " ".join(parts)
 
 
@@ -7089,6 +7742,11 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     provider_error: str | None = None
     stdout = ""
     stderr = ""
+    # Pre-launch prompt-size measurement (SA-0MWXYCEU800148UB AC1/AC3):
+    # measured from the outgoing prompt text before launch so every return
+    # path carries it — including a provider error whose stream has no
+    # ``agent_end`` usage block, where ``input_tokens`` is absent.
+    prompt_size = _measure_prompt(prompt)
     # Wall-clock baseline for per-call timing instrumentation. Measures the
     # full call including any provider-error retries so operators can see the
     # true per-call duration in the Phase 2 performance baseline. Routed
@@ -7109,6 +7767,21 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             # failing fast, then acquires a slot when one is free
             # (SA-0MTG5RYH8005RQNM).
             with _acquire_audit_slot(issue_id=issue_id, priority=priority):
+                # Pin the model session to the per-audit target root
+                # (WL-0MX8WKFOG0056BZF AC1): without ``cwd=`` the session
+                # inherits the runner's *launch* directory, so every relative
+                # path in the prompt (Key Files, touched files, FILE SCOPE
+                # manifest) plus the session's own ``ls``/``read`` resolve
+                # against the wrong checkout — the "TheRising modules"
+                # contamination shape where an audit of one repository cited
+                # a sibling project's sources. ``_ACTIVE_AUDIT_ROOT`` is the
+                # per-audit root published by ``_phase_gate``; it is ``None``
+                # outside a run, where ``cwd=None`` keeps the historic
+                # launch-dir behaviour for direct/unit callers.
+                session_cwd = (
+                    str(_ACTIVE_AUDIT_ROOT)
+                    if _ACTIVE_AUDIT_ROOT is not None else None
+                )
                 try:
                     process = subprocess.Popen(
                         cmd,
@@ -7117,6 +7790,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                         text=True,
                         bufsize=1,
                         env=pi_env,
+                        cwd=session_cwd,
                     )
                 except FileNotFoundError:
                     raise RuntimeError(f"pi binary not found: {pi_bin}")
@@ -7151,6 +7825,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                         "extracted_text": "",
                         "_timeout": True,
                         "elapsed_seconds": _call_timer.elapsed,
+                        **prompt_size,
                     }
         except TimeoutError as exc:
             # Ceiling saturated past the bounded wait: do not launch yet
@@ -7170,6 +7845,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                 "extracted_text": "",
                 "_concurrency_timeout": True,
                 "elapsed_seconds": _call_timer.elapsed,
+                **prompt_size,
             }
 
         # Detect provider errors (e.g. "finish_reason: error" where the model
@@ -7201,6 +7877,8 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             "evidence": _provider_error_evidence(
                 provider_error, context, model,
                 attempts=attempt, elapsed_seconds=elapsed_seconds,
+                prompt_bytes=prompt_size["prompt_bytes"],
+                prompt_tokens_est=prompt_size["prompt_tokens_est"],
             ),
             "raw_stdout": stdout,
             "raw_stderr": stderr,
@@ -7210,11 +7888,12 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             "_provider_error_attempts": attempt,
             "_provider_error_retried": attempt > 1,
             "elapsed_seconds": elapsed_seconds,
+            **prompt_size,
         }
 
     raw = stdout or ""
     if not raw:
-        return {"verdict": "unmet", "evidence": "", "raw_stdout": stdout, "raw_stderr": stderr, "elapsed_seconds": elapsed_seconds, **retry_meta}
+        return {"verdict": "unmet", "evidence": "", "raw_stdout": stdout, "raw_stderr": stderr, "elapsed_seconds": elapsed_seconds, **retry_meta, **prompt_size}
 
     # Parse JSON lines looking for the final agent_end message
     text = extract_pi_text(raw)
@@ -7245,6 +7924,7 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
             ),
             "elapsed_seconds": elapsed_seconds,
             **retry_meta,
+            **prompt_size,
         }
 
     # Input-token capture (AC2 of SA-0MSISKM8F004NW1U): the pi JSON stream's
@@ -7267,12 +7947,13 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
                 "elapsed_seconds": elapsed_seconds,
                 "input_tokens": input_tokens,
                 **retry_meta,
+                **prompt_size,
             }
     except json.JSONDecodeError:
         pass
 
     # If Pi returned free-form text, use it as evidence and default to met
-    return {"verdict": "met", "evidence": text.strip()[:200], "raw_stdout": stdout, "raw_stderr": stderr, "extracted_text": text, "elapsed_seconds": elapsed_seconds, "input_tokens": input_tokens, **retry_meta}
+    return {"verdict": "met", "evidence": text.strip()[:200], "raw_stdout": stdout, "raw_stderr": stderr, "extracted_text": text, "elapsed_seconds": elapsed_seconds, "input_tokens": input_tokens, **retry_meta, **prompt_size}
 
 
 def _truncate_raw_output(raw: str | None, limit: int) -> str:
@@ -8115,10 +8796,13 @@ def _modified_criteria_note(
         "",
         heading,
         "",
-        "These criteria were re-worded from their original form (table status "
-        "`modified`, reported as the audit's `adjusted` verdict — acceptable "
-        "variance). The original wording and the reason are shown verbatim. "
-        "This is advisory only: AC status never gates closure.",
+        (
+            "These criteria were re-worded from their original form (table "
+            "status `modified`, reported as the audit's `adjusted` verdict — "
+            "acceptable variance). The original wording and the reason are "
+            "shown verbatim. This is advisory only: AC status never gates "
+            "closure."
+        ),
         "",
     ]
     for entry in modified:
@@ -8230,9 +8914,20 @@ def _filter_existing_paths(paths: Sequence[str],
 
     *project_root* is the base for repo-relative paths; it defaults to the
     cwd-derived ``TARGET_PROJECT_ROOT`` (the launch-root fallback).
+
+    Fail-closed (WL-0MX8WKFOG0056BZF AC2): a path that resolves **outside** an
+    *explicitly supplied* *project_root* is rejected rather than admitted, and
+    the historic cwd-relative ``Path(path).exists()`` fallback is gone — that
+    branch let a ghost path be admitted from the runner's launch checkout,
+    which is how an audit of one repository came to admit a sibling project's
+    file. When no explicit root is supplied (the cwd-derived fallback used by
+    :func:`_git_changed_files`) absolute paths keep the legacy existence-only
+    check, because the git-derived changed set is already rooted in the
+    audited repository and the fallback root is not the audit target.
     """
+    explicit_root = project_root is not None
     root = (
-        Path(project_root).resolve() if project_root is not None
+        Path(project_root).resolve() if explicit_root
         else Path(TARGET_PROJECT_ROOT).resolve()
     )
     existing: list[str] = []
@@ -8246,9 +8941,11 @@ def _filter_existing_paths(paths: Sequence[str],
         try:
             p = Path(path)
             if p.is_absolute():
-                if p.exists():
+                if p.exists() and not (
+                    explicit_root and _path_is_outside_root(path, root)
+                ):
                     existing.append(path)
-            elif (root / p).exists() or Path(path).exists():
+            elif (root / p).exists():
                 existing.append(path)
         except OSError:
             continue
@@ -8427,6 +9124,12 @@ def _resolve_code_quality_scope(
     (``_CODE_QUALITY_SCOPE_EMPTY_REASON``), because ``_run_ruff_check``
     treats a falsy ``files`` argument as a WHOLE-PROJECT scan — passing
     ``None`` or ``[]`` would scan the entire repository.
+
+    The surviving paths stay relative to *project_root* when their source
+    was; the linter invocation pins its subprocess cwd to *project_root*
+    (:func:`linter_runner._invoke_pinned`), so a launch from a different
+    checkout cannot re-resolve them against the launch root and fabricate
+    ``E902`` ghost findings (SA-0MWQZGQVH003JWG1, WL-0MWTZEDWG008YMGQ).
     """
     changed = _git_changed_files(runner)
     if changed:
@@ -8738,8 +9441,11 @@ def _write_pending_screens_signal(
             "pending_child_screens": list(pending_ids),
             "instructions": (
                 "Perform each emitted [AUDIT_IN_MAIN_SLOT_WORK] child screen, "
-                "persist the child audit, then re-run the parent audit; the "
-                "signal is cleared automatically when no screens remain."
+                "persist the child audit with "
+                "`wl audit-set <child> --ready-to-close <yes|no> "
+                "--audit-file <path-to-report>`, then re-run the parent "
+                "audit; the signal is cleared automatically when no screens "
+                "remain."
             ),
         }
         tmp = signal.with_name(signal.name + ".tmp")
@@ -9192,7 +9898,9 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
             f"Child screens pending: {len(pending_child_screens)} (main-slot) — "
             + ", ".join(pending_child_screens)
             + ". Perform each emitted [AUDIT_IN_MAIN_SLOT_WORK] screen, persist "
-            "the child audit, then re-run the parent to collect the verdicts.",
+            "the child audit with `wl audit-set <child> --ready-to-close "
+            "<yes|no> --audit-file <path-to-report>`, then re-run the parent "
+            "to collect the verdicts.",
         ]
 
     # Build model line (only when model/model_source was explicitly provided)
@@ -10235,6 +10943,17 @@ def _call_pi_and_maybe_log(issue_id: str, context: str, prompt: str,
         input_tokens = result.get("input_tokens")
         if input_tokens is not None:
             timing += f" input_tokens={input_tokens}"
+        # Measured prompt size (SA-0MWXYCEU800148UB AC2): unlike
+        # ``input_tokens``, this is captured before launch, so it is present
+        # for a failing provider call that emitted no usage block. An operator
+        # can compare a failing prompt's size with a succeeding one from the
+        # timing line alone.
+        prompt_bytes = result.get("prompt_bytes")
+        if prompt_bytes is not None:
+            timing += f" prompt_bytes={prompt_bytes}"
+            prompt_tokens_est = result.get("prompt_tokens_est")
+            if prompt_tokens_est is not None:
+                timing += f" prompt_tokens_est={prompt_tokens_est}"
         if ac_count is not None:
             timing += f" ac_count={ac_count}"
             if ac_count > 0:
@@ -10309,6 +11028,8 @@ def _call_pi_and_maybe_log(issue_id: str, context: str, prompt: str,
             "provider_error_retried": result.get("_provider_error_retried"),
             "elapsed_seconds": result.get("elapsed_seconds"),
             "input_tokens": result.get("input_tokens"),
+            "prompt_bytes": result.get("prompt_bytes"),
+            "prompt_tokens_est": result.get("prompt_tokens_est"),
             "prompt": prompt[:1000],
         }
         try:
@@ -10406,13 +11127,17 @@ def _get_child_audit_verdict(runner: Runner, child_id: str,
     # ── Content-fingerprint gate (primary, LP-0MSQ32MF200675AR) ─────────
     # Same freshness logic as the item-level gate: when the stored report
     # carries a versioned content fingerprint (v2 or v3), freshness is
-    # decided by content match (unchanged = fresh). The digest is re-derived
-    # with the stored audit's DECLARED schema (SA-0MX1TWA02003XA6F); an
-    # out-of-set declaration is never accepted. This is what lets a parent
+    # decided by content match (unchanged = fresh). A SESSION-persisted
+    # report (``wl audit-set --audit-file``) carries no embedded line but the
+    # audit RECORD stores the item's schema-2 digest; that is honoured as an
+    # additive fallback (SA-0MWWE4XQ8005WM3C) so a serviced in-main-slot
+    # child verdict is reused. The digest is re-derived with the stored
+    # audit's DECLARED schema (SA-0MX1TWA02003XA6F); an out-of-set
+    # declaration is never accepted. This is what lets a parent
     # reuse children that were individually audited (in_review, all ACs
     # acceptable) instead of re-running Phase 1 + Phase 2 for them — the
     # child-audit cost driver.
-    declared = _extract_content_fingerprint(raw_output)
+    declared = _resolve_stored_content_fingerprint(raw_output, audit)
     if declared is not None:
         stored_schema, stored_fingerprint = declared
         if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
@@ -10494,6 +11219,10 @@ def _get_child_content_fresh_verdict(
     child's current content under the STORED schema — title + description +,
     for schema 3, its ordered AC rows (SA-0MX1TWA02003XA6F) — AND parse a
     ``Ready to close:`` verdict.
+    A SESSION-persisted ``wl audit-set --audit-file`` report carries no
+    embedded line but the audit RECORD stores the item's schema-2 digest;
+    :func:`_resolve_stored_content_fingerprint` reads that as an additive
+    fallback (SA-0MWWE4XQ8005WM3C) so a serviced verdict is accepted.
     Unlike :func:`_get_child_audit_verdict` this never trusts a legacy
     fingerprint-less report through the fail-open time-gate floor — such a
     report is not provably content-fresh, so callers fall back to a real
@@ -10519,9 +11248,9 @@ def _get_child_content_fresh_verdict(
     audited_at = audit.get("auditedAt")
     if not raw_output or not audited_at:
         return None, None
-    declared = _extract_content_fingerprint(raw_output)
+    declared = _resolve_stored_content_fingerprint(raw_output, audit)
     if declared is None:
-        return None, None  # legacy / unversioned → not provably content-fresh
+        return None, None  # not provably content-fresh → re-screen
     stored_schema, stored_fingerprint = declared
     if stored_schema not in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS:
         # Out-of-set declaration → never accepted → not content-fresh.
@@ -10929,6 +11658,9 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     "child_id": child.get("id", ""),
                     "title": child.get("title", ""),
                     "prompt": prompt,
+                    "persist_command": _child_persist_command(
+                        child.get("id", "")
+                    ),
                 },
             )
             _emit_in_main_slot_compact(child.get("id", ""))
@@ -10940,8 +11672,10 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                         "In-main-slot child Phase-1 AC screen emitted to the "
                         "main LLM slot (no pi subprocess); verdict pending "
                         "main-session review — perform the emitted screen, "
-                        "persist the child audit, and re-run the parent to "
-                        "collect the verdict (SA-0MT2XRGEU0009QRE)."
+                        "persist the child audit with "
+                        f"`{_child_persist_command(child.get('id', ''))}`, "
+                        "and re-run the parent to collect the verdict "
+                        "(SA-0MT2XRGEU0009QRE)."
                     ),
                 }
                 for ac in child_acs
@@ -11045,6 +11779,8 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
                     provider_error, f"child:{child.get('id', '')}", screen_model,
                     attempts=result.get("_provider_error_attempts"),
                     elapsed_seconds=result.get("elapsed_seconds"),
+                    prompt_bytes=result.get("prompt_bytes"),
+                    prompt_tokens_est=result.get("prompt_tokens_est"),
                 )
             else:
                 outer_evidence = _evidence_text(result.get("evidence"))
@@ -11630,6 +12366,8 @@ def _deep_analyze_child(
             provider_error, "phase2_child", resolved_model,
             attempts=child_result.get("_provider_error_attempts"),
             elapsed_seconds=child_result.get("elapsed_seconds"),
+            prompt_bytes=child_result.get("prompt_bytes"),
+            prompt_tokens_est=child_result.get("prompt_tokens_est"),
         )
         print(
             f"Warning: Child deep analysis provider error for {child.get('id', '')}: "
@@ -11888,6 +12626,26 @@ def _run_batch_phase2(
     if result.get("_timeout") or result.get("_provider_error"):
         if ac_fallback_used is not None:
             ac_fallback_used.set()
+        if result.get("_provider_error"):
+            # The batch call is abandoned for the per-call fallback, but the
+            # failure it observed is still reported with its measured size and
+            # classified cause so an oversized batch prompt is not silent
+            # (SA-0MWXYCG1R003ZWVT AC4/AC6).
+            cause = _classify_provider_error_cause(
+                result.get("_provider_error_message", "unknown"),
+                prompt_bytes=result.get("prompt_bytes"),
+                prompt_tokens_est=result.get("prompt_tokens_est"),
+                attempts=result.get("_provider_error_attempts"),
+                elapsed_seconds=result.get("elapsed_seconds"),
+            )
+            print(
+                "Warning: Phase 2 batched deep analysis provider error: "
+                f"{result.get('_provider_error_message', 'unknown')}. "
+                f"Prompt size: {result.get('prompt_bytes')} bytes "
+                f"(~{result.get('prompt_tokens_est')} estimated tokens). "
+                f"Cause: {cause}. Falling back to per-call deep analysis.",
+                file=sys.stderr,
+            )
         return None
 
     raw = (
@@ -12221,6 +12979,8 @@ def _run_phase2_deep_analysis(
                 provider_error, "phase2_deep", resolved_model,
                 attempts=result.get("_provider_error_attempts"),
                 elapsed_seconds=result.get("elapsed_seconds"),
+                prompt_bytes=result.get("prompt_bytes"),
+                prompt_tokens_est=result.get("prompt_tokens_est"),
             )
             print(
                 f"Warning: Phase 2 deep analysis provider error: {provider_error}",
@@ -12645,14 +13405,23 @@ class _AuditContext:
     can never contaminate an audit.
     """
 
+    execution_worktree_invalid: bool = False
+    """Whether the created execution worktree failed pre-flight validation
+    (SA-0MWZAU93A0076S3D).
+
+    ``execution_worktree`` is still retained (so teardown removes the broken
+    tree), but ``execution_root`` falls back to ``per_audit_root`` and F3
+    suite execution is skipped — the audit fails open to a partial verdict
+    with the diagnostic recorded in the merge-gate evidence.
+    """
+
     @property
     def execution_root(self) -> Path:
-        """Execution base: the fresh origin/dev worktree when available,
-        else the per-audit target root (fail-open)."""
-        return (
-            Path(self.execution_worktree)
-            if self.execution_worktree else self.per_audit_root
-        )
+        """Execution base: the fresh origin/dev worktree when available and
+        valid, else the per-audit target root (fail-open)."""
+        if self.execution_worktree and not self.execution_worktree_invalid:
+            return Path(self.execution_worktree)
+        return self.per_audit_root
 
     resolved_model: str = DEFAULT_MODEL
     resolved_phase1_model: str = DEFAULT_MODEL
@@ -13122,16 +13891,12 @@ def _integrate_into_dev(ctx: _AuditContext,
         evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
 
         # Build + test (build → test → commit order per AGENTS.md).
-        # node_modules is shared via symlink (implement-skill convention,
-        # SA-0MSGS763C006SM1B): never npm-install inside a worktree.
-        if (owning_root / "node_modules").exists() and not (worktree_path / "node_modules").exists():
-            try:
-                (worktree_path / "node_modules").symlink_to(
-                    owning_root / "node_modules", target_is_directory=True
-                )
-                evidence.append("node_modules symlinked into integration worktree")
-            except OSError as exc:
-                evidence.append(f"node_modules symlink failed: {exc} (best-effort)")
+        # Root + vendored node_modules symlinks (implement-skill convention,
+        # SA-0MSGS763C006SM1B; SA-0MWQZGZ83001RSO6): never npm-install inside
+        # a worktree.
+        evidence.extend(
+            _provision_worktree_dependencies(worktree_path, owning_root)
+        )
         # Conditional build: skip if no package.json or no build script
         # (docs-only repos, AC1/AC2).  Fail-open on malformed manifest.
         if _has_build_script(str(worktree_path)):
@@ -13241,6 +14006,22 @@ def _integrate_into_dev(ctx: _AuditContext,
 #: distinct from the merge gate's ``audit-merge-<id>`` worktree so the two
 #: never collide.
 _EXECUTION_WORKTREE_PREFIX = "audit-exec"
+
+#: Sidecar suffix of the owner marker written next to an execution worktree
+#: at creation (SA-0MXL2DU2X0076MVO). ``<worktree>.owner.json`` records the
+#: creating process's pid and the creation time, which is what lets the
+#: orphan reaper prove that an ``audit-exec-*`` worktree's audit is dead
+#: instead of guessing from its age alone.
+_EXECUTION_WORKTREE_MARKER_SUFFIX = ".owner.json"
+
+#: Bounded staleness (seconds) for an execution worktree whose owner cannot
+#: be proven alive or dead — no marker, or a marker without a usable pid.
+#: Only such a worktree older than this bound is reaped; a worktree with a
+#: live owner pid is never reaped (an audit cannot legitimately outlive this
+#: bound, and a killed owner is reaped immediately). A day is comfortably
+#: longer than any real audit run and short enough that orphans cannot
+#: accumulate unnoticed.
+EXECUTION_WORKTREE_MAX_AGE_DEFAULT = 24 * 60 * 60.0
 
 #: A value that looks like a git object name (short or full sha). Used to
 #: reject a mocked/garbage runner output before treating it as a resolved
@@ -13385,6 +14166,56 @@ def _link_submodule_node_modules(worktree_path: Path, host_root: Path) -> list[s
     return evidence
 
 
+def _provision_worktree_dependencies(
+    worktree_path: Path, host_root: Path,
+) -> list[str]:
+    """Provision the root and vendored ``node_modules`` trees into a worktree.
+
+    The audit's throwaway worktrees (F3 execution, merge-gate integration)
+    are detached checkouts of ``origin/dev``: ``node_modules`` is gitignored,
+    so a suite run there resolves no dependencies unless they are linked from
+    the populated host checkout. This mirrors the implement-skill convention
+    (SA-0MSGS763C006SM1B): the shared **root** ``node_modules`` plus every
+    nested/vendored tree under ``.pi/packages/*/node_modules``
+    (SA-0MWQZGZ83001RSO6). Without the vendored trees, a suite that exercises
+    a vendored pi package fails with ``Cannot find package …`` inside the
+    worktree while passing in the real checkout — a failure that then mints a
+    spurious ``test-failure`` child on the audited item.
+
+    Symlink-only and fail-open: never copies, installs, or invokes a package
+    manager inside the worktree, and a per-candidate failure is logged and
+    reported rather than raised.
+
+    Args:
+        worktree_path: Absolute path to the audit worktree.
+        host_root: Absolute path to the populated host checkout.
+
+    Returns:
+        Human-readable evidence lines describing what was provisioned.
+    """
+    evidence: list[str] = []
+    if (host_root / "node_modules").exists() \
+            and not (worktree_path / "node_modules").exists():
+        try:
+            (worktree_path / "node_modules").symlink_to(
+                host_root / "node_modules", target_is_directory=True
+            )
+            evidence.append("node_modules symlinked into worktree")
+        except OSError as exc:
+            evidence.append(
+                f"node_modules symlink failed: {exc} (best-effort)"
+            )
+
+    created = _ensure_nested_node_modules_symlinks(
+        str(worktree_path), str(host_root)
+    )
+    if created:
+        evidence.append(
+            f"vendored node_modules: {created} symlink(s) created"
+        )
+    return evidence
+
+
 def _execution_worktree_host(code_root: str | Path | None,
                              owning_root: Path) -> Path:
     """Root that hosts the F3 execution worktree.
@@ -13473,40 +14304,458 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # checkout-relative rot-check sees the same materialised paths it
         # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
-        # Reuse the merge-gate node_modules symlink convention
-        # (SA-0MSGS763C006SM1B): never npm-install inside a worktree.
-        if (host_root / "node_modules").exists() \
-                and not (worktree_path / "node_modules").exists():
-            try:
-                (worktree_path / "node_modules").symlink_to(
-                    host_root / "node_modules", target_is_directory=True
-                )
-                evidence.append("node_modules symlinked into execution worktree")
-            except OSError:
-                evidence.append("node_modules symlink failed (best-effort)")
+        # Root + vendored node_modules symlinks (SA-0MSGS763C006SM1B,
+        # SA-0MWQZGZ83001RSO6): never npm-install inside a worktree.
+        evidence.extend(_provision_worktree_dependencies(worktree_path, host_root))
+        # SA-0MXL2DU2X0076MVO (AC4): record the owning pid and creation time
+        # so the orphan reaper can prove this worktree stale if the process
+        # dies before its teardown runs (SIGKILL, rc=124 timeout). Fail-open:
+        # a marker failure only degrades the reaper to its age bound.
+        _write_execution_worktree_owner_marker(worktree_path, issue_id=issue_id)
         return worktree_path, "\n".join(evidence)
     except Exception as exc:  # noqa: BLE001 -- fail-open: fall back to launch
         return None, f"execution worktree creation error: {exc}"
 
 
+def _validate_execution_worktree(worktree_path: Path | str | None,
+                                 runner: Runner | None = None,
+                                 ) -> tuple[bool, str]:
+    """Pre-flight validation of the F3 execution worktree (fail-open).
+
+    SA-0MWZAU93A0076S3D: ``_create_execution_worktree`` accepts a worktree as
+    soon as its directory and ``.git`` file exist. In the 2026-11-27 audit run
+    the F3 suite then executed against a *partially populated* worktree —
+    pytest imported ``tests/`` but could not import the package under test —
+    and that execution-environment failure was triaged as a real product
+    failure. Validate the essentials before any suite execution:
+
+    1. the worktree path exists and is a directory;
+    2. its ``.git`` file exists (it really is a registered worktree);
+    3. the tracked tree is populated (``git -C <path> ls-files`` non-empty);
+    4. the suite working directory resolves (``full_suite_commands`` yields at
+       least one command — an empty resolution would execute zero commands).
+
+    Returns ``(ok, diagnostic)``. Never raises: a probe or resolver failure is
+    a diagnostic string, so the caller fails open to the partial audit verdict
+    instead of crashing the audit.
+    """
+    if not worktree_path:
+        return False, "execution worktree path missing (validation impossible)"
+    path = Path(worktree_path)
+    try:
+        if not path.is_dir():
+            return False, f"execution worktree path missing: {path}"
+        if not (path / ".git").exists():
+            return False, f"execution worktree .git missing: {path}"
+        probe = runner or _default_runner
+        try:
+            proc = probe(["git", "-C", str(path), "ls-files"])
+        except Exception as exc:  # noqa: BLE001 -- fail-open diagnostic
+            return False, (
+                f"execution worktree tracked-file probe failed: {path}: {exc}"
+            )
+        if proc.returncode != 0:
+            return False, (
+                "execution worktree tracked-file probe failed "
+                f"(rc={proc.returncode}): {path}"
+            )
+        if not (proc.stdout or "").strip():
+            return False, f"execution worktree tracked tree is empty: {path}"
+        try:
+            commands = full_suite_commands(path)
+        except Exception as exc:  # noqa: BLE001 -- fail-open diagnostic
+            return False, (
+                f"execution worktree suite resolution failed: {path}: {exc}"
+            )
+        if not commands:
+            return False, (
+                "execution worktree suite command unresolvable: "
+                f"{path} (full_suite_commands returned no command)"
+            )
+        return True, ""
+    except OSError as exc:  # fail-open: filesystem probe errors never crash
+        return False, f"execution worktree validation error: {path}: {exc}"
+
+
 def _remove_execution_worktree(owning_root: Path | None, runner: Runner,
-                               worktree_path: str | None) -> None:
+                               worktree_path: str | None,
+                               issue_id: str | None = None) -> None:
     """Remove the fresh origin/dev execution worktree (best-effort).
 
     AC1 (SA-0MW4ZRLSI005PHL6): the execution worktree is removed after the
     audit so it never accumulates under ``.worklog/worktrees``. Removing a
     worktree never touches the main checkout's tracked content.
+
+    SA-0MWZAUB14008EOZQ: teardown must cover **every** exit path. When
+    *issue_id* is supplied the canonical ``<host>/.worklog/worktrees/
+    audit-exec-<id>`` path is removed too, even when *worktree_path* is empty
+    (a run whose creation/validation discarded the path), and a final
+    ``git worktree prune`` clears any registration whose directory is gone
+    (a crashed ``worktree add`` or a prior run's leak) so ``git worktree
+    list`` is clean afterwards. Every step stays best-effort and fail-open.
     """
-    if not worktree_path:
+    targets: list[str] = []
+    if worktree_path:
+        targets.append(str(worktree_path))
+    if issue_id and owning_root is not None:
+        canonical = (
+            Path(owning_root) / ".worklog" / "worktrees"
+            / f"{_EXECUTION_WORKTREE_PREFIX}-{issue_id}"
+        )
+        if str(canonical) not in targets:
+            targets.append(str(canonical))
+    if not targets and issue_id is None:
         return
+    for target in targets:
+        try:
+            runner(["git", "worktree", "remove", "--force", str(target)])
+        except Exception as exc:  # noqa: BLE001 -- cleanup best-effort
+            # S110 (SA-0MWQKFSUR0041FXV): surface the failure instead of a
+            # silent ``pass``; the audit still fails open and never aborts on
+            # cleanup.
+            print(
+                f"Execution worktree cleanup failed for {target}: {exc}",
+                file=sys.stderr,
+            )
+        # SA-0MXL2DU2X0076MVO: the sidecar owner marker dies with its
+        # worktree. Best-effort — a leftover marker only degrades the reaper
+        # to its bounded-age fallback for a path that no longer exists.
+        _remove_execution_worktree_owner_marker(target)
+    # Clear registrations whose directories no longer exist (SA-0MWZAUB14008EOZQ)
+    # so `git worktree list` contains no residual `audit-exec-*` entry.
     try:
-        runner(["git", "worktree", "remove", "--force", str(worktree_path)])
+        runner(["git", "worktree", "prune"])
     except Exception as exc:  # noqa: BLE001 -- cleanup best-effort
-        # S110 (SA-0MWQKFSUR0041FXV): surface the failure instead of a silent
-        # ``pass``; the audit still fails open and never aborts on cleanup.
         print(
-            f"Execution worktree cleanup failed for {worktree_path}: {exc}",
+            f"Execution worktree prune failed: {exc}",
             file=sys.stderr,
+        )
+
+
+def _execution_worktree_marker_path(worktree_path: Path | str) -> Path:
+    """Sidecar path of an execution worktree's owner marker.
+
+    The marker lives **next to** the worktree directory (never inside it): it
+    must survive a partially-removed checkout and must never appear as
+    untracked content in the audited tree's status.
+    """
+    return Path(str(worktree_path) + _EXECUTION_WORKTREE_MARKER_SUFFIX)
+
+
+def _write_execution_worktree_owner_marker(
+    worktree_path: Path | str,
+    *,
+    issue_id: str | None = None,
+    pid: int | None = None,
+    created_at: float | None = None,
+) -> None:
+    """Record the owning pid + creation time next to *worktree_path*.
+
+    SA-0MXL2DU2X0076MVO (AC4): the orphan reaper needs to distinguish "the
+    audit that owns this worktree is dead" from "the audit is still running"
+    without guessing from the directory's age. Fail-open and never raises — a
+    marker that cannot be written only degrades the reaper to its bounded-age
+    fallback.
+    """
+    payload = {
+        "pid": int(pid if pid is not None else os.getpid()),
+        "created_at": float(created_at if created_at is not None else time.time()),
+        "issue_id": issue_id or "",
+    }
+    try:
+        _execution_worktree_marker_path(worktree_path).write_text(
+            json.dumps(payload), encoding="utf-8",
+        )
+    except OSError as exc:
+        print(
+            f"Execution worktree owner marker write failed for "
+            f"{worktree_path}: {exc} (best-effort)",
+            file=sys.stderr,
+        )
+
+
+def _read_execution_worktree_owner_marker(worktree_path: Path | str) -> dict | None:
+    """Read a worktree's owner marker; ``None`` when absent or unreadable."""
+    try:
+        payload = json.loads(
+            _execution_worktree_marker_path(worktree_path).read_text(
+                encoding="utf-8",
+            )
+        )
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _remove_execution_worktree_owner_marker(worktree_path: Path | str) -> None:
+    """Best-effort removal of a worktree's owner marker (never raises)."""
+    try:
+        _execution_worktree_marker_path(worktree_path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"Execution worktree owner marker cleanup failed for "
+            f"{worktree_path}: {exc} (best-effort)",
+            file=sys.stderr,
+        )
+
+
+def _process_state(pid: int) -> str | None:
+    """Kernel state letter for *pid* (``Z``/``X`` = defunct), else ``None``.
+
+    A SIGKILLed child whose parent has not reaped it yet still answers
+    ``os.kill(pid, 0)``; it can never run its teardown either, so a zombie
+    counts as dead for the orphan reaper. Linux-only probe: an absent
+    ``/proc`` (or an unreadable entry) is simply "unknown".
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None
+    # ``pid (comm) state ...`` — ``comm`` is parenthesised and may contain
+    # spaces or ``)`` characters, so split on the LAST ``)``.
+    _, _, remainder = stat.rpartition(")")
+    fields = remainder.split()
+    return fields[0] if fields else None
+
+
+def _execution_worktree_owner_is_dead(marker: dict | None) -> bool:
+    """True only when the marker's owning process is **provably** dead.
+
+    Fail-safe in both directions: no marker, a malformed pid, the current
+    process's own pid, an ``EPERM`` owner and any indeterminate probe answer
+    all count as *not provably dead*, so the caller falls back to its bounded
+    age rule rather than deleting something it cannot classify.
+    """
+    if not marker:
+        return False
+    pid = marker.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        # The process exists but is not ours: alive unless defunct (a zombie
+        # still answers the signal probe).
+        return _process_state(pid) in ("Z", "X", "x")
+    except OSError:
+        return False
+    return _process_state(pid) in ("Z", "X", "x")
+
+
+def _execution_worktree_age(worktree_path: Path, marker: dict | None,
+                            now: float) -> float:
+    """Age in seconds: the marker's creation time, else the directory mtime."""
+    if marker:
+        created_at = marker.get("created_at")
+        if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+            return max(0.0, now - float(created_at))
+    try:
+        return max(0.0, now - worktree_path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _registered_worktree_paths(runner: Runner) -> set[Path] | None:
+    """Resolved paths registered in ``git worktree list``; ``None`` on error.
+
+    ``None`` means the registration state is unknown, which the reaper treats
+    as a reason to keep a target (it never deletes a path it cannot
+    classify).
+    """
+    try:
+        proc = runner(["git", "worktree", "list", "--porcelain"])
+    except Exception:  # noqa: BLE001 -- fail-soft probe
+        return None
+    if proc.returncode != 0:
+        return None
+    paths: set[Path] = set()
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            paths.add(Path(line[len("worktree "):].strip()).resolve())
+    return paths
+
+
+def _execution_worktree_dirs(host_root: Path | str) -> list[Path]:
+    """``audit-exec-*`` directories under the host root's worktree root."""
+    try:
+        children = sorted((Path(host_root) / ".worklog" / "worktrees").iterdir())
+    except OSError:
+        return []
+    prefix = _EXECUTION_WORKTREE_PREFIX + "-"
+    return [
+        child for child in children
+        if child.name.startswith(prefix)
+        and child.is_dir() and not child.is_symlink()
+    ]
+
+
+def _log_execution_worktree_reaper(message: str) -> None:
+    """One stderr line per reaper decision, naming its target and reason."""
+    print(f"Orphaned execution worktree {message}", file=sys.stderr)
+
+
+def _reap_orphaned_execution_worktrees(
+    host_root: Path | str,
+    runner: Runner,
+    *,
+    exclude_issue_ids: Sequence[str] = (),
+    max_age_seconds: float = EXECUTION_WORKTREE_MAX_AGE_DEFAULT,
+    now: float | None = None,
+) -> dict:
+    """Reap orphaned ``audit-exec-*`` worktrees under *host_root* (SA-0MXL2DU2X0076MVO).
+
+    A killed or timed-out audit (SIGKILL, or the per-audit rc=124 cap) never
+    runs its teardown, so its execution worktree and ``git worktree``
+    registration persist forever — ``git worktree prune`` cannot clear them
+    because the directory still exists. This reaper is the periodic backstop:
+    it runs at audit start (``_phase_gate``) and is also safe to call from any
+    later path.
+
+    Liveness rule (AC3 + AC4), in order:
+
+    1. the target's issue id is in *exclude_issue_ids* -> **kept** (the
+       current run's own id is never reaped);
+    2. the owner marker records a pid that is **provably dead** (gone, or a
+       zombie) -> **reaped** (``owner_dead``);
+    3. the marker records a live pid -> **kept** (``owner_alive``), however
+       old the directory is: a live owner *is* a live audit;
+    4. no usable pid (no marker, unreadable marker, malformed pid) and the
+       worktree is older than *max_age_seconds* -> **reaped**
+       (``stale_older_than_max_age``); younger -> **kept** (``young``).
+
+    Idempotent and fail-soft (AC2): no candidates -> no git calls and an empty
+    report; a per-target failure is logged, recorded in ``errors`` and never
+    raised — this can never change an audit or release verdict. A registered
+    target is removed with ``git worktree remove --force`` (followed by
+    ``git worktree prune``); an unregistered directory is removed directly.
+    When the registration probe itself fails, the target is kept and reported
+    as ``registration_unknown``.
+
+    Returns ``{"reaped": [...], "skipped": [...], "errors": [...],
+    "pruned": bool}`` where reaped/skipped entries are ``{"path", "reason"}``
+    and error entries are ``{"path", "error"}``.
+    """
+    reaped: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    pruned = False
+
+    candidates = _execution_worktree_dirs(host_root)
+    if not candidates:
+        return {"reaped": reaped, "skipped": skipped, "errors": errors,
+                "pruned": pruned}
+
+    excluded = {str(issue_id) for issue_id in exclude_issue_ids}
+    current = time.time() if now is None else float(now)
+    prefix_len = len(_EXECUTION_WORKTREE_PREFIX) + 1
+    # One probe for the whole batch: a registered worktree must be removed via
+    # git (so the registration goes with it), an unregistered directory is a
+    # plain leak of a crashed ``worktree add``.
+    registered = _registered_worktree_paths(runner)
+    removed_registration = False
+
+    for worktree_path in candidates:
+        issue_id = worktree_path.name[prefix_len:]
+        if issue_id in excluded:
+            skipped.append({"path": str(worktree_path),
+                            "reason": "excluded_current_run"})
+            continue
+
+        marker = _read_execution_worktree_owner_marker(worktree_path)
+        pid = marker.get("pid") if marker else None
+        pid_known = (
+            isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+        )
+        if pid_known:
+            if not _execution_worktree_owner_is_dead(marker):
+                skipped.append({"path": str(worktree_path),
+                                "reason": "owner_alive"})
+                _log_execution_worktree_reaper(
+                    f"kept: {worktree_path} (owner_alive)"
+                )
+                continue
+            reason = "owner_dead"
+        else:
+            age = _execution_worktree_age(worktree_path, marker, current)
+            if age <= max_age_seconds:
+                skipped.append({"path": str(worktree_path), "reason": "young"})
+                _log_execution_worktree_reaper(
+                    f"kept: {worktree_path} (young: {age:.0f}s "
+                    f"<= {max_age_seconds:.0f}s)"
+                )
+                continue
+            reason = "stale_older_than_max_age"
+
+        if registered is None:
+            # Fail-soft: never delete a path whose registration we cannot
+            # classify. It stays for the next run (and the hygiene report).
+            skipped.append({"path": str(worktree_path),
+                            "reason": "registration_unknown"})
+            _log_execution_worktree_reaper(
+                f"kept: {worktree_path} (registration_unknown)"
+            )
+            continue
+
+        try:
+            if worktree_path.resolve() in registered:
+                proc = runner(["git", "worktree", "remove", "--force",
+                               str(worktree_path)])
+                if proc.returncode != 0:
+                    detail = (getattr(proc, "stderr", "") or "").strip()
+                    raise RuntimeError(
+                        f"git worktree remove failed (rc={proc.returncode})"
+                        + (f": {detail}" if detail else "")
+                    )
+                removed_registration = True
+            else:
+                shutil.rmtree(worktree_path)
+        except (OSError, RuntimeError) as exc:
+            errors.append({"path": str(worktree_path), "error": str(exc)})
+            _log_execution_worktree_reaper(
+                f"reap failed: {worktree_path} ({exc})"
+            )
+            continue
+
+        _remove_execution_worktree_owner_marker(worktree_path)
+        reaped.append({"path": str(worktree_path), "reason": reason})
+        _log_execution_worktree_reaper(f"reaped: {worktree_path} ({reason})")
+
+    if removed_registration:
+        # Clear any registration left behind by a crashed ``worktree add`` or
+        # a target whose directory vanished mid-run (same sweep as
+        # ``_remove_execution_worktree``). Best-effort.
+        try:
+            runner(["git", "worktree", "prune"])
+            pruned = True
+        except Exception as exc:  # noqa: BLE001 -- fail-soft
+            _log_execution_worktree_reaper(f"prune failed ({exc})")
+
+    return {"reaped": reaped, "skipped": skipped, "errors": errors,
+            "pruned": pruned}
+
+
+def _cleanup_active_execution_worktree() -> None:
+    """Remove the run's execution worktree from the abort-signal path.
+
+    SA-0MWZAUB14008EOZQ: reads :data:`_ACTIVE_EXECUTION_WORKTREE` and never
+    raises — the signal handler must always re-raise and terminate, so a
+    cleanup failure is swallowed here rather than aborting the handler.
+    """
+    context = _ACTIVE_EXECUTION_WORKTREE
+    if not context:
+        return
+    with contextlib.suppress(Exception):
+        _remove_execution_worktree(
+            Path(context["host_root"]) if context.get("host_root") else None,
+            context.get("runner") or _default_runner,
+            context.get("path") or "",
+            issue_id=context.get("issue_id"),
         )
 
 
@@ -13980,6 +15229,7 @@ def _claim_audit_lifecycle(ctx: _AuditContext) -> None:
     ctx.abort_deactivate = _register_abort_signal_handlers(
         ctx.issue_id, ctx.original_status, ctx.original_stage,
         state_path, worklog_dir=ctx.worklog_dir,
+        execution_worktree_cleanup=_cleanup_active_execution_worktree,
     )
 
 
@@ -14139,6 +15389,30 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     ctx.per_audit_project_root = str(per_audit_root)
 
     # ------------------------------------------------------------------
+    # SA-0MXL2DU2X0076MVO (AC5): reap orphaned ``audit-exec-*`` worktrees at
+    # audit start. A SIGKILLed or rc=124-timed-out audit never reaches its
+    # teardown (``cmd_issue``'s finally or the abort-signal path), so its
+    # worktree and registration persist and ``git worktree prune`` cannot
+    # clear them (the directory still exists). The reaper removes only what
+    # it can prove orphaned (dead owner pid) or bound by age, never the
+    # current run's own id, and is fail-soft: a reap failure is logged and
+    # can never change this audit's verdict.
+    # ------------------------------------------------------------------
+    reap_report = _reap_orphaned_execution_worktrees(
+        _execution_worktree_host(ctx.code_root or None, owning_root),
+        runner,
+        exclude_issue_ids=(issue_id,),
+    )
+    if reap_report["reaped"]:
+        ctx.merge_gate_evidence += (
+            "\nOrphaned execution worktree reaper:\n"
+            + "\n".join(
+                f"- reaped {entry['path']} ({entry['reason']})"
+                for entry in reap_report["reaped"]
+            )
+        )
+
+    # ------------------------------------------------------------------
     # AC2 (SA-0MW4ZRLSI005PHL6): refuse to audit a main checkout that is
     # ahead of / divergent from origin/dev. Evaluated HERE — right after
     # owning-root resolution and BEFORE the F3 suite auto-execution below —
@@ -14187,8 +15461,32 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     execution_worktree_path, execution_worktree_evidence = _create_execution_worktree(
         owning_root, runner, issue_id, code_root=ctx.code_root or None,
     )
+    # SA-0MWZAU93A0076S3D: validate the created worktree BEFORE any F3 suite
+    # execution. A broken/partial worktree is retained (so teardown removes
+    # it) but marked invalid: ``execution_root`` fails open to the per-audit
+    # root and the F3 execution paths below are skipped — no tests, no
+    # triage, partial verdict with the diagnostic in the audit evidence.
+    execution_worktree_invalid = False
     if execution_worktree_path is not None:
         ctx.execution_worktree = str(execution_worktree_path)
+        worktree_ok, worktree_diagnostic = _validate_execution_worktree(
+            execution_worktree_path, runner,
+        )
+        if not worktree_ok:
+            execution_worktree_invalid = True
+            ctx.execution_worktree_invalid = True
+            ctx.merge_gate_evidence += (
+                "\nExecution worktree validation failed: "
+                + worktree_diagnostic
+                + " — F3 suite execution and test-failure triage skipped "
+                "(fail-open partial verdict)"
+            )
+            print(
+                "Execution worktree validation failed: "
+                f"{worktree_diagnostic} — F3 suite execution skipped "
+                "(fail-open partial verdict; no tests executed, no triage).",
+                file=sys.stderr,
+            )
         ctx.merge_gate_evidence += (
             "\nExecution worktree (fresh origin/dev):\n"
             + execution_worktree_evidence
@@ -14198,6 +15496,24 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
             "\nExecution worktree (fresh origin/dev): "
             + execution_worktree_evidence
         )
+
+    # SA-0MWZAUB14008EOZQ: publish the cleanup context so the SIGTERM/SIGINT
+    # abort handler (which skips ``finally``) and the residual sweep can
+    # remove the worktree even if this run is interrupted or crashes before
+    # ``cmd_issue``'s finally runs. A creation failure still records the
+    # canonical path so a partially-created registration is swept.
+    global _ACTIVE_EXECUTION_WORKTREE
+    _ACTIVE_EXECUTION_WORKTREE = {
+        "host_root": str(_execution_worktree_host(
+            ctx.code_root or None, owning_root,
+        )),
+        "runner": runner,
+        "path": (
+            str(execution_worktree_path)
+            if execution_worktree_path is not None else ""
+        ),
+        "issue_id": issue_id,
+    }
 
     # Resolve the operator-attested green test run (if any). The attestation
     # is external evidence: the runner NEVER executes the test suite itself
@@ -14228,8 +15544,9 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
         if auto_sha is not None:
             green_run_block = auto_block
             auto_green_run_sha = auto_sha
-        elif run_tests or (not no_execute
-                           and auto_status == _FULL_SUITE_CACHE_MISS):
+        elif (not execution_worktree_invalid
+              and (run_tests or (not no_execute
+                                 and auto_status == _FULL_SUITE_CACHE_MISS))):
             # F3 (SA-0MSTN5KRF0097TVP): default auto-execution on cache miss.
             # The audit's read-only mandate is lifted for suite execution:
             # when no operator attestation and no cached green evidence exist
@@ -14279,7 +15596,9 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 # origin/dev execution worktree — never the launch checkout.
                 test_run = _run_tests_via_test_skill(
                     cwd=ctx.execution_root,
-                    parent_work_item_id=issue_id,
+                    # Never parent a test-failure item to the item under audit
+                    # (SA-0MWZAUA3G002CRAF): a repo-level regression is not a
+                    # child of the audited item and must not block its closure.
                     head_sha=head_sha,
                     strict=ctx.strict,
                     touched_files=f3_touched,
@@ -14292,6 +15611,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 )
                 if test_run.get("red_evaluation") is not None:
                     ctx.test_failure_evaluation = test_run["red_evaluation"]
+                exec_diag = _execution_environment_diagnostic(test_run)
+                if exec_diag:
+                    ctx.merge_gate_evidence += "\n" + exec_diag
+                    print(exec_diag, file=sys.stderr)
                 if test_run["success"] and head_sha is not None:
                     green_run_block = _test_skill_run_prompt_block(head_sha)
                     test_skill_run_sha = head_sha
@@ -14336,9 +15659,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                         test_skill_run_sha = head_sha
                 # A blocked cached-red stays fail-open partial (today's
                 # behaviour) with the evidence recorded on ctx.
-            elif (run_tests
-                  or not (_suite_run_in_progress()
-                          or os.environ.get("PYTEST_CURRENT_TEST"))):
+            elif (not execution_worktree_invalid
+                  and (run_tests
+                       or not (_suite_run_in_progress()
+                               or os.environ.get("PYTEST_CURRENT_TEST")))):
                 # No parseable failures in the cached output → execute the
                 # suite as on a miss (AC4). Suppressed under an owning suite
                 # run or inside a test process so a nested/real suite can
@@ -14350,7 +15674,8 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 # execution worktree, never the launch checkout.
                 test_run = _run_tests_via_test_skill(
                     cwd=ctx.execution_root,
-                    parent_work_item_id=issue_id,
+                    # Never parent a test-failure item to the item under audit
+                    # (SA-0MWZAUA3G002CRAF).
                     head_sha=head_sha,
                     strict=ctx.strict,
                     touched_files=cached_touched,
@@ -14363,6 +15688,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                 )
                 if test_run.get("red_evaluation") is not None:
                     ctx.test_failure_evaluation = test_run["red_evaluation"]
+                exec_diag = _execution_environment_diagnostic(test_run)
+                if exec_diag:
+                    ctx.merge_gate_evidence += "\n" + exec_diag
+                    print(exec_diag, file=sys.stderr)
                 if test_run["success"] and head_sha is not None:
                     green_run_block = _test_skill_run_prompt_block(head_sha)
                     test_skill_run_sha = head_sha
@@ -15886,6 +17215,7 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
         cross_repo_error = _detect_cross_repo_scope_error(
             runner, issue_id, work_item=work_item,
             owning_root=Path(ctx.owning_root), comments=ctx.comments,
+            code_root=ctx.code_root or None,
         )
         if cross_repo_error:
             raise AuditScopeError(cross_repo_error)
@@ -16659,6 +17989,8 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
                     provider_error, "parent", screen_model,
                     attempts=result.get("_provider_error_attempts"),
                     elapsed_seconds=result.get("elapsed_seconds"),
+                    prompt_bytes=result.get("prompt_bytes"),
+                    prompt_tokens_est=result.get("prompt_tokens_est"),
                 )
             else:
                 outer_evidence = _evidence_text(result.get("evidence"))
@@ -17752,13 +19084,17 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
                     # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching content fingerprint, either
-                    # accepted schema) and carries real, non-pending verdicts. This is the loop-breaking
-                    # guard: a serviced child's authoritative audit must
+                    # content-fresh (matching content fingerprint — embedded
+                    # v2/v3 line OR the audit RECORD's schema-2 digest a
+                    # session-persisted ``wl audit-set`` report carries) and
+                    # carries real, non-pending verdicts. This is the
+                    # loop-breaking guard: a serviced child's authoritative
+                    # audit — persisted by the runner or by a session — must
                     # survive a parent re-run that merely re-emitted its
-                    # screens. A genuine (non-pending) re-audit result still
-                    # persists, and legacy fingerprint-less audits keep their
-                    # pre-existing behaviour.
+                    # screens (SA-0MWWE4XQ8005WM3C). A genuine (non-pending)
+                    # re-audit result still persists, and legacy
+                    # fingerprint-less audits keep their pre-existing
+                    # behaviour.
                     if (not force
                             and _pending_main_slot_child_ids([child])
                             and _get_child_content_fresh_verdict(
@@ -17907,7 +19243,17 @@ def _phase_report(ctx: _AuditContext) -> int:
         audit_scope = (
             "## Audit Scope\n\n"
             f"Code root: {code_root}\n"
-            f"Worklog root: {worklog_root}"
+            f"Worklog root: {worklog_root}\n"
+            # Actually-read attestation (WL-0MX8WKFOG0056BZF AC1): the
+            # configured root alone cannot distinguish a genuine verdict from
+            # a mis-scoped read, so record the root the model session was
+            # pinned to (the per-audit target root) plus a bounded top-level
+            # source listing captured from it. A contaminated read shows the
+            # wrong listing to the report reader.
+            + _actually_read_attestation(
+                Path(ctx.per_audit_project_root)
+                if ctx.per_audit_project_root else None
+            )
         )
 
         def _assemble_report() -> str:
@@ -19298,13 +20644,19 @@ def cmd_issue(issue_id: str, persist: bool = True,
               code_root: str | None = None) -> int:
     """Audit a single work item.
 
-    *batch_drain* (SA-0MTG5TP5Z008QBL5) controls the post-audit batch
-    drain: ``None`` (default) resolves to ON unless ``AUDIT_BATCH_DRAIN=0``
-    — when the batch queue holds >= 2 pending work items, the runner
-    continues draining additional queued items (priority order, wall-clock
-    budget) within the same dispatch window instead of stopping after this
-    item; ``False`` disables the drain for this run (nested drained audits
-    pass ``False`` so the drain never recurses).
+    *batch_drain* (SA-0MWY4MA1G0079P5S) controls the post-audit batch
+    drain. It is OPT-IN: the default (``None``) audits only this item (and
+    its children) and stops, leaving the shared queue untouched. Only an
+    explicit ``True`` (``--batch-drain``) requests the drain, which then
+    runs only if it is not hard-disabled via ``AUDIT_BATCH_DRAIN=0``;
+    ``False`` (``--no-batch-drain``) keeps the drain off and nested drained
+    audits pass ``False`` so the drain never recurses. (The env var is
+    never a trigger — any value other than ``0`` still cannot enable a
+    drain on its own.) An explicit drain is also **scoped**: only entries
+    stamped with this item's owning project root are dequeued — foreign and
+    rootless legacy entries stay queued (reported as ``skipped_foreign`` /
+    ``skipped_unattributed``), so a single-item audit never processes
+    another project's backlog (SA-0MWY4MDMY004DPMT).
 
     *child_in_main_slot* (SA-0MT2XRGEU0009QRE) is the config gate between
     the two child-audit execution modes: ``True`` (default → in-main-slot
@@ -19629,7 +20981,13 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     Path(ctx.owning_root) if ctx.owning_root else Path("."),
                 ),
                 ctx.runner, ctx.execution_worktree,
+                issue_id=ctx.issue_id,
             )
+            # Drop the signal-path cleanup context now the worktree is gone
+            # (SA-0MWZAUB14008EOZQ) so a later audit in this process never
+            # removes a stale path.
+            global _ACTIVE_EXECUTION_WORKTREE
+            _ACTIVE_EXECUTION_WORKTREE = None
             # Release the cross-host audit lease (LP-0MW96A9GW009KVF7,
             # parent AC1/AC2) now that the run is complete — every exit path
             # (success, scope error, abort, crashed-pi cleanup) frees the
@@ -19655,11 +21013,15 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     f"Warning: could not clear audit checkpoint after success: {exc}",
                     file=sys.stderr,
                 )
-    # Batch drain (SA-0MTG5TP5Z008QBL5): after a successful primary audit,
-    # drain additional queued work items within the same dispatch window.
-    # Never changes the primary's exit code — drained items persist and
-    # lifecycle-transition independently via their own cmd_issue calls.
-    if rc == 0 and batch_drain is not False:
+    # Batch drain (SA-0MTG5TP5Z008QBL5, made explicit by
+    # SA-0MWY4MA1G0079P5S): a plain ``issue <id>`` run audits ONLY that item
+    # (and its children) and leaves the shared queue untouched. The drain
+    # runs only when the operator explicitly requested it (``--batch-drain``
+    # → ``batch_drain is True``) and it is not hard-disabled via
+    # ``AUDIT_BATCH_DRAIN=0``. The env var is never a trigger. Never changes
+    # the primary's exit code — drained items persist and lifecycle-transition
+    # independently via their own cmd_issue calls.
+    if rc == 0 and batch_drain is True:
         try:
             if _batch_drain_enabled():
                 _maybe_run_batch_drain(ctx)
@@ -19668,10 +21030,13 @@ def cmd_issue(issue_id: str, persist: bool = True,
     return rc
 
 
-def _maybe_run_batch_drain(ctx: _AuditContext) -> None:
-    """Post-audit batch drain: drain queued work items if backlogged.
+def _maybe_run_batch_drain(ctx: _AuditContext) -> dict | None:
+    """Post-audit batch drain: drain the audited project's queued items.
 
-    Called at the tail of a successful ``cmd_issue`` run. When the batch
+    Called at the tail of a successful ``cmd_issue`` run ONLY when the
+    operator explicitly requested the drain (``--batch-drain``) and it is
+    not hard-disabled via ``AUDIT_BATCH_DRAIN=0`` (SA-0MWY4MA1G0079P5S); a
+    plain ``issue <id>`` run never reaches this function. When the batch
     queue holds at least ``AUDIT_BATCH_MIN_QUEUE_DEPTH`` (2) pending work
     items, the drain processes up to ``AUDIT_BATCH_MAX_ITEMS`` (5) in
     priority order within ``AUDIT_BATCH_TIMEOUT`` (30 min), releasing the
@@ -19679,16 +21044,30 @@ def _maybe_run_batch_drain(ctx: _AuditContext) -> None:
     drained audits run with ``batch_drain=False`` so the drain never
     recurses. The drain is best-effort: any failure is logged, never
     propagated (the primary audit's verdict and exit code stand).
+
+    Project scoping (SA-0MWY4MDMY004DPMT AC2/AC4): the drain is scoped to
+    the audited item's owning project root, resolved with
+    :func:`_resolve_owning_project_root`. Entries stamped with another
+    project's root, and legacy entries with no stamped root, stay queued and
+    are reported as ``skipped_foreign`` / ``skipped_unattributed``. When the
+    owning root is undeterminable the drain audits nothing and reports every
+    queued entry as a skip — no entry can be proven to belong to the item.
+
+    Returns the batch metrics dict (or ``None`` when the queue is below the
+    drain threshold) so a caller/test can observe the skip counts.
     """
     queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
     if not _batch_drain_should_run(len(queue)):
-        return
-    _batch_drain_cycle(
+        return None
+    owning_root = _resolve_owning_project_root(
+        ctx.issue_id, worklog_dir=ctx.worklog_dir)
+    return _batch_drain_cycle(
         audit_one=_batch_audit_one(ctx),
         max_items=_resolve_batch_max_items(),
         timeout=_resolve_batch_timeout(),
         worklog_dir=ctx.worklog_dir,
         skip_ids=frozenset({ctx.issue_id}),
+        scope_root=str(owning_root) if owning_root is not None else None,
     )
 
 
@@ -19987,6 +21366,8 @@ def cmd_batch(max_items: int | None = None,
                 "items_processed": 0,
                 "queue_remaining": 0,
                 "items_included": [],
+                "skipped_foreign": 0,
+                "skipped_unattributed": 0,
             }
             _log_batch_metrics(zero_metrics)
             if json_mode:
@@ -20270,20 +21651,26 @@ def build_parser() -> argparse.ArgumentParser:
                          action="store_true",
                          default=None,
                          help=(
-                             "Force batch drain on after a successful audit: "
-                             "when the batch queue holds >= 2 pending work items, "
-                             "the runner continues draining additional queued items "
-                             "(priority order, wall-clock budget) within the same "
-                             "dispatch window instead of stopping after this item. "
-                             "Default: automatic when batch queue is backlogged, "
-                             "opt-out via AUDIT_BATCH_DRAIN=0. "
-                             "(SA-0MTG5TP5Z008QBL5)"
+                             "Explicitly request the post-audit batch drain. "
+                             "OPT-IN and OFF by default: a plain `issue <id>` "
+                             "audits only that item (and its children). With "
+                             "this flag, when the batch queue holds >= 2 "
+                             "pending work items the runner continues "
+                             "draining queued items (priority order, "
+                             "wall-clock budget) after this one. The drain is "
+                             "scoped to this item's owning project: foreign "
+                             "and rootless entries stay queued (skipped) — "
+                             "use the `batch` subcommand to drain across "
+                             "projects. Blocked by "
+                             "AUDIT_BATCH_DRAIN=0. "
+                             "(SA-0MWY4MA1G0079P5S, SA-0MWY4MDMY004DPMT)"
                          ))
     p_issue.add_argument("--no-batch-drain", dest="batch_drain",
                          action="store_false",
                          help=(
-                             "Disable automatic batch drain for this run. "
-                             "(SA-0MTG5TP5Z008QBL5)"
+                             "Keep the post-audit batch drain off for this "
+                             "run (the default; redundant with it). "
+                             "(SA-0MWY4MA1G0079P5S)"
                          ))
     p_issue.add_argument("--session-retention-days", type=int, default=None,
                          help=(

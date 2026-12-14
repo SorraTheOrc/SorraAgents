@@ -59,6 +59,10 @@ python3 skill/shared/audit_gate_metrics.py \
 **Deployment boundary.** The bounded priority queue and batch drain
 (SA-0MTG5RYH8005RQNM, SA-0MTG5TP5Z008QBL5) shipped on **2026-08-30/31**.
 Metrics are therefore split into *pre-deployment* and *post-deployment*.
+The implicit post-audit drain from `issue` was later removed
+(SA-0MWWE4OI1006OC42): a single-item audit no longer drains the host-wide
+queue, and `audit_runner.py batch` is the explicit cross-project drain
+entry point a dispatcher must call.
 
 ---
 

@@ -153,7 +153,12 @@ def test_no_state_file_is_unknown(repo: Path):
 
 
 def test_several_candidate_owners_is_unknown(repo: Path):
-    """Required fallback: ambiguous sibling owners -> ``unknown`` (never guess)."""
+    """Required fallback: no correlation requested, several owners -> ``unknown``.
+
+    This is the reframed tie/no-signal case (SA-0MX0G2M2J006XYQV): without the
+    guard's offending paths the helper still declines rather than guess, and the
+    multi-candidate correlation cases below pin when a name *is* produced.
+    """
     _write_state(
         repo / ".worklog" / "worktrees" / "wl-A", "WL-A", repo_root=repo
     )
@@ -350,6 +355,199 @@ def test_absent_worklog_store_skips_the_lookup(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Multi-candidate correlation (SA-0MX0G2M2J006XYQV)
+# ---------------------------------------------------------------------------
+# Parallel driven sessions are the normal mode, so several candidates cannot by
+# itself mean ``unknown``. With the guard's offending paths the helper ranks
+# candidates by Key-Files overlap and live-process worktree evidence, names the
+# single best match, and declines on a tie, no signal or contradictory signals.
+# The parser is the shared ``shared.key_files`` one the dirty-tree classifier
+# uses, reached through bounded ``wl show`` lookups.
+
+
+def _correlating_runner(
+    descriptions: dict[str, str],
+    *,
+    list_items: tuple[dict, ...] = (),
+):
+    """A ``wl`` runner answering both ``list`` and ``show`` commands.
+
+    Returns ``(runner, commands)`` so a test can assert the lookup bound.
+    """
+    commands: list[list[str]] = []
+
+    def runner(command: list[str], _timeout: float) -> subprocess.CompletedProcess:
+        commands.append(command)
+        if "show" in command:
+            item_id = command[command.index("show") + 1]
+            payload = {
+                "success": True,
+                "workItem": {
+                    "id": item_id,
+                    "description": descriptions.get(item_id, ""),
+                },
+            }
+        else:
+            payload = {"success": True, "workItems": list(list_items)}
+        return subprocess.CompletedProcess(
+            args=command, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    return runner, commands
+
+
+def _two_siblings(repo: Path) -> tuple[Path, Path]:
+    a = _write_state(repo / ".worklog" / "worktrees" / "wl-A", "WL-A", repo_root=repo)
+    b = _write_state(repo / ".worklog" / "worktrees" / "wl-B", "WL-B", repo_root=repo)
+    return a.parent, b.parent
+
+
+def test_key_file_overlap_names_the_correlating_owner(repo: Path):
+    """The candidate whose Key Files cover the offending path is named."""
+    _two_siblings(repo)
+    runner, commands = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- docs/notes.md\n",
+            "WL-B": "## Key Files\n- packages/shared/src.ts\n",
+        }
+    )
+
+    evidence = _describe(
+        repo,
+        offending_paths=["packages/shared/src.ts [ M]"],
+        wl_runner=runner,
+        wl_limit=4,
+    )
+
+    assert "work item WL-B" in evidence
+    assert "WL-A" not in evidence
+    assert "key-file overlap: packages/shared/src.ts" in evidence
+    assert [cmd[cmd.index("show") + 1] for cmd in commands if "show" in cmd] == [
+        "WL-A",
+        "WL-B",
+    ]
+
+
+def test_key_file_lookups_are_bounded(repo: Path):
+    """At most ``wl_limit`` ``wl show`` lookups are spent on correlation."""
+    for name in ("WL-A", "WL-B", "WL-C", "WL-D"):
+        _write_state(
+            repo / ".worklog" / "worktrees" / f"wl-{name}", name, repo_root=repo
+        )
+    runner, commands = _correlating_runner({})
+
+    evidence = _describe(
+        repo, offending_paths=["src/app.py"], wl_runner=runner, wl_limit=2
+    )
+
+    assert evidence == UNKNOWN
+    assert len([cmd for cmd in commands if "show" in cmd]) == 2
+
+
+def test_live_process_worktree_evidence_names_the_owner(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A stray session's pid correlates with its item via its worktree."""
+    _, sibling_b = _two_siblings(repo)
+    runner, _ = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- docs/notes.md\n",
+            "WL-B": "## Key Files\n- docs/other.md\n",
+        }
+    )
+    monkeypatch.setattr(concurrent_actor.os, "listdir", lambda _path: ["789"])
+    monkeypatch.setattr(concurrent_actor.os, "readlink", lambda _path: str(repo))
+    monkeypatch.setattr(
+        concurrent_actor, "_process_worktree", lambda pid: sibling_b if pid == 789 else None
+    )
+
+    evidence = _describe(
+        repo,
+        offending_paths=["src/app.py"],
+        wl_runner=runner,
+        include_process_scan=True,
+    )
+
+    assert "work item WL-B" in evidence
+    assert "WL-A" not in evidence
+    assert "pid 789 with cwd in the main checkout" in evidence
+
+
+def test_tie_between_correlating_candidates_is_unknown(repo: Path):
+    """Two candidates with the same overlap tie, so attribution declines."""
+    _two_siblings(repo)
+    runner, _ = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- src/app.py\n",
+            "WL-B": "## Key Files\n- src/app.py\n",
+        }
+    )
+
+    assert _describe(repo, offending_paths=["src/app.py"], wl_runner=runner) == UNKNOWN
+
+
+def test_contradictory_signals_tie_is_unknown(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A Key-Files match and a pid match score equally -> ``unknown``."""
+    a, _ = _two_siblings(repo)
+    runner, _ = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- docs/other.md\n",
+            "WL-B": "## Key Files\n- src/app.py\n",
+        }
+    )
+    # WL-A has pid evidence (its worktree's live process), WL-B has the
+    # key-file overlap: equal scores must decline rather than pick one.
+    monkeypatch.setattr(
+        concurrent_actor, "_live_process_worktree_pids", lambda _root: {a: [321]}
+    )
+
+    evidence = _describe(
+        repo,
+        offending_paths=["src/app.py"],
+        wl_runner=runner,
+        include_process_scan=True,
+    )
+
+    assert evidence == UNKNOWN
+
+
+def test_no_correlating_signal_is_unknown(repo: Path):
+    """Offending paths that no candidate's Key Files cover still decline."""
+    _two_siblings(repo)
+    runner, _ = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- docs/a.md\n",
+            "WL-B": "## Key Files\n- docs/b.md\n",
+        }
+    )
+
+    assert _describe(repo, offending_paths=["src/elsewhere.py"], wl_runner=runner) == UNKNOWN
+
+
+def test_key_file_lookup_timeout_is_fail_open(repo: Path):
+    """A timed-out ``wl show`` yields no signal, so the result stays unknown."""
+    _two_siblings(repo)
+
+    def runner(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+        raise subprocess.TimeoutExpired(cmd=command, timeout=timeout)
+
+    assert _describe(repo, offending_paths=["src/app.py"], wl_runner=runner) == UNKNOWN
+
+
+def test_single_candidate_with_offending_paths_is_still_named(repo: Path):
+    """A lone candidate needs no correlation: existing behaviour is unchanged."""
+    _write_state(repo / ".worklog" / "worktrees" / "wl-SOLO", "WL-SOLO", repo_root=repo)
+    runner, commands = _correlating_runner({})
+
+    evidence = _describe(repo, offending_paths=["src/app.py"], wl_runner=runner)
+
+    assert "work item WL-SOLO" in evidence
+    assert not [cmd for cmd in commands if "show" in cmd]
+
+
+# ---------------------------------------------------------------------------
 # Live-process evidence
 # ---------------------------------------------------------------------------
 
@@ -412,6 +610,28 @@ def test_helper_is_read_only(repo: Path):
 
     _describe(repo)
 
+    assert _tree_digest(repo) == before
+
+
+def test_helper_is_read_only_across_several_candidates(repo: Path):
+    """The multi-candidate correlation path reads only, never writes.
+
+    Extends ``test_helper_is_read_only`` to the ranked path
+    (SA-0MX0G2M2J006XYQV AC5): the bounded ``wl show`` lookups are read-only by
+    contract and the injected runner never touches the checkout.
+    """
+    _two_siblings(repo)
+    before = _tree_digest(repo)
+    runner, _ = _correlating_runner(
+        {
+            "WL-A": "## Key Files\n- docs/a.md\n",
+            "WL-B": "## Key Files\n- src/app.py\n",
+        }
+    )
+
+    evidence = _describe(repo, offending_paths=["src/app.py"], wl_runner=runner)
+
+    assert "work item WL-B" in evidence
     assert _tree_digest(repo) == before
 
 

@@ -6,6 +6,11 @@ The ship skill automates the `dev` → `main` release workflow and provides
 related tooling (`pushToDev`, audit gate, branch checks).  All scripts are
 internal — the only user-facing action is `release`.
 
+> **2026-12 size reduction (SA-0MWY538TB002C3DA):** `SKILL.md` was condensed to
+> an agent-facing operational brief (~25,500 bytes). This reference keeps the
+> deeper implementation detail; see
+> [docs/dev/ship-skill-size-reduction-report.md](../../../../docs/dev/ship-skill-size-reduction-report.md).
+
 ## Work-item exemption
 
 **No work item is required for a release.** Running a release
@@ -192,6 +197,14 @@ batch`), never as "not ready to close". `classifyRemediationError()` labels a
 runner failure `timeout` / `concurrency` / `provider` / `error`, so an
 infrastructure failure is distinguishable from a work verdict (surfaced as the
 `category` field on the blocking entry and in the reason text).
+
+**In-gate remediation is strictly single-item (SA-0MWWE4OI1006OC42).** Every
+`audit_runner.py issue <id> --strict --ship-triggered` call the gate spawns is
+a single-item audit: `issue` no longer drains the host-wide `audit-batch`
+queue, so the 29-minute per-item remediation cap can never be consumed by
+another project's queued work and a gate run audits exactly the item under
+gate. A backlog refresh (the offline hint above) is the explicit
+`audit_runner.py batch` entry point.
 
 **Ship-triggered marker (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1):** every
 in-gate remediation re-audit includes `--ship-triggered`, so a release-gate

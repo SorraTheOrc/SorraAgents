@@ -5,7 +5,9 @@
  *   1. Audit readiness — checks **top-level** `in_review` items have
  *      `audit.readyToClose`. Missing/stale/transient audits are auto-remediated
  *      (stale semantics shared with the Step-3.7 sweep via ./audit-freshness.js);
- *      a fresh genuine failure blocks.
+ *      a fresh genuine failure blocks — unless its evidence cites a
+ *      repository-external path, in which case the audit is re-run once and
+ *      both verdicts are reported before blocking (WL-0MX8WKFOG0056BZF AC3).
  *   2. Producer review — checks that no candidate items have `needsProducerReview = true`.
  *
  * Both gates are complementary and must pass before a release proceeds.
@@ -33,7 +35,7 @@
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAuditStale } from './audit-freshness.js';
 
@@ -391,6 +393,60 @@ export function isTimeoutOrTransientAudit(audit) {
     .filter((v) => typeof v === 'string' && v.length > 0)
     .join('\n');
   return TIMEOUT_TRANSIENT_PATTERNS.some((pattern) => pattern.test(haystack));
+}
+
+/**
+ * Return the repository-external filesystem paths cited in audit *text*.
+ *
+ * WL-0MX8WKFOG0056BZF AC3: a `Ready to close: No` verdict whose evidence
+ * cites a path **outside the audited repository root** is suspect — it is the
+ * "TheRising modules" contamination shape, where an audit of one repository
+ * cited a sibling project's sources reachable only through the runner's
+ * launch checkout. The gate uses this to bound the cost of a contaminated
+ * verdict: it re-runs the audit once and reports both verdicts before
+ * blocking.
+ *
+ * Only absolute (`/…`) and home-relative (`~/…`) citations are considered; a
+ * repo-relative citation (`src/foo.ts`) is in scope by definition and is never
+ * flagged. The negative lookbehind refuses a mid-path slash (the `/commands`
+ * in `src/commands`) so a relative citation is not misread as absolute.
+ *
+ * @param {string} text - Evidence text (audit ``rawOutput``/``summary``).
+ * @param {string} [repoRoot] - Audited repository root (defaults to
+ *   ``process.cwd()``). A worktree of the same repository passed as
+ *   *repoRoot* is inside.
+ * @returns {string[]} De-duplicated, order-preserving external citations
+ *   (empty when clean).
+ */
+export function evidenceCitesExternalRepoPath(text, repoRoot = process.cwd()) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return [];
+  }
+  const root = resolvePath(repoRoot);
+  const rootPrefix = root.endsWith(sep) ? root : root + sep;
+  const pattern = /(?<![\w./-])(?:~|\/)[^\s"'`()\[\]{}<>|,;]+/g;
+  const hits = [];
+  for (const match of text.matchAll(pattern)) {
+    const citation = match[0].replace(/[.:;)\]}]+$/, '');
+    if (!citation) {
+      continue;
+    }
+    let resolved;
+    try {
+      resolved = citation.startsWith('~')
+        ? resolvePath(homedir(), citation.slice(1).replace(/^[/\\]/, ''))
+        : resolvePath(citation);
+    } catch {
+      continue;
+    }
+    if (resolved === root || resolved.startsWith(rootPrefix)) {
+      continue;
+    }
+    if (!hits.includes(citation)) {
+      hits.push(citation);
+    }
+  }
+  return hits;
 }
 
 /**
@@ -924,6 +980,10 @@ export async function attemptAuditRemediation(workItem, {
  *   {@link queryContentFreshness}. Used by the fast path and by the shared
  *   post-remediation resolution (SA-0MVTU22MB0057T2L). Injectable for
  *   hermetic tests.
+ * @param {() => string} [options.getRepoRootFn] - Resolves the audited
+ *   repository root used to judge whether a `No` verdict's evidence cites a
+ *   repository-external path (WL-0MX8WKFOG0056BZF AC3); defaults to
+ *   `process.cwd()`. Injectable for hermetic tests.
  * @returns {Promise<{
  *   hasBlockingItems: boolean,
  *   blockingItems: Array<{
@@ -977,6 +1037,7 @@ export async function checkAuditReadyToClose(options = {}) {
     createRemediationBudgetFn = () => new RemediationBudget(),
     skipRemediation = false,
     queryContentFreshnessFn = queryContentFreshness,
+    getRepoRootFn = () => process.cwd(),
   } = options;
 
   // Step 1: Collect candidate items — top-level only. Children are covered
@@ -1156,14 +1217,90 @@ export async function checkAuditReadyToClose(options = {}) {
         });
       }
     } else if (status.isBlocking) {
-      // Genuine 'not ready to close' verdict — block immediately, no re-run.
-      blockingItems.push({
-        workItemId: item.id,
-        title: item.title,
-        reason: status.reason,
-        summary: status.summary,
-        remediation: buildRemediationCommand(item.id),
-      });
+      // Genuine 'not ready to close' verdict — normally block immediately, no
+      // re-run (SA-0MSUT8GQP004WSYN AC2). WL-0MX8WKFOG0056BZF AC3 exception:
+      // when the verdict's evidence cites a repository-external path (the
+      // "TheRising modules" contamination shape) the verdict is suspect, so
+      // re-run the audit ONCE and report BOTH verdicts before blocking — a
+      // single contaminated verdict must never cost a manual release-cycle
+      // re-audit. The re-run is bounded by the shared remediation budget and
+      // is skipped under --skip-audit-remediation.
+      const evidenceText = [
+        auditData?.audit?.rawOutput,
+        status.summary,
+      ].filter((v) => typeof v === 'string' && v.length > 0).join('\n');
+      let externalCitations = [];
+      try {
+        externalCitations = evidenceCitesExternalRepoPath(
+          evidenceText, getRepoRootFn(),
+        );
+      } catch {
+        externalCitations = [];
+      }
+      if (
+        externalCitations.length === 0
+        || skipRemediation
+        || !budget.canAttempt()
+      ) {
+        blockingItems.push({
+          workItemId: item.id,
+          title: item.title,
+          reason: status.reason,
+          summary: status.summary,
+          remediation: buildRemediationCommand(item.id),
+        });
+      } else {
+        console.log(
+          `Audit gate: ${item.id} 'not ready to close' verdict cites `
+          + `repository-external path(s) (${externalCitations.join(', ')}) — `
+          + 're-running the audit once to rule out a contaminated verdict.',
+        );
+        const firstVerdict = status.summary || status.reason;
+        const remediation = await attemptAuditRemediation(item, {
+          runAuditShow,
+          runAuditCommand: (runnerPath, id) => runAuditCommand(
+            runnerPath,
+            id,
+            budget.clampedTimeoutMs(resolveRemediationTimeoutMs()),
+          ),
+          resolveAuditRunnerFn,
+          queryContentFreshnessFn,
+        });
+        budget.record();
+        if (remediation.status === 'passing') {
+          console.log(
+            `Audit gate: ${item.id} re-run passed — the failing verdict was `
+            + 'not reproducible.',
+          );
+          remediatedItems.push({
+            workItemId: item.id,
+            title: item.title,
+            reason:
+              'Re-audit passed after a repository-external-path verdict '
+              + `(first verdict: ${firstVerdict})`,
+            summary: remediation.summary,
+          });
+        } else if (remediation.status === 'runner-failed') {
+          blockingItems.push({
+            workItemId: item.id,
+            title: item.title,
+            reason: remediation.reason,
+            summary: null,
+            category: remediation.category,
+            remediation: buildRemediationCommand(item.id),
+          });
+        } else {
+          blockingItems.push({
+            workItemId: item.id,
+            title: item.title,
+            reason:
+              `${remediation.reason} (reproduced after one bounded re-run; `
+              + 'the original verdict cited repository-external evidence)',
+            summary: remediation.summary,
+            remediation: buildRemediationCommand(item.id),
+          });
+        }
+      }
     }
   }
 

@@ -10,8 +10,10 @@ Contract under test:
 - The placement guards keep the documented contract
   (``docs/dev/worktree-isolation.md`` §"The placement guard"): a non-terminal
   child whose worktree holds no work while the main checkout holds uncommitted
-  changes fails closed, and a worktree that holds the work never triggers the
-  guard (AC4).
+  changes fails closed. Under the tightened rule (parent SA-0MWRCSJK8000H9HA)
+  a dirty main checkout is also reported when the worktree holds work; the
+  pre-existing ambient-dirt exemption is carried by the session baseline
+  rather than by the worktree's state (AC4).
 
 Every repository used here is a throwaway one created under ``tmp_path`` —
 never the live checkout. All fixture git commands run through
@@ -280,14 +282,19 @@ class TestPlacementGuardContract:
     def test_worktree_holding_the_work_never_triggers_the_guard(
         self, repo: Path, worktree: Path
     ) -> None:
-        # Unrelated main-checkout dirt plus real work in the worktree: the work
-        # lives where it belongs, so the guard stays silent.
+        # Ambient main-checkout dirt captured in the session baseline is not
+        # attributed to the child, even though the worktree holds work: the
+        # worktree is the only *change surface* (the tightened rule reports
+        # post-baseline dirt; pre-existing dirt stays exempt).
         (repo / "leaked.txt").write_text("pre-existing dirt\n", encoding="utf-8")
         _commit(worktree, "child-work.txt")
+        baseline = implement.record_session_baseline(
+            str(repo), worktree, CHILD_ID, PARENT_BRANCH
+        )
 
         assert (
             implement._child_main_checkout_violation(
-                CHILD_ID, str(worktree), PARENT_BRANCH
+                CHILD_ID, str(worktree), PARENT_BRANCH, baseline=baseline
             )
             is None
         )
@@ -308,12 +315,20 @@ class TestPlacementGuardContract:
     def test_phase_finish_guard_ignores_worktree_holding_the_work(
         self, repo: Path, worktree: Path
     ) -> None:
+        # Ambient main-checkout dirt captured in the session baseline is not a
+        # placement violation, even though the worktree holds work.
         (repo / "leaked.txt").write_text("pre-existing dirt\n", encoding="utf-8")
         _commit(worktree, "child-work.txt")
+        baseline = implement.record_session_baseline(
+            str(repo), worktree, CHILD_ID, PARENT_BRANCH
+        )
 
         assert (
             implement._worktree_placement_violation(
-                str(worktree), cwd=str(repo), repo_root=str(repo)
+                str(worktree),
+                cwd=str(worktree),
+                repo_root=str(repo),
+                baseline=baseline,
             )
             is None
         )

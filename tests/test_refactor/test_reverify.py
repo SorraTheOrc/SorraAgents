@@ -16,9 +16,13 @@ Covers the acceptance criteria:
 
 from __future__ import annotations
 
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -42,6 +46,17 @@ def _fake_runner(returncode: int = 0, stdout: str = "[]"):
 
     def run(argv, cwd):
         calls.append(list(argv))
+        return _cp(returncode=returncode, stdout=stdout)
+
+    return run, calls
+
+
+def _cwd_runner(returncode: int = 0, stdout: str = "[]"):
+    """A fake runner that records ``(argv, cwd)`` for each invocation."""
+    calls: list[tuple[list[str], str]] = []
+
+    def run(argv, cwd):
+        calls.append((list(argv), cwd))
         return _cp(returncode=returncode, stdout=stdout)
 
     return run, calls
@@ -204,6 +219,240 @@ class TestClassification:
         assert result is not None
         assert result.classification == rv.CLASS_UNVERIFIABLE
         assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Cwd-aware verification root (FOLK-0MX7PJ0200078LB3)
+# ---------------------------------------------------------------------------
+
+
+class TestVerificationRoot:
+    """The pure resolver for a finding's project root."""
+
+    def test_nearest_project_marker_wins(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        nested = repo / "nested"
+        deeper = nested / "pkg"
+        deeper.mkdir(parents=True)
+        (nested / "pyproject.toml").write_text("")
+        (deeper / "pyproject.toml").write_text("")
+        _write(deeper / "x.py")
+
+        assert rv.resolve_verification_root(str(repo), "nested/pkg/x.py") == str(
+            deeper
+        )
+
+    def test_marker_at_repository_root_is_the_root(self, tmp_path: Path):
+        (tmp_path / "pyproject.toml").write_text("")
+        _write(tmp_path / "skill" / "x.py")
+
+        assert rv.resolve_verification_root(str(tmp_path), "skill/x.py") == str(
+            tmp_path
+        )
+
+    def test_no_marker_falls_back_to_repository_root(self, tmp_path: Path):
+        _write(tmp_path / "skill" / "x.py")
+
+        assert rv.resolve_verification_root(str(tmp_path), "skill/x.py") == str(
+            tmp_path
+        )
+
+    def test_path_escaping_the_repository_falls_back(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "pyproject.toml").write_text("")
+        _write(outside / "x.py")
+
+        assert rv.resolve_verification_root(str(repo), "../outside/x.py") == str(
+            repo
+        )
+
+    @pytest.mark.parametrize("marker", rv.PROJECT_MARKERS)
+    def test_each_project_marker_is_recognised(self, tmp_path: Path, marker: str):
+        repo = tmp_path / "repo"
+        nested = repo / "nested"
+        nested.mkdir(parents=True)
+        (nested / marker).write_text("")
+        _write(nested / "x.py")
+
+        assert rv.resolve_verification_root(str(repo), "nested/x.py") == str(
+            nested
+        )
+
+
+class TestCwdAwareClassification:
+    """Re-verification runs each command from the finding's project root."""
+
+    def _nested_layout(self, tmp_path: Path) -> tuple[Path, Path]:
+        """A repository root with no marker plus a nested project marker."""
+        repo = tmp_path / "repo"
+        nested = repo / "nested"
+        (nested / "pkg_a").mkdir(parents=True)
+        (nested / "pkg_a" / "__init__.py").write_text("")
+        (nested / "pyproject.toml").write_text("")
+        target = _write(nested / "target.py")
+        return repo, target
+
+    def test_sub_project_runs_from_nested_root_and_translates_path(
+        self, tmp_path: Path
+    ):
+        repo, target = self._nested_layout(tmp_path)
+        item = _refactor_item(code="I001", path="nested/target.py")
+        run, calls = _cwd_runner(returncode=0, stdout="[]")
+
+        result = rv.classify_item(item, str(repo), run_command=run)
+
+        assert result is not None
+        assert result.cwd == str(target.parent)
+        assert len(calls) == 1
+        argv, cwd = calls[0]
+        assert cwd == str(target.parent)
+        # The repository-relative token does not resolve from the nested cwd,
+        # so the executed command carries the absolute target instead.
+        assert str(target) in argv
+        assert "nested/target.py" not in argv
+        assert result.path == "nested/target.py"
+
+    def test_recording_command_reflects_the_executed_argv(self, tmp_path: Path):
+        repo, target = self._nested_layout(tmp_path)
+        item = _refactor_item(
+            code="I001",
+            path="nested/target.py",
+            description=(
+                "Refactor-Finding-Key: I001:nested/target.py\n"
+                "Refactor-Verification-Command: ruff check --isolated "
+                "--select I001 nested/target.py"
+            ),
+        )
+        run, _ = _cwd_runner(returncode=0, stdout="[]")
+
+        result = rv.classify_item(item, str(repo), run_command=run)
+
+        assert result is not None
+        executed = shlex.split(result.command)
+        assert executed[-1] == str(target)
+        assert executed[-1] != "nested/target.py"
+
+    def test_flat_layout_keeps_repository_root_cwd(self, tmp_path: Path):
+        (tmp_path / "pyproject.toml").write_text("")
+        _write(tmp_path / "skill" / "x.py")
+        item = _refactor_item(
+            code="S112",
+            path="skill/x.py",
+            description=(
+                "Refactor-Finding-Key: S112:skill/x.py\n"
+                "Refactor-Verification-Command: ruff check --isolated "
+                "--select S112 skill/x.py"
+            ),
+        )
+        run, calls = _cwd_runner(returncode=0, stdout="[]")
+
+        result = rv.classify_item(item, str(tmp_path), run_command=run)
+
+        assert result is not None
+        assert result.cwd == str(tmp_path)
+        assert calls[0][1] == str(tmp_path)
+        assert calls[0][0][-3:] == ["skill/x.py", "--output-format", "json"]
+        assert result.command == "ruff check --isolated --select S112 skill/x.py"
+
+    def test_no_marker_keeps_repository_root_cwd(self, tmp_path: Path):
+        _write(tmp_path / "skill" / "x.py")
+        item = _refactor_item(code="S112", path="skill/x.py")
+        run, calls = _cwd_runner(returncode=0, stdout="[]")
+
+        result = rv.classify_item(item, str(tmp_path), run_command=run)
+
+        assert result is not None
+        assert result.cwd == str(tmp_path)
+        assert calls[0][1] == str(tmp_path)
+
+    def test_unmatched_path_token_fails_safe_to_repository_root(
+        self, tmp_path: Path
+    ):
+        """No token identifying the finding ⇒ keep the old repository-root run."""
+        repo = tmp_path / "repo"
+        nested = repo / "skill"
+        nested.mkdir(parents=True)
+        (nested / "pyproject.toml").write_text("")
+        _write(nested / "x.py")
+        item = _refactor_item(
+            code="S112",
+            path="skill/x.py",
+            description=(
+                "Refactor-Finding-Key: S112:skill/x.py\n"
+                "Refactor-Verification-Command: ruff check --isolated "
+                "--select S112 skill/other.py"
+            ),
+        )
+        run, calls = _cwd_runner(returncode=0, stdout="[]")
+
+        result = rv.classify_item(item, str(repo), run_command=run)
+
+        assert result is not None
+        assert result.cwd == str(repo)
+        argv, cwd = calls[0]
+        assert cwd == str(repo)
+        assert "skill/other.py" in argv
+        assert result.command.endswith("skill/other.py")
+
+    def test_evidence_comment_records_the_working_directory(self):
+        result = rv.Classification(
+            item_id="SA-0MEVID",
+            title="Refactor: Lint in nested/x.py",
+            family="quality",
+            classification=rv.CLASS_FIXED,
+            code="I001",
+            path="nested/x.py",
+            cwd="/repo/nested",
+        )
+
+        comment = rv.build_evidence_comment(result)
+
+        assert rv.EVIDENCE_MARKER in comment
+        assert "Working directory" in comment
+        assert "/repo/nested" in comment
+
+    @pytest.mark.skipif(
+        shutil.which("ruff") is None, reason="ruff is not installed"
+    )
+    def test_sub_project_i001_still_reproduces_through_real_ruff(
+        self, tmp_path: Path
+    ):
+        """A live I001 is only visible from the nested project root."""
+        repo, target = self._nested_layout(tmp_path)
+        # From the repository root pkg_a is third-party, so this order is
+        # legal; from the nested project root pkg_a is first-party and must
+        # follow the third-party `requests` import.
+        target.write_text("import os\n\nimport pkg_a\nimport requests\n")
+        item = _refactor_item(code="I001", path="nested/target.py")
+
+        root_probe = subprocess.run(
+            [
+                "ruff",
+                "check",
+                "--isolated",
+                "--select",
+                "I001",
+                "nested/target.py",
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert root_probe.returncode == 0, (
+            "fixture precondition broken: I001 must pass from the repository "
+            f"root, got:\n{root_probe.stdout}{root_probe.stderr}"
+        )
+
+        result = rv.classify_item(item, str(repo))
+
+        assert result is not None
+        assert result.cwd == str(target.parent)
+        assert result.classification == rv.CLASS_STILL, result.reason
+        assert result.hit_count >= 1
 
 
 # ---------------------------------------------------------------------------

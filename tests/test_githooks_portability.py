@@ -34,15 +34,25 @@ Everything runs against a temporary repository and a sandboxed ``HOME``: the
 real checkout, the real ``$HOME`` installation and the network are never
 touched. ``GIT_*`` variables inherited from the calling session are stripped
 so a polluted environment (SA-0MUIZSXEY008NGR8) cannot leak into the fixture.
+
+The module also pins the **bounded sync** contract (SA-0MXAWIJUT001A18P): the
+shared script must bound its `wl sync` with ``WORKLOG_SYNC_TIMEOUT``, take the
+whole hung process tree down so it cannot keep holding the worklog store lock,
+emit exactly one actionable timeout diagnostic naming the hung command, stay
+silent on success, pass ``--if-idle``, and leave a dead-PID lock that the real
+``wl`` CLI reclaims without ``wl unlock``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -62,7 +72,7 @@ HOME_CENTRAL_REL = Path(".config") / "pi" / ".githooks" / SHARED
 def _env(home: Path, *, stub_wl: Path | None = None, **extra: str) -> dict[str, str]:
     """Return a hermetic environment: sandboxed HOME, no inherited GIT_*."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    for key in ("WORKLOG_SKIP_POST_PULL", "WORKLOG_SKIP_PRE_PUSH"):
+    for key in ("WORKLOG_SKIP_POST_PULL", "WORKLOG_SKIP_PRE_PUSH", "WORKLOG_SYNC_TIMEOUT"):
         env.pop(key, None)
     env.update(
         {
@@ -359,3 +369,233 @@ def test_wl_sync_pushes_with_a_sandboxed_home(tmp_path: Path) -> None:
     assert "exec:" not in synced.stderr
     assert "not found" not in synced.stderr
     assert '"pushed": true' in synced.stdout, synced.stdout[-2000:]
+
+
+# ── Bounded sync: a hung fetch cannot wedge the store lock ──────────────────
+#
+# SA-0MXAWIJUT001A18P. The hook used to run `wl sync` unbounded, so a stalled
+# worklog-ref fetch held `.worklog/worklog-data.jsonl.lock` forever and every
+# other `wl` writer failed behind it. The hook now bounds the invocation with
+# WORKLOG_SYNC_TIMEOUT, kills the whole hung process tree, and stays fail-open.
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _surviving(token: str) -> list[str]:
+    """PIDs whose command line still contains *token* (empty == all killed)."""
+    pgrep = shutil.which("pgrep")
+    if pgrep is None:
+        pytest.skip("pgrep is unavailable; cannot assert the hung child was killed")
+    proc = subprocess.run(
+        [pgrep, "-f", token], check=False, capture_output=True, text=True
+    )
+    return [pid for pid in proc.stdout.split() if pid.isdigit()]
+
+
+def _stub_hanging_wl(
+    directory: Path,
+    *,
+    token: str,
+    lock_path: Path | None = None,
+    pid_marker: Path | None = None,
+    spawn_child: bool = True,
+) -> Path:
+    """Create a ``wl`` stub that takes the store lock and hangs indefinitely.
+
+    With *spawn_child*, the stub also starts a child whose command line reads
+    ``<fakegit-token> fetch origin +refs/worklog/data:...`` so the hook's
+    process-tree kill and its ``git fetch`` diagnostic can both be exercised.
+    *token* rides in the child's path so ``pgrep -f`` can prove it did not
+    survive.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    fake_git = directory / f"fakegit-{token}"
+    fake_git.write_text("#!/bin/sh\nsleep 300\n")
+    fake_git.chmod(0o755)
+
+    stub = directory / "wl"
+    lines = ["#!/bin/sh"]
+    if pid_marker is not None:
+        lines.append(f"printf '%s' \"$$\" > {shlex.quote(str(pid_marker))}")
+    if lock_path is not None:
+        lines.append(
+            "printf '{\"pid\": %s, \"hostname\": \"%s\", \"acquiredAt\": \"%s\"}' "
+            "\"$$\" \"$(hostname 2>/dev/null || uname -n)\" "
+            f"\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {shlex.quote(str(lock_path))}"
+        )
+    if spawn_child:
+        lines.append(
+            f"{shlex.quote(str(fake_git))} fetch origin "
+            "+refs/worklog/data:refs/worklog/remotes/origin/worklog/data &"
+        )
+    lines.append("sleep 300")
+    stub.write_text("\n".join(lines) + "\n")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_hung_sync_is_bounded_and_lock_is_reclaimable(tmp_path: Path) -> None:
+    """AC SA-A0MXAWIP4H003XXKD / SA-A0MXAWIPPY0085NX7: bounded, fail-open, lock free."""
+    repo, env = _make_temp_repo(tmp_path)
+    token = "hangbound_" + tmp_path.name
+    lock = repo / ".worklog" / "worklog-data.jsonl.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    pid_marker = tmp_path / "stub.pid"
+    stub = _stub_hanging_wl(
+        tmp_path / "bin", token=token, lock_path=lock, pid_marker=pid_marker
+    )
+    env = _env(Path(env["HOME"]), stub_wl=stub, WORKLOG_SYNC_TIMEOUT="2")
+
+    started = time.monotonic()
+    proc = _run_shared(repo, repo, env)
+    elapsed = time.monotonic() - started
+
+    assert proc.returncode == 0, proc.stderr  # fail-open: never abort the git op
+    assert elapsed < 2 + 5, f"hook exceeded bound + slack: {elapsed:.1f}s"
+
+    stub_pid = int(pid_marker.read_text().strip())
+    assert not _pid_alive(stub_pid), "the hung wl process survived the bound"
+    assert _surviving(token) == [], "the hung child survived the hook"
+
+    assert lock.is_file(), "the stub should have left the store lock behind"
+    info = json.loads(lock.read_text())
+    assert info["pid"] == stub_pid
+    # The dead same-host PID is what acquireFileLock reclaims, so the next wl
+    # write succeeds without `wl unlock` (proved against the real CLI below).
+    assert not _pid_alive(info["pid"])
+
+
+def test_timeout_diagnostic_names_the_hung_command(tmp_path: Path) -> None:
+    """AC SA-A0MXAWIQD100364ED: one actionable line naming the hung child."""
+    repo, env = _make_temp_repo(tmp_path)
+    token = "diagprobe_" + tmp_path.name
+    lock = repo / ".worklog" / "worklog-data.jsonl.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    stub = _stub_hanging_wl(tmp_path / "bin", token=token, lock_path=lock)
+    env = _env(Path(env["HOME"]), stub_wl=stub, WORKLOG_SYNC_TIMEOUT="2")
+
+    proc = _run_shared(repo, repo, env)
+
+    assert proc.returncode == 0, proc.stderr
+    lines = [line for line in proc.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, f"expected exactly one diagnostic, got {lines}"
+    line = lines[0]
+    assert "wl sync" in line
+    assert "2s" in line
+    assert "WORKLOG_SYNC_TIMEOUT" in line
+    assert "lock" in line
+    assert "fetch origin +refs/worklog/data" in line
+
+
+def test_timeout_diagnostic_without_a_resolvable_child(tmp_path: Path) -> None:
+    """No dangling placeholder when the hung child cannot be resolved."""
+    repo, env = _make_temp_repo(tmp_path)
+    lock = repo / ".worklog" / "worklog-data.jsonl.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    stub = _stub_hanging_wl(
+        tmp_path / "bin",
+        token="nochild_" + tmp_path.name,
+        lock_path=lock,
+        spawn_child=False,
+    )
+    env = _env(Path(env["HOME"]), stub_wl=stub, WORKLOG_SYNC_TIMEOUT="2")
+
+    proc = _run_shared(repo, repo, env)
+
+    assert proc.returncode == 0, proc.stderr
+    lines = [line for line in proc.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, f"expected exactly one diagnostic, got {lines}"
+    line = lines[0]
+    assert "wl sync" in line
+    assert "WORKLOG_SYNC_TIMEOUT" in line
+    assert "hung command:" not in line
+    assert ": ;" not in line
+
+
+def test_successful_sync_is_silent_and_uses_if_idle(tmp_path: Path) -> None:
+    """A healthy sync prints nothing and passes `--if-idle` (no lock queueing)."""
+    repo, env = _make_temp_repo(tmp_path)
+    calls = tmp_path / "wl-calls"
+    env = _env(
+        Path(env["HOME"]),
+        stub_wl=_stub_wl(tmp_path / "bin", calls),
+        WORKLOG_SYNC_TIMEOUT="2",
+    )
+
+    proc = _run_shared(repo, repo, env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr.strip() == "", f"a successful sync must be silent: {proc.stderr!r}"
+    recorded = calls.read_text()
+    assert "sync" in recorded
+    assert "--if-idle" in recorded
+
+
+@pytest.mark.skipif(
+    shutil.which("wl") is None and shutil.which("worklog") is None,
+    reason="the wl/worklog CLI is not installed",
+)
+def test_real_wl_write_reclaims_a_dead_pid_lock(tmp_path: Path) -> None:
+    """AC SA-A0MXAWIPPY0085NX7 against the real CLI: no `wl unlock` needed."""
+    wl_bin = "wl" if shutil.which("wl") else "worklog"
+    repo, env = _make_temp_repo(tmp_path)
+    initialised = _run(
+        [
+            wl_bin,
+            "init",
+            "--json",
+            "--project-name",
+            "HookPortabilityFixture",
+            "--prefix",
+            "HPF",
+            "--auto-export",
+            "no",
+            "--auto-sync",
+            "no",
+            "--agents-template",
+            "skip",
+        ],
+        cwd=repo,
+        env=env,
+    )
+    assert initialised.returncode == 0, initialised.stderr
+
+    exited = subprocess.Popen(["true"])
+    exited.wait()
+    dead_pid = exited.pid
+    for _ in range(100):
+        if not _pid_alive(dead_pid):
+            break
+        time.sleep(0.05)
+    assert not _pid_alive(dead_pid), "could not obtain a dead PID for the fixture"
+
+    lock = repo / ".worklog" / "worklog-data.jsonl.lock"
+    lock.write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "hostname": socket.gethostname(),
+                "acquiredAt": "2026-12-05T00:00:00.000Z",
+            }
+        )
+    )
+
+    created = _run([wl_bin, "create", "-t", "lock reclaim probe", "--json"], cwd=repo, env=env)
+
+    assert created.returncode == 0, created.stderr
+    assert '"success": true' in created.stdout or '"id"' in created.stdout, created.stdout[-2000:]
+    # The write must have reclaimed the dead-PID lock rather than leaving it:
+    # if it were still held, `wl create` would have failed after its lock
+    # timeout, so a stale lock surviving with the same dead PID is a failure.
+    if lock.exists():
+        assert json.loads(lock.read_text()).get("pid") != dead_pid, (
+            "the dead-PID store lock was not reclaimed"
+        )
