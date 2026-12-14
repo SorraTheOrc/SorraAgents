@@ -35,8 +35,9 @@ The runner owns `status`/`stage` during execution (guarded `try/finally`). **Inv
 
 - **Claim:** capture pre-audit status+stage, then set `in_progress`. A completed/`done` item cannot accept the claim (invalid `in_progress`/`done` pair), so it is skipped and the terminal state kept.
 - **`Ready to close: Yes`** → `completed`/`in_review` (keep `done` if terminal). A **top-level** `Yes` sets `needsProducerReview: true` unless the producer already reviewed unchanged content; a child (has a parent) is **not** flagged — its parent's review covers the subtree.
-- **Explicit `Ready to close: No`** → `open`/`plan_complete` (the audit-reject workflow). An **independent** `No` of a top-level item also sets `needsProducerReview`.
-- **Everything else** (infra-fallback-tainted `No`, timeout, parse failure, provider error, aborted/crashed run) restores the captured status/stage and clears the assignee — never demote an `in_review` item. A fallback-tainted `Yes` still advances; only a fallback `No` takes the restore path.
+- **Explicit `Ready to close: No`** → `open`/`plan_complete` **and priority `critical`** (the audit-reject workflow; SA-0MX3B6NEU0000HIK). The escalation rides the same single CAS-guarded, verified demotion write (no extra `wl` round-trip); rejection is an escalation signal, so the item ranks at the top of the queue and the ship skill's critical-items gate blocks the next release until it is fixed. Monotonic: it only ever raises to `critical` — the mirror of the `Yes`-path lowering below. An **independent** `No` of a top-level item also sets `needsProducerReview` in that same write.
+- **Everything else** (infra-fallback-tainted `No`, timeout, parse failure, provider error, aborted/crashed run) restores the captured status/stage and clears the assignee — never demote an `in_review` item, and never touch its priority. A fallback-tainted `Yes` still advances; only a fallback `No` takes the restore path. A **cascade-demotion-suppressed `No`** (below) is likewise not a rejection: it restores the pre-audit lifecycle and leaves priority unchanged.
+- **Priority normalisation (both directions):** a genuine explicit `No` demotion escalates priority to `critical`; a `Yes` persistence lowers a `critical` item to `high` (`persist_audit._maybe_lower_priority`) so a repaired item leaves the critical queue.
 - **Producer review is content-scoped:** preserve a stored `needsProducerReview == false` only when a prior passing audit's content fingerprint equals the current one (title + description + AC rows); every ambiguous case (no prior audit, non-passing audit, legacy report, unavailable `wl audit-show`) fails safe and flags. The runner never writes `--needs-producer-review no`; record `Producer review: preserved|required|untouched (<reason>)`.
 - **Ship-triggered audits** (`--ship-triggered`) resolve `untouched` only for an unchanged top-level `Yes`; a failure or changed content still resolves `required`.
 - **Cascade-demotion suppression:** a parent-triggered re-screen (`AUDIT_CASCADE_AUDIT`) of an already-`in_review`/`done` item restores its pre-audit state on `No` instead of demoting. An independent audit still demotes.
@@ -61,9 +62,10 @@ Without `audit_runner.py` (always `--json`; `ORIG_STATUS` = pre-audit status):
 wl update <id> --status in_progress --json
 # Yes (top-level, unreviewed/changed): wl update <id> --status completed --stage in_review --assignee "" --needs-producer-review yes --json
 # Yes (top-level, producer reviewed unchanged content) / child: wl update <id> --status completed --stage in_review --assignee "" --json
-# No (independent, top-level): wl update <id> --status open --stage plan_complete --assignee "" --needs-producer-review yes --json
-# No (cascade-suppressed / child): wl update <id> --status open --stage plan_complete --assignee "" --json
-# Fail: wl update <id> --status "$ORIG_STATUS" --assignee "" --json
+# No (independent, top-level): wl update <id> --status open --stage plan_complete --priority critical --assignee "" --needs-producer-review yes --json
+# No (independent, child): wl update <id> --status open --stage plan_complete --priority critical --assignee "" --json
+# No (cascade-suppressed: parent-triggered re-audit of an in_review/done item): wl update <id> --status completed --stage in_review --assignee "" --json
+# Fail (infra failure/timeout/parse error/abort; pre-audit state restored, priority unchanged): wl update <id> --status "$ORIG_STATUS" --assignee "" --json
 ```
 
 Every terminal write carries `--assignee ""` per the [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant).

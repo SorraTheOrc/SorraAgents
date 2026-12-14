@@ -183,6 +183,25 @@ class TestChildPersistLifecycleNeutral:
             "status": "completed", "stage": "in_review",
         }
 
+    def test_parent_persisted_child_audit_never_escalates_priority(self):
+        """AC5 (SA-0MX3B6NEU0000HIK): a parent-persisted child audit is
+        lifecycle-neutral — it never writes a priority escalation."""
+        worklog = FakeWorklog(
+            {"CHILD-5": {"status": "completed", "stage": "in_review"}},
+        )
+        with mock.patch.object(
+            audit_runner, "persist_audit", side_effect=_persist_with_revert(worklog)
+        ):
+            rc, _report = audit_runner._persist_child_audit(
+                "CHILD-5", "Child five", "completed", "in_review",
+                [_partial_ac()],
+                runner=worklog.runner,
+            )
+        assert rc == 0
+        assert all(
+            "--priority" not in update for update in worklog.updates
+        ), worklog.updates
+
     def test_tainted_no_verdict_does_not_demote(self):
         """AC2: an infra-fallback-tainted 'No' also restores the child."""
         worklog = FakeWorklog({"CHILD-2": {"status": "completed", "stage": "in_review"}})

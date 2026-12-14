@@ -20352,8 +20352,10 @@ def _lifecycle_cmd_side_effect_flags(cmd: Sequence[str]) -> list[str]:
     """Flags in *cmd* that change something beyond the lifecycle write itself.
 
     A restore/re-assert command may also carry producer-review or similar
-    flags; when it does, the write is never redundant even if the item already
-    matches the target status/stage (those flags still have to land).
+    flags (the explicit-`No` demotion carries ``--priority critical``,
+    SA-0MX3B6NEU0000HIK); when it does, the write is never redundant even if
+    the item already matches the target status/stage (those flags still have
+    to land).
     """
     allowed = {"--status", "--stage", "--assignee", "--json"}
     return [
@@ -20739,8 +20741,11 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
     #       — even when AC evidence was fallback-tainted (WL-0MSN7XAUS008WOPQ):
     #       a fallback (e.g. a read-only test skip) does not invalidate an
     #       explicit model 'Yes' verdict; the report is complete/persisted.
-    #   Ready to close: No  → open / plan_complete (only when the "No" is
-    #       a genuine explicit model verdict with parseable AC evidence)
+    #   Ready to close: No  → open / plan_complete + priority critical (only
+    #       when the "No" is a genuine explicit model verdict with parseable
+    #       AC evidence; SA-0MX3B6NEU0000HIK). Every non-demoting branch
+    #       (cascade-suppressed "No", restore, timeout, parse failure, abort)
+    #       leaves priority untouched.
     #   Failure / timeout / unparseable verdict (infrastructure failure) →
     #       restore the captured pre-audit status+stage (fall back to
     #       open/plan_complete only when the original is unknowable) +
@@ -20951,9 +20956,23 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                     file=sys.stderr,
                 )
             else:
+                # A genuine explicit 'No' demotion ALSO escalates the item to
+                # ``critical`` priority (SA-0MX3B6NEU0000HIK): rejection is an
+                # escalation signal, so the item ranks at the top of the
+                # actionable queue and the ship skill's critical-items gate
+                # blocks the next release until the rejection is fixed. The
+                # escalation rides this one CAS-guarded, readback-verified
+                # demotion write — no extra ``wl`` round-trip. Because
+                # ``--priority`` is not a lifecycle flag
+                # (``_lifecycle_cmd_side_effect_flags``) the write is never
+                # skipped as redundant, so the escalation still lands when the
+                # item already sits at open/plan_complete. Monotonic: it only
+                # ever raises to ``critical``; the 'Yes'-path lowering in
+                # ``persist_audit._maybe_lower_priority`` is its mirror.
                 restore_cmd = [
                     "wl", "update", ctx.issue_id,
                     "--status", "open", "--stage", "plan_complete",
+                    "--priority", "critical",
                     "--assignee", "", "--json",
                 ]
                 expected_status, expected_stage = "open", "plan_complete"
@@ -20968,9 +20987,12 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                 # stay untouched (producer Q2 / AC6). The decision drives the
                 # write so the persisted report and the flag never disagree.
                 if producer_review["action"] == PRODUCER_REVIEW_REQUIRED:
+                    # The flag and the priority escalation land in the same
+                    # single write (SA-0MX3B6NEU0000HIK AC2).
                     restore_cmd = [
                         "wl", "update", ctx.issue_id,
                         "--status", "open", "--stage", "plan_complete",
+                        "--priority", "critical",
                         "--assignee", "",
                         "--needs-producer-review", "yes", "--json",
                     ]

@@ -73,6 +73,11 @@ def stateful_wl_side_effect(side_effect):
             state["stage"] = cmd[idx + 1]
         except (ValueError, IndexError):
             pass
+        try:
+            idx = cmd.index("--priority")
+            state["priority"] = cmd[idx + 1]
+        except (ValueError, IndexError):
+            pass
 
     def _wrapped(cmd):
         cmd_str = " ".join(cmd)
@@ -83,7 +88,7 @@ def stateful_wl_side_effect(side_effect):
         if (
             item_id
             and "update" in cmd_str
-            and "--status" in cmd_str
+            and ("--status" in cmd_str or "--priority" in cmd_str)
             and getattr(result, "returncode", 1) == 0
         ):
             _apply_update(item_id, cmd)
@@ -109,6 +114,8 @@ def stateful_wl_side_effect(side_effect):
                     state = states[item_id]
                     wi["status"] = state.get("status", wi.get("status"))
                     wi["stage"] = state.get("stage", wi.get("stage") or "")
+                    if "priority" in state:
+                        wi["priority"] = state["priority"]
                     return SimpleNamespace(
                         returncode=0,
                         stdout=json.dumps(data),

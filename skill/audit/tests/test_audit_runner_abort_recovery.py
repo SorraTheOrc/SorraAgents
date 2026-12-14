@@ -208,6 +208,9 @@ class TestRestoreWorkItemStatus:
         idx = cmd.index("--stage")
         assert cmd[idx + 1] == "in_review"
         assert "--assignee" in cmd
+        # AC5 (SA-0MX3B6NEU0000HIK): abort recovery restores the pre-audit
+        # lifecycle only — it never escalates priority.
+        assert "--priority" not in cmd
 
     def test_restore_coerces_invalid_status_stage_combo(self, capsys):
         """An invalid captured combo is coerced to a valid one."""
