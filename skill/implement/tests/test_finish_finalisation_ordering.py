@@ -50,6 +50,16 @@ the item ends ``open`` with an empty assignee, a comment names the pushed
 commit and the retained state, the failure is routed to triage, and the
 pushed commit is never reverted — while ``not_applicable`` still permits the
 transition and is recorded explicitly.
+
+**Ordering verification (SA-0MXN5XYAG002BS68).** The three implement paths
+(``phase_finish``, ``phase_parent`` and ``_finalise_stranded_child`` — the
+``cmd_finish`` name in the parent audit's findings table refers to
+``phase_finish``, there is no ``cmd_finish`` function) were re-checked against
+parent AC6/AC5/AC8. Two gaps were found and closed here and in
+``test_finish_no_diff_status.py``: the non-deferred worktree removal (a
+lifecycle step named by the ``phase_finish`` docstring) was not asserted to
+precede the terminal write, and no ``wl`` mutation issued through the
+low-level ``run_cmd`` boundary was guarded against following it.
 """
 
 from __future__ import annotations
@@ -91,6 +101,47 @@ _AUDIT_FRESHNESS = timedelta(hours=1)
 #: Items untouched for longer than this fall outside the dispatcher's
 #: recency window.
 _DISPATCH_RECENCY = timedelta(days=7)
+
+#: ``wl`` subcommands that mutate the store — a comment, an estimate/item
+#: update, a created item or a dependency (parent AC4: "a test fails if a
+#: comment/estimate follows it"). Read-only subcommands (``show``, ``list``,
+#: ``search``, ``next``, ``audit-show``) are deliberately absent.
+_WL_MUTATION_SUBCOMMANDS = frozenset(
+    {"comment", "update", "create", "close", "delete", "dep", "import"}
+)
+
+#: ``wl`` global flags that consume the following token as their value, so
+#: the subcommand cannot be read at ``cmd[1]`` when they are present.
+_WL_FLAGS_WITH_VALUE = frozenset({"--worklog-dir", "--db", "--store"})
+
+
+def _wl_mutation_subcommand(cmd: list[str]) -> str | None:
+    """Return the mutating ``wl`` subcommand in *cmd*, or ``None``.
+
+    ``wl`` helpers insert ``--worklog-dir <path>`` (and may gain other
+    value-taking global flags) ahead of the subcommand, so the subcommand is
+    the first non-flag token after the program name rather than ``cmd[1]``.
+
+    Args:
+        cmd: The command list handed to ``run_cmd``.
+
+    Returns:
+        The mutating subcommand name, or ``None`` for a non-``wl`` command or
+        a read-only one.
+    """
+    if not cmd or Path(cmd[0]).name != "wl":
+        return None
+    index = 1
+    while index < len(cmd):
+        token = cmd[index]
+        if token in _WL_FLAGS_WITH_VALUE:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token if token in _WL_MUTATION_SUBCOMMANDS else None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +375,21 @@ def _run_finish(tmp_path, monkeypatch, *, cache_entry=_GREEN_ENTRY,
         _record("completion_comment", body=comment)
         return True
 
+    def _run_cmd(cmd, *args, **kwargs):
+        """The low-level command boundary, with ``wl`` mutations recorded.
+
+        Every other boundary in this harness stops at a *helper*
+        (``StatusLifecycle``, ``wl_add_comment``); a mutation issued through
+        a different helper (a future ``wl update --effort``, for example)
+        would otherwise be invisible to the ordering assertions (parent
+        AC4).
+        """
+        result = _fake_run_cmd(cmd, *args, **kwargs)
+        subcommand = _wl_mutation_subcommand(cmd)
+        if subcommand is not None:
+            _record("wl_mutation", subcommand=subcommand)
+        return result
+
     def _cleanup_processes(path):
         _record("worktree_cleanup")
         return _cleanup_result()
@@ -438,9 +504,7 @@ def _run_finish(tmp_path, monkeypatch, *, cache_entry=_GREEN_ENTRY,
         # placeholder worktree, so it is stubbed with the push itself (it has
         # dedicated coverage in ``test_implement_push_from_worktree.py``).
         stack.enter_context(patch.object(implement, "_assert_push_subject"))
-        stack.enter_context(
-            patch.object(implement, "run_cmd", side_effect=_fake_run_cmd)
-        )
+        stack.enter_context(patch.object(implement, "run_cmd", side_effect=_run_cmd))
         stack.enter_context(
             patch.object(implement, "cleanup_worktree_processes", _cleanup_processes)
         )
@@ -535,10 +599,23 @@ def test_post_push_steps_precede_the_terminal_write(tmp_path, monkeypatch):
             f"transition; timeline: {[e['kind'] for e in events]}"
         )
 
+        # The harness opts out of both deferral reasons, so the removal is a
+        # lifecycle step of this run and its position in the timeline is
+        # observable (a deferred removal is not — ownership has passed to the
+        # driver/caller). ``phase_finish``'s docstring names the non-deferred
+        # removal as an ordered step; this assertion pins that claim
+        # (SA-0MXN5XYAG002BS68).
+        assert report["steps"]["worktree_removal"]["deferred"] is False, (
+            "this harness must exercise the non-deferred removal so its "
+            "ordering is observable; got "
+            f"{report['steps']['worktree_removal']}"
+        )
+
         for kind in (
             "post_push_verification",
             "completion_comment",
             "worktree_cleanup",
+            "worktree_removal",
         ):
             positions = [i for i, e in enumerate(events) if e["kind"] == kind]
             assert positions, (
@@ -566,6 +643,39 @@ def test_post_push_steps_precede_the_terminal_write(tmp_path, monkeypatch):
         assert "post_push_verification" in report["steps"], (
             "the post-push verification verdict must be recorded in the finish "
             f"report; steps: {sorted(report['steps'])}"
+        )
+
+
+def test_no_wl_mutation_follows_the_terminal_write(tmp_path, monkeypatch):
+    """The terminal write is the last ``wl`` mutation of the finish run.
+
+    Parent AC4: the stage advance must be the last worklog mutation, so a
+    comment or an estimate write that follows it is a regression. The
+    high-level helpers are recorded individually; the low-level ``run_cmd``
+    boundary is recorded too, so a mutation issued through a helper this
+    harness does not stub — a future ``wl update --effort`` after the
+    transition, for instance — fails here instead of being invisible.
+    """
+    with _run_finish(tmp_path, monkeypatch) as (report, events, _final):
+        assert report["success"] is True, report["message"]
+
+        terminal = _terminal_write_index(events)
+        assert terminal is not None, (
+            "phase_finish never wrote the terminal completed/in_review "
+            f"transition; timeline: {[e['kind'] for e in events]}"
+        )
+
+        later = [
+            (index, event)
+            for index, event in enumerate(events)
+            if index > terminal
+            and event["kind"]
+            in ("store_write", "completion_comment", "wl_mutation")
+        ]
+        assert not later, (
+            "no wl mutation (comment, estimate/update, created item or "
+            "dependency) may follow the terminal completed/in_review write; "
+            f"found {[_describe(i, e) for i, e in later]}"
         )
 
 
