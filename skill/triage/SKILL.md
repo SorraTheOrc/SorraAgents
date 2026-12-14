@@ -58,6 +58,12 @@ If multiple candidates, prefer most recently updated.
 - No match: create a new `critical` issue from the template with assignee `Build`
 - Route test execution through the test skill (`/skill:test`) — the Test execution policy in AGENTS_GLOBAL.md prohibits direct test-command invocation by agents
 - Enhance existing issues by adding a comment with new evidence (do not overwrite fields)
+- **Advance-last rule.** On the matched-issue path the evidence comment and the
+  dependency edge are recorded **before** the stage advance to `intake_complete`,
+  so the advance is the flow's **last** `wl` mutation — an item never leaves
+  `idea` without the evidence that motivated the advance
+  (SA-0MXN2QBHJ0095ODO, SA-0MXN5YIFL000KFNW). The create-new-issue path is
+  unaffected.
 
 Telemetry: emits `triage.issue.created` / `triage.issue.enhanced` to stderr.
 
