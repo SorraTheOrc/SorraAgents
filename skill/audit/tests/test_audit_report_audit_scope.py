@@ -14,6 +14,10 @@ section lands in the *persisted* report (not merely in stdout).
 The contract is green since the implementation landed
 (LP-0MWDDRWX6006YE0Z emitted the section; LP-0MWDDRVQ7005KOHN supplied the
 cross-repo ``--code-root`` pump); the xfail markers were removed.
+
+The section also states explicitly when the scope could NOT be verified
+(``<unknown worklog root>``, or touched files absent from the audited root) —
+see :class:`TestUnresolvedScopeStatement` (WL-0MXMR5V4C005IIDD).
 """
 from __future__ import annotations
 
@@ -22,6 +26,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -71,14 +77,20 @@ def _audit_scope_section(report: str) -> str | None:
 
 
 def _persisted_report(
-    *, worklog_dir: Path, git_root: Path, description: str,
-    code_root: str | None,
+    *, worklog_dir: Path | None, git_root: Path, description: str,
+    code_root: str | None, owning_root: Path | None = None,
 ) -> tuple[int, list[tuple[str, str, dict]]]:
     """Run ``cmd_issue(persist=True)`` and capture ``persist_audit`` calls.
 
     Returns ``(rc, persist_calls)`` where each persist call is
     ``(issue_id, report, kwargs)``. The report argument is the exact text
     persisted to the worklog.
+
+    *worklog_dir* may be ``None`` to exercise the ``<unknown worklog root>``
+    report case (the worklog is then resolved from the item prefix);
+    *owning_root* overrides the launch root patched as
+    ``TARGET_PROJECT_ROOT`` (defaults to the worklog dir's parent, or
+    *git_root* when the worklog is unknown).
     """
     persist_calls: list[tuple[str, str, dict]] = []
 
@@ -89,6 +101,10 @@ def _persisted_report(
     base = _make_minimal_runner(
         description=description, git_cwd=git_root,
     )
+    if owning_root is None:
+        owning_root = (
+            worklog_dir.parent if worklog_dir is not None else git_root
+        )
 
     def runner(cmd):
         # Post-persist readback: ``wl audit-show OSL-1 --json`` must return a
@@ -112,14 +128,13 @@ def _persisted_report(
         "persist": True,
         "force": True,
         "runner": runner,
-        "worklog_dir": str(worklog_dir),
+        "worklog_dir": str(worklog_dir) if worklog_dir is not None else None,
     }
     if code_root is not None:
         cmd_kwargs["code_root"] = code_root
 
     # The launch/owning root is the worklog owner; the resolved git evidence
     # root may differ when an explicit code root is supplied.
-    owning_root = worklog_dir.parent
     with (
         mock.patch.object(audit_runner, "TARGET_PROJECT_ROOT", owning_root),
         mock.patch.object(
@@ -204,4 +219,133 @@ class TestPersistedReportAuditScope:
         assert _path_mentioned(section, repo), (
             f"Audit Scope must record the default owning code root {repo}: "
             f"{section!r}"
+        )
+        # AC (WL-0MXMR5V4C005IIDD): a fully-scoped run emits NO unresolved-
+        # scope statement — the unresolved statement is for the unresolved
+        # case only (no report noise for the normal case).
+        assert "could not be verified" not in section.lower(), section
+
+
+# ---------------------------------------------------------------------------
+# Unresolved-scope statement (WL-0MXMR5V4C005IIDD, red-first child
+# WL-0MXMR5A7I0044DF3).
+#
+# The ``## Audit Scope`` section must state, in the reader's own words, when
+# the scope could not be verified — including today's consequence-free
+# ``Worklog root: <unknown worklog root>`` line and a touched file set that is
+# partly absent from the audited root. The statement is additive: the existing
+# ``Code root:`` / ``Worklog root:`` lines stay byte-identical.
+#
+# Red-first convention (see test_audit_runner_producer_review.py): until the
+# implementation child lands the new assertions are guarded by an imperative
+# ``pytest.xfail`` naming it, so the suite stays green (xfailed) instead of
+# red. Once it lands the markers fire no more.
+# ---------------------------------------------------------------------------
+
+_IMPLEMENT_REPORT = "WL-0MXMR5V4C005IIDD"
+
+#: The stable phrase the unresolved-scope statement must carry (the child
+#: contract: "an explicit 'scope could not be verified' statement").
+_UNRESOLVED_PHRASE = "could not be verified"
+
+#: A docs/admin item whose Key File exists in the owning repo plus one that
+#: does not exist anywhere: the touched set is partly absent from the audited
+#: root, so the scope is UNRESOLVED while the run still fails open.
+_PARTLY_ABSENT_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the registry is documented.\n"
+    "\n"
+    "## Key Files\n"
+    "- `admin/registry.txt`\n"
+    "- `docs/missing-guide.md`\n"
+)
+
+
+class TestUnresolvedScopeStatement:
+    """The persisted ``## Audit Scope`` section distinguishes the unresolved
+    case with an explicit, reader-visible statement."""
+
+    def test_unknown_worklog_root_emits_unresolved_statement(self, tmp_path):
+        """``<unknown worklog root>`` is an explicitly unresolved scope: the
+        persisted section says the scope could not be verified and names the
+        worklog root as the reason, instead of printing the placeholder with
+        no consequence attached.
+        """
+        _worklog_dir, repo = _make_same_repo_fixture(tmp_path)
+        with mock.patch(
+            "shared.status_lifecycle.SIBLING_SCAN_ROOT",
+            tmp_path / "projects",
+        ):
+            rc, persist_calls = _persisted_report(
+                worklog_dir=None,
+                owning_root=repo,
+                git_root=repo,
+                description=_SAME_REPO_DESCRIPTION,
+                code_root=None,
+            )
+
+        assert rc == 0, "an unknown worklog root must not abort the audit"
+        assert persist_calls, "the run must persist exactly one report"
+        _issue_id, report, _kwargs = persist_calls[-1]
+
+        section = _audit_scope_section(report)
+        assert section is not None, (
+            "persisted report must contain a '## Audit Scope' section:\n"
+            + report
+        )
+        # The placeholder line is retained (additive contract) ...
+        assert "<unknown worklog root>" in section, section
+        # ... and carries an explicit consequence naming the reason.
+        if _UNRESOLVED_PHRASE not in section.lower():
+            pytest.xfail(
+                "unresolved-scope statement not implemented yet "
+                f"({_IMPLEMENT_REPORT}): {section!r}"
+            )
+        assert _UNRESOLVED_PHRASE in section.lower(), section
+        assert "worklog" in section.lower(), (
+            "the unresolved statement must name the worklog-root reason: "
+            f"{section!r}"
+        )
+
+    def test_partly_absent_touched_files_emit_unresolved_statement(
+        self, tmp_path,
+    ):
+        """A touched-file set that is partly absent from the audited root is
+        an unresolved scope: the run fails open (rc 0) but the persisted
+        section states the scope could not be verified and names the absent
+        files as the reason.
+        """
+        worklog_a, repo_a, _repo_b = _make_cross_repo_pair(tmp_path)
+        with mock.patch(
+            "shared.status_lifecycle.SIBLING_SCAN_ROOT",
+            tmp_path / "projects",
+        ):
+            rc, persist_calls = _persisted_report(
+                worklog_dir=worklog_a,
+                git_root=repo_a,
+                description=_PARTLY_ABSENT_DESCRIPTION,
+                code_root=None,
+            )
+
+        assert rc == 0, (
+            "an unresolvable touched path is no evidence either way — the "
+            "documented fail-open must be preserved"
+        )
+        assert persist_calls, "the run must persist exactly one report"
+        _issue_id, report, _kwargs = persist_calls[-1]
+
+        section = _audit_scope_section(report)
+        assert section is not None, (
+            "persisted report must contain a '## Audit Scope' section:\n"
+            + report
+        )
+        if _UNRESOLVED_PHRASE not in section.lower():
+            pytest.xfail(
+                "unresolved-scope statement not implemented yet "
+                f"({_IMPLEMENT_REPORT}): {section!r}"
+            )
+        assert _UNRESOLVED_PHRASE in section.lower(), section
+        assert "absent" in section.lower(), (
+            "the unresolved statement must name the absent-touched-files "
+            f"reason: {section!r}"
         )
