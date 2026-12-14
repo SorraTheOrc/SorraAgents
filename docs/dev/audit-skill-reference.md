@@ -484,11 +484,104 @@ Short-circuits item-level audits when a recent, valid audit exists to avoid unne
 
    The accepted set is a **set, not a single value**, because it lets the two repositories ship the schema-2 → schema-3 transition in either order: a stored audit declaring either schema is validated with **that** schema's formula (never a mismatched comparison), and ContextHub's ``python3 -c`` probe consumes the JSON-serialisable forms (``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` → ``[2, 3]`` and the ``AUDIT_CONTENT_FINGERPRINT_PREFIXES`` dict), so neither repository's release order can wedge the other's gates. A declaration outside the set is rejected (fail-stale). **Schema 2 is retained only until ContextHub ships its schema-3 reader and is dropped by a later work item** — do not remove it from the set ahead of that. Both marker versions are accepted on read: ``Audit content fingerprint (v2): <hex>`` and ``Audit content fingerprint (v3): <hex>`` (``AUDIT_CONTENT_FINGERPRINT_PREFIXES``), while ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` tracks the newest accepted schema for freshly emitted lines. When ContextHub's schema-3 landing differs, follow the reconcile procedure in [Cross-repo byte parity](#cross-repo-byte-parity-sa-0mx1ur45p0052nan). The description already contains the acceptance criteria and the Key Files section, so both are covered by ``description_hash``; schema 3 additionally pins the AC rows and their statuses. The computation performs **zero git invocations** — it never calls the touched-file resolvers or any ``git`` subprocess — and no comment-derived input and no repository state are hashed. Re-auditing an item whose title and description are unchanged returns the existing report in seconds instead of re-running the pipeline. **Only a change to this item's own data invalidates freshness:** unrelated commits, working-tree churn, changes to files the item touched, comments (``wl comment add`` bumps ``updatedAt`` but not the fingerprint) and lifecycle-field changes never do.
 2. **Time gate (floor — legacy fallback):** audits persisted **without** a versioned (``v2``/``v3``) fingerprint — legacy reports carrying the unversioned ``Audit content fingerprint: <hex>`` line (deliberately ignored: their fingerprints were computed with superseded formulas and cannot be recomputed) or no fingerprint line at all — fall back to the 60s timestamp gate: compare ``auditedAt`` against ``updatedAt + 60s`` (plus the 30 s persistence-write tolerance, SA-0MTHC710X003ORZM). The fallback is deliberate fail-open: legacy reports are never turned into a silent mass re-audit wave by the version change itself.
-3. If fresh: prints ``Skipping: audit still fresh`` + existing report, exits code 0 **without** status lifecycle.
-4. If stale or error: falls through to normal full audit.
-5. ``--force`` bypasses the gate — both for the item being audited and, on a parent run, for child verdict reuse (LP-0MSQ32MF200675AR): ``--force`` re-audits every child instead of reusing stored verdicts.
+3. **Scope component (additive, outside the digest — WL-0MXMR0X9S002BMLC):** a stored audit is fresh only when the repository recorded in its persisted report is the repository the gate is now evaluating; the component is evaluated after the item-data comparison matches and is outside the content fingerprint. See *Scope component* below.
+4. If fresh: prints ``Skipping: audit still fresh`` + existing report, exits code 0 **without** status lifecycle.
+5. If stale or error: falls through to normal full audit.
+6. ``--force`` bypasses the gate — both for the item being audited and, on a parent run, for child verdict reuse (LP-0MSQ32MF200675AR): ``--force`` re-audits every child instead of reusing stored verdicts.
 
-**Fail-open:** `_compute_content_fingerprint` returns ``None`` — and the pipeline re-runs — only when the work item cannot be fetched (``wl show`` failure) or the payload cannot be built (a garbage title/description still yields a deterministic hash). The gate is deliberately **fail-stale, never fail-fresh**: being stale is only wasteful, while being fresh when the work item's own data changed is a correctness bug.
+**Fail-open:** `_compute_content_fingerprint` returns ``None`` — and the pipeline re-runs — only when the work item cannot be fetched (``wl show`` failure) or the payload cannot be built (a garbage title/description still yields a deterministic hash). The gate is deliberately **fail-stale, never fail-fresh**: being stale is only wasteful, while being fresh when the work item's own data (or its audit scope) changed is a correctness bug.
+
+### Scope component — recorded audit scope participates in freshness (WL-0MXMR0X9S002BMLC)
+
+The content fingerprint hashes **only the item's own data**, so it cannot see that an
+audit's scope changed: the same item data hashes identically whether the evidence came
+from the owning repository or from an unrelated checkout. The scope component closes
+that gap as a separate, **additive** test. When a caller supplies a `current_scope` —
+the already-resolved per-audit root the run is evaluating (`--code-root` /
+`AUDIT_CODE_ROOT` included) — a stored report is fresh only when the repository
+recorded in its persisted report is the same repository.
+
+- **Why it sits outside the digest.** Folding scope into the content fingerprint would
+  need a schema bump and a lockstep ContextHub change (the cross-repo byte-parity test
+  pins the digest). Keeping scope additive preserves the digest's zero-git,
+  item-data-only property and the intra-repo freshness contract: unrelated commits,
+  working-tree churn, changes to touched files, comments and lifecycle changes still
+  never invalidate a fresh report. The scope comparison is evaluated **only after**
+  the item-data comparison matched, so the fingerprint itself issues zero git calls.
+- **Recorded scope.** Report assembly emits the `## Audit Scope` block and
+  `_actually_read_attestation` records `Git top-level:`; `_extract_recorded_audit_scope`
+  reads that value back (only a line *inside* the section counts). A missing block
+  (legacy report), an unparseable block, an empty value or the `<unavailable>` marker
+  all read as "not recorded" (`None`).
+- **Repository-identity normalisation and worktree parity.** `_same_audit_scope`
+  compares the recorded top-level with the current root by **repository identity**
+  (`git rev-parse --git-common-dir` via `_same_git_repository`), never by a raw
+  `--show-toplevel` string. An audit launched from an implement worktree
+  (`<root>/.worklog/worktrees/…`) records the *worktree's* top-level — a different
+  path from the main checkout, yet the same repository — so a string comparison would
+  mark that honest audit stale and break the "seconds, not minutes" reuse path for
+  worktree sessions. Identity accepts the main checkout and any of its worktrees in
+  both directions, while two unrelated checkouts (e.g. ContextHub vs SorraAgents)
+  compare unequal. Every unusable input — no recorded scope, a non-absolute or marker
+  value, a vanished root, a git failure — returns `False` (fail stale, never fail
+  fresh).
+- **Fail-safe rules.** From `_audit_scope_stale_reason`:
+  - no usable recorded scope ⇒ stale with the reason `stored audit scope not recorded`
+    (`AUDIT_SCOPE_NOT_RECORDED_REASON`);
+  - the recorded scope names a different repository ⇒ stale with the reason
+    `audit scope changed: recorded <stored> (current scope: <current>)`
+    (`AUDIT_SCOPE_CHANGED_PREFIX`) naming both sides;
+  - no current scope can be determined at all (probe, no explicit code root and no
+    owning root) ⇒ `audit scope could not be determined`
+    (`AUDIT_SCOPE_UNDETERMINED_REASON`).
+
+  A scope mismatch, an unrecorded/`<unavailable>` scope and any git failure all
+  resolve to stale; the component never fails fresh. Omitting `current_scope` (the
+  direct-call default) skips the component and keeps the item-data-only meaning.
+- **Pre-F3 ordering (WL-0MXMR0YMH0051QMK).** `_phase_gate` calls the read-only
+  `_stored_audit_scope_precheck` before the green-run/F3 suite resolution: one
+  `wl audit-show` and at most two local `git rev-parse --git-common-dir` queries, no
+  execution and no persistence. A non-`None` reason means the gate will not reuse the
+  stored report, so the suite resolution is skipped and the run re-screens in the same
+  invocation; the diagnostic names the gate's own reason
+  (`Audit scope pre-check: <reason>. Skipping the F3 suite resolution — the stored
+  audit is not reused and this run re-screens against <current>.`). The decision is
+  still the gate's: `_check_audit_freshness` receives the resolved `current_scope`, so
+  it can never reprint another repository's report. Scope boundary (deliberate): the
+  pre-check and the gate's `current_scope` are only active when the run carries an
+  **explicit** code root (`--code-root` / `AUDIT_CODE_ROOT`) — the scope-correction
+  scenario the component exists for. A run with no explicit code root keeps the
+  item-data-only meaning (the cross-repo default-scope work is WL-0MXMGGFT900783BE);
+  `--force` never consults the gate.
+- **One-time re-audit wave (expected behaviour).** Stored reports that predate the
+  `## Audit Scope` block (or record `<unavailable>`) fail the scope component once and
+  are re-audited; the re-audit persists a report that records `Git top-level:`, so the
+  wave is **bounded** (one re-audit per legacy report) and **self-healing on the next
+  audit**. There is **no config escape hatch**: no env var or flag disables the scope
+  component, and `--force` remains the only bypass (it bypasses the whole gate, not
+  the component).
+- **Probe contract.** The read-only `check-freshness` probe accepts ``--code-root DIR``
+  with the ``AUDIT_CODE_ROOT`` env fallback and derives the same scope through the
+  shared `_resolve_audit_scope_root` helper when none is supplied — the owning-project
+  root, or the launch checkout when it is a checkout of the same git repository (see
+  *Read-only probe* below). It reports the gate's own reason on a scope mismatch, a
+  not-recorded scope or an undeterminable scope, always prints one JSON object and
+  always exits 0.
+
+**Gate evaluation points, in order (`_phase_gate` → `_check_audit_freshness`):**
+
+1. **Scope resolution and pre-check** (explicit code root only): `_resolve_audit_scope_root`
+   resolves the current scope; `_stored_audit_scope_precheck` compares the stored
+   report's recorded scope before the green-run/F3 suite resolution.
+2. **Item-data comparison:** the content fingerprint (schema 2 or 3, validated with the
+   stored report's declared schema) — or the legacy 60 s time gate when the report
+   carries no versioned fingerprint.
+3. **Mode-strength guard:** a strict run never reuses a permissive `Yes`; a permissive
+   run may reuse a strict `Yes`.
+4. **Scope component:** the recorded scope must name the same repository (repository
+   identity) — unrecorded or different ⇒ stale.
+5. **Pending-screens suppression** (`cmd_issue`): outstanding in-main-slot child
+   screens suppress the fresh skip.
 
 **Persist-time recomputation + one-row-read prefetch (SA-0MX1UQUII001SXTX).** Schema 3 hashes each acceptance-criterion's ``status``, so a criterion-status write between the Phase 1 fingerprint capture and the persist would leave the freshly persisted digest stale forever — every re-audit would re-read the table, never match, and loop. Two mechanisms keep the persisted value trustworthy:
 
@@ -518,7 +611,7 @@ to stderr and falls through to the pipeline so the checkpoint resume / Phase 1 c
 
 **Migration note — one-time re-audit of legacy in-review items.** A legacy (fingerprint-less) audit whose work item's ``updatedAt`` moved after the audit (e.g. a comment was added, or the status was advanced to ``in_review``) fails the time gate once and gets a full re-audit. That re-audit persists a **schema-3** fingerprint (``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``, the newest accepted schema), so the item is thereafter gated on item data only and never re-audits for timestamp churn again. **Only one re-audit per legacy item is expected at migration** — the wave is bounded by the content-scoped fingerprint: once re-persisted the item never re-audits for a timestamp alone. The consequence to expect: **a legacy re-audit can block on the pre-flight full-suite cache gate** — exactly the failure seen on SA-0MSN04X2S006ONH0, where a verified item stuck in review was re-audited and blocked because no green full-suite run existed at HEAD. Remediation is unchanged: run the full suite once at the audited commit (``/skill:test`` or ``run_tests.py --force``) to populate the cache, or attest with ``--green-run HEAD``; a cache miss auto-executes the suite (F3) rather than hard-blocking.
 
-**Trade-off (producer decision SA-C0MVIAGIQU003WW4P):** dropping the per-path components (committed blob hashes and working-tree state) means a stored audit **may reference code that changed under it** — the protection deliberately added by SA-0MSL1YXG7004F2BZ and SA-0MSPZDALB000S18P is removed by producer decision. That is the accepted price of never re-auditing an item whose own data is unchanged: re-audit remains available explicitly via ``--force`` (or by editing the item's description/ACs), and the item-data-only rule is the strict interpretation of "an audit is invalidated only by a change to this work item's data after the audit was created". The gate is correspondingly cheap: one ``wl show`` and no repository probing, so its cost no longer scales with the number of touched paths.
+**Trade-off (producer decision SA-C0MVIAGIQU003WW4P):** dropping the per-path components (committed blob hashes and working-tree state) means a stored audit **may reference code that changed under it** — the protection deliberately added by SA-0MSL1YXG7004F2BZ and SA-0MSPZDALB000S18P is removed by producer decision. That is the accepted price of never re-auditing an item whose own data is unchanged: re-audit remains available explicitly via ``--force`` (or by editing the item's description/ACs), and the item-data-only rule is the strict interpretation of "an audit is invalidated only by a change to this work item's data after the audit was created". The gate is correspondingly cheap: one ``wl show``, plus at most one local ``git rev-parse --git-common-dir`` query per side for the additive scope component — no touched-path probing, so its cost does not scale with the number of touched paths.
 
 Configuration (in ``./scripts/audit_runner.py``): ``AUDIT_FRESHNESS_BUFFER_SECONDS = 60`` (the legacy time-gate floor); the accepted-schema set ``AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})``; the newest schema ``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``; and both marker prefixes ``AUDIT_CONTENT_FINGERPRINT_PREFIXES = {2: "Audit content fingerprint (v2): ", 3: "Audit content fingerprint (v3): "}``, with ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` resolving to the newest (``(v3)``) for freshly emitted lines.
 
@@ -545,7 +638,8 @@ It prints one JSON object and always exits 0:
 ```
 
 ``fresh`` is the same verdict :func:`_check_audit_freshness` computes (content
-fingerprint first, then the legacy time gate). It performs no status lifecycle
+fingerprint first, then the additive recorded-scope component, or the legacy time
+gate for fingerprint-less reports). It performs no status lifecycle
 transition, persists nothing, launches no ``pi`` call, and does not acquire the
 host audit slot. The shape is fixed at ``{workItemId, fresh, hasFingerprint,
 auditedAt, reason}``: ``hasFingerprint`` is true for a stored report carrying
@@ -1703,10 +1797,12 @@ Source listing: docs, skill, src, tests
   (at most one local git query per side, no `wl` invocation, no persistence,
   no model call), and the `audit_show_response(..., scope_top_level=…)`
   fixture models a matching path (the default sentinel), a different path,
-  `None` (no block) and `"<unavailable>"`. **Not yet wired into the freshness
-  gate:** `_check_audit_freshness` keeps its signature and behaviour in this
-  slice, so existing freshness/fingerprint tests keep their meaning; treating
-  a scope mismatch as stale is a later slice.
+  `None` (no block) and `"<unavailable>"`. **Wired into the freshness gate:**
+  `_check_audit_freshness` takes an optional `current_scope` and treats a
+  scope mismatch or an unrecorded scope as stale (WL-0MXMR0X9S002BMLC);
+  `_phase_gate` takes that decision before the F3 suite resolution
+  (WL-0MXMR0YMH0051QMK). The scope component and its fail-safe rules are
+  documented in [Freshness Gate](#freshness-gate) above.
 - **Diagnostic, not a verdict:** the section records scope; it never affects
   the `Ready to close:` header or any AC verdict. A cross-repo report whose
   scope names the code repository is distinguishable from a mis-scoped one

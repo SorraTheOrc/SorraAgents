@@ -22455,8 +22455,9 @@ def build_parser() -> argparse.ArgumentParser:
         "check-freshness",
         help=(
             "Read-only: report whether a work item's stored audit is still "
-            "fresh (content fingerprint / time gate). Never runs an audit "
-            "and never mutates the worklog (SA-0MUOO5W8J001DYTI)"
+            "fresh (content fingerprint / recorded audit scope / time gate). "
+            "Never runs an audit and never mutates the worklog "
+            "(SA-0MUOO5W8J001DYTI)"
         ),
     )
     p_freshness.add_argument("issue_id", help="Work item id to check")
