@@ -2224,6 +2224,438 @@ def _outbound_gate(
     }
 
 
+# ---------------------------------------------------------------------------
+# Auto-implement blocking work items (eligibility gate + recursion engine)
+# ---------------------------------------------------------------------------
+
+#: Environment opt-out for automatic blocker implementation
+#: (``IMPLEMENT_NO_AUTO_BLOCKERS=1``). Truthy values disable the feature and
+#: retain the manual ``skip-blocked`` sequencing everywhere.
+AUTO_IMPLEMENT_OPT_OUT_ENV = "IMPLEMENT_NO_AUTO_BLOCKERS"
+
+#: Machine-readable result vocabulary shared by every entry point (leaf,
+#: parent, drive). ``auto_implemented`` is the ordered list of blocker ids
+#: with their outcomes; ``blocked_auto_implement`` names the blocker that
+#: stopped recursion (``id`` + ``reason``); ``cycle_detected`` names a
+#: dependency cycle; ``resumed_item`` is the originally attempted item.
+VERDICT_AUTO_IMPLEMENTED = "auto_implemented"
+VERDICT_BLOCKED_AUTO_IMPLEMENT = "blocked_auto_implement"
+VERDICT_CYCLE_DETECTED = "cycle_detected"
+
+#: Ineligibility / stop reasons carried by ``blocked_auto_implement.reason``.
+REASON_TERMINAL = "terminal"
+REASON_DELETED = "deleted"
+REASON_NEEDS_PRODUCER_REVIEW = "needs-producer-review"
+REASON_ASSIGNEE_HOLD = "assignee-hold"
+REASON_CROSS_REPOSITORY = "cross-repository"
+REASON_UNKNOWN_REPOSITORY = "unknown-repository"
+REASON_CODE_FREEZE = "code-freeze"
+REASON_UNRESOLVED = "unresolved"
+REASON_DEPENDENCY_CYCLE = "dependency-cycle"
+REASON_MAX_DEPTH = "max-depth"
+REASON_MAX_VISITS = "max-visits"
+REASON_PLAN_FAILED = "plan-failed"
+
+#: Bounds for the recursion driver. Exceeding either returns a machine-readable
+#: ``blocked_auto_implement`` limit error instead of looping.
+DEFAULT_MAX_AUTO_BLOCKER_DEPTH = 8
+DEFAULT_MAX_AUTO_BLOCKER_VISITS = 32
+
+#: Plan-gate actions and initial outcome for an ``auto_implemented`` entry.
+AUTO_ACTION_IMPLEMENT = "implement"
+AUTO_ACTION_PLAN = "plan"
+AUTO_OUTCOME_PLANNED = "planned"
+
+#: Priority ranking used as the primary sibling tie-break (critical first).
+_PRIORITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _priority_rank(priority: Any) -> int:
+    """Rank a work-item priority for deterministic ordering.
+
+    Args:
+        priority: The work item's ``priority`` value.
+
+    Returns:
+        An integer rank (``critical`` 0 … ``low`` 3); unknown values sort last.
+    """
+    return _PRIORITY_RANK.get(str(priority or "").strip().lower(), 4)
+
+
+def auto_implement_opt_out(env: dict[str, str] | None = None) -> bool:
+    """Whether the ``IMPLEMENT_NO_AUTO_BLOCKERS`` opt-out is active.
+
+    Read once by :func:`build_auto_implement_plan` and applied to the whole
+    plan, so every entry point inherits the same decision.
+
+    Args:
+        env: The environment mapping (defaults to ``os.environ``).
+
+    Returns:
+        True when auto-implementation is disabled (``1``/``true``/``yes``/``on``).
+    """
+    source = os.environ if env is None else env
+    value = str(source.get(AUTO_IMPLEMENT_OPT_OUT_ENV, "") or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def _eligibility_verdict(
+    blocker_id: str, eligible: bool, reason: str = "", detail: str = ""
+) -> dict[str, Any]:
+    """Build the :func:`auto_implement_eligible` result record.
+
+    Args:
+        blocker_id: The blocker's work-item id.
+        eligible: Whether the blocker may be auto-implemented.
+        reason: Machine-readable ineligibility reason (empty when eligible).
+        detail: Human-readable explanation (empty when eligible).
+
+    Returns:
+        ``{"id", "eligible", "reason", "detail"}``: ``eligible`` is True only
+        for an auto-implementable blocker; otherwise ``reason`` names the
+        machine-readable cause.
+    """
+    return {
+        "id": blocker_id,
+        "eligible": bool(eligible),
+        "reason": "" if eligible else str(reason),
+        "detail": "" if eligible else str(detail),
+    }
+
+
+def auto_implement_eligible(
+    blocker: dict[str, Any],
+    *,
+    owner_id: str = "",
+    agent: str = "",
+    code_freeze_active: bool | None = None,
+) -> dict[str, Any]:
+    """Decide whether a blocker may be auto-implemented (eligibility gate).
+
+    A blocker is eligible only when it is non-terminal, not soft-deleted, not
+    flagged ``needsProducerReview``, not held by a non-empty assignee that
+    belongs to another agent (a scheduling hold), in the same repository as
+    *owner_id* (same work-item id prefix), and permitted by the Code Freeze
+    marker. Anything undeterminable fails closed with a reason.
+
+    Args:
+        blocker: The blocker's work-item dict (``id``, ``status``,
+            ``deletedBy``, ``needsProducerReview``, ``assignee``).
+        owner_id: The work item being implemented; its id prefix identifies
+            the repository (empty = undeterminable, fail closed).
+        agent: The acting agent identity (defaults to ``IMPLEMENT_AGENT_NAME``
+            or ``implement``); a matching assignee is our own claim, not a
+            hold.
+        code_freeze_active: Code Freeze state; resolved via
+            :func:`is_code_freeze_active` when omitted (fail closed on error).
+
+    Returns:
+        :func:`_eligibility_verdict` dict: ``{"id", "eligible", "reason",
+        "detail"}``.
+    """
+    blocker_id = str(blocker.get("id", "") or "").strip()
+    if not blocker_id:
+        return _eligibility_verdict(
+            blocker_id, False, REASON_UNRESOLVED, "blocker id is empty"
+        )
+    if str(blocker.get("deletedBy", "") or "").strip():
+        return _eligibility_verdict(
+            blocker_id, False, REASON_DELETED, "blocker is soft-deleted"
+        )
+    if _is_terminal_child(blocker):
+        status = str(blocker.get("status", "") or "unknown")
+        return _eligibility_verdict(
+            blocker_id, False, REASON_TERMINAL, f"status '{status}' is terminal"
+        )
+    if blocker.get("needsProducerReview"):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_NEEDS_PRODUCER_REVIEW,
+            "blocker carries a producer-review hold",
+        )
+    assignee = str(blocker.get("assignee", "") or "").strip()
+    current_agent = str(
+        agent or os.environ.get("IMPLEMENT_AGENT_NAME") or "implement"
+    ).strip()
+    if assignee and assignee != current_agent:
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_ASSIGNEE_HOLD,
+            f"blocker is held by assignee '{assignee}'",
+        )
+    owner = str(owner_id or "").strip()
+    if not _work_item_prefix(owner) or not _work_item_prefix(blocker_id):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_UNKNOWN_REPOSITORY,
+            "repository cannot be determined from the work-item id prefix",
+        )
+    if not _is_same_project(owner, blocker_id):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_CROSS_REPOSITORY,
+            f"blocker project '{_work_item_prefix(blocker_id)}' differs from "
+            f"'{_work_item_prefix(owner)}'",
+        )
+    if code_freeze_active is None:
+        try:
+            code_freeze_active = bool(is_code_freeze_active())
+        except Exception:  # noqa: BLE001 — fail closed when undeterminable
+            code_freeze_active = True
+    if code_freeze_active:
+        return _eligibility_verdict(
+            blocker_id, False, REASON_CODE_FREEZE, "Code Freeze is active"
+        )
+    return _eligibility_verdict(blocker_id, True)
+
+
+def _auto_blocker_ids_for(
+    item: dict[str, Any],
+    item_id: str,
+    dep_blockers: Callable[[str], list[dict[str, Any]]],
+) -> list[str]:
+    """Collect a node's direct blocker ids (dependency edges then prose).
+
+    Dependency-edge blockers come first, then ``Blocked by ...`` prose ids not
+    already listed; the node itself and its parent are excluded so a circular
+    prose mention never holds it.
+
+    Args:
+        item: The node's resolved work-item dict (``description`` is read).
+        item_id: The node's work-item id.
+        dep_blockers: Callable returning outbound dependency edges for an id.
+
+    Returns:
+        Blocker ids in first-seen order with duplicates collapsed.
+    """
+    ids: list[str] = []
+    for edge in dep_blockers(item_id) or []:
+        blocker_id = str(edge.get("id", "") or "").strip()
+        if blocker_id and blocker_id not in ids:
+            ids.append(blocker_id)
+    excluded = {item_id}
+    parent_id = str(item.get("parentId", "") or "").strip()
+    if parent_id:
+        excluded.add(parent_id)
+    for blocker_id in _prose_blocker_ids(str(item.get("description", ""))):
+        if blocker_id and blocker_id not in ids and blocker_id not in excluded:
+            ids.append(blocker_id)
+    return ids
+
+
+def build_auto_implement_plan(
+    target: str | dict[str, Any],
+    *,
+    agent: str = "",
+    max_depth: int = DEFAULT_MAX_AUTO_BLOCKER_DEPTH,
+    max_visits: int = DEFAULT_MAX_AUTO_BLOCKER_VISITS,
+    code_freeze_active: bool | None = None,
+    plan_runner: Callable[[str], dict[str, Any]] | None = None,
+    show: Callable[[str], dict[str, Any]] | None = None,
+    dep_blockers: Callable[[str], list[dict[str, Any]]] | None = None,
+    opt_out: bool | None = None,
+) -> dict[str, Any]:
+    """Build the deterministic, bounded, cycle-safe auto-implement plan.
+
+    Walks the target's non-terminal blockers depth-first along dependency
+    edges (blockers before dependents), ordering siblings by priority, then
+    creation time, then id. Every blocker is checked by
+    :func:`auto_implement_eligible` against the target's repository; the first
+    ineligible blocker, unresolvable blocker, cycle or exceeded bound stops the
+    walk with a machine-readable ``blocked_auto_implement`` error.
+
+    Plan gate: a blocker whose ``stage`` is not ``plan_complete`` is emitted
+    with ``action: "plan"``. When *plan_runner* is supplied it is invoked for
+    that blocker; a non-success result stops recursion with the returned
+    ``reason`` (``plan-failed`` by default) rather than guessing.
+
+    The engine is **read-only**: it never claims, creates a worktree or changes
+    a status -- it returns ordered decisions for the caller to execute through
+    :class:`StatusLifecycle`, the per-child lock and worktree isolation.
+
+    Args:
+        target: The originally attempted work item id (or its dict).
+        agent: Acting agent identity passed to the eligibility gate.
+        max_depth: Maximum recursion depth (target is depth 0).
+        max_visits: Maximum number of blocker nodes visited.
+        code_freeze_active: Code Freeze state (resolved when omitted).
+        plan_runner: Optional callable running the plan skill for a blocker
+            that is not ``plan_complete``; returns a dict with ``success``.
+        show: Work-item lookup (defaults to :func:`wl_show`).
+        dep_blockers: Outbound-edge lookup (defaults to :func:`wl_dep_blockers`).
+        opt_out: Opt-out override; resolved from ``IMPLEMENT_NO_AUTO_BLOCKERS``
+            when omitted.
+
+    Returns:
+        Machine-readable result: ``success``, ``resumed_item``, ``opt_out``,
+        ordered ``auto_implemented`` entries (``id``, ``outcome``, ``action``,
+        ``stage``, ``planned``), ``blocked_auto_implement`` (``id``,
+        ``reason``, ``detail`` or None), ``cycle_detected`` (or None) and
+        ``visits``.
+    """
+    if isinstance(target, dict):
+        target_id = str(target.get("id", "") or "").strip()
+        target_item: dict[str, Any] | None = dict(target)
+    else:
+        target_id = str(target or "").strip()
+        target_item = None
+
+    disabled = auto_implement_opt_out() if opt_out is None else bool(opt_out)
+    result: dict[str, Any] = {
+        "success": True,
+        "resumed_item": target_id,
+        "opt_out": disabled,
+        VERDICT_AUTO_IMPLEMENTED: [],
+        VERDICT_BLOCKED_AUTO_IMPLEMENT: None,
+        VERDICT_CYCLE_DETECTED: None,
+        "visits": 0,
+        "max_depth": max_depth,
+        "max_visits": max_visits,
+    }
+    if disabled:
+        return result
+
+    resolve_show = show or wl_show
+    resolve_dep = dep_blockers or wl_dep_blockers
+    if target_item is None and target_id:
+        target_item = resolve_show(target_id) or {}
+    target_item = target_item or {}
+
+    steps: list[dict[str, Any]] = []
+    path: list[str] = [target_id] if target_id else []
+    done: set[str] = set()
+    visits = 0
+
+    def _fail(
+        blocker_id: str,
+        reason: str,
+        detail: str,
+        cycle: dict[str, Any] | None = None,
+    ) -> bool:
+        result["success"] = False
+        result[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+            "id": blocker_id,
+            "reason": reason,
+            "detail": detail,
+        }
+        if cycle is not None:
+            result[VERDICT_CYCLE_DETECTED] = cycle
+        return False
+
+    def _ordered_blockers(
+        node_item: dict[str, Any], node_id: str
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Resolve and order a node's live, non-terminal direct blockers."""
+        pairs: list[tuple[str, dict[str, Any]]] = []
+        for blocker_id in _auto_blocker_ids_for(node_item, node_id, resolve_dep):
+            child_item = resolve_show(blocker_id) or {}
+            if child_item and _is_terminal_child(child_item):
+                continue
+            pairs.append((blocker_id, child_item))
+        pairs.sort(
+            key=lambda pair: (
+                _priority_rank(pair[1].get("priority")),
+                str(pair[1].get("createdAt", "") or ""),
+                pair[0],
+            )
+        )
+        return pairs
+
+    def _walk(node_id: str, depth: int) -> bool:
+        nonlocal visits
+        if node_id in path:
+            cycle_ids = path[path.index(node_id):] + [node_id]
+            cycle_path = " -> ".join(cycle_ids)
+            return _fail(
+                node_id,
+                REASON_DEPENDENCY_CYCLE,
+                f"dependency cycle: {cycle_path}",
+                cycle={"cycle": cycle_ids, "path": cycle_path},
+            )
+        if node_id in done:
+            return True
+        if depth > max_depth:
+            return _fail(
+                node_id,
+                REASON_MAX_DEPTH,
+                f"recursion depth {depth} exceeds max_depth {max_depth}",
+            )
+        visits += 1
+        result["visits"] = visits
+        if visits > max_visits:
+            return _fail(
+                node_id,
+                REASON_MAX_VISITS,
+                f"visit count {visits} exceeds max_visits {max_visits}",
+            )
+        node_item = resolve_show(node_id) or {}
+        if not node_item:
+            return _fail(
+                node_id, REASON_UNRESOLVED, "blocker could not be resolved"
+            )
+        verdict = auto_implement_eligible(
+            node_item,
+            owner_id=target_id,
+            agent=agent,
+            code_freeze_active=code_freeze_active,
+        )
+        if not verdict["eligible"]:
+            return _fail(node_id, verdict["reason"], verdict["detail"])
+
+        path.append(node_id)
+        for child_id, _child_item in _ordered_blockers(node_item, node_id):
+            if not _walk(child_id, depth + 1):
+                path.pop()
+                return False
+        path.pop()
+
+        stage = str(node_item.get("stage", "") or "")
+        action = AUTO_ACTION_IMPLEMENT
+        planned = False
+        if stage != "plan_complete":
+            action = AUTO_ACTION_PLAN
+            if plan_runner is not None:
+                plan_result = plan_runner(node_id) or {}
+                if not isinstance(plan_result, dict) or not plan_result.get("success"):
+                    detail = "planning failed"
+                    reason = REASON_PLAN_FAILED
+                    if isinstance(plan_result, dict):
+                        reason = str(
+                            plan_result.get("reason") or REASON_PLAN_FAILED
+                        )
+                        detail = str(
+                            plan_result.get("message")
+                            or plan_result.get("detail")
+                            or detail
+                        )
+                    return _fail(node_id, reason, detail)
+                planned = True
+                action = AUTO_ACTION_IMPLEMENT
+        steps.append(
+            {
+                "id": node_id,
+                "outcome": AUTO_OUTCOME_PLANNED,
+                "action": action,
+                "stage": stage,
+                "planned": planned,
+            }
+        )
+        done.add(node_id)
+        return True
+
+    for blocker_id, _blocker_item in _ordered_blockers(target_item, target_id):
+        if not _walk(blocker_id, 1):
+            break
+
+    result[VERDICT_AUTO_IMPLEMENTED] = steps
+    result["visits"] = visits
+    return result
+
+
 #: Verdicts returned by :func:`_classify_child_worktree`.
 CHILD_WORK = "work"
 CHILD_VERIFICATION_ONLY = "verification-only"
