@@ -2473,6 +2473,15 @@ _AUDIT_SCOPE_TOP_LEVEL_PREFIX = "Git top-level:"
 #: Fail-safe marker :func:`_actually_read_attestation` emits when the read
 #: root has no git identity; it records nothing a comparison can use.
 _AUDIT_SCOPE_UNAVAILABLE = "<unavailable>"
+#: Reason a scope-aware freshness call reports when a stored report records no
+#: usable audit scope (WL-0MXMR0X9S002BMLC AC2). A report that cannot prove
+#: which repository produced it must never read fresh — the scope component
+#: fails stale, exactly like an unprovable repository comparison.
+AUDIT_SCOPE_NOT_RECORDED_REASON = "stored audit scope not recorded"
+#: Prefix of the reason reported when the recorded scope names a DIFFERENT
+#: repository from the one the gate is evaluating (AC1). The full reason names
+#: both sides so an operator can see why the run re-screened.
+AUDIT_SCOPE_CHANGED_PREFIX = "audit scope changed: recorded "
 
 
 def _extract_recorded_audit_scope(raw_output: str | None) -> str | None:
@@ -2546,6 +2555,41 @@ def _same_audit_scope(recorded_top_level: str | None,
     if not recorded.is_absolute() or not current.is_absolute():
         return False
     return _same_git_repository(recorded, current)
+
+
+def _audit_scope_stale_reason(raw_output: str | None,
+                              current_scope: Path | str | None) -> str | None:
+    """Return why a stored report's recorded scope is not *current_scope*.
+
+    The single reason-producing form of the scope component
+    (WL-0MXMR0X9S002BMLC). :func:`_check_audit_freshness` turns a non-``None``
+    result into "not fresh" and passes the wording to its caller through
+    ``stale_reason_out``; the read-only ``check-freshness`` probe reports the
+    same wording instead of re-deriving the decision.
+
+    Returns ``None`` when the stored evidence was recorded at the current
+    scope (:func:`_same_audit_scope`, repository identity — a worktree and its
+    main checkout are the same scope). A report that records no usable scope —
+    a legacy report without an ``## Audit Scope`` block, or a
+    ``Git top-level: <unavailable>`` marker — returns
+    :data:`AUDIT_SCOPE_NOT_RECORDED_REASON`: an unprovable scope must never
+    read fresh. A different repository returns a reason naming both sides so
+    an operator can see why the run re-screened.
+
+    Read-only and cheap: at most one local ``git rev-parse --git-common-dir``
+    query per side, no ``wl`` invocation, no persistence, no model call.
+    """
+    if not raw_output:
+        return AUDIT_SCOPE_NOT_RECORDED_REASON
+    recorded = _extract_recorded_audit_scope(raw_output)
+    if recorded is None:
+        return AUDIT_SCOPE_NOT_RECORDED_REASON
+    if _same_audit_scope(recorded, current_scope):
+        return None
+    return (
+        f"{AUDIT_SCOPE_CHANGED_PREFIX}{recorded} "
+        f"(current scope: {current_scope})"
+    )
 
 
 def _verify_launch_context(issue_id: str,
@@ -3088,7 +3132,9 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
                            worklog_dir: str | None = None,
                            work_item: dict | None = None,
                            audit_sink: dict | None = None,
-                           required_strict: bool | None = None) -> str | None:
+                           required_strict: bool | None = None,
+                           current_scope: Path | str | None = None,
+                           stale_reason_out: dict | None = None) -> str | None:
     """Check if there's a fresh audit for the work item.
 
     Two-stage freshness gate:
@@ -3135,6 +3181,27 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     pre-audit summary (``_summarise_prior_audit``) is written into the dict.
     The producer-review rule reuses this fetch on the non-forced path so the
     hot path adds no extra ``wl`` invocation.
+
+    *current_scope* (WL-0MXMR0X9S002BMLC AC1/AC2) makes the **recorded scope**
+    participate in the decision: when the stored report records the
+    repository it was produced from, and the caller passes the
+    already-resolved per-audit root it is now evaluating (``--code-root``
+    included), the audit is fresh only when both are the same repository
+    (:func:`_same_audit_scope`, repository identity — a worktree and its main
+    checkout compare equal). A report that records no usable scope (legacy
+    report, ``Git top-level: <unavailable>``) is never fresh once a current
+    scope is supplied. The component is evaluated only after the item-data
+    comparison matches, so the content fingerprint keeps its zero-git
+    property; it is additive and outside the digest. Omitted (the default),
+    the component is not evaluated and the gate keeps the item-data-only
+    meaning for direct callers.
+
+    *stale_reason_out* is an optional in-place diagnostic: on a scope-caused
+    stale verdict it receives ``{"reason": <text>}`` —
+    :data:`AUDIT_SCOPE_NOT_RECORDED_REASON` for an unrecorded scope, or a
+    message naming the recorded and current sides for a mismatch — so
+    read-only callers (``check-freshness``) can report why the stored report
+    was not reused without re-deriving the decision.
     """
 
     try:
@@ -3159,6 +3226,23 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     raw_output = audit.get("rawOutput")
     if not audited_at or not raw_output:
         return None
+
+    def _scope_is_stale() -> bool:
+        """Whether the stored recorded scope disproves freshness (AC1/AC2).
+
+        No current scope supplied (the default) means the caller did not
+        resolve one, so the component is skipped and the gate keeps its
+        item-data-only meaning. Otherwise an unrecorded or different scope
+        is stale and the reason is handed to ``stale_reason_out``.
+        """
+        if current_scope is None:
+            return False
+        reason = _audit_scope_stale_reason(raw_output, current_scope)
+        if reason is None:
+            return False
+        if stale_reason_out is not None:
+            stale_reason_out["reason"] = reason
+        return True
 
     # ── Content-based freshness gate (SA-0MSKB6US1009CNHT) ─────────────
     # When the stored audit carries a versioned content fingerprint (v2 or
@@ -3189,6 +3273,11 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
             # permissive pass; a permissive run may reuse a strict pass.
             if not _freshness_mode_allows(raw_output, required_strict):
                 return None
+            # Scope component (WL-0MXMR0X9S002BMLC): additive, outside the
+            # digest, and evaluated only AFTER the item-data comparison
+            # matched — the fingerprint itself issued zero git calls.
+            if _scope_is_stale():
+                return None
             return raw_output
         # Content changed → stale → re-run the pipeline.
         return None
@@ -3217,6 +3306,8 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     if _audit_time_is_fresh(audit_time, update_time):
         if not _freshness_mode_allows(raw_output, required_strict):
             return None
+        if _scope_is_stale():
+            return None
         return raw_output
 
     # Persistence-write tolerance (SA-0MTHC710X003ORZM, mirrors the child
@@ -3231,6 +3322,8 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
         seconds=AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS
     ):
         if not _freshness_mode_allows(raw_output, required_strict):
+            return None
+        if _scope_is_stale():
             return None
         return raw_output
 
