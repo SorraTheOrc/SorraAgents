@@ -2528,6 +2528,22 @@ by `phase_drive`; the leaf was not):
   with an actionable message and never forces or silently mutates the worktree.
   Exhaustion records `reason: non_fast_forward` with `retries`/`budget` on the
   push step and posts a comment with the manual recovery commands.
+- **The rebased hash propagates through repeated advances (SA-0MX3CWNY70067LC4,
+  fix SA-0MX3CWJ90001KH2O).** A repeated concurrent `dev` advance during
+  rebase-and-retry never aborts the loop as `subject_mismatch`: when a
+  *recovery retry* push is itself rejected as non-fast-forward, the rebase has
+  already rewritten the worktree's `HEAD`, so the stale pre-rebase hash would
+  fail the next round's subject guard. Instead,
+  `_recover_non_fast_forward_push` re-raises `PushNonFastForwardError` carrying
+  the rebased HEAD in `rebased_commit`, and `phase_finish` advances its
+  `commit_hash` to that hash (falling back to the worktree `HEAD`) before the
+  next round's subject guard, push and report. `subject_mismatch` therefore
+  remains reserved for a worktree that genuinely does not hold the pushed
+  commit (missing, detached, or holding a different commit) — never for a
+  legitimate rebase round. Regression tests:
+  `test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error` and
+  `test_phase_finish_advances_commit_hash_from_a_recovery_rejection` in
+  `skill/implement/tests/test_finish_push_robustness.py`.
 - **Already-landed short-circuit (AC3/AC5).** Before the push, `finish` asks
   `_commit_is_on_origin_dev` — a **remote-verified** ancestry query that
   fetches `origin` first, never trusting a stale remote-tracking ref. When
@@ -6140,8 +6156,11 @@ Re-running `finish` retries the same way — no manual work needed.
 **A non-fast-forward rejection (AC2).** `finish` rebases onto `origin/dev`
 and re-attempts within the bounded budget; only a dev that *keeps* advancing
 past the budget refuses (the push step records `retries`/`budget`), and a
-rebase conflict stops with an actionable message. The recovery is otherwise
-manual only in the exhausted/conflicted case:
+rebase conflict stops with an actionable message. A repeated advance never
+aborts as `subject_mismatch` — the rebased commit hash propagates to the next
+round (see
+[Bounded leaf push loop](#bounded-leaf-push-loop-already-landed-short-circuit-and-push-outcomes-sa-0mw22semv00230o5-ac2ac3ac4ac5ac6ac7)).
+The recovery is otherwise manual only in the exhausted/conflicted case:
 
 ```bash
 cd <retained worktree>

@@ -6974,6 +6974,9 @@ class PushNonFastForwardError(RuntimeError):
     re-raised exception so ``phase_finish`` can advance its ``commit_hash``
     to the rebased HEAD before the next round's subject guard and push
     (SA-0MX3CWJ90001KH2O). Every original raise site leaves it ``None``.
+    Regression: ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+    and ``test_phase_finish_advances_commit_hash_from_a_recovery_rejection``
+    in ``skill/implement/tests/test_finish_push_robustness.py``.
     """
 
     def __init__(
@@ -15569,6 +15572,16 @@ def _recover_non_fast_forward_push(
         RuntimeError: if the rebase or the retry push fails; recovery
             state (commit, branch, worktree) is preserved in a comment
             before raising so a human can recover manually.
+        PushNonFastForwardError: if the *retry* push is itself rejected as
+            non-fast-forward (``dev`` advanced again during the rebase). The
+            rebase already rewrote the worktree's ``HEAD``, so the exception
+            is re-raised carrying the rebased commit as both ``commit_hash``
+            and ``rebased_commit`` (SA-0MX3CWJ90001KH2O): the caller advances
+            its own ``commit_hash`` to that hash before the next round's
+            subject guard and push, instead of guarding with the stale
+            pre-rebase hash and aborting as ``subject_mismatch``. Regression:
+            ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+            in ``skill/implement/tests/test_finish_push_robustness.py``.
     """
     # 0. Refresh origin/dev so the rebase targets the concurrently-advanced
     #    tip rather than the stale remote-tracking ref.  Best-effort: if the
@@ -15699,6 +15712,9 @@ def _recover_non_fast_forward_push(
         # pre-rebase commit, so without this the next round's report and
         # subject guard would carry the stale hash. Message, stderr and
         # ``rebase_cmd`` are preserved; only the commit identity advances.
+        # Pinned by
+        # ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+        # (skill/implement/tests/test_finish_push_robustness.py).
         raise PushNonFastForwardError(
             new_commit,
             retry_exc.branch,
@@ -15763,7 +15779,9 @@ def phase_finish(
         outside this worktree (SA-0MVPI41SR008JYXL)
     4. Test (with fix-and-re-run loop)
     5. Commit
-    6. Push to dev (rebase + retry on concurrent advance). Local ``dev`` in
+    6. Push to dev (rebase + retry on concurrent advance; a repeated advance
+       propagates the rebased commit hash to the next round instead of
+       aborting as ``subject_mismatch`` — SA-0MX3CWJ90001KH2O). Local ``dev`` in
        the main checkout is **never moved while a push is in flight**: the
        fast-forward is deferred (Step 5 of the run records the deferral, not
        an advance) and executes only after the push reports success (Step
@@ -17284,7 +17302,11 @@ def _phase_finish_locked(
                         # rebased commit; prefer it, else read the worktree
                         # HEAD, so the next round's subject guard, push and
                         # report all name the rebased commit instead of the
-                        # stale pre-rebase hash.
+                        # stale pre-rebase hash. A repeated advance is thus
+                        # retried, never aborted as ``subject_mismatch``
+                        # (regression:
+                        # ``test_phase_finish_advances_commit_hash_from_a_recovery_rejection``
+                        # in skill/implement/tests/test_finish_push_robustness.py).
                         carried = getattr(exc, "rebased_commit", None)
                         if carried:
                             commit_hash = carried
