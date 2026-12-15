@@ -402,8 +402,13 @@ def _run_single_linter(
     if not lang_files:
         return [], SKIP_NO_MATCHING_FILES
 
-    # Probe linter availability
-    linter_probe = probe_linter(linter_name)
+    # Probe linter availability (resolving a project-local binary from the
+    # scan root as well as PATH — SA-0MXAQVN96002M843).
+    try:
+        linter_probe = probe_linter(linter_name, project_root=project_root)
+    except TypeError:
+        # Legacy single-argument probe doubles keep working.
+        linter_probe = probe_linter(linter_name)
     if not linter_probe.get("available"):
         return [], SKIP_LINTER_UNAVAILABLE
 

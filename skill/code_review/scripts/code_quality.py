@@ -105,6 +105,7 @@ def run_code_quality(
           - ``findings_by_severity``: severity → count mapping
           - ``findings``: list of finding dicts
           - ``fixes_applied``: int — number of linters that applied fixes
+          - ``skipped``: list of ``{linter, reason}`` for skipped linter runs
           - ``success``: bool — True if pipeline completed
     """
     try:
@@ -128,7 +129,12 @@ def run_code_quality(
             for linter_name in get_linters_for_language(lang):
                 if linter_name not in seen:
                     seen.add(linter_name)
-                    linters.append(probe_linter(linter_name))
+                    try:
+                        probe = probe_linter(linter_name, project_root=project_root)
+                    except TypeError:
+                        # Legacy single-argument probe doubles keep working.
+                        probe = probe_linter(linter_name)
+                    linters.append(probe)
 
         # 4. Run linters
         result = run_linters_for_project(project_root, runner=runner, fix=fix,
@@ -142,6 +148,7 @@ def run_code_quality(
             "findings_by_severity": result.get("findings_by_severity", {}),
             "findings": result.get("findings", []),
             "fixes_applied": result.get("fixes_applied", 0),
+            "skipped": result.get("skipped", []),
             "success": True,
         }
     except Exception as exc:  # noqa: BLE001

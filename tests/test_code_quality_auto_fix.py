@@ -121,7 +121,9 @@ class TestRunRuffAutoFix:
         with patch("code_review.scripts.linter_runner.probe_linter", return_value={"name": "ruff", "available": False}):
             result = run_ruff(str(REPO_ROOT), fix=True)
 
-        assert result == {"findings": [], "fixes_applied": False}
+        assert result["findings"] == []
+        assert result["fixes_applied"] is False
+        assert result["skip"] == {"reason": "linter_unavailable"}
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +191,9 @@ class TestRunEslintAutoFix:
         with patch("code_review.scripts.linter_runner.probe_linter", return_value={"name": "eslint", "available": False}):
             result = run_eslint(str(REPO_ROOT), fix=True)
 
-        assert result == {"findings": [], "fixes_applied": False}
+        assert result["findings"] == []
+        assert result["fixes_applied"] is False
+        assert result["skip"] == {"reason": "linter_unavailable"}
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +238,9 @@ class TestRunMarkdownlintAutoFix:
         with patch("code_review.scripts.linter_runner.probe_linter", return_value={"name": "markdownlint", "available": False}):
             result = run_markdownlint(str(REPO_ROOT), fix=True)
 
-        assert result == {"findings": [], "fixes_applied": False}
+        assert result["findings"] == []
+        assert result["fixes_applied"] is False
+        assert result["skip"] == {"reason": "linter_unavailable"}
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +287,9 @@ class TestRunDotnetFormatAutoFix:
         with patch("code_review.scripts.linter_runner.probe_linter", return_value={"name": "dotnet-format", "available": False}):
             result = run_dotnet_format(str(REPO_ROOT), fix=True)
 
-        assert result == {"findings": [], "fixes_applied": False}
+        assert result["findings"] == []
+        assert result["fixes_applied"] is False
+        assert result["skip"] == {"reason": "linter_unavailable"}
 
 
 # ---------------------------------------------------------------------------
