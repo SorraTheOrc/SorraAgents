@@ -2455,7 +2455,6 @@ class TestGapMappedChildAuditReuse:
         """AC2 negative control: a legacy stored audit with NO v2
         fingerprint is not provably content-fresh, so the parent persists
         its pending child report exactly as before (backwards compatible)."""
-        ar = audit_runner
         persist_calls: list[tuple[str, str]] = []
         child = self._child("CHILD-1", stage="in_progress")
         legacy_raw = {
