@@ -586,6 +586,24 @@ report instead of the `None` sentinel:
   are additive; existing consumers that read `success`, `start_failed` or
   `failed_child` keep working.
 
+**Continuation past a non-dependency refusal (SA-0MX61J2I200314BB).** One
+refused child `start` does not end the whole chain by itself:
+
+- A refusal whose child gates a (non-terminal) **dependant** stops the chain
+  with `stop_reason: "operator-action-required"` and names the dependants in
+  `blocking_dependants` — never a silent skip. The dependant check reuses the
+  outbound `wl dep list` edges already fetched into `blockers_map`; no new
+  dependency-graph code path is added.
+- A refusal that is **not** attributable to a dependency edge is recorded as
+  a `start-refused` entry (in `children_processed`; also surfaced as
+  `refused_children` on the parent and drive reports) and the parent
+  continues with the next startable sibling. The refusal is only skipped
+  while another child can start: once nothing else is startable the chain
+  stops with the structured `stop_reason` / `operator_action`, so the
+  refusal is never silently dropped.
+- The continuation is bounded: if the same child is refused again in the same
+  invocation the chain stops rather than spinning on it.
+
 ## Spawn-failure evidence: a child that produced nothing is startable again (SA-0MWGZ8NWP009QD8G)
 
 A child whose session died **before writing anything** (spawn error, provider

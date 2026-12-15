@@ -4158,6 +4158,32 @@ def _operator_action_stop_comment(
     )
 
 
+def _refused_child_dependants(
+    child_id: str,
+    blockers_map: dict[str, list[dict[str, Any]]],
+    terminal_ids: set[str] | None = None,
+) -> list[str]:
+    """Return the children whose outbound edges gate on *child_id*.
+
+    Reuses the already-fetched outbound ``wl dep list`` edges held in
+    ``blockers_map`` (no new dependency-graph code path —
+    SA-0MX61J2I200314BB AC3): a child Y is a dependant when its outbound
+    edge list names ``child_id``. Terminal children are not gated by
+    anything, so they are excluded.
+    """
+    dependants: list[str] = []
+    for other_id, blockers in blockers_map.items():
+        if other_id == child_id:
+            continue
+        if terminal_ids and other_id in terminal_ids:
+            continue
+        if any(
+            str(b.get("id", "")) == child_id for b in (blockers or [])
+        ):
+            dependants.append(other_id)
+    return dependants
+
+
 def _main_checkout_pre_check(
     repo_root: str,
     description: str,
@@ -18896,6 +18922,12 @@ def phase_parent(
     blocked_ids: list[str] = []
     no_work_ids: list[str] = []
     not_before_ids: list[str] = []
+    # Children whose ``start`` was refused for operator action in this
+    # invocation. A refusal that gates no dependant is skipped so the next
+    # startable sibling can start; the set is also the bounded-loop guard
+    # (a second refusal of the same child stops the chain, never a spin).
+    refused_ids: set[str] = set()
+    refused_entries: list[dict[str, Any]] = []
 
     def _in_chain_blockers(child_id: str) -> list[str]:
         return [
@@ -18959,6 +18991,10 @@ def phase_parent(
         report["branch"] = branch
         report["message"] = message
         report["children_processed"] = child_results
+        if refused_entries:
+            # The refused-but-skipped starts stay visible on a success report
+            # (a refused child that gates no dependant is not a silent skip).
+            report["refused_children"] = list(refused_entries)
         if blocked_ids:
             # Surface the children that are still waiting so the operator can
             # see which siblings the started child is not blocked behind.
@@ -18981,6 +19017,42 @@ def phase_parent(
             print("  2. Write tests and implementation code")
             print(f"  3. Re-run: python3 scripts/implement.py parent {work_item_id}")
             print()
+        return report
+
+    def _stop_operator_action(
+        cid: str,
+        message: str,
+        operator_action: dict[str, Any],
+        dependants: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Stop the chain on an operator-action refusal (structured, never a skip).
+
+        Recorded on the parent epic so the reason survives the background
+        log; ``failed_child`` stays reserved for genuine child failures.
+        """
+        LOG.error(message)
+        report["success"] = False
+        report["message"] = message
+        report["next_child"] = cid
+        report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+        report["operator_action"] = operator_action
+        if dependants:
+            report["blocking_dependants"] = list(dependants)
+        if refused_entries:
+            report["refused_children"] = list(refused_entries)
+        report["children_processed"] = child_results
+        wl_add_comment(
+            work_item_id,
+            _operator_action_stop_comment(
+                cid,
+                str(operator_action.get("reason", "")),
+                list(operator_action.get("paths") or []),
+            ),
+        )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {message}\n")
         return report
 
     def _fail_placement(cid: str, violation: str) -> dict[str, Any]:
@@ -19319,8 +19391,7 @@ def phase_parent(
             ):
                 # A refusal that needs a human is a structured stop, not a
                 # generic child failure (SA-0MX61IYLP007ULP3 AC1/AC3): carry
-                # the structured ``operator_action`` to the caller and record
-                # it on the parent epic so it survives the background log.
+                # the structured ``operator_action`` to the caller.
                 operator_action = start_result.get("operator_action") or {}
                 reason = operator_action.get("reason") or start_result.get(
                     "message", ""
@@ -19329,29 +19400,60 @@ def phase_parent(
                 remediation = operator_action.get(
                     "remediation", OPERATOR_ACTION_REMEDIATION
                 )
-                msg = start_result.get("message") or (
-                    f"Start of child {cid} needs operator action: {reason}"
-                )
-                LOG.error(msg)
-                report["success"] = False
-                report["message"] = msg
-                report["next_child"] = cid
-                report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
-                report["operator_action"] = {
+                action_payload = {
                     "reason": str(reason),
                     "paths": paths,
                     "remediation": str(remediation),
                 }
-                report["children_processed"] = child_results
-                wl_add_comment(
-                    work_item_id,
-                    _operator_action_stop_comment(cid, reason, paths),
+                msg = start_result.get("message") or (
+                    f"Start of child {cid} needs operator action: {reason}"
                 )
-                if json_output:
-                    print(format_json_output(report))
-                else:
-                    print(f"\n\u26d4 {msg}\n")
-                return report
+                # A refusal whose child gates a dependant stops the chain
+                # rather than skipping it (SA-0MX61J2I200314BB AC2); the
+                # dependants come from the outbound ``wl dep list`` edges
+                # already fetched in ``blockers_map`` (AC3). A repeat refusal
+                # of the same child in this invocation also stops: the
+                # continuation never spins on a refused child.
+                dependants = _refused_child_dependants(
+                    cid, blockers_map, terminal_ids
+                )
+                if dependants:
+                    return _stop_operator_action(
+                        cid,
+                        f"{msg} The refused child gates dependant(s) "
+                        f"{', '.join(dependants)}; stopping the chain "
+                        "rather than skipping it.",
+                        action_payload,
+                        dependants=dependants,
+                    )
+                if cid in refused_ids:
+                    return _stop_operator_action(
+                        cid,
+                        f"{msg} Child {cid} was refused again in this "
+                        "invocation; stopping the chain to avoid a spin.",
+                        action_payload,
+                    )
+                # Not attributable to a dependency edge: skip the refused
+                # child and continue with the next startable sibling (AC1).
+                # Record the refusal so it is never a silent skip.
+                refused_ids.add(cid)
+                refusal_entry = {
+                    "id": cid,
+                    "title": title,
+                    "action": "start-refused",
+                    "status": child.get("status", ""),
+                    "operator_action": action_payload,
+                    "message": msg,
+                }
+                child_results.append(refusal_entry)
+                refused_entries.append(refusal_entry)
+                LOG.warning(
+                    "Start of child %s refused (operator action required) "
+                    "but it gates no dependant; continuing with the next "
+                    "startable child: %s",
+                    cid, reason,
+                )
+                continue
             msg = f"Failed to start child {cid}"
             LOG.error(msg)
             report["success"] = False
@@ -19371,6 +19473,28 @@ def phase_parent(
             f"Started child {cid}. Implement in {wt}, then "
             f"re-run `implement.py parent {work_item_id}`.",
             start_result=start_result,
+        )
+
+    # A refused start that gates no dependant is skipped while siblings are
+    # still startable; once nothing else can start, the chain stops with the
+    # structured operator-action stop — never a silent skip and never a
+    # parent advance (SA-0MX61J2I200314BB AC1/AC2).
+    if refused_ids:
+        first = refused_entries[0]
+        first_cid = str(first.get("id", ""))
+        msg = str(first.get("message") or "")
+        if len(refused_entries) > 1:
+            named = ", ".join(
+                str(entry.get("id", "")) for entry in refused_entries
+            )
+            msg = (
+                f"{msg} No other startable child remains after the refused "
+                f"child(ren): {named}."
+            )
+        return _stop_operator_action(
+            first_cid,
+            msg,
+            first.get("operator_action") or {},
         )
 
     # ── Step 7: Advance only when every child is terminal ──────────
@@ -23248,6 +23372,7 @@ def phase_drive(
         "terminal_reconciled": 0,
         "reset_for_retry": 0,
         "preserved_refs": [],
+        "refused_children": [],
         # Pre-spawn re-validation verdicts (SA-0MWFJSCPT005BO2R): one entry per
         # reported ``next_child`` the driver re-checked before spawning it.
         "revalidated_children": [],
@@ -23466,6 +23591,16 @@ def phase_drive(
             )
             break
 
+        # A refused start the parent skipped (no dependants) is forwarded so
+        # the continued chain still names the child needing operator action
+        # (SA-0MX61J2I200314BB AC1).
+        for refused in parent_report.get("refused_children") or []:
+            if not any(
+                str(entry.get("id")) == str(refused.get("id"))
+                for entry in report["refused_children"]
+            ):
+                report["refused_children"].append(refused)
+
         # Resolve queued worktree removals from this report's per-child
         # statuses before acting on anything else (SA-0MVTE8XAJ002IUDR AC5).
         _resolve_pending_worktree_cleanups(
@@ -23551,6 +23686,10 @@ def phase_drive(
                 report["children_processed"] = parent_report.get(
                     "children_processed", []
                 )
+                if parent_report.get("blocking_dependants"):
+                    report["blocking_dependants"] = list(
+                        parent_report["blocking_dependants"]
+                    )
                 report["message"] = parent_report.get(
                     "message",
                     f"Start of child {failed_cid or 'unknown'} needs operator "

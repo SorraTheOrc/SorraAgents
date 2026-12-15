@@ -448,3 +448,303 @@ def test_docs_record_stop_vocabulary_and_operator_action() -> None:
         "paths",
     ):
         assert token in isolation, f"{token} missing from worktree-isolation doc"
+
+
+# ---------------------------------------------------------------------------
+# SA-0MX61J2I200314BB: continuation past a non-dependency start refusal
+# ---------------------------------------------------------------------------
+
+REFUSED_ID = "SA-REFUSEDCHILD"
+NEXT_ID = "SA-NEXTCHILD"
+DEPENDANT_ID = "SA-DEPENDANTCHILD"
+OTHER_ID = "SA-OTHERCHILD"
+TERMINAL_DEP_ID = "SA-TERMINALDEP"
+
+
+def _make_child(cid: str, sort_index: int, status: str = "open") -> dict:
+    return {
+        "id": cid,
+        "title": f"Child {cid}",
+        "status": status,
+        "stage": "intake_complete",
+        "parentId": PARENT_ID,
+        "assignee": "",
+        "sortIndex": sort_index,
+        "description": "no key files section",
+    }
+
+
+def _refusal_for(cid: str) -> dict:
+    report = _structured_refusal()
+    report["work_item_id"] = cid
+    return report
+
+
+def _start_success(cid: str) -> dict:
+    return {
+        "phase": "start",
+        "work_item_id": cid,
+        "success": True,
+        "worktree_path": f"/tmp/worktrees/{cid}",
+        "branch": f"wl-{cid}",
+    }
+
+
+def _run_phase_parent_multi(
+    children: list[dict],
+    blockers: dict[str, list[dict]],
+    start_results: dict[str, dict],
+):
+    """Run ``phase_parent`` over *children* with a scripted child ``start``.
+
+    ``blockers`` and ``start_results`` are keyed by child id (the
+    ``wl_dep_blockers`` edges and the ``start`` subprocess report).
+    Returns ``(report, start_calls, comments)``.
+    """
+    start_calls: list[str] = []
+    comments: list[tuple[str, str]] = []
+    by_id = {PARENT_ID: _epic(), **{c["id"]: c for c in children}}
+
+    def _invoke(action, work_item_id, **_kwargs):
+        if action == "start":
+            start_calls.append(work_item_id)
+            result = start_results.get(work_item_id)
+            return dict(result) if isinstance(result, dict) else result
+        raise AssertionError(f"unexpected subprocess action {action}")
+
+    def _fake_comment(work_item_id, comment, *args, **kwargs):
+        comments.append((work_item_id, comment))
+        return True
+
+    with (
+        mock.patch.object(
+            implement, "is_code_freeze_active", return_value=False
+        ),
+        mock.patch.object(
+            implement,
+            "wl_show",
+            side_effect=lambda wid, *a, **k: dict(by_id.get(wid, {})),
+        ),
+        mock.patch.object(
+            implement, "wl_show_children", return_value=children
+        ),
+        mock.patch.object(
+            implement,
+            "wl_dep_blockers",
+            side_effect=lambda wid, *a, **k: list(blockers.get(wid, [])),
+        ),
+        mock.patch.object(
+            implement,
+            "_outbound_gate",
+            return_value={
+                "blocked": False,
+                "blockers": [],
+                "coordination_blockers": [],
+            },
+        ),
+        mock.patch.object(implement, "_discover_worktree", return_value=""),
+        mock.patch.object(
+            implement, "_invoke_implement", side_effect=_invoke
+        ),
+        mock.patch.object(
+            implement.StatusLifecycle, "update_status", return_value={}
+        ),
+        mock.patch.object(
+            implement, "wl_add_comment", side_effect=_fake_comment
+        ),
+    ):
+        report = implement.phase_parent(PARENT_ID, json_output=True)
+    return report, start_calls, comments
+
+
+def test_phase_parent_continues_to_next_startable_child_after_refusal() -> None:
+    """AC1: a refusal with no dependants does not end the chain."""
+    refused = _make_child(REFUSED_ID, 1)
+    nxt = _make_child(NEXT_ID, 2)
+
+    report, start_calls, _ = _run_phase_parent_multi(
+        [refused, nxt],
+        {},
+        {
+            REFUSED_ID: _refusal_for(REFUSED_ID),
+            NEXT_ID: _start_success(NEXT_ID),
+        },
+    )
+
+    assert report["success"] is True
+    assert report["next_child"] == NEXT_ID
+    assert report["worktree_path"] == f"/tmp/worktrees/{NEXT_ID}"
+    assert "stop_reason" not in report
+    assert start_calls == [REFUSED_ID, NEXT_ID], (
+        "the refused child is attempted once and the next startable child "
+        "is started"
+    )
+    assert [entry["id"] for entry in report["refused_children"]] == [
+        REFUSED_ID
+    ]
+    assert any(
+        entry["id"] == REFUSED_ID and entry["action"] == "start-refused"
+        for entry in report["children_processed"]
+    ), "the skipped refusal must stay visible in children_processed"
+
+
+def test_phase_parent_stops_when_refused_child_gates_a_dependant() -> None:
+    """AC2: a refusal that blocks a dependant stops the chain (no skip)."""
+    refused = _make_child(REFUSED_ID, 1)
+    dependant = _make_child(DEPENDANT_ID, 2)
+    independent = _make_child(OTHER_ID, 3)
+    blockers = {
+        DEPENDANT_ID: [{"id": REFUSED_ID, "status": "open"}],
+    }
+
+    report, start_calls, comments = _run_phase_parent_multi(
+        [refused, dependant, independent],
+        blockers,
+        {REFUSED_ID: _refusal_for(REFUSED_ID)},
+    )
+
+    assert report["success"] is False
+    assert report["stop_reason"] == "operator-action-required"
+    assert report["operator_action"]["paths"] == [REFUSED_PATH]
+    assert report["blocking_dependants"] == [DEPENDANT_ID]
+    assert report["next_child"] == REFUSED_ID
+    assert "failed_child" not in report
+    # The chain stops: neither the dependant nor the independent sibling
+    # is started.
+    assert start_calls == [REFUSED_ID]
+    assert [wid for wid, _ in comments] == [PARENT_ID]
+    assert DEPENDANT_ID in report["message"]
+
+
+def test_phase_parent_stops_if_same_child_refused_again_in_same_invocation(
+) -> None:
+    """Bounded loop: a repeat refusal of the same child stops the chain."""
+    refused = _make_child(REFUSED_ID, 1)
+    nxt = _make_child(NEXT_ID, 2)
+    with mock.patch.object(
+        implement,
+        "_resolve_implementation_order",
+        return_value=([refused, refused, nxt], None),
+    ):
+        report, start_calls, _ = _run_phase_parent_multi(
+            [refused, nxt],
+            {},
+            {
+                REFUSED_ID: _refusal_for(REFUSED_ID),
+                NEXT_ID: _start_success(NEXT_ID),
+            },
+        )
+
+    assert report["success"] is False
+    assert report["stop_reason"] == "operator-action-required"
+    assert report["next_child"] == REFUSED_ID
+    assert "failed_child" not in report
+    assert start_calls == [REFUSED_ID, REFUSED_ID]
+    assert "refused again" in report["message"]
+
+
+def test_dependants_reuse_outbound_edges_and_ignore_terminal_children() -> None:
+    """AC3: the dependant check reads the existing outbound edges only."""
+    blockers_map = {
+        REFUSED_ID: [],
+        DEPENDANT_ID: [{"id": REFUSED_ID, "status": "open"}],
+        OTHER_ID: [{"id": "SA-EXTERNALBLOCKER", "status": "open"}],
+        TERMINAL_DEP_ID: [{"id": REFUSED_ID, "status": "completed"}],
+    }
+
+    assert implement._refused_child_dependants(
+        REFUSED_ID, blockers_map, terminal_ids={TERMINAL_DEP_ID}
+    ) == [DEPENDANT_ID]
+
+
+def test_phase_drive_forwards_skipped_refusal_and_spawns_next_child() -> None:
+    """AC1 at the drive seam: the chain continues and names the refusal."""
+    refused_entry = {
+        "id": REFUSED_ID,
+        "title": f"Child {REFUSED_ID}",
+        "action": "start-refused",
+        "status": "open",
+        "operator_action": _structured_refusal()["operator_action"],
+    }
+    children = [
+        _make_child(REFUSED_ID, 1),
+        _make_child(NEXT_ID, 2),
+    ]
+    parent_reports = [
+        {
+            "success": True,
+            "next_child": NEXT_ID,
+            "worktree_path": f"/tmp/worktrees/{NEXT_ID}",
+            "branch": f"wl-{NEXT_ID}",
+            "children_processed": [refused_entry],
+            "refused_children": [refused_entry],
+            "message": f"Started child {NEXT_ID}.",
+        },
+        {
+            "success": True,
+            "parent_advanced": True,
+            "message": "advanced",
+            "children_processed": [],
+        },
+    ]
+    spawned: list[str] = []
+
+    def _fake_spawner(child_id, worktree_path, timeout, env):
+        spawned.append(child_id)
+        return {"success": True, "returncode": 0, "reason": ""}
+
+    by_id = {PARENT_ID: _epic(), **{c["id"]: c for c in children}}
+    with (
+        mock.patch.object(
+            implement,
+            "wl_show",
+            side_effect=lambda wid, *a, **k: dict(by_id.get(wid, {})),
+        ),
+        mock.patch.object(
+            implement, "wl_show_children", return_value=children
+        ),
+        mock.patch.object(implement, "wl_dep_blockers", return_value=[]),
+        mock.patch.object(implement, "_discover_worktree", return_value=""),
+        mock.patch.object(implement, "wl_add_comment", return_value=True),
+        mock.patch.object(
+            implement, "_sweep_terminal_child_worktrees"
+        ),
+    ):
+        report = implement.phase_drive(
+            PARENT_ID,
+            parent_runner=lambda *a, **k: dict(parent_reports.pop(0)),
+            spawn_session=_fake_spawner,
+        )
+
+    assert report["success"] is True
+    assert report["parent_advanced"] is True
+    assert spawned == [NEXT_ID]
+    assert report["sessions_spawned"] == 1
+    assert [entry["id"] for entry in report["refused_children"]] == [
+        REFUSED_ID
+    ]
+    assert (
+        report["refused_children"][0]["operator_action"]["paths"]
+        == [REFUSED_PATH]
+    )
+
+
+def test_phase_drive_forwards_blocking_dependants_on_structured_stop() -> None:
+    """AC2 at the drive seam: the structured stop names the dependant."""
+    parent_report = {
+        "success": False,
+        "next_child": REFUSED_ID,
+        "message": _refusal_message(),
+        "stop_reason": "operator-action-required",
+        "operator_action": _structured_refusal()["operator_action"],
+        "blocking_dependants": [DEPENDANT_ID],
+        "children_processed": [],
+    }
+
+    report, spawns = _run_phase_drive(parent_report)
+
+    assert report["stop_reason"] == "operator-action-required"
+    assert report["blocking_dependants"] == [DEPENDANT_ID]
+    assert "failed_child" not in report
+    assert report["parent_advanced"] is False
+    assert spawns == []
