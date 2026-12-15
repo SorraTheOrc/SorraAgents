@@ -18368,6 +18368,10 @@ def _resolve_cleanup_worktree(
     3. **:func:`_discover_worktree`** — the usual scan of
        ``.worklog/worktrees/wl-<id>-*``.
 
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
+
     Args:
         work_item_id: The work item that owns the tree.
         worktree_path: The ``--worktree-path`` override, if any.
@@ -18441,6 +18445,10 @@ def phase_cleanup(
     Idempotent by construction: an already-absent tree is a reported no-op
     success (``already_absent``) that still clears a stale state file, so an
     interrupted workflow can simply be re-run.
+
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
 
     Args:
         work_item_id: The work item that owns the worktree.
@@ -22918,6 +22926,10 @@ def _maybe_remove_child_worktree(
     Every retained tree is added to ``report["retained_worktrees"]`` with a
     copy-pasteable remedy. Never raises.
 
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
+
     Args:
         child_id: The child work item id.
         worktree_path: The child's worktree path.
@@ -26399,6 +26411,10 @@ def _discover_worktree(work_item_id: str) -> str | None:
     Safety: will NOT return a path that looks like the main working tree
     (where ``.git`` is a directory).  This prevents catastrophic deletion
     when ``.implement_state.json`` is accidentally present in the repo root.
+
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
 
     Args:
         work_item_id: The work item ID.

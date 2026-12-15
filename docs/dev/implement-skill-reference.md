@@ -1202,6 +1202,41 @@ retained-state comment (nothing was published; the existing start-phase and
 abort records cover it). A `SIGKILL` with no surviving supervisor still cannot
 write: that window is bounded by the stale-claim reaper (above).
 
+## Worktree discovery ownership (SA-0MX3DNVAQ0094JCB)
+
+`_discover_worktree(work_item_id)` returns the requested item's own linked
+worktree or `None` — never another item's tree. `.implement_state.json`'s
+`work_item_id` is the single authoritative ownership record: the directory
+name is not authoritative, the state file is.
+
+- **Owner-checked candidate.** A `cwd` candidate — in either the
+  `cwd/.implement_state.json` branch or the `.worklog/worktrees` cwd branch —
+  is accepted only when it is a registered linked worktree (`.git` is a file)
+  **and** its state file records `work_item_id == <id>`. A mismatched or
+  unreadable state file, or a missing one in the `.worklog/worktrees` branch,
+  is skipped, never returned.
+- **Main-root scan.** After rejecting the `cwd` candidate, discovery scans
+  `.worklog/worktrees/wl-<id>-*` anchored at the **main checkout**
+  (`_get_repo_root()`, falling back to `cwd` for non-git/legacy callers), so a
+  command run from inside a foreign worktree still finds the requested item's
+  own tree in the main checkout.
+- **Deterministic multi-match.** Among several `wl-<id>-*` matches the tree
+  whose state file records `<id>` wins; with no state-file holder the
+  lexicographically first path is returned, deterministically across runs.
+
+The same ownership rule is the single predicate behind cleanup resolution and
+removal: `_resolve_cleanup_worktree` disqualifies a candidate whose state file
+records a different item, and `_remove_finished_worktree` refuses such a tree
+(`retained_other_item: true`, remedy naming the actual owner — the token and
+semantics `phase_cleanup` already uses). When ownership cannot be established
+discovery returns `None` so the caller starts a fresh tree; forward progress
+is never bought at the cost of touching a foreign tree.
+
+Regression coverage (real temporary git repositories and linked worktrees, no
+mocking of `_discover_worktree`, `_get_repo_root`, `read_state` or
+`_is_worktree`):
+`skill/implement/tests/test_implement_worktree_discovery_ownership.py`.
+
 ## Worktree removal ownership (SA-0MVTE8XAJ002IUDR)
 
 Exactly one owner removes a worktree, decided by context. `finish` used to

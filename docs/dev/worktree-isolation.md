@@ -314,6 +314,14 @@ Regression coverage (real temp git repo plus linked worktree, no
 `skill/implement/tests/test_phase_start_resume_from_worktree.py`
 (SA-0MVXUGXS5006M3HF).
 
+**Discovery ownership rule.** `_discover_worktree` follows the same single
+ownership rule: `.implement_state.json`'s `work_item_id` is the authoritative
+record of which item owns a tree — a `cwd` candidate is accepted only when its
+state file records the requested item, and the otherwise main-root-anchored
+`wl-<id>-*` scan prefers the state-file holder, else the lexicographically
+first match, rather than guessing. Full contract:
+[implement-skill-reference.md](implement-skill-reference.md#worktree-discovery-ownership-sa-0mx3dnvaq0094jcb).
+
 ## Worktree removal ownership
 
 A worktree must never be deleted out from under the session that owns it as
