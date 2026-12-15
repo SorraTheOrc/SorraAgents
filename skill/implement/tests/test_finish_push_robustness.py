@@ -45,6 +45,8 @@ from skill.implement.scripts import implement
 from skill.implement.tests.test_implement_push_from_worktree import (
     BRANCH,
     _build_result,
+    _fake_run_cmd,
+    _names_commit,
     _stubbed_finish,
 )
 from skill.implement.tests.test_implement_push_retry import (
@@ -930,3 +932,216 @@ def test_freshness_guard_fails_closed_with_a_stale_dist_diagnosis(sandbox):
     ), push_step["build"]
     combined = "\n".join(comments)
     assert "packages/shared/dist" in combined, combined
+
+
+# ---------------------------------------------------------------------------
+# SA-0MX3CWEPN0057THH — a second concurrent dev advance during recovery
+#
+# The existing ``test_finish_rebases_and_retries_a_concurrent_advance`` stubs
+# ``run_cmd`` (the rebase is a no-op, so ``HEAD`` never moves) and pins
+# ``git_get_commit_hash`` to the pre-rebase hash. It therefore CANNOT exercise
+# the stale-``commit_hash`` path: a retry push that loses a *second* race after
+# a real rebase rewrote ``HEAD``. These tests let the real ``git fetch`` /
+# ``git rebase origin/dev`` run against a genuinely advanced ``origin/dev`` and
+# compare the recorded push subjects with the actual worktree ``HEAD``.
+# ---------------------------------------------------------------------------
+
+
+def _real_head_hash(cwd: str) -> str:
+    """The sandbox worktree's real ``HEAD`` (full hash) at call time."""
+    return gs.run_git(cwd, ["rev-parse", "HEAD"], check=True).stdout.strip()
+
+
+def _advance_origin_dev(sandbox: dict, label: str) -> str:
+    """Create a real commit on ``origin/dev`` after the feature branch was cut."""
+    main = sandbox["main"]
+    (main / f"advance-{label}.txt").write_text(
+        f"dev advanced concurrently: {label}\n", encoding="utf-8"
+    )
+    gs.run_git(main, ["add", "-A"], check=True)
+    gs.run_git(main, ["commit", "-q", "-m", f"concurrent advance {label}"], check=True)
+    gs.run_git(main, ["push", "-q", "origin", "dev"], check=True)
+    return gs.run_git(main, ["rev-parse", "origin/dev"], check=True).stdout.strip()
+
+
+def _rebase_passthrough():
+    """``run_cmd`` shim: real ``git fetch``/``git rebase``, stubbed otherwise.
+
+    Everything else stays on the harness's ``_fake_run_cmd`` so the fixture's
+    own git state is not mutated by the stubbed commands.
+    """
+
+    def fake(cmd, **kwargs):
+        if (
+            isinstance(cmd, (list, tuple))
+            and len(cmd) >= 2
+            and cmd[0] == "git"
+            and cmd[1] in ("fetch", "rebase")
+        ):
+            return gs.run_git(
+                kwargs.get("cwd"), [str(part) for part in cmd[1:]], check=False
+            )
+        return _fake_run_cmd(cmd, **kwargs)
+
+    return fake
+
+
+def _advancing_push_script(sandbox: dict, pushes: list[dict], *, nff_rounds: int):
+    """A ``git_push_to_dev`` replacement that really advances ``origin/dev``.
+
+    Call *n*: advance ``origin/dev`` (a real commit pushed to the sandbox
+    remote) and raise ``PushNonFastForwardError`` while ``n <= nff_rounds``;
+    afterwards succeed. Every call records the ``(cwd, branch, commit_hash)``
+    it received plus the worktree ``HEAD`` at call time.
+    """
+    state = {"n": 0}
+
+    def push(cwd, branch, commit_hash=None, **kwargs):
+        state["n"] += 1
+        pushes.append(
+            {
+                "cwd": str(cwd),
+                "branch": branch,
+                "commit_hash": commit_hash,
+                "head_at_call": _real_head_hash(str(cwd)),
+            }
+        )
+        if state["n"] <= nff_rounds:
+            _advance_origin_dev(sandbox, f"round-{state['n']}")
+            raise implement.PushNonFastForwardError(
+                commit_hash or "x",
+                branch,
+                "non-fast-forward",
+                "git rebase origin/dev",
+            )
+        evidence = kwargs.get("evidence_out")
+        if evidence is not None:
+            evidence.update(
+                {
+                    "root": str(cwd),
+                    "head": commit_hash,
+                    "pushed": commit_hash,
+                    "full_suite": "cached",
+                }
+            )
+        return True
+
+    return push
+
+
+def test_finish_pushes_the_rebased_commit_when_dev_advances_again(sandbox):
+    """A2/A3: two consecutive concurrent advances of ``dev`` — the first push
+    and the recovery retry both lose the race after a *real* rebase rewrote
+    ``HEAD`` — must never abort with ``subject_mismatch``; the third attempt
+    pushes the rebased commit and ``finish`` succeeds."""
+    pushes: list[dict] = []
+    script = _advancing_push_script(sandbox, pushes, nff_rounds=2)
+    feature = sandbox["feature"]
+
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(implement, "run_cmd", side_effect=_rebase_passthrough()),
+        patch.object(
+            implement, "git_get_commit_hash", side_effect=_real_head_hash
+        ),
+        patch.object(implement, "git_push_to_dev", side_effect=script),
+        patch.object(implement, "_push_retry_sleep", lambda seconds: None),
+    ):
+        report = implement.phase_finish("SA-TEST", json_output=True, no_refactor=True)
+
+    assert report["success"] is True, report["message"]
+    push_step = report["steps"]["push"]
+    assert push_step["outcome"] == "pushed", push_step
+    assert push_step.get("reason") != "subject_mismatch", push_step
+    # 1 initial push + 1 raced recovery retry + 1 successful attempt = 3
+    # push calls: the second advance lands on the retry inside recovery round
+    # 1, and recovery round 2 rebases onto the doubly-advanced origin/dev.
+    assert len(pushes) == 3, pushes
+
+    # A3: the rebase genuinely rewrote HEAD, so the pre-rebase hash cannot be
+    # reused.
+    final_head = _real_head_hash(str(sandbox["wt"]))
+    assert not _names_commit(final_head, feature), (
+        "the real rebase must rewrite HEAD; final HEAD "
+        f"{final_head} still equals the pre-rebase feature {feature}"
+    )
+    for call in pushes[1:]:
+        assert not _names_commit(call["commit_hash"], feature), (
+            "a post-recovery push must never reuse the pre-rebase hash: "
+            f"{call}"
+        )
+        assert _names_commit(call["commit_hash"], call["head_at_call"]), (
+            "each push must carry the worktree HEAD it is gated on: "
+            f"{call}"
+        )
+    assert _names_commit(pushes[-1]["commit_hash"], final_head), (
+        f"final push hash {pushes[-1]['commit_hash']} != HEAD {final_head}"
+    )
+    assert _names_commit(push_step["hash"], final_head), push_step
+
+
+def test_finish_exhausts_the_budget_on_repeated_advances_never_subject_mismatch(
+    sandbox,
+):
+    """A2: a ``dev`` that keeps advancing is stopped by the bounded budget
+    with ``reason: non_fast_forward`` (and its ``retries``/``budget``) — never
+    ``subject_mismatch`` — even when every recovery rebase really moved
+    ``HEAD``."""
+    pushes: list[dict] = []
+    script = _advancing_push_script(sandbox, pushes, nff_rounds=99)
+    feature = sandbox["feature"]
+
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(implement, "run_cmd", side_effect=_rebase_passthrough()),
+        patch.object(
+            implement, "git_get_commit_hash", side_effect=_real_head_hash
+        ),
+        patch.object(implement, "git_push_to_dev", side_effect=script),
+        patch.object(implement, "_push_retry_sleep", lambda seconds: None),
+    ):
+        report = implement.phase_finish("SA-TEST", json_output=True, no_refactor=True)
+
+    assert report["success"] is False, report["message"]
+    push_step = report["steps"]["push"]
+    assert push_step["reason"] == "non_fast_forward", push_step
+    assert push_step.get("reason") != "subject_mismatch", push_step
+    assert push_step["outcome"] == "push_failed", push_step
+    assert push_step["retries"] > implement.DEFAULT_INFRA_RETRY_LIMIT, push_step
+    assert push_step["budget"] == implement.DEFAULT_INFRA_RETRY_LIMIT, push_step
+    # Every attempt was gated on the actual worktree HEAD; the pre-rebase hash
+    # is only ever pushed before the first rebase.
+    assert all(
+        _names_commit(call["commit_hash"], call["head_at_call"])
+        for call in pushes
+    ), pushes
+    assert not any(
+        _names_commit(call["commit_hash"], feature) for call in pushes[1:]
+    ), pushes
+    assert not _names_commit(_real_head_hash(str(sandbox["wt"])), feature)
+
+
+def test_assert_push_subject_still_refuses_a_stale_commit_after_a_real_rebase(
+    sandbox,
+):
+    """A3/AC5: the fail-closed guard survives — when the worktree genuinely
+    does not hold the pushed commit (a real rebase rewrote ``HEAD`` and the
+    pre-rebase hash is pushed), ``_assert_push_subject`` still raises
+    ``PushSubjectMismatchError``."""
+    _advance_origin_dev(sandbox, "guard")
+    gs.run_git(sandbox["wt"], ["fetch", "origin", "dev"], check=True)
+    gs.run_git(sandbox["wt"], ["rebase", "origin/dev"], check=True)
+    pre = sandbox["feature"]
+    post = _real_head_hash(str(sandbox["wt"]))
+    assert post != pre
+
+    with pytest.raises(implement.PushSubjectMismatchError):
+        implement._assert_push_subject(
+            str(sandbox["wt"]), pre, BRANCH, str(sandbox["wt"])
+        )
+
+    # The rebased commit itself is accepted (the guard refuses staleness, not
+    # the rebased tree).
+    implement._assert_push_subject(
+        str(sandbox["wt"]), post, BRANCH, str(sandbox["wt"])
+    )
