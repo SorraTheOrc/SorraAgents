@@ -13054,15 +13054,22 @@ _VITEST_FRAME_RE = re.compile(
     re.MULTILINE,
 )
 
+#: A ``node_modules/`` path segment (SA-0MXH50373003AWD4). Mirrored from
+#: ``gate_reason._NODE_MODULES_SEGMENT_RE``: a dependency frame is never a
+#: product code failure.
+_NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
+
 
 def _gate_vitest_frame(test_result: dict[str, Any] | None) -> str | None:
-    """The first ``❯ <file>:<line>:<col>`` Vitest frame in the result tails.
+    """The first product ``❯ <file>:<line>:<col>`` Vitest frame in the tails.
 
     Consults the already-carried bounded ``stdout``/``stderr`` tails that
     ``_adapt_guarded_result`` set (``GATE_OUTPUT_TAIL_CHARS``), stderr first —
-    the stream ``_gate_failure_detail`` prefers. ``None`` when neither tail
-    carries a frame, so a genuinely unparsable run (ENOSPC, missing
-    executable) is never fabricated into a code failure.
+    the stream ``_gate_failure_detail`` prefers. Frames under a
+    ``node_modules/`` path segment are skipped (SA-0MXH50373003AWD4).
+    ``None`` when no tail carries a product frame, so a genuinely unparsable
+    run (ENOSPC, missing executable) — or a tail holding only dependency
+    frames — is never fabricated into a code failure.
     """
     if not isinstance(test_result, dict):
         return None
@@ -13070,9 +13077,10 @@ def _gate_vitest_frame(test_result: dict[str, Any] | None) -> str | None:
         tail = test_result.get(key)
         if not isinstance(tail, str):
             continue
-        match = _VITEST_FRAME_RE.search(tail)
-        if match:
-            return match.group("loc")
+        for match in _VITEST_FRAME_RE.finditer(tail):
+            location = match.group("loc")
+            if not _NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")):
+                return location
     return None
 
 

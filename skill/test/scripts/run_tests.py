@@ -2701,6 +2701,16 @@ _VITEST_FRAME_RE = re.compile(
     r"^\s*(?:❯|>)\s+(?:\S+\s+)?(?P<loc>\S+:\d+:\d+)\s*$",
     re.MULTILINE,
 )
+#: A ``node_modules/`` path segment (SA-0MXH50373003AWD4). Mirrored by
+#: ``gate_reason._NODE_MODULES_SEGMENT_RE`` (pinned by a consistency test): a
+#: dependency frame is never a product code failure, so the frame-only
+#: fallback must never turn a vitest ``node_modules`` frame into a record.
+_NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
+
+
+def _is_dependency_frame(location: str) -> bool:
+    """True when *location*'s file path carries a ``node_modules/`` segment."""
+    return bool(_NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")))
 #: The source-window lines printed under a Vitest frame: ``  104|   }``
 #: (line + code) and ``      |        ^`` (the caret marker).
 _VITEST_EXCERPT_LINE_RE = re.compile(r"^\s*(?:\d+\||\|\s*\^)")
@@ -2897,6 +2907,10 @@ def parse_vitest_failures(output: str) -> list[dict[str, str]]:
             if not frame:
                 continue
             loc = frame.group("loc")
+            if _is_dependency_frame(loc):
+                # A dependency (e.g. vitest's own dist) frame is never a
+                # structured product failure record (SA-0MXH50373003AWD4).
+                continue
             # The frame line itself heads the record's detail so the failing
             # location is visible in both test_name and stack_trace, followed
             # by the source excerpt when one is printed (SA-0MWDLP4SW0099MZM
