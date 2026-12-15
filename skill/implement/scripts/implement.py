@@ -1015,6 +1015,74 @@ def wl_show_children(work_item_id: str) -> list[dict[str, Any]]:
     return children if isinstance(children, list) else []
 
 
+def split_direct_children(
+    children: list[dict[str, Any]], parent_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split a ``wl show --children`` list into direct children and descendants.
+
+    ``wl show <id> --children --json`` returns the whole **subtree**, so a
+    grandchild (``parentId`` = a non-parent intermediate) would otherwise be
+    classified as an epic-level child and started as if it were an epic child
+    (incident PH-0MX0B11KH007TTZY, RC2 of SA-0MX2HAZ0I0042QXO). Only items
+    whose ``parentId`` equals *parent_id* are direct children; every other
+    item is a descendant, reported informationally and never started.
+
+    Defensive assumption (documented): a child whose ``parentId`` is missing
+    or empty is treated as **direct** — a partial payload must not silently
+    strand the parent, and only a *differing* ``parentId`` (the incident's
+    signature) identifies a descendant.
+
+    Args:
+        children: The raw ``children`` array from ``wl show --children``.
+        parent_id: The invoked work item id.
+
+    Returns:
+        ``(direct_children, descendants)`` — both in input order.
+    """
+    direct: list[dict[str, Any]] = []
+    descendants: list[dict[str, Any]] = []
+    for child in children:
+        child_parent_id = str(child.get("parentId", "") or "").strip()
+        if child_parent_id and child_parent_id != parent_id:
+            descendants.append(child)
+        else:
+            direct.append(child)
+    return direct, descendants
+
+
+def wl_direct_children(
+    work_item_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(direct_children, descendants)`` from a single traversal.
+
+    Reuses :func:`wl_show_children` (one ``wl show --children`` fetch — never
+    a second worklog traversal) and splits the result with
+    :func:`split_direct_children`.
+
+    Args:
+        work_item_id: The parent work item ID.
+
+    Returns:
+        ``(direct_children, descendants)`` — either list may be empty.
+    """
+    children = wl_show_children(work_item_id)
+    return split_direct_children(children, work_item_id)
+
+
+def _descendant_summaries(
+    descendants: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Informational ``{id, title, status}`` rows for the phase reports."""
+    return [
+        {
+            "id": str(d.get("id", "")),
+            "title": d.get("title", ""),
+            "status": d.get("status", ""),
+        }
+        for d in descendants
+    ]
+
+
 def wl_dep_blockers(work_item_id: str) -> list[dict[str, Any]]:
     """Fetch a work item's outbound (depends-on) dependency edges.
 
@@ -18286,7 +18354,12 @@ def phase_parent(
     of dead-ending at the old Step 5.1 gate (SA-0MSQBM2FK005NW1T). Each
     invocation of this phase advances the chain by one child:
 
-    1. Fetch the parent and its children (``wl show --children``).
+    1. Fetch the parent and its children (``wl show --children``). ``wl show
+       --children`` returns the whole subtree, so only items whose
+       ``parentId`` equals the invoked item are **direct** children and
+       eligible for classification/start; every other item is reported
+       informationally under ``descendants`` and never started
+       (SA-0MX61INXG008DAGV).
     2. Resolve the parent's **own** outbound (``depends-on``) edges and its
        own status: an unmet same-project blocker, or ``status: blocked``,
        yields a dedicated soft ``blocked`` verdict (``parent_blocked_by``,
@@ -18384,7 +18457,11 @@ def phase_parent(
         else:
             LOG.error(msg)
         return report
-    children = wl_show_children(work_item_id)
+    # ``wl show --children`` returns the whole subtree: act only on items
+    # whose parentId is this item; report the rest as informational
+    # descendants (SA-0MX61INXG008DAGV AC1/AC2).
+    children, descendants = wl_direct_children(work_item_id)
+    report["descendants"] = _descendant_summaries(descendants)
 
     # ── Step 3.5: Outbound (depends-on) gate for the invoked item ──
     # The parent's OWN outbound edges and its own ``blocked`` status are
@@ -18468,9 +18545,15 @@ def phase_parent(
     # ── Step 4: No children → behave like a leaf ───────────────────
     if not children:
         report["leaf"] = True
+        descendant_note = (
+            f" ({len(descendants)} descendant(s) reported for information "
+            "only — they are not direct children and are never started)"
+            if descendants else ""
+        )
         report["message"] = (
             f"Work item {work_item_id} has no children — behave as a leaf "
             "item: use `implement.py start/finish` as usual (no recursion)."
+            + descendant_note
         )
         if json_output:
             print(format_json_output(report))
@@ -22403,10 +22486,16 @@ def _describe_skip_blocked(details: list[dict[str, Any]]) -> str:
 #: one vocabulary describes both the parent plan and the pre-spawn verdict.
 REVALIDATE_STARTABLE = "implement"
 
+#: Pre-spawn re-validation verdict: the reported child is not a direct child
+#: of the invoked parent (its ``parentId`` differs) — a descendant, never
+#: spawned (SA-0MX61INXG008DAGV AC3).
+REVALIDATE_SKIP_NOT_DIRECT_CHILD = "skip-not-direct-child"
+
 
 def _revalidate_child_startable(
     child_id: str,
     children: list[dict[str, Any]] | None = None,
+    parent_id: str = "",
 ) -> dict[str, Any]:
     """Re-fetch a reported ``next_child`` and decide whether it may spawn.
 
@@ -22421,6 +22510,10 @@ def _revalidate_child_startable(
     before the spawn and classified with the same rules as
     :func:`_classify_child`:
 
+    * **not a direct child** (when *parent_id* is given: the fetched child's
+      ``parentId`` is set and differs from *parent_id*) is never spawned — a
+      descendant a stale parent report named as ``next_child`` is refused
+      before the spawn (SA-0MX61INXG008DAGV AC3);
     * **terminal** (:func:`_is_terminal_child` — a terminal status or a
       soft-delete) is never re-spawned;
     * **blocked** is refused only while the block **still holds**
@@ -22438,6 +22531,9 @@ def _revalidate_child_startable(
         child_id: The child ``phase_parent`` reported as ``next_child``.
         children: The parent's children, used to resolve an in-chain blocker's
             live status for a ``blocked`` child.
+        parent_id: The invoked parent id. When non-empty, a fetched child
+            whose ``parentId`` is set and differs from it is a descendant and
+            is refused (``skip-not-direct-child``).
 
     Returns:
         A JSON-friendly verdict: ``id``, ``startable`` (bool), ``action``
@@ -22461,6 +22557,23 @@ def _revalidate_child_startable(
         verdict["reason"] = (
             "the child could not be re-fetched; failing open so a transient "
             "worklog read failure cannot stall the drive chain"
+        )
+        return verdict
+
+    # Direct-children gate (SA-0MX61INXG008DAGV AC3): a stale parent report
+    # naming a descendant as ``next_child`` must never reach a spawn. Only a
+    # *differing* ``parentId`` is a descendant; a missing/empty ``parentId``
+    # fails open to the checks below (mirrors split_direct_children).
+    child_parent_id = str(child.get("parentId", "") or "").strip()
+    if parent_id and child_parent_id and child_parent_id != parent_id:
+        verdict.update(
+            startable=False,
+            action=REVALIDATE_SKIP_NOT_DIRECT_CHILD,
+            reason=(
+                f"it is not a direct child of {parent_id} "
+                f"(its parentId is {child_parent_id}); descendants are "
+                "reported informationally and never spawned"
+            ),
         )
         return verdict
 
@@ -22711,6 +22824,12 @@ def phase_drive(
     resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Phase: drive every child of a parent to a terminal state in one call.
+
+    Only **direct** children are driven: ``wl show --children`` returns the
+    whole subtree, so items whose ``parentId`` differs from the invoked item
+    are reported informationally under ``descendants`` and are never spawned;
+    the pre-spawn re-validation applies the same direct-children set
+    (SA-0MX61INXG008DAGV AC1/AC2/AC3).
 
     Resolves SA-0MUWBHEEF002A6BO in line with the session-per-child rule
     (SA-0MTLCCIPU0050Q52): instead of requiring the caller to re-run
@@ -22965,12 +23084,22 @@ def phase_drive(
         _emit_phase_report(report, json_output)
         return report
 
-    children = wl_show_children(work_item_id)
+    # ``wl show --children`` returns the whole subtree: drive only the items
+    # whose parentId is this item; report the rest as informational
+    # descendants (SA-0MX61INXG008DAGV AC1/AC2/AC3).
+    children, descendants = wl_direct_children(work_item_id)
+    report["descendants"] = _descendant_summaries(descendants)
     if not children:
         report["leaf"] = True
+        descendant_note = (
+            f" ({len(descendants)} descendant(s) reported for information "
+            "only — they are not direct children and are never driven)"
+            if descendants else ""
+        )
         report["message"] = (
             f"Work item {work_item_id} has no children — behave as a leaf "
             "item: use `implement.py start/finish` as usual (nothing to drive)."
+            + descendant_note
         )
         _emit_phase_report(report, json_output)
         return report
@@ -23635,7 +23764,9 @@ def phase_drive(
         # re-classified immediately before the spawn. The verdict is a **soft
         # wait** (``success: true``, no ``failed_child``) unless the parent
         # keeps offering the same non-startable child, which stops the chain.
-        revalidation = _revalidate_child_startable(child_id, children)
+        revalidation = _revalidate_child_startable(
+            child_id, children, parent_id=work_item_id
+        )
         report["revalidated_children"].append(revalidation)
         if not revalidation["startable"]:
             report["action"] = revalidation["action"]
