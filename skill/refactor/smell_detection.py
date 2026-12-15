@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from code_review.scripts.detection import LANGUAGE_LINTERS
 from code_review.scripts.linter_runner import (
     classify_finding as _classify_linter_finding,
 )
@@ -123,6 +124,104 @@ SKIP_RULES_DISABLED = "rules_disabled"
 SKIP_LINTER_DISABLED = "linter_disabled"
 SKIP_LINTER_UNAVAILABLE = "linter_unavailable"
 SKIP_NO_MATCHING_FILES = "no_matching_files"
+SKIP_CONFIG_MISSING = "config_missing"
+
+
+def linter_families(linter_name: str) -> list[str]:
+    """Return the file families (languages) *linter_name* covers.
+
+    Reuses the ``LANGUAGE_LINTERS`` vocabulary rather than inventing a new
+    one; linters it does not model report no families.
+    """
+    return [
+        language
+        for language, linters in LANGUAGE_LINTERS.items()
+        if linter_name in linters
+    ]
+
+
+def _record_probe(
+    linter_report: dict[str, Any] | None,
+    *,
+    linter: str,
+    families: list[str],
+    files: int,
+    status: str,
+    reason: str | None,
+    source: str | None = None,
+    command: str | None = None,
+    phase: str = "detection",
+) -> None:
+    """Append one probe record (and its skip record) to *linter_report*."""
+    if linter_report is None:
+        return
+    linter_report.setdefault("linters", []).append({
+        "linter": linter,
+        "families": list(families),
+        "files": files,
+        "status": status,
+        "reason": reason,
+        "source": source,
+        "command": command,
+        "phase": phase,
+    })
+    if status == "skipped":
+        _record_skip(
+            linter_report,
+            linter=linter,
+            families=families,
+            files=files,
+            reason=reason,
+            phase=phase,
+        )
+
+
+def _record_skip(
+    linter_report: dict[str, Any] | None,
+    *,
+    linter: str,
+    families: list[str],
+    files: int,
+    reason: str | None,
+    phase: str = "detection",
+) -> None:
+    """Append one skipped-linter record to *linter_report*."""
+    if linter_report is None:
+        return
+    linter_report.setdefault("skipped", []).append({
+        "linter": linter,
+        "families": list(families),
+        "files": files,
+        "reason": reason,
+        "phase": phase,
+    })
+
+
+def record_all_linters_skipped(
+    linter_report: dict[str, Any] | None,
+    files: list[str],
+    reason: str,
+    phase: str = "detection",
+) -> None:
+    """Record every known linter as skipped for *reason*.
+
+    Used when the whole linter pass did not run (``linter_disabled`` or no
+    files at all) so the report still names each family and its matching
+    file count instead of leaving a bare zero-finding scan.
+    """
+    if linter_report is None:
+        return
+    for linter_name in _LINTER_RUNNERS:
+        exts = _LINTER_LANG_EXTS.get(linter_name, ())
+        matching = [f for f in files if f.endswith(exts)]
+        _record_skip(
+            linter_report,
+            linter=linter_name,
+            families=linter_families(linter_name),
+            files=len(matching),
+            reason=reason,
+            phase=phase,
+        )
 
 
 def _ran(findings: list[dict[str, Any]]) -> dict[str, Any]:
@@ -222,6 +321,7 @@ def detect_smells(
     mode: str = "hybrid",
     rules: dict[str, Any] | None = None,
     llm_client: Any = None,
+    linter_report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect code smells in the given files.
 
@@ -234,6 +334,10 @@ def detect_smells(
         llm_client: Optional LLM client for LLM-based detection.  Must have
                     an ``analyze()`` method that accepts file paths and
                     returns a list of finding dicts.
+        linter_report: Optional additive out-parameter filled with
+                       ``linters`` (probe records) and ``skipped`` (skip
+                       records naming families, file count and reason).  The
+                       return value is unchanged.
 
     Returns:
         A list of finding dicts, each with keys:
@@ -249,6 +353,7 @@ def detect_smells(
         mode=mode,
         rules=rules,
         llm_client=llm_client,
+        linter_report=linter_report,
     )
     return findings
 
@@ -258,6 +363,7 @@ def detect_smells_with_state(
     mode: str = "hybrid",
     rules: dict[str, Any] | None = None,
     llm_client: Any = None,
+    linter_report: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Detect code smells and report the state of every detection pass.
 
@@ -274,6 +380,8 @@ def detect_smells_with_state(
         rules: Optional rules configuration. If ``None``, defaults are loaded
                via :func:`load_rules`.
         llm_client: Optional LLM client for LLM-based detection.
+        linter_report: Optional additive collector for probed/skipped linter
+                       records (see :func:`detect_smells`).
 
     Returns:
         A ``(findings, detectors)`` pair: the same findings
@@ -301,13 +409,18 @@ def detect_smells_with_state(
             linter_findings, linter_state = detect_linter_smells_with_state(
                 files=files,
                 rules=rules,
+                linter_report=linter_report,
             )
             all_findings.extend(linter_findings)
             detectors[DETECTOR_LINTER] = linter_state
         else:
+            record_all_linters_skipped(
+                linter_report, files, SKIP_LINTER_DISABLED
+            )
             detectors[DETECTOR_LINTER] = _skipped(SKIP_LINTER_DISABLED)
     else:
         # The mode excludes the linter pass: `--no-linter` reached us here.
+        record_all_linters_skipped(linter_report, files, SKIP_LINTER_DISABLED)
         detectors[DETECTOR_LINTER] = _skipped(SKIP_LINTER_DISABLED)
 
     if mode in ("llm", "hybrid"):
@@ -374,6 +487,7 @@ def _run_single_linter(
     existing_files: list[str],
     project_root: str,
     session_file_set: set[str],
+    linter_report: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Probe, run, and normalize findings for a single linter.
 
@@ -390,16 +504,29 @@ def _run_single_linter(
         existing_files: List of existing file paths to consider.
         project_root: Common project root for the linter run.
         session_file_set: Set of absolute paths for the session's files.
+        linter_report: Optional additive collector.  When supplied it is
+            filled with one probe record per linter (``linter``, ``families``,
+            ``files``, ``status``, ``reason``, ``source``, ``command``) and,
+            for every skipped linter, a skip record naming the reason.
 
     Returns:
         A ``(findings, skip_reason)`` pair.  ``skip_reason`` is ``None`` when
         the linter executed, otherwise the code explaining why it did not
-        (``SKIP_NO_MATCHING_FILES`` or ``SKIP_LINTER_UNAVAILABLE``).
+        (``SKIP_NO_MATCHING_FILES``, ``SKIP_LINTER_UNAVAILABLE`` or the
+        runner's own ``skip.reason`` such as ``config_missing``).
     """
-    # Check if any files match this linter's language
     exts = _LINTER_LANG_EXTS.get(linter_name, ())
+    families = linter_families(linter_name)
     lang_files = [f for f in existing_files if f.endswith(exts)]
     if not lang_files:
+        _record_probe(
+            linter_report,
+            linter=linter_name,
+            families=families,
+            files=0,
+            status="skipped",
+            reason=SKIP_NO_MATCHING_FILES,
+        )
         return [], SKIP_NO_MATCHING_FILES
 
     # Probe linter availability (resolving a project-local binary from the
@@ -409,23 +536,61 @@ def _run_single_linter(
     except TypeError:
         # Legacy single-argument probe doubles keep working.
         linter_probe = probe_linter(linter_name)
+    source = linter_probe.get("source")
+    command = linter_probe.get("command")
     if not linter_probe.get("available"):
+        _record_probe(
+            linter_report,
+            linter=linter_name,
+            families=families,
+            files=len(lang_files),
+            status="skipped",
+            reason=SKIP_LINTER_UNAVAILABLE,
+            source=source,
+            command=command,
+        )
         return [], SKIP_LINTER_UNAVAILABLE
 
     # Run the linter
     runner = _LINTER_RUNNERS.get(linter_name)
     if runner is None:
+        _record_probe(
+            linter_report,
+            linter=linter_name,
+            families=families,
+            files=len(lang_files),
+            status="skipped",
+            reason=SKIP_LINTER_UNAVAILABLE,
+            source=source,
+            command=command,
+        )
         return [], SKIP_LINTER_UNAVAILABLE
     result = runner(project_root)
+
+    skip = result.get("skip") if isinstance(result, dict) else None
+    skip_reason = (
+        str(skip.get("reason")) if isinstance(skip, dict) and skip.get("reason")
+        else None
+    )
+    _record_probe(
+        linter_report,
+        linter=linter_name,
+        families=families,
+        files=len(lang_files),
+        status="skipped" if skip_reason else "ran",
+        reason=skip_reason,
+        source=source,
+        command=command,
+    )
 
     # Filter and normalize findings
     return (
         _process_linter_findings(
             linter_name,
-            result.get("findings", []),
+            result.get("findings", []) if isinstance(result, dict) else [],
             session_file_set,
         ),
-        None,
+        skip_reason,
     )
 
 
@@ -433,6 +598,7 @@ def detect_linter_smells(
     files: list[str],
     rules: dict[str, Any] | None = None,
     linter_output: dict[str, str] | None = None,
+    linter_report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect code smells using linter analysis.
 
@@ -444,6 +610,8 @@ def detect_linter_smells(
         rules: Optional rules configuration (unused in current impl).
         linter_output: Optional pre-collected linter output keyed by linter
                        name (e.g. ``{"ruff": "...json..."}``).
+        linter_report: Optional additive collector filled with probed and
+                       skipped linter records (see :func:`detect_smells`).
 
     Returns:
         A list of finding dicts.
@@ -452,6 +620,7 @@ def detect_linter_smells(
         files=files,
         rules=rules,
         linter_output=linter_output,
+        linter_report=linter_report,
     )
     return findings
 
@@ -460,6 +629,7 @@ def detect_linter_smells_with_state(
     files: list[str],
     rules: dict[str, Any] | None = None,
     linter_output: dict[str, str] | None = None,
+    linter_report: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Linter detection plus the state of the linter pass.
 
@@ -468,6 +638,8 @@ def detect_linter_smells_with_state(
         rules: Optional rules configuration (unused in current impl).
         linter_output: Optional pre-collected linter output keyed by linter
                        name, used instead of running the linters.
+        linter_report: Optional additive collector filled with probed and
+                       skipped linter records.
 
     Returns:
         A ``(findings, state)`` pair.  ``state`` is ``{"ran": True,
@@ -480,6 +652,9 @@ def detect_linter_smells_with_state(
         already decides.
     """
     if not files:
+        record_all_linters_skipped(
+            linter_report, [], SKIP_NO_MATCHING_FILES
+        )
         return [], _skipped(SKIP_NO_MATCHING_FILES)
 
     findings: list[dict[str, Any]] = []
@@ -496,6 +671,9 @@ def detect_linter_smells_with_state(
     # Filter only existing files for actual linter runs
     existing_files = [f for f in files if os.path.isfile(f)]
     if not existing_files:
+        record_all_linters_skipped(
+            linter_report, files, SKIP_NO_MATCHING_FILES
+        )
         return [], _skipped(SKIP_NO_MATCHING_FILES)
 
     # Build a set of normalized session file paths for filtering
@@ -507,13 +685,20 @@ def detect_linter_smells_with_state(
     # Run actual linters on the project
     project_root = _find_common_root(existing_files)
     if project_root is None:
+        record_all_linters_skipped(
+            linter_report, files, SKIP_NO_MATCHING_FILES
+        )
         return [], _skipped(SKIP_NO_MATCHING_FILES)
 
     executed = False
     skip_reasons: list[str] = []
     for linter_name in ("ruff", "eslint"):
         linter_findings, skip_reason = _run_single_linter(
-            linter_name, existing_files, project_root, session_file_set
+            linter_name,
+            existing_files,
+            project_root,
+            session_file_set,
+            linter_report=linter_report,
         )
         findings.extend(linter_findings)
         if skip_reason is None:

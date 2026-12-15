@@ -88,7 +88,9 @@ from refactor.smell_detection import (
     any_detector_ran,
     detect_smells_with_state,
     format_detector_status,
+    linter_families,
     load_rules,
+    record_all_linters_skipped,
 )
 from refactor.workitem_creation import (
     build_finding_key,
@@ -186,11 +188,47 @@ def _parse_eslint_fix_output(raw: list[Any]) -> list[dict[str, Any]]:
     return findings
 
 
+def _record_fix_probe(
+    linter_report: dict[str, Any] | None,
+    *,
+    linter: str,
+    files: int,
+    status: str,
+    reason: str | None,
+    probe: dict[str, Any] | None = None,
+) -> None:
+    """Record one auto-fix probe in the shared ``linters``/``skipped`` sections."""
+    if linter_report is None:
+        return
+    families = linter_families(linter)
+    source = probe.get("source") if isinstance(probe, dict) else None
+    command = probe.get("command") if isinstance(probe, dict) else None
+    linter_report.setdefault("linters", []).append({
+        "linter": linter,
+        "families": list(families),
+        "files": files,
+        "status": status,
+        "reason": reason,
+        "source": source,
+        "command": command,
+        "phase": "auto_fix",
+    })
+    if status == "skipped":
+        linter_report.setdefault("skipped", []).append({
+            "linter": linter,
+            "families": list(families),
+            "files": files,
+            "reason": reason,
+            "phase": "auto_fix",
+        })
+
+
 def _run_linter_fix(
     files: list[str],
     linter_name: str,
     cmd_builder: Callable[[list[str]], list[str]],
     finding_parser: Callable[[list[Any]], list[dict[str, Any]]],
+    linter_report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Probe, run, and parse results for a single auto-fix linter.
 
@@ -202,16 +240,43 @@ def _run_linter_fix(
         linter_name: Name for probing (e.g. ``"ruff"``, ``"eslint"``).
         cmd_builder: Callable that builds the full command list from files.
         finding_parser: Callable that parses raw JSON output into findings.
+        linter_report: Optional additive collector: the pre-detection probe is
+            recorded in the same ``linters``/``skipped`` sections with
+            ``phase == "auto_fix"`` so it is auditable too.
 
     Returns:
         A list of fixed finding dicts.
     """
     if not files:
+        _record_fix_probe(
+            linter_report,
+            linter=linter_name,
+            files=0,
+            status="skipped",
+            reason=SKIP_NO_MATCHING_FILES,
+        )
         return []
 
     linter_probe = probe_linter(linter_name)
     if not linter_probe.get("available"):
+        _record_fix_probe(
+            linter_report,
+            linter=linter_name,
+            files=len(files),
+            status="skipped",
+            reason="linter_unavailable",
+            probe=linter_probe if isinstance(linter_probe, dict) else None,
+        )
         return []
+
+    _record_fix_probe(
+        linter_report,
+        linter=linter_name,
+        files=len(files),
+        status="ran",
+        reason=None,
+        probe=linter_probe if isinstance(linter_probe, dict) else None,
+    )
 
     try:
         import subprocess
@@ -241,6 +306,7 @@ def _run_linter_fix(
 def auto_fix_files(
     files: list[str],
     dry_run: bool = False,
+    linter_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Auto-fix session-introduced smells by running linters with --fix.
 
@@ -252,6 +318,8 @@ def auto_fix_files(
     Args:
         files: List of file paths to auto-fix.
         dry_run: If True, log actions without making changes.
+        linter_report: Optional additive collector for the auto-fix probes
+            (see :func:`_run_linter_fix`).
 
     Returns:
         A dict with:
@@ -261,6 +329,8 @@ def auto_fix_files(
     result: dict[str, Any] = {
         "fixes_applied": False,
         "fixed_findings": [],
+        "linters": [],
+        "skipped": [],
     }
 
     if not files:
@@ -271,6 +341,10 @@ def auto_fix_files(
         return result
 
     fixed_findings: list[dict[str, Any]] = []
+    collector = linter_report if linter_report is not None else {
+        "linters": [],
+        "skipped": [],
+    }
 
     # Group files by type for targeted linting
     python_files = [f for f in files if f.endswith(".py")]
@@ -278,16 +352,30 @@ def auto_fix_files(
 
     # Ruff --fix for Python files
     fixed_findings.extend(
-        _run_linter_fix(python_files, "ruff", _build_ruff_fix_cmd, _parse_ruff_fix_output)
+        _run_linter_fix(
+            python_files,
+            "ruff",
+            _build_ruff_fix_cmd,
+            _parse_ruff_fix_output,
+            linter_report=collector,
+        )
     )
 
     # ESLint --fix for JS/TS files
     fixed_findings.extend(
-        _run_linter_fix(js_ts_files, "eslint", _build_eslint_fix_cmd, _parse_eslint_fix_output)
+        _run_linter_fix(
+            js_ts_files,
+            "eslint",
+            _build_eslint_fix_cmd,
+            _parse_eslint_fix_output,
+            linter_report=collector,
+        )
     )
 
     result["fixes_applied"] = len(fixed_findings) > 0
     result["fixed_findings"] = fixed_findings
+    result["linters"] = list(collector.get("linters", []))
+    result["skipped"] = list(collector.get("skipped", []))
 
     if fixed_findings:
         LOG.info(
@@ -399,6 +487,7 @@ def run_smell_detection(
     no_linter: bool = False,
     no_llm: bool = False,
     detectors: dict[str, Any] | None = None,
+    linter_report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run hybrid smell detection on a list of files.
 
@@ -412,11 +501,16 @@ def run_smell_detection(
             each ``ran`` or carrying a ``reason`` code), so the caller can
             report which detectors executed.  The return value is unchanged
             for callers that pass no dict.
+        linter_report: Optional additive out-parameter receiving probed and
+            skipped linter records (``linters`` / ``skipped``).
 
     Returns:
         A list of smell finding dicts.
     """
     if not files:
+        record_all_linters_skipped(
+            linter_report, [], SKIP_NO_MATCHING_FILES
+        )
         if detectors is not None:
             detectors.update(
                 _skipped_detectors(SKIP_NO_MATCHING_FILES, SKIP_NO_MATCHING_FILES)
@@ -430,6 +524,7 @@ def run_smell_detection(
         mode = "linter"
     elif no_linter and no_llm:
         LOG.warning("Both linter and LLM disabled; no detection will run")
+        record_all_linters_skipped(linter_report, files, SKIP_LINTER_DISABLED)
         if detectors is not None:
             detectors.update(
                 _skipped_detectors(SKIP_LINTER_DISABLED, SKIP_NO_LLM)
@@ -445,6 +540,7 @@ def run_smell_detection(
         mode=mode,
         rules=rules,
         llm_client=None,
+        linter_report=linter_report,
     )
     if detectors is not None:
         detectors.update(pass_state)
@@ -525,6 +621,33 @@ def remediate_pre_existing(
     return result
 
 
+def _finalize_linter_report(
+    report: dict[str, Any],
+    linter_report: dict[str, Any],
+) -> None:
+    """Attach the report's ``linters``/``skipped`` sections and counters.
+
+    The summary counters describe the detection pass (the auto-fix probes are
+    listed in ``linters`` with ``phase == "auto_fix"`` for auditability but do
+    not double-count a linter).
+    """
+    linters = list(linter_report.get("linters", []))
+    skipped = list(linter_report.get("skipped", []))
+    report["linters"] = linters
+    report["skipped"] = skipped
+    report["summary"]["linters_ran"] = len({
+        entry["linter"]
+        for entry in linters
+        if entry.get("phase", "detection") == "detection"
+        and entry.get("status") == "ran"
+    })
+    report["summary"]["linters_skipped"] = len({
+        entry["linter"]
+        for entry in skipped
+        if entry.get("phase", "detection") == "detection"
+    })
+
+
 def refactor_pipeline(
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     config: dict[str, Any] | None = None,
@@ -556,6 +679,8 @@ def refactor_pipeline(
         },
         "smells_detected": [],
         "detectors": {},
+        "linters": [],
+        "skipped": [],
         "pre_existing_smells": [],
         "session_introduced_smells": [],
         "remediation": {
@@ -571,8 +696,11 @@ def refactor_pipeline(
             "pre_existing": 0,
             "work_items_created": 0,
             "comments_injected": 0,
+            "linters_ran": 0,
+            "linters_skipped": 0,
         },
     }
+    linter_report: dict[str, Any] = {"linters": [], "skipped": []}
 
     with Timer("refactor_pipeline") as _pipeline_timer:
         # Step 1: Detect files (session changes or full project)
@@ -589,6 +717,10 @@ def refactor_pipeline(
             report["detectors"] = _skipped_detectors(
                 SKIP_NO_MATCHING_FILES, SKIP_NO_MATCHING_FILES
             )
+            record_all_linters_skipped(
+                linter_report, [], SKIP_NO_MATCHING_FILES
+            )
+            _finalize_linter_report(report, linter_report)
             LOG.info("No files to analyse; nothing to analyze")
             report["timing"] = _pipeline_timer.to_dict()
             return report
@@ -616,6 +748,10 @@ def refactor_pipeline(
                 dry_run=dry_run,
             )
         report["auto_fix"] = auto_fix_result
+        for section in ("linters", "skipped"):
+            linter_report.setdefault(section, []).extend(
+                auto_fix_result.get(section, []) or []
+            )
         report["summary"]["auto_fixed"] = len(auto_fix_result["fixed_findings"])
 
         if auto_fix_result["fixes_applied"]:
@@ -633,8 +769,10 @@ def refactor_pipeline(
                 no_linter=no_linter,
                 no_llm=no_llm,
                 detectors=detectors,
+                linter_report=linter_report,
             )
         report["detectors"] = detectors
+        _finalize_linter_report(report, linter_report)
         report["smells_detected"] = smells
         report["summary"]["total_smells"] = len(smells)
 
@@ -903,6 +1041,39 @@ def _main(argv: list[str] | None = None) -> int:
             print("Detectors:      not reported")
         else:
             print(f"Detectors:      {format_detector_status(detectors)}")
+        linters = report.get("linters", [])
+        skipped = report.get("skipped", [])
+        print(
+            f"Linters ran:    {summary.get('linters_ran', 0)} "
+            f"(skipped {summary.get('linters_skipped', 0)})"
+        )
+        if linters:
+            print("\nLinters probed:")
+            for entry in linters:
+                status = entry.get("status", "?")
+                reason = entry.get("reason")
+                families = ", ".join(entry.get("families", [])) or "none"
+                detail = f"{status} ({reason})" if reason else status
+                source = entry.get("source")
+                source_note = f", source: {source}" if source else ""
+                print(
+                    f"  - {entry.get('linter', '?')}: {detail}; "
+                    f"families: {families}; "
+                    f"files: {entry.get('files', 0)}{source_note}"
+                )
+        else:
+            print("\nLinters probed: none")
+        if skipped:
+            print("\nSkipped:")
+            for entry in skipped:
+                families = ", ".join(entry.get("families", [])) or "none"
+                print(
+                    f"  - {entry.get('linter', '?')} ({families}): "
+                    f"{entry.get('files', 0)} file(s) not linted — "
+                    f"{entry.get('reason', 'unknown')}"
+                )
+        else:
+            print("\nSkipped: none")
         print(f"Auto-fixed:     {summary['auto_fixed']}")
         print(f"Remaining smells: {summary['total_smells']}")
         print(f"Pre-existing:   {summary['pre_existing']}")
