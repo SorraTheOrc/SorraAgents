@@ -62,7 +62,34 @@ Per-criterion status is advisory but informative: a ``met`` parent criterion is
 never reported as an uncovered gap, and a ``modified`` criterion is surfaced in
 the review result with its ``original_text`` and ``justification``.
 
-Related work item: SA-0MSLRVQIF0040GAM
+Parent-AC coverage marker contract
+----------------------------------
+A planned child may declare which of its parent's acceptance criteria it covers
+with a bold marker line anywhere in its description::
+
+    **Covers parent AC:** 1, 4, 6
+
+Positions are **1-based indices into the parent's reviewed AC order** — the
+same order ``run_coverage_review()`` reports as ``parent_acs`` (``wl ac`` table
+rows when the store is migrated, prose bullets otherwise). The label is
+case-insensitive and accepts an optional plural ``ACs``; tokens are comma or
+whitespace separated, may carry an optional ``AC`` prefix (``AC1`` / ``AC 4``),
+and may be inclusive ranges with a hyphen or en dash (``1-3`` / ``1–3``).
+Marked positions are trusted over prose similarity and pre-seeded as covered
+before :func:`compute_coverage`: a fully marker-covered parent yields
+``recommendation == "proceed"`` and no generated stubs. Out-of-range or
+unparseable tokens are ignored with a ``warnings`` entry while the valid
+siblings in the same marker still apply.
+
+Generated coverage stubs are tagged ``coverage-stub``, reported separately as
+``stub_children``, excluded from the comparison, and never advance the parent.
+:func:`apply_coverage_review` is a pure gate: no path writes a stage (including
+``auto_close``, which no longer advances the parent and returns no ``advanced``
+key). Callers own the stage advance after a ``proceed``.
+
+Full contract and caller notes: ``docs/dev/ac-coverage-marker-contract.md``.
+
+Related work items: SA-0MSLRVQIF0040GAM, WL-0MXMRFD8G000J3NH
 """
 
 from __future__ import annotations
@@ -565,18 +592,26 @@ def parse_parent_ac_markers(
     """Parse declared parent-AC coverage from a child description.
 
     A planned child declares which of its parent's acceptance criteria it
-    covers with a bold marker line::
+    covers with a bold marker line anywhere in its description::
 
         **Covers parent AC:** 1, 4, 6
 
-    The label is case-insensitive and tolerates an optional plural ``ACs``.
-    Tokens may be comma or whitespace separated, carry an optional ``AC``
-    prefix (``AC1`` / ``AC 4``), or be an inclusive numeric range with a
-    hyphen or en dash (``1-3`` / ``1–3``). Positions are **1-based indices
-    into the parent's reviewed acceptance-criteria order** — the same order
+    The label is case-insensitive and tolerates an optional plural ``ACs`` and
+    an optional colon inside or after the bold span. Tokens may be comma or
+    whitespace separated, carry an optional ``AC`` prefix (``AC1`` / ``AC 4``),
+    or be an inclusive numeric range with a hyphen or en dash (``1-3`` /
+    ``1–3``, including spaced ``1 - 3``). Positions are **1-based indices into
+    the parent's reviewed acceptance-criteria order** — the same order
     ``run_coverage_review()`` reports as ``parent_acs`` (table rows when the
     store is migrated, prose bullets otherwise), so one grammar works for
-    both stores.
+    both stores. Multiple marker lines are combined and positions are
+    de-duplicated into sorted order.
+
+    Out-of-range positions (``< 1`` or, when supplied, greater than
+    ``ac_count``), invalid ranges and unparseable tokens are ignored with a
+    ``warnings`` entry; valid siblings in the same marker still apply. An
+    absent marker yields empty positions and no warnings, leaving the child on
+    the historical prose-similarity path.
 
     Arguments:
         description: The child work item's description text.
@@ -1440,6 +1475,17 @@ def run_coverage_review(
     store is compared by row identity and an un-migrated one keeps the prose
     similarity behaviour (see :func:`compute_coverage`).
 
+    **Parent-AC coverage markers.** Each evaluated child description is parsed
+    with :func:`parse_parent_ac_markers` for the ``**Covers parent AC:**``
+    contract: positions are 1-based indices into the ``parent_acs`` order this
+    review reports (table rows when migrated, prose bullets otherwise), and
+    marked positions are pre-seeded as covered before :func:`compute_coverage`
+    regardless of prose similarity. Per-child mappings and marker warnings are
+    reported in ``marker_coverage``; warnings are also appended to
+    ``warnings`` prefixed with the child id. Generated ``coverage-stub``
+    children are excluded from the comparison, reported separately in
+    ``stub_children``, and never advance the parent.
+
     Fails closed: when the parent has an ``## Acceptance Criteria`` section but
     no AC entries could be parsed, the recommendation is ``"stop"`` (with a
     warning) instead of a vacuous ``fully_covered: true``. An absent or empty
@@ -1956,10 +2002,19 @@ def apply_coverage_review(
         AC restates the uncovered parent AC (tagged ``coverage-stub``); a
         comment records the closure and states the generated stubs must be
         planned or replaced before the parent can advance. Because the review
-        is a pure gate there is no stage write on this path either.
+        is a pure gate there is no stage write on this path either: the parent
+        is left at its current stage (``auto_close`` does not advance).
       - ``stop``       — unresolvable conflicts (including a child set that is
         only or partly generated coverage stubs) are recorded in a comment; the
         item is left untouched.
+
+    **Caller contract (behaviour change).** No path writes a stage: callers own
+    the stage advance, and may advance only after a ``proceed`` (never on
+    ``auto_close`` until the generated stubs have been planned or replaced).
+    The returned dict has ``action``, ``created_children``, ``conflicts`` and
+    the raw ``review``; there is **no ``advanced`` key** — the earlier
+    ``advanced: False`` outcome for ``auto_close`` is observed as the parent's
+    stage being unchanged (no ``wl update``), not as a result field.
 
     Idempotent: re-running does not create duplicate children or comments, and
     a fully covered tree reports ``proceed``. ``modified`` criteria found in the
