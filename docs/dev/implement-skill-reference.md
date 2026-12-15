@@ -2401,6 +2401,34 @@ Recovery from the manual-push comment:
 git push origin <branch>:refs/heads/dev
 ```
 
+### Dev-push child lifetime (SA-0MX4SKIZG003082B)
+
+`start_new_session=True` keeps the push tree killable on timeout, but a
+detached child must never outlive its `finish`. On 2026-11-20 a `finish` that
+exited left its `git push origin <branch>:refs/heads/dev` child orphaned to
+PID 1, running the pre-push `run_tests.py --scope full` against the worktree
+and contributing a false `reason: infrastructure` red gate.
+
+`git_push_to_dev()` therefore registers the push child in
+`_live_push_children` for the window in which it is in flight;
+`_terminate_push_child()` / `_terminate_live_push_children()` kill the child's
+process group (SIGKILL) and reap it, always unregistering the handle. The
+sweep runs on every exit path:
+
+- in `git_push_to_dev()` when `communicate()` returns (the child has exited
+  and been reaped), on a timeout (`PushTimeoutError`), and on any other
+  exception raised while the child is in flight;
+- in `phase_finish()`'s `finally`, covering success, classified aborts and
+  unexpected exceptions;
+- in `_handle_signal_cleanup()` (SIGINT/SIGTERM), before any worktree
+  teardown.
+
+Everything else about the push is unchanged: the pre-push full-suite gate,
+the push timeout, post-push verification and the lost-race
+rebuild-before-retry path behave as before, and the pre-push hook itself is
+not modified. Pinned by
+`skill/implement/tests/test_finish_push_child_lifetime.py`.
+
 ### Push transport retry (SA-0MVSJX5HS002DJHI AC4, SA-0MW22SEMV00230O5 AC1)
 
 A transient transport close — `Connection to <host> closed by remote host`,

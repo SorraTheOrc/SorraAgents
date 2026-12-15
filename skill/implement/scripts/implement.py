@@ -759,6 +759,19 @@ def _handle_signal_cleanup(signum: int) -> None:
                         signame, wid, exc,
                     )
 
+        # A detached dev-push child must never outlive this finish: kill it
+        # (and its pre-push hook tree) before any worktree teardown so an
+        # orphaned push cannot keep running the full suite against a finish
+        # that has exited (SA-0MX4SKIZG003082B).
+        try:
+            _terminate_live_push_children(f"signal {signame}")
+        except Exception as exc:  # noqa: BLE001 - never block signal cleanup
+            LOG.error(
+                "Failed to terminate live dev-push children on %s: %s",
+                signame,
+                exc,
+            )
+
         if deferred:
             LOG.info(
                 "Signal cleanup: worktree removal deferred (%s); the session "
@@ -7117,6 +7130,130 @@ def _kill_process_group(pid: int) -> None:
         pass
 
 
+#: Live dev-push children owned by this process (SA-0MX4SKIZG003082B).
+#:
+#: ``git_push_to_dev`` spawns its ``git push`` child in its own session /
+#: process group so a timeout can kill the whole pre-push hook tree
+#: (``run_tests.py`` and its children). That detachment must never let the
+#: child *outlive the finish*: a killed or aborted finish would otherwise
+#: leave the push orphaned to PID 1, running the full suite against a worktree
+#: whose finish already exited (the 2026-11-20 incident). Each child is
+#: registered for exactly the window it is in flight, and every exit path —
+#: ``git_push_to_dev`` returning/raising, ``phase_finish`` returning/raising,
+#: and the SIGINT/SIGTERM cleanup — terminates and reaps whatever is still
+#: registered.
+_live_push_children: list[Any] = []
+
+#: Seconds to wait for a terminated dev-push child to be reaped before
+#: escalating from a process-group SIGKILL to the direct child handle.
+PUSH_CHILD_REAP_TIMEOUT = 10
+
+
+def _register_live_push_child(proc: Any) -> None:
+    """Track an in-flight dev-push child so it can never become an orphan."""
+    _live_push_children.append(proc)
+
+
+def _unregister_live_push_child(proc: Any) -> None:
+    """Stop tracking *proc* (it exited, or has just been terminated)."""
+    try:
+        _live_push_children.remove(proc)
+    except ValueError:
+        pass
+
+
+def _live_push_child_count() -> int:
+    """Number of dev-push children still registered (diagnostics/tests)."""
+    return len(_live_push_children)
+
+
+def _terminate_push_child(proc: Any, reason: str = "finish exit") -> bool:
+    """Terminate and reap one dev-push child unless it has already exited.
+
+    The child is spawned in its own session, so killing its process group
+    also reaps the pre-push hook's ``run_tests.py`` tree. The handle is always
+    unregistered, whether or not it was still alive.
+
+    Args:
+        proc: The ``subprocess.Popen`` handle (or a test double).
+        reason: Human-readable cause, logged for the audit trail.
+
+    Returns:
+        True when a live child was signalled, False when it had already exited
+        or could not be inspected.
+    """
+    try:
+        if getattr(proc, "returncode", None) is not None:
+            return False
+        poll = getattr(proc, "poll", None)
+        try:
+            if callable(poll) and poll() is not None:
+                return False
+        except Exception:  # noqa: BLE001 - a failing poll must not force a kill
+            return False
+        pid = getattr(proc, "pid", None)
+        if pid:
+            LOG.warning(
+                "Terminating live dev-push child pid=%s (%s): an orphaned "
+                "push must never outlive its finish.",
+                pid,
+                reason,
+            )
+            _kill_process_group(pid)
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=PUSH_CHILD_REAP_TIMEOUT)
+            except TypeError:
+                # Test doubles whose ``wait`` takes no timeout argument.
+                wait()
+            except subprocess.TimeoutExpired:
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                        wait(timeout=PUSH_CHILD_REAP_TIMEOUT)
+                    except Exception:  # noqa: BLE001 - best effort
+                        LOG.error(
+                            "Dev-push child pid=%s did not exit after "
+                            "SIGKILL (%s).",
+                            pid,
+                            reason,
+                        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - cleanup must never raise
+        LOG.error("Failed to terminate dev-push child (%s): %s", reason, exc)
+        return False
+    finally:
+        _unregister_live_push_child(proc)
+
+
+def _terminate_live_push_children(reason: str) -> int:
+    """Terminate and reap every registered dev-push child.
+
+    Called from ``phase_finish``'s exit and the SIGINT/SIGTERM cleanup so no
+    dev-push child survives the finish that spawned it
+    (SA-0MX4SKIZG003082B).
+
+    Args:
+        reason: Human-readable cause for the log line.
+
+    Returns:
+        The number of children that were still alive and signalled.
+    """
+    terminated = 0
+    for proc in _live_push_children:
+        if _terminate_push_child(proc, reason):
+            terminated += 1
+    if terminated:
+        LOG.warning(
+            "Terminated %d live dev-push child(ren) (%s).",
+            terminated,
+            reason,
+        )
+    return terminated
+
+
 #: The remote every framework push resolves through (SA-0MVX35ABT000I1PD AC1).
 #:
 #: Framework pushes ALWAYS use the configured remote **name** — never a path
@@ -8425,13 +8562,21 @@ def git_push_to_dev(
                 start_new_session=True,  # new process group
                 env=child_env,
             )
+            # Registered for the in-flight window only: every exit from this
+            # block terminates (or has already awaited) the child, so a
+            # detached push can never outlive the finish that spawned it
+            # (SA-0MX4SKIZG003082B).
+            _register_live_push_child(proc)
             try:
                 _stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 # Kill the entire process group so orphaned hook children don't
                 # survive and deadlock subsequent push attempts.
-                _kill_process_group(proc.pid)
-                proc.wait()
+                try:
+                    _kill_process_group(proc.pid)
+                    proc.wait()
+                finally:
+                    _unregister_live_push_child(proc)
                 LOG.error(
                     "git push to dev timed out after %d s (pre-push hook still "
                     "running).",
@@ -8442,6 +8587,18 @@ def git_push_to_dev(
                 raise PushTimeoutError(
                     commit_hash or "unknown", branch, timeout,
                 ) from None
+            except BaseException:
+                # Any other interruption (an unexpected exception, or a
+                # KeyboardInterrupt raised instead of the signal handler)
+                # must not leave the detached push child running the pre-push
+                # full suite against a worktree whose finish is aborting
+                # (SA-0MX4SKIZG003082B). The signal handler covers SIGINT/
+                # SIGTERM itself; this is the in-process backstop.
+                _terminate_push_child(proc, "git_push_to_dev aborted")
+                raise
+            # The child has exited and been reaped by ``communicate``; it is
+            # no longer in flight.
+            _unregister_live_push_child(proc)
             stderr_str = stderr.decode(errors="replace").strip()
             if proc.returncode == 0:
                 # Success: surface the pre-push hook's output (AC3). It was
@@ -16002,6 +16159,12 @@ def phase_finish(
             _record_main_checkout_verify=_record_main_checkout_verify,
         )
     finally:
+        # A dev-push child never outlives its finish (SA-0MX4SKIZG003082B):
+        # terminate and reap anything still in flight before the lock is
+        # released and control returns — success, classified abort and
+        # unexpected exception alike. The SIGINT/SIGTERM handler runs the same
+        # sweep before ``os._exit``.
+        _terminate_live_push_children("finish exit")
         # Released on EVERY exit path from the critical section (success, a
         # classified abort, an unexpected exception): the kernel also releases
         # the flock if this process dies, and the signal handler releases it
