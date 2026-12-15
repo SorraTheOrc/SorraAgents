@@ -99,15 +99,35 @@ being unchanged (no `wl update`), not through a result field.
 Generated stubs also carry the `coverage-stub` tag and are excluded from AC
 comparison and from "all children terminal ⇒ advance parent" progress
 accounting through the shared, status-independent `is_coverage_stub_child()`
-predicate (mirroring `is_triage_generated_child()`). Consumer wiring in
-`implement.py` is tracked by the linked follow-up
-(`SA-0MXO84YZW002WS4M`, SorraAgents).
+predicate (mirroring `is_triage_generated_child()`).
+
+## `implement.py` excludes coverage stubs from parent advancement
+
+`skill/implement/scripts/implement.py` imports `is_coverage_stub_child()` and
+`COVERAGE_STUB_EXCLUSION_REASON` from `skill/shared/tree_coverage.py` (single
+source of truth) and treats a `coverage-stub` child as generated, non-planned
+work (WL-0MXORV0IA003PTAU):
+
+- `phase_parent` excludes coverage-stub children from the terminal-child
+  accounting that drives "all children terminal ⇒ advance the parent";
+- a parent whose only direct children are coverage stubs is never advanced
+  (no stage write) — the stubs must be planned or replaced first;
+- a parent whose real (non-stub) children are terminal still advances, and
+  stubs neither hold it back nor satisfy its completion;
+- the parent and drive reports name the excluded stubs separately under
+  `stub_children` (the same shape as the review's `stub_children`: `id`,
+  `title`, `reason`), and the parent summary comment lists them under
+  "Generated coverage stubs (not planned work, excluded from advancement)";
+- `_classify_child` returns `skip-coverage-stub` for a tagged stub and
+  `_next_child_to_implement` never returns one or counts a terminal stub as a
+  satisfied blocker. Stub identity is the tag, status-independent.
 
 ## Plan-skill authoring rule
 
 The plan skill's authoring rule — write the marker when creating feature
 children — is carried by the linked follow-up work item (`SA-0MXO84YZW002WS4M`,
-SorraAgents, which also covers the `implement.py` consumer half); no plan-skill
+SorraAgents, now scoped to the plan-skill writer half only — the `implement.py`
+consumer half landed with WL-0MXORV0IA003PTAU); no plan-skill
 file is edited by this documentation slice. The reader half and the marker
 contract are delivered here in `skill/shared/tree_coverage.py`.
 
@@ -138,3 +158,5 @@ no `CLI.md`. No `CLI.md` update was required.
 - `apply_coverage_review()` — pure-gate caller contract and `auto_close`
   no-advance behaviour.
 - `is_coverage_stub_child()` — tag-based stub predicate for consumers.
+- `skill/implement/scripts/implement.py` — parent-phase exclusion, stub-only
+  no-advance and `stub_children` reporting.

@@ -112,6 +112,13 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # ``Timer`` from it at module load for timing instrumentation.
     real_timing = (_REPO_ROOT / "skill" / "shared" / "timing.py").read_text()
     (skill_pkg / "shared" / "timing.py").write_text(real_timing)
+    # Provide the shared coverage-stub predicate (WL-0MXORV0IA003PTAU) —
+    # implement.py imports is_coverage_stub_child /
+    # COVERAGE_STUB_EXCLUSION_REASON from tree_coverage at module load.
+    real_tc_cov = (
+        _REPO_ROOT / "skill" / "shared" / "tree_coverage.py"
+    ).read_text()
+    (skill_pkg / "shared" / "tree_coverage.py").write_text(real_tc_cov)
     # Provide the per-work-item lock module (SA-0MVQ5AXLF002PAQ3) —
     # implement.py imports WorkItemLock from it at module load.
     real_wil = (

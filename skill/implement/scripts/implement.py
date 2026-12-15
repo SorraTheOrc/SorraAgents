@@ -154,6 +154,10 @@ try:
         resolve_worklog_flags,
     )
     from shared.timing import Timer
+    from shared.tree_coverage import (
+        COVERAGE_STUB_EXCLUSION_REASON,
+        is_coverage_stub_child,
+    )
     from shared.work_item_lock import (
         ENV_LOCK_TOKEN,
         WorkItemLock,
@@ -523,6 +527,12 @@ ACTION_SKIP_BLOCKED = "skip-blocked"
 #: (LP-0MWZO40DI00701SY). Like ``skipped-held`` this is a soft wait: the
 #: child is reported, never spawned, and never counted as a failure.
 ACTION_SKIP_NOT_BEFORE = "skip-not-before"
+#: Report action for a child auto-created by the AC coverage review
+#: (``coverage-stub`` tag, ``is_coverage_stub_child``). A generated stub is not
+#: planned work: it is reported separately, never started, and never counted
+#: in the terminal-child accounting that advances the parent
+#: (WL-0MXORV0IA003PTAU, parent epic WL-0MXMHJ50U009D4KH AC3).
+ACTION_SKIP_COVERAGE_STUB = "skip-coverage-stub"
 #: Transport labels recorded on every ``children_driven`` entry, so a
 #: ``--json`` consumer can tell a pane-driven child from a headless one
 #: (SA-0MVPHZ1CI0045QR0 AC5). ``pane_id`` is ``None`` for the headless path.
@@ -2975,6 +2985,9 @@ def _classify_child(
 
     Returns one of:
       - ``"skip-terminal"`` — already in a terminal state; never re-implemented.
+      - ``"skip-coverage-stub"`` — auto-created by the AC coverage review
+        (``coverage-stub`` tag); generated work, reported separately and never
+        started or counted towards parent advancement.
       - ``"skipped-held"`` — a live holder owns the child's per-work-item
         lock (another driver/session); reported, never raced.
       - ``"skip-in-progress"`` — claimed by another agent; reported, not clobbered.
@@ -3011,6 +3024,8 @@ def _classify_child(
         The classification string.
     """
     status = str(child.get("status", ""))
+    if is_coverage_stub_child(child):
+        return ACTION_SKIP_COVERAGE_STUB
     if _is_terminal_child(child):
         return "skip-terminal"
     if _probe_child_lock(str(child.get("id", ""))) is not None:
@@ -3127,13 +3142,15 @@ def _next_child_to_implement(
     terminal_ids = {
         str(c.get("id"))
         for c in children
-        if _is_terminal_child(c)
+        if _is_terminal_child(c) and not is_coverage_stub_child(c)
     }
     for child in children:
         cid = str(child.get("id", ""))
         action = _classify_child(child, blockers_map.get(cid, []), children)
         if action == "skip-terminal":
             continue
+        if action == ACTION_SKIP_COVERAGE_STUB:
+            continue  # generated coverage stub: not planned work
         if action == ACTION_SKIPPED_HELD:
             continue  # a live holder owns it; never a second session
         if action == "skip-in-progress":
@@ -18785,8 +18802,12 @@ def phase_parent(
        SA-0MW74IKJE008JXDQ); blocked by a non-terminal sibling or by a
        same-project item outside the epic → not startable (reported);
        otherwise → implementable.
-    6. All children terminal → advance the parent to ``completed``/``in_review``
-       (existing Step 5.1 advancement retained) and comment a per-child summary.
+    6. All real (non-coverage-stub) children terminal → advance the parent to
+       ``completed``/``in_review`` (existing Step 5.1 advancement retained) and
+       comment a per-child summary. Generated ``coverage-stub`` children are
+       excluded from terminal accounting, reported separately under
+       ``stub_children``, and a stub-only child set never advances the parent
+       (WL-0MXORV0IA003PTAU).
     7. Otherwise → start the next startable child (claim + worktree via
        ``phase_start``) and report the worktree path; the caller implements
        that child with the standard workflow (``implement.py finish
@@ -18863,6 +18884,23 @@ def phase_parent(
     # descendants (SA-0MX61INXG008DAGV AC1/AC2).
     children, descendants = wl_direct_children(work_item_id)
     report["descendants"] = _descendant_summaries(descendants)
+    # Generated coverage stubs (``is_coverage_stub_child``) are not planned
+    # work: they are reported separately and excluded from the terminal-child
+    # accounting that drives parent advancement (WL-0MXORV0IA003PTAU).
+    stub_children = [
+        {
+            "id": str(child.get("id", "")),
+            "title": child.get("title", ""),
+            "reason": COVERAGE_STUB_EXCLUSION_REASON,
+        }
+        for child in children
+        if is_coverage_stub_child(child)
+    ]
+    real_children = [
+        child for child in children if not is_coverage_stub_child(child)
+    ]
+    if stub_children:
+        report["stub_children"] = stub_children
 
     # ── Step 3.5: Outbound (depends-on) gate for the invoked item ──
     # The parent's OWN outbound edges and its own ``blocked`` status are
@@ -19136,7 +19174,7 @@ def phase_parent(
     child_ids = {str(c.get("id")) for c in children}
     terminal_ids = {
         str(c.get("id")) for c in children
-        if _is_terminal_child(c)
+        if _is_terminal_child(c) and not is_coverage_stub_child(c)
     }
     pending_ids: list[str] = []
     blocked_ids: list[str] = []
@@ -19405,6 +19443,16 @@ def phase_parent(
             child_results.append({
                 "id": cid, "title": title,
                 "action": "skipped-terminal",
+                "status": child.get("status", ""),
+            })
+            continue
+
+        if action == ACTION_SKIP_COVERAGE_STUB:
+            # Generated coverage stub: reported separately (``stub_children``)
+            # and never started or counted towards parent advancement.
+            child_results.append({
+                "id": cid, "title": title,
+                "action": ACTION_SKIP_COVERAGE_STUB,
                 "status": child.get("status", ""),
             })
             continue
@@ -19717,7 +19765,28 @@ def phase_parent(
             first.get("operator_action") or {},
         )
 
-    # ── Step 7: Advance only when every child is terminal ──────────
+    # ── Step 7: Advance only when every real child is terminal ─────
+    # A coverage-stub-only child set is never planned work, so it can never
+    # advance the parent: report the stubs and leave the stage unchanged.
+    if not real_children:
+        report["parent_advanced"] = False
+        report["message"] = (
+            f"{work_item_id} has only generated coverage-stub children "
+            f"({', '.join(s['id'] for s in stub_children)}): generated "
+            "coverage stubs must be planned or replaced before the parent "
+            "can advance."
+        )
+        report["children_processed"] = child_results
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print()
+            print("=" * 60)
+            print(f"  \u23f3 {report['message']}")
+            print("=" * 60)
+            print()
+        return report
+
     if pending_ids or no_work_ids or not_before_ids:
         reasons: list[str] = []
         if no_work_ids:
@@ -19809,13 +19878,22 @@ def phase_parent(
     # audit-ready parent churn once more (and can invalidate a fresh audit's
     # window, SA-0MTHC710X003ORZM). No persisted audit can exist on a
     # non-terminal parent, so this reordering is behaviour-neutral.
+    stub_note = ""
+    if stub_children:
+        stub_lines = "\n".join(
+            f"- {stub['id']} ({stub['title']})" for stub in stub_children
+        )
+        stub_note = (
+            "\n\nGenerated coverage stubs (not planned work, excluded from "
+            f"advancement):\n{stub_lines}"
+        )
     if not already_terminal:
         wl_add_comment(
             work_item_id,
             f"All children of {work_item_id} are in a terminal stage. "
             f"Advancing the parent to in_review.\n\n"
             f"Children processed:\n{child_summary}\n\n"
-            f"Per-child summary:\n{summary}",
+            f"Per-child summary:\n{summary}{stub_note}",
         )
         try:
             # Direct terminal durable write (phase_parent is not wrapped in a
@@ -19850,7 +19928,7 @@ def phase_parent(
             f"All children of {work_item_id} are in a terminal stage. "
             f"Parent is already in a terminal state ({parent_status}).\n\n"
             f"Children processed:\n{child_summary}\n\n"
-            f"Per-child summary:\n{summary}",
+            f"Per-child summary:\n{summary}{stub_note}",
         )
     report["parent_advanced"] = True
     report["message"] = (
@@ -23865,6 +23943,12 @@ def phase_drive(
                 f"`implement.py parent {work_item_id}` failed (see logs)."
             )
             break
+
+        # Generated coverage stubs the parent excluded are named separately so
+        # a ``drive --json`` consumer can see what was set aside
+        # (WL-0MXORV0IA003PTAU).
+        if parent_report.get("stub_children"):
+            report["stub_children"] = list(parent_report["stub_children"])
 
         # A refused start the parent skipped (no dependants) is forwarded so
         # the continued chain still names the child needing operator action
