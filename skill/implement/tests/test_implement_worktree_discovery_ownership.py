@@ -3,9 +3,8 @@
 Test-first slice **SA-0MX3F2XO3001HSYH** (parent **SA-0MX3DNVAQ0094JCB**).
 The behaviour under test is implemented by the sibling slices
 **SA-0MX3F3DF9003ZWW4** (ownership-aware discovery — landed) and
-**SA-0MX3F4YRN0044Y7L** (``_remove_finished_worktree`` owner refusal); every
-expectation that is red on the pre-fix tree is marked ``xfail(strict=True)``
-until the matching slice lands and removes its marker.
+**SA-0MX3F4YRN0044Y7L** (``_remove_finished_worktree`` owner refusal — landed
+by **SA-0MX3F4PRD003E8PU**), whose ``xfail(strict=True)`` marker is removed.
 
 Contract pinned here:
 
@@ -57,14 +56,6 @@ ITEM_ID = "SA-DISCOVERITEM1"
 OTHER_ID = "SA-DISCOVEROTH2"
 PARENT_ID = "SA-DISCOVERPAR3"
 CHILD_ID = "SA-DISCOVERCHD4"
-
-#: Reason shared by the removal pre-fix baselines (slice
-#: SA-0MX3F4YRN0044Y7L still pending).
-_XFAIL_REMOVAL = (
-    "pre-fix baseline; marker removed when SA-0MX3F4YRN0044Y7L lands "
-    "(removal owner refusal)"
-)
-
 
 # ---------------------------------------------------------------------------
 # Real-git fixtures: a main checkout plus linked worktrees
@@ -316,7 +307,6 @@ def test_multi_match_fallback_is_lexicographically_first_and_deterministic(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REMOVAL)
 def test_remove_finished_worktree_refuses_a_foreign_owner(repo: Path):
     """A tree whose state file records another item is retained, not removed."""
     foreign = _add_tree(
@@ -363,6 +353,55 @@ def test_remove_finished_worktree_removes_matching_owner(repo: Path):
 
     assert result["removed"] is True, result
     assert not own.exists()
+
+
+def test_remove_finished_worktree_without_state_file_keeps_removing(
+    repo: Path,
+):
+    """No readable state file: today's gates apply unchanged and removal runs."""
+    stateless = _add_tree(
+        repo,
+        _worktrees_dir(repo) / f"wl-{ITEM_ID}-stateless",
+        "wl-stateless",
+    )
+
+    with patch.object(
+        implement,
+        "cleanup_worktree_processes",
+        return_value={"method": "stub", "terminated": 0, "warning": ""},
+    ):
+        result = implement._remove_finished_worktree(
+            ITEM_ID, str(stateless), repo_root=str(repo)
+        )
+
+    assert result["removed"] is True, result
+    assert not result.get("retained_other_item")
+    assert not stateless.exists()
+
+
+def test_remove_finished_worktree_with_corrupt_state_file_keeps_removing(
+    repo: Path,
+):
+    """An unreadable state file is not evidence of foreign ownership."""
+    corrupt = _add_tree(
+        repo,
+        _worktrees_dir(repo) / f"wl-{ITEM_ID}-corrupt",
+        "wl-corrupt",
+        corrupt_state=True,
+    )
+
+    with patch.object(
+        implement,
+        "cleanup_worktree_processes",
+        return_value={"method": "stub", "terminated": 0, "warning": ""},
+    ):
+        result = implement._remove_finished_worktree(
+            ITEM_ID, str(corrupt), repo_root=str(repo)
+        )
+
+    assert result["removed"] is True, result
+    assert not result.get("retained_other_item")
+    assert not corrupt.exists()
 
 
 # ---------------------------------------------------------------------------

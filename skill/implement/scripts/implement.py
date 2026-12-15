@@ -18523,6 +18523,7 @@ def phase_cleanup(
     report["removed"] = bool(outcome.get("removed"))
     report["already_absent"] = bool(outcome.get("already_absent"))
     report["retained_dirty"] = bool(outcome.get("retained_dirty"))
+    report["retained_other_item"] = bool(outcome.get("retained_other_item"))
     # "No state file remains at the path" — true after a removal and for an
     # already-absent tree (``_remove_finished_worktree`` clears the stale file
     # in both cases, so a repeat run can never resume a dead tree).
@@ -22650,10 +22651,14 @@ def _remove_finished_worktree(
 
     1. the path is known and exists (an absent tree is a reported no-op
        success: ``already_absent``),
-    2. the tree holds no uncommitted work
+    2. a readable state file must not record a different work item — a
+       foreign-owned tree belongs to that item's session and is retained
+       (``retained_other_item``); an absent or unreadable state file keeps
+       today's behaviour,
+    3. the tree holds no uncommitted work
        (:func:`_worktree_has_uncommitted_changes`, untracked included) —
        uncommitted work is never discarded,
-    3. :func:`_remove_worktree`'s own gates refuse the repository root and any
+    4. :func:`_remove_worktree`'s own gates refuse the repository root and any
        tree with a ``.git/`` directory.
 
     ``cleanup_worktree_processes`` runs first so a stray ``wl`` process cannot
@@ -22669,8 +22674,8 @@ def _remove_finished_worktree(
 
     Returns:
         A result dict with ``removed``, ``already_absent``,
-        ``retained_dirty``, ``refused``, ``removed_state``, ``path``,
-        ``reason`` and (when retained) ``remedy``.
+        ``retained_dirty``, ``retained_other_item``, ``refused``,
+        ``removed_state``, ``path``, ``reason`` and (when retained) ``remedy``.
     """
     result: dict[str, Any] = {
         "work_item_id": work_item_id,
@@ -22679,6 +22684,7 @@ def _remove_finished_worktree(
         "removed": False,
         "already_absent": False,
         "retained_dirty": False,
+        "retained_other_item": False,
         "refused": False,
         "removed_state": False,
         "reason": "",
@@ -22692,6 +22698,26 @@ def _remove_finished_worktree(
         result["reason"] = "worktree already absent"
         if worktree_path:
             remove_state(worktree_path)
+        return result
+
+    # Ownership gate: a tree whose state file records a different work item
+    # belongs to that item's session and must never be removed here. An absent
+    # or unreadable state file is not evidence of a foreign owner, so the
+    # existing gates below apply unchanged.
+    state = read_state(worktree_path)
+    if (
+        state is not None
+        and state.work_item_id
+        and state.work_item_id != work_item_id
+    ):
+        result["retained_other_item"] = True
+        result["reason"] = (
+            f"worktree belongs to {state.work_item_id}, not {work_item_id}"
+        )
+        result["remedy"] = (
+            f"run cleanup for {state.work_item_id}, or pass "
+            f"--worktree-path pointing at {work_item_id}'s own worktree"
+        )
         return result
 
     if _worktree_has_uncommitted_changes(worktree_path):

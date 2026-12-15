@@ -1283,9 +1283,14 @@ below) — every deferred caller:
 
 1. the path is known and exists — an absent tree is a reported no-op
    (`already_absent: true`, `removed: false`), so a repeat run is idempotent;
-2. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
+2. a readable `.implement_state.json` must not record a *different* work item
+   — a foreign-owned tree belongs to that item's session, so it is retained
+   (`retained_other_item: true`) with a remedy naming the owner; an absent or
+   unreadable state file is not evidence of a foreign owner and keeps today's
+   behaviour;
+3. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
    never discarded and the tree is retained (`retained_dirty: true`);
-3. `cleanup_worktree_processes` runs first (self-exclusion contract
+4. `cleanup_worktree_processes` runs first (self-exclusion contract
    SA-0MVJC5KNT0044L2B), then `_remove_worktree` with its own repo-root and
    `.git/`-directory safety gates; `remove_state` runs last.
 
