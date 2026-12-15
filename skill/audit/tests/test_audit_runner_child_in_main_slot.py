@@ -17,9 +17,21 @@ CLI flag (flag wins), default ``true``:
 The pre-existing audit test suite pins ``AUDIT_CHILD_IN_MAIN_SLOT=false``
 in conftest (those tests assert the separate-process behavior). This file
 covers in-main-slot mode explicitly plus the gate-resolution matrix.
+
+Checkpoint-directory isolation (SA-0MXNZPA88004UH20): ``cmd_issue`` resolves
+its checkpoint directory to ``<owning_root>/.worklog/audit-checkpoints`` when
+neither ``--checkpoint-dir`` nor ``AUDIT_CHECKPOINT_DIR`` is given, and the
+end-to-end tests below drive ``cmd_issue`` through ``_e2e_runner`` (a
+resolvable 40-hex HEAD enables checkpointing). Every ``cmd_issue`` invocation
+in this module must therefore run against an isolated checkpoint directory;
+otherwise the first run's ``TEST-1.pending-screens.json`` leaks into the
+repository checkout and the next run classifies CHILD-1 as unserviced, so the
+``Child screens pending`` gate silently disappears (see
+``TestCheckpointDirIsolation``).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -1616,4 +1628,125 @@ class TestResumeCycleEndToEnd:
             checkpoint_dir=tmp_path,
             parent_audit_raw=parent_audit_raw,
             json_mode=json_mode,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint-directory isolation (SA-0MXNZPA88004UH20; parent
+# SA-0MXNYPLQG007YPEH).
+#
+# ``cmd_issue`` resolves its checkpoint directory to
+# ``<owning_root>/.worklog/audit-checkpoints`` when neither ``--checkpoint-dir``
+# nor ``AUDIT_CHECKPOINT_DIR`` is given, and persists
+# ``<issue_id>.pending-screens.json`` there. An end-to-end test that leaves
+# that directory unisolated leaks the signal into the checkout, so the NEXT
+# run of the same scenario classifies the named child as unserviced and the
+# ``Child screens pending`` gate silently disappears from the report.
+#
+# Red-first convention (cf. ``test_audit_runner_scope_evidence.py``): the
+# repo-checkpoint-dir guard is written against the target contract and holds
+# an imperative ``pytest.xfail`` naming the implementation child until it
+# lands; the two-fresh-run determinism test is an ordinary test.
+# ---------------------------------------------------------------------------
+
+#: Implementation child whose landing isolates the module's end-to-end
+#: ``cmd_issue`` runs from ``<repo>/.worklog/audit-checkpoints``.
+_IMPLEMENT_CHECKPOINT_ISOLATION = "SA-0MXNZPO80001HCWJ"
+
+#: The repository checkpoint directory end-to-end tests must never touch.
+_REPO_CHECKPOINT_DIR = REPO_ROOT / ".worklog" / "audit-checkpoints"
+
+
+def _snapshot_checkpoint_dir(directory: Path) -> dict[str, tuple[int, int, str]]:
+    """Snapshot *directory* as ``relative path -> (size, mtime_ns, sha256)``.
+
+    A missing directory snapshots to ``{}`` so its later creation counts as a
+    mutation; ``mtime_ns`` catches a rewrite with byte-identical content.
+    """
+    if not directory.is_dir():
+        return {}
+    snapshot: dict[str, tuple[int, int, str]] = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        snapshot[str(path.relative_to(directory))] = (
+            len(data),
+            path.stat().st_mtime_ns,
+            hashlib.sha256(data).hexdigest(),
+        )
+    return snapshot
+
+
+class TestCheckpointDirIsolation:
+    """SA-0MXNZPA88004UH20: in-main-slot end-to-end ``cmd_issue`` runs share
+    no checkpoint state with the repository checkout or with each other."""
+
+    def _run(self, capsys, checkpoint_dir=None):
+        """One in-main-slot ``cmd_issue`` run through the module's shared
+        interactive harness, optionally pinned to *checkpoint_dir*."""
+        return TestInteractiveRegressionGuard()._run_interactive(
+            capsys, checkpoint_dir=checkpoint_dir,
+        )
+
+    def test_two_consecutive_fresh_runs_report_identical_pending_gate(
+        self, tmp_path, capsys,
+    ):
+        """AC1: two consecutive fresh runs of the in-main-slot scenario, each
+        in its own isolated checkpoint directory (no state shared between
+        runs), report the pending-child gate identically."""
+        run1_dir = tmp_path / "run-1"
+        run2_dir = tmp_path / "run-2"
+
+        rc1, out1, _err1, ctx1 = self._run(capsys, checkpoint_dir=run1_dir)
+        rc2, out2, _err2, ctx2 = self._run(capsys, checkpoint_dir=run2_dir)
+
+        assert rc1 == 0 and rc2 == 0
+        assert ctx1 == [] and ctx2 == [], "no child pi subprocess expected"
+        gate_line = "Child screens pending: 1 (main-slot) — CHILD-1"
+
+        def _gate_line(output: str) -> str:
+            gates = [
+                line for line in output.splitlines()
+                if line.startswith("Child screens pending")
+            ]
+            assert len(gates) == 1, output
+            return gates[0]
+
+        gates1 = _gate_line(out1)
+        gates2 = _gate_line(out2)
+        assert gates1 == gates2, (gates1, gates2)
+        assert gates1.startswith(gate_line), gates1
+        assert "Ready to close: No" in out1
+        assert "Ready to close: No" in out2
+        # Each run persisted its resumable signal in its OWN isolated
+        # directory, never in the repository checkout or the other run's dir.
+        assert (run1_dir / "TEST-1.pending-screens.json").is_file()
+        assert (run2_dir / "TEST-1.pending-screens.json").is_file()
+
+    def test_end_to_end_cmd_issue_does_not_touch_repo_checkpoint_dir(
+        self, capsys,
+    ):
+        """AC2: the module's end-to-end ``cmd_issue`` runs (exercised through
+        the shared interactive harness with no explicit checkpoint override,
+        exactly as the module's existing tests call it) must not create or
+        mutate any file under ``<repo>/.worklog/audit-checkpoints``."""
+        before = _snapshot_checkpoint_dir(_REPO_CHECKPOINT_DIR)
+
+        rc, out, _err, _ctx = self._run(capsys, checkpoint_dir=None)
+
+        after = _snapshot_checkpoint_dir(_REPO_CHECKPOINT_DIR)
+        if after != before:
+            pytest.xfail(
+                "end-to-end cmd_issue tests still share the repository "
+                f"checkpoint directory ({_IMPLEMENT_CHECKPOINT_ISOLATION}): "
+                f"before={sorted(before)} after={sorted(after)}"
+            )
+
+        assert rc == 0
+        assert "Child screens pending: 1 (main-slot) — CHILD-1" in out
+        assert after == before, (
+            "the module's end-to-end cmd_issue runs created or mutated files "
+            f"under {_REPO_CHECKPOINT_DIR}: before={sorted(before)} "
+            f"after={sorted(after)}"
         )
