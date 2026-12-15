@@ -125,23 +125,32 @@ work (WL-0MXORV0IA003PTAU):
 ## Plan-skill authoring rule
 
 The plan skill's authoring rule — write the marker when creating feature
-children — is carried by the linked follow-up work item (`SA-0MXO84YZW002WS4M`,
-SorraAgents, now scoped to the plan-skill writer half only — the `implement.py`
-consumer half landed with WL-0MXORV0IA003PTAU); no plan-skill
-file is edited by this documentation slice. The reader half and the marker
-contract are delivered here in `skill/shared/tree_coverage.py`.
+children — lives in `skill/plan/SKILL.md` step 7 (Update work items): every
+child of a parent with acceptance criteria carries the marker line, with
+positions taken from the parent's reviewed AC order (`run_coverage_review()`'s
+`parent_acs`: the `wl ac show` table order when migrated, prose order
+otherwise); a child of a parent with no ACs omits the marker; re-planning
+keeps an existing child's marker positions unchanged. The rule and the child
+description template are pinned by
+`skill/plan/tests/test_plan_ac_marker_rule.py` (SA-0MXO84YZW002WS4M, scoped to
+the plan-skill writer half — the `implement.py` consumer half landed with
+WL-0MXORV0IA003PTAU). The reader half and the marker contract are delivered in
+`skill/shared/tree_coverage.py`.
 
 ## Live verification on `WL-0MXM21EC800532WG`
 
-The live parent's six feature children carry no marker line yet (the writer is
-the linked follow-up), so a read-only re-run of `run_coverage_review()` there
-returns `stop` with no generated stubs and no stage write — inert, never the
-pre-fix eight `Close coverage gap:` stubs. With the markers the follow-up will
-write (a fixture replay of the live ACs and six children in
-`skill/shared/tests/test_tree_coverage.py::TestReplayWL0MXM21EC800532WG`), the
-same review returns `proceed` and `apply_coverage_review()` creates no children.
-Both the marker-less and the marker-declared outcomes are pinned by that
-fixture-replay test class.
+The live capture of the parent's six feature children predates the writer
+rule, so it carries no marker line; a read-only re-run of `run_coverage_review()`
+on that marker-less state returns `stop` with no generated stubs and no stage
+write — inert, never the pre-fix eight `Close coverage gap:` stubs. With the
+markers the writer rule now requires (a fixture replay of the live ACs and six
+children in
+`skill/shared/tests/test_tree_coverage.py::TestReplayWL0MXM21EC800532WG`, and
+the plan-skill writer test
+`skill/plan/tests/test_plan_ac_marker_rule.py`), the same review returns
+`proceed` and `apply_coverage_review()` creates no children. Both the
+marker-less and the marker-declared outcomes are pinned by that fixture-replay
+test class.
 
 ## `CLI.md` check
 

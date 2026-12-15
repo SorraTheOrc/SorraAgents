@@ -240,7 +240,35 @@ on `false`, proceed to steps 5-6. Semantics:
 
    - **Guard:** assert `StatusLifecycle.require_claimed(<work-item-id>)` before any mutation; on resume, `ensure_claimed` first.
    - **Test-first creation**: create test/verification items before implementation items.
-   - `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
+   - **Declare parent-AC coverage in every child of a parent with acceptance
+     criteria:** the child's description must carry the bold marker line
+     `**Covers parent AC:** <positions>` naming the 1-based parent AC positions
+     that child implements. Positions come from the parent's **reviewed AC
+     order** — the order `run_coverage_review()` reports as `parent_acs`: the
+     `wl ac show <work-item-id> --json` table order when the store is
+     migrated, the `## Acceptance Criteria` prose order otherwise. Use the
+     exact line form/grammar from the
+     [AC coverage marker contract](../../docs/dev/ac-coverage-marker-contract.md)
+     (the reader `../shared/tree_coverage.py::parse_parent_ac_markers()` parses
+     it — no new field, no second spelling). A child of a parent with **no**
+     acceptance criteria has nothing to declare: omit the marker line entirely,
+     never write an empty marker. Re-planning a child that already declares its
+     positions keeps them unchanged — never duplicate the marker line or churn
+     positions.
+   - **Child description template** — every feature child of a parent with ACs
+     starts with the marker line before its summary and acceptance criteria:
+
+     ```markdown
+     **Covers parent AC:** 1, 4, 6
+
+     <Feature summary>
+
+     ## Acceptance Criteria
+     - <measurable criterion>
+     ```
+
+   - Create each child with that description:
+     `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
    - Add dependency edges: `wl dep add <DependentId> <PrereqId>` (implementation depends on its test-authoring item).
    - Idempotent: reuse a child with the same canonical name.
 
