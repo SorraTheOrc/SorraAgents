@@ -789,13 +789,25 @@ finish — at which point an unrelated, otherwise-complete item was blocked
 
 `implement.py start` now takes a **read-only** snapshot of the main checkout
 **before claiming** the item (`_main_checkout_pre_check` →
-`_snapshot_main_checkout` + `classify_dirty_tree_relevance`). When the
-checkout holds a tracked-file change that is foreign to the item, the start
-refuses and names every offending path, before any claim or worktree write:
+`_snapshot_main_checkout` + `classify_dirty_tree_relevance`). The classifier
+distinguishes **tracked modifications** from **untracked entries** (porcelain
+`??`) using a shared porcelain-entry helper:
 
-- a dirty path that overlaps the item's `## Key Files` section, or
-- any tracked-file change when the description has no `## Key Files` section
-  (relevance cannot be judged, so the guard stays conservative).
+- **untracked-only** debris never blocks the start: `git worktree add` from
+  `HEAD` never carries an untracked path into the child worktree, so it is not
+  a worktree-isolation risk — with or without a `## Key Files` section. The start
+proceeds and reports the debris (`dirty_worktree_left_behind`,
+`left_behind_kind: "untracked"`) with a WARNING naming each path.
+- a **tracked** modification that is foreign to the item blocks the start,
+  naming every offending path, before any claim or worktree write:
+  - a dirty path that overlaps the item's `## Key Files` section, or
+  - any tracked-file change when the description has no `## Key Files`
+    section (relevance cannot be judged, so the guard stays conservative).
+- a mix of untracked entries and at least one tracked modification keeps the
+  conservative behaviour above (`left_behind_kind: "mixed"` when it proceeds).
+
+The `left_behind_kind` vocabulary is `untracked` (every dirty path is `??`),
+`tracked` (no untracked entries), `mixed` (both), and `clean` (no debris).
 
 Project-declared expected-dirty paths
 (`.pi/skills_extensions/implement/extension.json` → `ignoreDirtyPaths`) and

@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXO9YV80005CEOI
+# smell: simplification
+# severity: medium
+# description: Use a single `with` statement with multiple contexts instead of nested `with` statements
+# -->
 """Pre-claim main-checkout guard for ``implement.py phase_start``.
 
 A concurrent session that writes into the main checkout (instead of its own
@@ -17,6 +23,7 @@ in the refusal, and the ``StatusLifecycle`` calls made.
 from __future__ import annotations
 
 import contextlib
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -254,6 +261,55 @@ def test_irrelevant_dirty_files_are_left_behind_and_start_proceeds():
     assert report["dirty_worktree"] is False
     assert report["dirty_worktree_left_behind"] == ["standups/2026-11-14.md"]
     assert report["main_checkout_pre_check"]["verdict"] == "pass"
+
+
+def test_untracked_only_debris_proceeds_without_key_files(caplog):
+    """Untracked-only debris is not carried into the worktree: proceed even
+    with no Key Files section, name the left-behind debris and warn (AC1/AC4)."""
+    lifecycle = MagicMock()
+    with caplog.at_level(logging.WARNING, logger=implement.LOG.name):
+        with _mocked_phase_start(
+            update_status=lifecycle,
+            status_output="## dev...dev\n?? Patch\n?? notes/scratch.md\n",
+            description="triage item with no key files section",
+        ):
+            report = implement.phase_start(PARENT, json_output=True)
+
+    assert report["success"] is True, report
+    assert report["dirty_worktree"] is False
+    assert report["dirty_worktree_left_behind"] == ["Patch", "notes/scratch.md"]
+    assert report["left_behind_kind"] == "untracked"
+    assert report["main_checkout_pre_check"]["verdict"] == "pass"
+    # One WARNING naming each left-behind path.
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert any("Patch" in message for message in warnings), warnings
+    assert any("notes/scratch.md" in message for message in warnings), warnings
+    called = [call.args for call in lifecycle.update_status.call_args_list]
+    assert (PARENT, "in_progress") in called, called
+
+
+def test_mixed_untracked_and_tracked_still_blocks_without_key_files():
+    """An untracked entry mixed with a tracked modification stays blocked (AC2)."""
+    lifecycle = MagicMock()
+    with _mocked_phase_start(
+        update_status=lifecycle,
+        status_output="## dev...dev\n?? Patch\n M src/mystery.ts\n",
+        description="no key files section here",
+    ):
+        report = implement.phase_start(PARENT, json_output=True)
+
+    assert report["success"] is False
+    assert report["dirty_worktree"] is True
+    assert report["main_checkout_pre_check"]["verdict"] == "fail"
+    assert report["main_checkout_pre_check"]["offending"] == [
+        "Patch",
+        "src/mystery.ts",
+    ]
+    assert lifecycle.update_status.call_count == 0
 
 
 def test_snapshot_is_recorded_before_the_claim():

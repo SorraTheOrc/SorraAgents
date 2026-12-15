@@ -81,11 +81,19 @@ the description's Key Files section.
 - When the checkout is dirty and **no** dirty file is relevant, `phase_start`
   proceeds, creates the worktree from `HEAD`, leaves the dirty files untouched,
   records the decision and the exact paths in a work-item comment, and reports
-  `dirty_worktree: false` plus `dirty_worktree_left_behind`.
-- When any dirty file is relevant — or the description has **no** Key Files
-  section, so relevance cannot be judged — the gate keeps the original
-  abort-and-ask behaviour (`dirty_worktree: true`, exit code 2, status reset to
-  `open`).
+  `dirty_worktree: false` plus `dirty_worktree_left_behind` and
+  `left_behind_kind` (`untracked`, `tracked`, `mixed` or `clean`), with a
+  WARNING naming each left-behind path.
+- **Untracked-only** debris (every dirty path is `??`) always proceeds, with or
+  without a `## Key Files` section: an untracked path is never carried into the
+  worktree created from `HEAD`, so it is not an isolation risk
+  (`untracked_only: true`, `left_behind_kind: "untracked"`). Tracked
+  modifications — or a mix containing a tracked modification — keep the
+  conservative gate below.
+- When any **tracked** dirty file is relevant — or the description has **no**
+  Key Files section and the dirt is not untracked-only, so relevance cannot be
+  judged — the gate keeps the original abort-and-ask behaviour
+  (`dirty_worktree: true`, exit code 2, status reset to `open`).
 - The gate is **skipped entirely** when `phase_start` is invoked from inside a
   linked worktree (detected by `_current_checkout_is_linked_worktree()`), e.g.
   resuming a driven child: the dirty files there are the agent's own

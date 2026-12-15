@@ -3444,6 +3444,47 @@ def git_has_dirty_files(
 # ---------------------------------------------------------------------------
 
 
+def _porcelain_status_entries(status_output: str) -> list[tuple[str, str]]:
+    """Parse porcelain status into ``(code, path)`` pairs.
+
+    Renames are reduced to their destination path. The shared helper keeps
+    :func:`dirty_paths_from_status` and
+    :func:`classify_dirty_tree_relevance` on one parsing code path
+    (SA-0MX61IU0Q002IYIJ AC3).
+    """
+    entries: list[tuple[str, str]] = []
+    for line in status_output.splitlines():
+        if line.startswith("##") or not line.strip():
+            continue
+        code = line[:2]
+        file_path = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in file_path:
+            file_path = file_path.split(" -> ", 1)[1].strip()
+        if not file_path:
+            continue
+        entries.append((code, file_path))
+    return entries
+
+
+def _dirty_status_entries(
+    status_output: str,
+    expected_dirty: tuple[str, ...] = (),
+) -> list[tuple[str, str]]:
+    """Filtered porcelain ``(code, path)`` entries excluding ignored dirt.
+
+    Mirrors the filtering used by :func:`git_has_dirty_files`: ``.worklog/``
+    and project-declared expected-dirty prefixes are ignored.
+    """
+    entries: list[tuple[str, str]] = []
+    for code, file_path in _porcelain_status_entries(status_output):
+        if file_path.startswith(".worklog/"):
+            continue
+        if _path_is_expected_dirty(file_path, expected_dirty):
+            continue
+        entries.append((code, file_path))
+    return entries
+
+
 def dirty_paths_from_status(
     status_output: str,
     expected_dirty: tuple[str, ...] = (),
@@ -3455,19 +3496,10 @@ def dirty_paths_from_status(
     trip. Renames are reduced to their destination path and project-declared
     expected-dirty prefixes are ignored.
     """
-    paths: list[str] = []
-    for line in status_output.splitlines():
-        if line.startswith("##") or not line.strip():
-            continue
-        file_path = line[3:].strip() if len(line) > 3 else ""
-        if " -> " in file_path:
-            file_path = file_path.split(" -> ", 1)[1].strip()
-        if not file_path or file_path.startswith(".worklog/"):
-            continue
-        if _path_is_expected_dirty(file_path, expected_dirty):
-            continue
-        paths.append(file_path)
-    return paths
+    return [
+        file_path
+        for _code, file_path in _dirty_status_entries(status_output, expected_dirty)
+    ]
 
 
 # ``extract_key_files_from_description`` and ``dirty_file_matches_key_files``
@@ -3494,7 +3526,20 @@ def classify_dirty_tree_relevance(
         ``relevant_files`` (list), ``can_proceed`` (bool) and ``reason``
         (human-readable explanation).
     """
-    dirty_files = dirty_paths_from_status(status_output, expected_dirty)
+    entries = _dirty_status_entries(status_output, expected_dirty)
+    dirty_files = [file_path for _code, file_path in entries]
+    untracked_only = bool(entries) and all(
+        code == "??" for code, _file_path in entries
+    )
+    has_untracked = any(code == "??" for code, _file_path in entries)
+    if not entries:
+        left_behind_kind = "clean"
+    elif untracked_only:
+        left_behind_kind = "untracked"
+    elif has_untracked:
+        left_behind_kind = "mixed"
+    else:
+        left_behind_kind = "tracked"
     key_files = extract_key_files_from_description(description)
     relevant = [
         path for path in dirty_files
@@ -3507,8 +3552,27 @@ def classify_dirty_tree_relevance(
             "dirty_files": [],
             "key_files": key_files,
             "relevant_files": [],
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": True,
             "reason": "clean working tree",
+        }
+    if untracked_only:
+        # An untracked path is never carried into the worktree created from
+        # HEAD, so it is not a worktree-isolation risk even when the item has
+        # no Key Files section (SA-0MX61IU0Q002IYIJ AC1).
+        return {
+            "dirty": True,
+            "dirty_files": dirty_files,
+            "key_files": key_files,
+            "relevant_files": relevant,
+            "untracked_only": True,
+            "left_behind_kind": left_behind_kind,
+            "can_proceed": True,
+            "reason": (
+                "untracked-only debris — not carried into the worktree, "
+                "left untouched in the main checkout"
+            ),
         }
     if not key_files:
         return {
@@ -3516,6 +3580,8 @@ def classify_dirty_tree_relevance(
             "dirty_files": dirty_files,
             "key_files": [],
             "relevant_files": [],
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": False,
             "reason": (
                 "no Key Files section in the work item description — "
@@ -3528,6 +3594,8 @@ def classify_dirty_tree_relevance(
             "dirty_files": dirty_files,
             "key_files": key_files,
             "relevant_files": relevant,
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": False,
             "reason": (
                 "dirty file(s) overlap the work item's Key Files: "
@@ -3539,6 +3607,8 @@ def classify_dirty_tree_relevance(
         "dirty_files": dirty_files,
         "key_files": key_files,
         "relevant_files": [],
+        "untracked_only": False,
+        "left_behind_kind": left_behind_kind,
         "can_proceed": True,
         "reason": (
             "dirty files do not overlap the work item's Key Files — "
@@ -14392,6 +14462,7 @@ def _phase_start_locked(
         }
         report["dirty_worktree"] = False
         report["dirty_worktree_left_behind"] = []
+        report["left_behind_kind"] = "clean"
     else:
         LOG.info("Checking the main checkout before claiming %s...", work_item_id)
         # Read-only fetch: when the item cannot be fetched, defer to the
@@ -14478,6 +14549,16 @@ def _phase_start_locked(
             report["dirty_worktree_left_behind"] = list(
                 pre_check["decision"]["dirty_files"]
             )
+            report["left_behind_kind"] = pre_check["decision"][
+                "left_behind_kind"
+            ]
+            for path in report["dirty_worktree_left_behind"]:
+                LOG.warning(
+                    "Main-checkout debris left untouched "
+                    "(kind=%s): %s",
+                    report["left_behind_kind"],
+                    path,
+                )
 
     # ── Step 3: Claim the work item via shared helper ─────────────
     # Status-only claim: the workflow stage must NOT be advanced here.
@@ -14620,6 +14701,8 @@ def _phase_start_locked(
         "dirty_files": dirty_decision["dirty_files"],
         "key_files": dirty_decision["key_files"],
         "relevant_files": dirty_decision["relevant_files"],
+        "untracked_only": dirty_decision.get("untracked_only", False),
+        "left_behind_kind": dirty_decision.get("left_behind_kind", "clean"),
         "can_proceed": dirty_decision["can_proceed"],
         "reason": dirty_decision["reason"],
     }
@@ -14658,8 +14741,10 @@ def _phase_start_locked(
         # Irrelevant dirty files: record the decision and the untouched paths
         # for auditability, then continue to create a clean worktree from HEAD
         # (AC1/AC4). No stash, commit, or revert is performed.
-        LOG.warning(
-            "Dirty working tree left untouched (files will not affect this work): %s",
+        left_behind_kind = dirty_decision.get("left_behind_kind", "clean")
+        LOG.info(
+            "Dirty working tree left untouched (kind=%s): %s",
+            left_behind_kind,
             ", ".join(dirty_decision["dirty_files"]),
         )
         if not json_output:
@@ -14671,6 +14756,11 @@ def _phase_start_locked(
             print("=" * 60)
         report["dirty_worktree"] = False
         report["dirty_worktree_left_behind"] = dirty_decision["dirty_files"]
+        report["left_behind_kind"] = left_behind_kind
+        for path in dirty_decision["dirty_files"]:
+            LOG.warning(
+                "Left-behind debris (kind=%s): %s", left_behind_kind, path
+            )
         dirty_list = "\n".join(
             f"- `{path}`" for path in dirty_decision["dirty_files"]
         )
