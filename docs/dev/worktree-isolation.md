@@ -223,6 +223,32 @@ the installed `~/.pi/agent/skills/implement` symlink works. Tests:
 `skill/implement/tests/test_worktree_confinement_extension.py` (Node harness
 over a stub `confinement-check`, skipped when `node` is absent).
 
+### Store resolution for a driven child
+
+A child's worktree lives in the **host** repository, but its work item may be
+owned by a *different* project's store (e.g. a `WL-` item driven from a
+SorraAgents worktree). A plain `wl` call inside the worktree would resolve the
+host repository's repo-tracked `.worklog/config.yaml` and report the child's
+own item as missing — or silently create a throwaway
+`worktree/.worklog/worklog.db`.
+
+`phase_drive` therefore calls `_child_session_env(..., work_item_id=child_id)`
+which resolves that **specific child's** store through the shared
+`resolve_worklog_dir(child_id)` (prefix-to-sibling scan, then cwd fallback)
+and exports it as `WL_WORKLOG_DIR`. The variable is exported unconditionally
+whenever a store resolves — including for a same-prefix (`SA-`) child, whose
+resolved store is the repository default — so the child environment is a pure
+function of the resolved store. When no store resolves, the variable is
+omitted (and any inherited value dropped) with a warning, so the child
+degrades to cwd-based resolution. The variable is on the pane allow-list, so
+both drive transports deliver it.
+
+`wl` honours the store with the precedence **flag > env > cwd**: the
+`--worklog-dir` flag always wins, then `WL_WORKLOG_DIR`, then cwd-based
+resolution. The variable scopes store *resolution* only — `wl sync` keeps its
+main-checkout-only refusal (a foreign worktree cannot sync) and no second
+store is created inside a managed worktree.
+
 ## The state file: `repo_root` is the main checkout
 
 `<worktree>/.implement_state.json` records the run's metadata. Its

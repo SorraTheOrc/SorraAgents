@@ -4491,8 +4491,11 @@ remedy, so an operator running `drive` in a terminal sees the same facts a
 ### Environment isolation
 
 The pane child receives the environment built by `_child_session_env`:
-`IMPLEMENT_DRIVE_ACTIVE=1`, `IMPLEMENT_WORKTREE_PATH` and — when present — the
-per-child lock token. Only those markers are forwarded through `pane split
+`IMPLEMENT_DRIVE_ACTIVE=1`, `IMPLEMENT_WORKTREE_PATH`, `WL_WORKLOG_DIR` (the
+child's resolved owning store — see
+[worktree-isolation](worktree-isolation.md#store-resolution-for-a-driven-child))
+and — when present — the per-child lock token. Only those markers are
+forwarded through `pane split
 --env` (an allow-list: the whole inherited environment never enters the
 recorded argv, so secrets cannot leak there). `PI_SESSION_ID` and
 `PI_SESSION_FILE` are removed by `_child_session_env` and never re-injected.

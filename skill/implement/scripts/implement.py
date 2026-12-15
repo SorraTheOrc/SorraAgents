@@ -474,6 +474,13 @@ KEEP_WORKTREE_ENV = "IMPLEMENT_KEEP_WORKTREE"
 #: so the child can verify its worktree root before its first edit — ``cwd``
 #: alone does not confine an agent (it can ``cd`` to the main checkout).
 WORKTREE_ENV = "IMPLEMENT_WORKTREE_PATH"
+#: ``.worklog`` store owning the child's work item, injected into its
+#: environment so a foreign-prefix child (e.g. a ``WL-`` item driven from a
+#: SorraAgents worktree) resolves its own store instead of the host
+#: repository's (SA-0MWROFAG800719G4). ``wl`` honours it as the
+#: ``--worklog-dir`` fallback with precedence **flag > env > cwd**; it scopes
+#: store *resolution* only — ``wl sync`` semantics are unchanged.
+WORKLOG_DIR_ENV = "WL_WORKLOG_DIR"
 #: Explicit opt-in for the Herdr pane-driven transport (``--pane-sessions`` is
 #: the CLI equivalent). Same ``"1"``-style convention as
 #: :data:`DRIVE_RECURSION_ENV`. Absent/off keeps the headless ``pi -p`` path,
@@ -490,10 +497,13 @@ DEFAULT_PANE_FOCUS = False
 #: client's 60 s default.
 PANE_CLIENT_TIMEOUT_SLACK = 60.0
 #: Environment keys a pane child must receive explicitly (the recursion guard,
-#: the worktree marker and — when present — the per-child lock token).
-#: Deliberately an allow-list: the whole inherited environment is never
-#: forwarded through ``pane split --env`` (leaked secrets in argv, noise).
-PANE_CHILD_ENV_KEYS = (DRIVE_RECURSION_ENV, WORKTREE_ENV, ENV_LOCK_TOKEN)
+#: the worktree marker, the owning worklog store and — when present — the
+#: per-child lock token). Deliberately an allow-list: the whole inherited
+#: environment is never forwarded through ``pane split --env`` (leaked
+#: secrets in argv, noise).
+PANE_CHILD_ENV_KEYS = (
+    DRIVE_RECURSION_ENV, WORKTREE_ENV, WORKLOG_DIR_ENV, ENV_LOCK_TOKEN,
+)
 #: The driving session's identity, which must never reach a child pane: the
 #: child starts its own clean session (``_child_session_env`` removes them).
 PANE_IDENTITY_ENV_KEYS = ("PI_SESSION_ID", "PI_SESSION_FILE")
@@ -19658,19 +19668,33 @@ def phase_parent(
 def _child_session_env(
     base: dict[str, str] | None = None,
     worktree_path: str | None = None,
+    work_item_id: str | None = None,
 ) -> dict[str, str]:
     """Build the environment for a driven child session.
 
     Marks the session as driver-owned (recursion guard), removes the
     parent session's identity so the child starts its own clean session,
-    propagates the per-child lock ownership token, and (when *worktree_path*
-    is given) injects ``IMPLEMENT_WORKTREE_PATH`` so the child can verify its
-    worktree root before its first edit.
+    propagates the per-child lock ownership token, (when *worktree_path* is
+    given) injects ``IMPLEMENT_WORKTREE_PATH`` so the child can verify its
+    worktree root before its first edit, and (when *work_item_id* is given)
+    injects ``WL_WORKLOG_DIR`` with the store owning that work item
+    (SA-0MWROFAG800719G4).
+
+    The store is resolved for *work_item_id* through the shared
+    :func:`resolve_worklog_dir` (prefix-to-sibling scan, then cwd fallback).
+    It is exported unconditionally whenever a store resolves — including for
+    a same-prefix child, whose resolved store is the repository default — so
+    the child environment is a pure function of the resolved store. When no
+    store resolves, the variable is omitted (and any inherited value dropped)
+    and a warning logged, so the child degrades to today's cwd-based
+    resolution rather than being poisoned by a stale pointer.
 
     Args:
         base: Base environment (defaults to ``os.environ``).
         worktree_path: Absolute path to the child's worktree. When provided,
             exported as ``IMPLEMENT_WORKTREE_PATH``.
+        work_item_id: The driven child's work item id. When provided, its
+            owning store is resolved and exported as ``WL_WORKLOG_DIR``.
 
     Returns:
         A new environment mapping for the child process.
@@ -19688,6 +19712,22 @@ def _child_session_env(
         env[ENV_LOCK_TOKEN] = token
     if worktree_path:
         env[WORKTREE_ENV] = worktree_path
+    if work_item_id:
+        try:
+            store = resolve_worklog_dir(work_item_id)
+        except RuntimeError:
+            store = None
+        if store:
+            env[WORKLOG_DIR_ENV] = str(store)
+        else:
+            # No store resolved: omit rather than export an empty pointer, so
+            # the child falls back to cwd resolution exactly as before.
+            env.pop(WORKLOG_DIR_ENV, None)
+            LOG.warning(
+                "Could not resolve a worklog store for child %s; "
+                "%s not exported (child falls back to cwd resolution).",
+                work_item_id, WORKLOG_DIR_ENV,
+            )
     return env
 
 
@@ -24274,7 +24314,10 @@ def phase_drive(
 
         _set_child_lock(lock)
         try:
-            env = _child_session_env(worktree_path=worktree_path)
+            env = _child_session_env(
+                worktree_path=worktree_path,
+                work_item_id=child_id,
+            )
             # Refresh the session baseline at the spawn boundary so every
             # write this session makes is attributable on the next parent
             # pass, while pre-existing ambient dirt stays exempt

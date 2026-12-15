@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -1784,13 +1785,17 @@ class TestPaneSpawnerArgvModelPinning:
             assert "sk-secret" not in value, pair
 
     def test_pane_child_env_keys_are_unchanged(self):
-        """AC3: the allow-list itself is unchanged (live regression guard).
+        """AC3: the allow-list carries only the deliberate markers.
 
         Holds today and must keep holding: F4 adds the pair to argv only.
+        ``WORKLOG_DIR_ENV`` joined the allow-list in SA-0MWROFAG800719G4 so a
+        pane-spawned child can resolve its own (possibly foreign) store, the
+        same way a headless child's inherited environment does.
         """
         assert impl_mod.PANE_CHILD_ENV_KEYS == (
             impl_mod.DRIVE_RECURSION_ENV,
             impl_mod.WORKTREE_ENV,
+            impl_mod.WORKLOG_DIR_ENV,
             impl_mod.ENV_LOCK_TOKEN,
         )
 
@@ -1941,3 +1946,173 @@ class TestPhaseDrivePinsTheResolvedPair:
             "-e", str(impl_mod._confinement_extension_path()),
         ]
         assert report["children_driven"][0]["resolved_model"] == _F2_MODEL
+
+
+# ---------------------------------------------------------------------------
+# Driven-child store resolution (SA-0MWROFAG800719G4)
+# ---------------------------------------------------------------------------
+# A driven child's worktree lives in the *host* repository, but the child
+# works a work item that may be owned by a different project's store (a
+# ``WL-`` item driven from a SorraAgents worktree). ``_child_session_env``
+# exports the store resolved for that specific child id as
+# ``WL_WORKLOG_DIR`` so a plain ``wl`` call in the child reaches its own item
+# instead of silently mutating a throwaway ``worktree/.worklog`` database.
+
+
+class TestDrivenChildStoreResolution:
+    """``_child_session_env`` exports the per-child owning store."""
+
+    def test_foreign_prefix_child_exports_owning_store(self):
+        foreign_store = Path("/projects/ContextHub/.worklog")
+        with patch.object(
+            impl_mod, "resolve_worklog_dir", return_value=foreign_store,
+        ) as resolve:
+            env = impl_mod._child_session_env(
+                {},
+                worktree_path="/tmp/wt-foreign",
+                work_item_id="WL-0MWR2YY26002T6ZD",
+            )
+
+        resolve.assert_called_once_with("WL-0MWR2YY26002T6ZD")
+        assert env[impl_mod.WORKLOG_DIR_ENV] == str(foreign_store)
+
+    def test_same_prefix_child_exports_repository_store(self):
+        repo_store = Path("/projects/SorraAgents/.worklog")
+        with patch.object(
+            impl_mod, "resolve_worklog_dir", return_value=repo_store,
+        ) as resolve:
+            env = impl_mod._child_session_env(
+                {},
+                worktree_path="/tmp/wt-same",
+                work_item_id="SA-0MWROFAG800719G4",
+            )
+
+        resolve.assert_called_once_with("SA-0MWROFAG800719G4")
+        assert env[impl_mod.WORKLOG_DIR_ENV] == str(repo_store)
+
+    def test_unresolvable_store_omits_variable_and_warns(self, caplog):
+        base = {
+            "PATH": "/usr/local/bin",
+            # A stale inherited value must never leak to a child whose own
+            # store could not be resolved (AC Q4: degrade to cwd resolution).
+            impl_mod.WORKLOG_DIR_ENV: "/stale/.worklog",
+        }
+        with (
+            patch.object(impl_mod, "resolve_worklog_dir", return_value=None),
+            caplog.at_level(logging.WARNING, logger=impl_mod.LOG.name),
+        ):
+            env = impl_mod._child_session_env(
+                base,
+                worktree_path="/tmp/wt-none",
+                work_item_id="WL-0UNRESOLVABLE",
+            )
+
+        assert impl_mod.WORKLOG_DIR_ENV not in env
+        assert "WL-0UNRESOLVABLE" in caplog.text
+
+    def test_without_child_id_store_resolution_is_untouched(self):
+        with patch.object(
+            impl_mod, "resolve_worklog_dir", side_effect=AssertionError("called"),
+        ):
+            env = impl_mod._child_session_env(
+                {"PATH": "/usr/local/bin"},
+                worktree_path="/tmp/wt-plain",
+            )
+
+        assert impl_mod.WORKLOG_DIR_ENV not in env
+
+    def test_real_resolver_maps_prefix_to_sibling_store(self, tmp_path, monkeypatch):
+        """Integration with the real (unpatched) prefix-to-sibling resolver."""
+        from shared import status_lifecycle
+
+        sa_store = tmp_path / "SorraAgents" / ".worklog"
+        sa_store.mkdir(parents=True)
+        (sa_store / "config.yaml").write_text("prefix: SA\n", encoding="utf-8")
+        wl_store = tmp_path / "ContextHub" / ".worklog"
+        wl_store.mkdir(parents=True)
+        (wl_store / "config.yaml").write_text("prefix: WL\n", encoding="utf-8")
+        monkeypatch.setattr(status_lifecycle, "SIBLING_SCAN_ROOT", tmp_path)
+
+        foreign_env = impl_mod._child_session_env(
+            {}, worktree_path="/tmp/wt-foreign", work_item_id="WL-0FOREIGN",
+        )
+        same_env = impl_mod._child_session_env(
+            {}, worktree_path="/tmp/wt-same", work_item_id="SA-0SAME",
+        )
+
+        assert foreign_env[impl_mod.WORKLOG_DIR_ENV] == str(wl_store)
+        assert same_env[impl_mod.WORKLOG_DIR_ENV] == str(sa_store)
+
+    def test_pane_allow_list_forwards_store_pointer(self):
+        with patch.object(
+            impl_mod, "resolve_worklog_dir",
+            return_value=Path("/projects/ContextHub/.worklog"),
+        ):
+            env = impl_mod._child_session_env(
+                {"PATH": "/usr/local/bin", "PI_SESSION_ID": "parent"},
+                worktree_path=PANE_WORKTREE,
+                work_item_id="WL-0FOREIGN",
+            )
+
+        pairs = impl_mod._pane_child_env(env)
+
+        assert pairs[impl_mod.WORKLOG_DIR_ENV] == "/projects/ContextHub/.worklog"
+        assert impl_mod.WORKLOG_DIR_ENV in impl_mod.PANE_CHILD_ENV_KEYS
+
+
+class TestPhaseDriveChildStoreResolution:
+    """``phase_drive`` hands each child the store resolved for *its* id."""
+
+    def test_each_child_env_carries_its_own_resolved_store(self):
+        stores = {
+            "WL-FOREIGNCHILD": Path("/projects/ContextHub/.worklog"),
+            "SA-SAMECHILD": Path("/projects/SorraAgents/.worklog"),
+        }
+        observed: dict[str, str] = {}
+
+        def _fake_spawner(
+            child_id, worktree_path, timeout, env, verbose=False,
+        ):
+            observed[child_id] = env.get(impl_mod.WORKLOG_DIR_ENV, "")
+            return _spawned()
+
+        parent_reports = [
+            {
+                "success": True,
+                "next_child": "WL-FOREIGNCHILD",
+                "worktree_path": LOCK_WORKTREE,
+            },
+            {
+                "success": True,
+                "next_child": "SA-SAMECHILD",
+                "worktree_path": LOCK_WORKTREE_TWO,
+            },
+            {
+                "success": True,
+                "parent_advanced": True,
+                "message": "advanced",
+                "children_processed": [],
+            },
+        ]
+
+        with (
+            _driven_phase([
+                _child_record("WL-FOREIGNCHILD"),
+                _child_record("SA-SAMECHILD"),
+            ]),
+            patch.object(
+                impl_mod, "resolve_worklog_dir",
+                side_effect=lambda cid: stores.get(cid),
+            ),
+        ):
+            report = impl_mod.phase_drive(
+                LOCK_PARENT,
+                parent_runner=lambda *a, **k: parent_reports.pop(0),
+                spawn_session=_fake_spawner,
+            )
+
+        assert report["success"] is True, report["message"]
+        assert observed == {
+            "WL-FOREIGNCHILD": str(stores["WL-FOREIGNCHILD"]),
+            "SA-SAMECHILD": str(stores["SA-SAMECHILD"]),
+        }
