@@ -26023,9 +26023,16 @@ def _discover_worktree(work_item_id: str) -> str | None:
     """Discover the worktree path for a given work item.
 
     Checks:
-    1. State file in a known worktree path
-    2. Current directory (if inside a matching worktree)
-    3. Scan .worklog/worktrees/ for matching directories
+    1. The current directory, when it is a registered linked worktree
+       (``.git`` is a file) whose ``.implement_state.json`` records this
+       ``work_item_id``. Both the ``cwd/.implement_state.json`` branch and the
+       ``.worklog/worktrees`` cwd branch require the state-file match: a tree
+       owned by another item (or one with no readable state file) never yields
+       its cwd.
+    2. Otherwise scan ``.worklog/worktrees/wl-<id>-*`` **anchored at the main
+       checkout root** (:func:`_get_repo_root`, falling back to ``cwd``). The
+       state-file holder wins; with no holder the lexicographically first
+       match is returned, deterministically across runs.
 
     Safety: will NOT return a path that looks like the main working tree
     (where ``.git`` is a directory).  This prevents catastrophic deletion
@@ -26038,43 +26045,64 @@ def _discover_worktree(work_item_id: str) -> str | None:
         Absolute path to the worktree, or None if not found or if the
         candidate path is the main working tree (not a worktree).
     """
-    # Check if state file is in the current directory or a parent
     cwd = Path.cwd().resolve()
+
+    def _owned_by_item(candidate: Path) -> bool:
+        state = read_state(str(candidate))
+        return state is not None and state.work_item_id == work_item_id
+
+    # Check if state file is in the current directory
     state_file = cwd / STATE_FILE_NAME
     if state_file.exists():
         # SAFETY: verify .git is a FILE (worktree), not a directory (main repo)
         if _is_worktree(cwd):
-            return str(cwd)
-        LOG.critical(
-            "Refusing to treat %s as a worktree: .git is a directory, "
-            "indicating the main working tree. .implement_state.json found "
-            "in repo root is likely a stale artifact.",
-            cwd,
-        )
-        return None
-
+            if _owned_by_item(cwd):
+                return str(cwd)
+            LOG.warning(
+                "Skipping cwd worktree %s: state file records another item",
+                cwd,
+            )
+        else:
+            LOG.critical(
+                "Refusing to treat %s as a worktree: .git is a directory, "
+                "indicating the main working tree. .implement_state.json found "
+                "in repo root is likely a stale artifact.",
+                cwd,
+            )
     # Check if we're inside a .worklog/worktrees/ directory
-    if ".worklog/worktrees" in str(cwd):
+    elif ".worklog/worktrees" in str(cwd):
         # SAFETY: also verify .git is a file here
         if _is_worktree(cwd):
-            return str(cwd)
-        LOG.warning(
-            "Inside a .worklog/worktrees path but .git is not a file; "
-            "skipping %s",
-            cwd,
-        )
-        return None
+            if _owned_by_item(cwd):
+                return str(cwd)
+            LOG.warning(
+                "Skipping cwd worktree %s: state file records another item",
+                cwd,
+            )
+        else:
+            LOG.warning(
+                "Inside a .worklog/worktrees path but .git is not a file; "
+                "skipping %s",
+                cwd,
+            )
 
-    # Scan .worklog/worktrees/ for directories matching wl-<work_item_id>-*
-    repo_root = Path.cwd().resolve()
+    # Scan the main checkout's .worklog/worktrees/ for matching directories
+    repo_root_raw = _get_repo_root()
+    repo_root = Path(repo_root_raw).resolve() if repo_root_raw else cwd
     worktrees_dir = repo_root / DEFAULT_WORKTREE_DIR
-    if worktrees_dir.exists():
-        pattern = f"wl-{work_item_id}-*"
-        for match_dir in worktrees_dir.glob(pattern):
-            if match_dir.is_dir():
-                return str(match_dir.resolve())
-
-    return None
+    if not worktrees_dir.exists():
+        return None
+    pattern = f"wl-{work_item_id}-*"
+    matches = sorted(
+        (p.resolve() for p in worktrees_dir.glob(pattern) if p.is_dir()),
+        key=lambda p: str(p),
+    )
+    if not matches:
+        return None
+    for match_dir in matches:
+        if _owned_by_item(match_dir):
+            return str(match_dir)
+    return str(matches[0])
 
 
 # ---------------------------------------------------------------------------

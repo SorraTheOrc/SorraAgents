@@ -2,7 +2,7 @@
 
 Test-first slice **SA-0MX3F2XO3001HSYH** (parent **SA-0MX3DNVAQ0094JCB**).
 The behaviour under test is implemented by the sibling slices
-**SA-0MX3F3DF9003ZWW4** (ownership-aware discovery) and
+**SA-0MX3F3DF9003ZWW4** (ownership-aware discovery — landed) and
 **SA-0MX3F4YRN0044Y7L** (``_remove_finished_worktree`` owner refusal); every
 expectation that is red on the pre-fix tree is marked ``xfail(strict=True)``
 until the matching slice lands and removes its marker.
@@ -58,11 +58,8 @@ OTHER_ID = "SA-DISCOVEROTH2"
 PARENT_ID = "SA-DISCOVERPAR3"
 CHILD_ID = "SA-DISCOVERCHD4"
 
-#: Reason shared by the discovery pre-fix baselines.
-_XFAIL_DISCOVERY = (
-    "pre-fix baseline; marker removed when SA-0MX3F3DF9003ZWW4 lands "
-    "(ownership-aware discovery)"
-)
+#: Reason shared by the removal pre-fix baselines (slice
+#: SA-0MX3F4YRN0044Y7L still pending).
 _XFAIL_REMOVAL = (
     "pre-fix baseline; marker removed when SA-0MX3F4YRN0044Y7L lands "
     "(removal owner refusal)"
@@ -161,7 +158,6 @@ def test_own_linked_worktree_outside_worktrees_dir_is_returned(
     assert implement._discover_worktree(ITEM_ID) == str(worktree)
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 @pytest.mark.parametrize("under_worktrees_dir", [False, True])
 def test_foreign_worktree_is_never_returned(
     repo: Path, tmp_path: Path, monkeypatch, under_worktrees_dir: bool
@@ -182,7 +178,6 @@ def test_foreign_worktree_is_never_returned(
     assert implement._discover_worktree(ITEM_ID) is None
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_cwd_worktree_without_state_file_is_never_returned(
     repo: Path, monkeypatch
 ):
@@ -197,7 +192,6 @@ def test_cwd_worktree_without_state_file_is_never_returned(
     assert implement._discover_worktree(ITEM_ID) is None
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_cwd_worktree_with_unreadable_state_file_is_never_returned(
     repo: Path, monkeypatch
 ):
@@ -241,7 +235,6 @@ def test_plain_directory_under_worktrees_dir_is_rejected(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_foreign_cwd_falls_through_to_the_items_own_tree(
     repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -255,7 +248,6 @@ def test_foreign_cwd_falls_through_to_the_items_own_tree(
     assert implement._discover_worktree(ITEM_ID) == str(own)
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_foreign_cwd_without_own_tree_returns_none(
     repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -268,7 +260,6 @@ def test_foreign_cwd_without_own_tree_returns_none(
     assert implement._discover_worktree(ITEM_ID) is None
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_state_file_holder_wins_among_multiple_matches(
     repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -294,7 +285,6 @@ def test_state_file_holder_wins_among_multiple_matches(
     assert implement._discover_worktree(ITEM_ID) == str(holder)
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_multi_match_fallback_is_lexicographically_first_and_deterministic(
     repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -408,7 +398,6 @@ def _parent_and_child() -> tuple[dict, dict]:
     return parent, child
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_phase_parent_from_parent_worktree_starts_the_child(
     repo: Path, tmp_path: Path, monkeypatch
 ):
@@ -490,7 +479,6 @@ def test_phase_parent_from_parent_worktree_starts_the_child(
     assert report["next_child"] == CHILD_ID
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_DISCOVERY)
 def test_phase_drive_never_uses_the_parent_tree_for_the_child(
     repo: Path, monkeypatch
 ):
