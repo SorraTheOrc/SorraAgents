@@ -3113,6 +3113,25 @@ class TestReplayWL0MXM21EC800532WG:
         return descriptions
 
     @staticmethod
+    def _unmarked_descriptions() -> dict[str, str]:
+        """The live capture today: descriptions verbatim, no marker line.
+
+        The marker *writer* is the linked SorraAgents follow-up
+        (SA-0MXO84YZW002WS4M), so the live children do not declare coverage
+        yet. Re-running the review on that state must stay inert — no stub
+        children, no stage write — so the eight-stub outcome cannot recur
+        even before the writer lands.
+        """
+        descriptions = {
+            _WL_0MXM21EC800532WG_PARENT_ID: _ac_section(
+                _WL_0MXM21EC800532WG_PARENT_ACS
+            )
+        }
+        for child in _WL_0MXM21EC800532WG_CHILDREN:
+            descriptions[child["id"]] = _ac_section(child["acs"])
+        return descriptions
+
+    @staticmethod
     def _criteria() -> dict[str, list[dict]]:
         criteria = {
             _WL_0MXM21EC800532WG_PARENT_ID: [
@@ -3179,6 +3198,40 @@ class TestReplayWL0MXM21EC800532WG:
         result = apply_coverage_review(parent, runner=apply_runner)
         assert result["created_children"] == []
         assert apply_runner.created == []
+
+    def test_unmarked_live_capture_creates_no_children_and_never_advances(self):
+        """A marker-less live re-run is inert (no stubs, no stage write).
+
+        The live parent's six feature children carry no marker yet, so the
+        review cannot proceed; it must stop rather than regenerate the eight
+        ``Close coverage gap:`` stubs the pre-fix review created.
+        """
+        parent = _WL_0MXM21EC800532WG_PARENT_ID
+        review_runner = _ProseRunner(
+            self._unmarked_descriptions(),
+            children={parent: self._children()},
+            criteria=self._criteria(),
+        )
+
+        review = run_coverage_review(parent, runner=review_runner)
+        assert review["recommendation"] == "stop"
+        assert review["marker_coverage"] == []
+        assert review["stub_children"] == []
+        assert len(review["parent_acs"]) == len(
+            _WL_0MXM21EC800532WG_PARENT_ACS
+        )
+
+        apply_runner = _ProseRunner(
+            self._unmarked_descriptions(),
+            children={parent: self._children()},
+            criteria=self._criteria(),
+        )
+        result = apply_coverage_review(parent, runner=apply_runner)
+        assert result["action"] == "stop"
+        assert result["created_children"] == []
+        assert apply_runner.created == []
+        assert apply_runner.advanced is False
+        assert apply_runner.updates == []
 
 
 class TestCoverageStubAccounting:

@@ -100,14 +100,28 @@ Generated stubs also carry the `coverage-stub` tag and are excluded from AC
 comparison and from "all children terminal ⇒ advance parent" progress
 accounting through the shared, status-independent `is_coverage_stub_child()`
 predicate (mirroring `is_triage_generated_child()`). Consumer wiring in
-`implement.py` is tracked by the linked follow-up.
+`implement.py` is tracked by the linked follow-up
+(`SA-0MXO84YZW002WS4M`, SorraAgents).
 
 ## Plan-skill authoring rule
 
 The plan skill's authoring rule — write the marker when creating feature
-children — is carried by the linked follow-up work item; no plan-skill file is
-edited by this documentation slice. The reader half and the marker contract are
-delivered here in `skill/shared/tree_coverage.py`.
+children — is carried by the linked follow-up work item (`SA-0MXO84YZW002WS4M`,
+SorraAgents, which also covers the `implement.py` consumer half); no plan-skill
+file is edited by this documentation slice. The reader half and the marker
+contract are delivered here in `skill/shared/tree_coverage.py`.
+
+## Live verification on `WL-0MXM21EC800532WG`
+
+The live parent's six feature children carry no marker line yet (the writer is
+the linked follow-up), so a read-only re-run of `run_coverage_review()` there
+returns `stop` with no generated stubs and no stage write — inert, never the
+pre-fix eight `Close coverage gap:` stubs. With the markers the follow-up will
+write (a fixture replay of the live ACs and six children in
+`skill/shared/tests/test_tree_coverage.py::TestReplayWL0MXM21EC800532WG`), the
+same review returns `proceed` and `apply_coverage_review()` creates no children.
+Both the marker-less and the marker-declared outcomes are pinned by that
+fixture-replay test class.
 
 ## `CLI.md` check
 
