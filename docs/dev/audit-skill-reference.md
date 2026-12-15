@@ -2135,6 +2135,20 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    findings are never suppressed; a cmd-only runner double keeps working via a
    retry without the `cwd` keyword.
 
+   **Invariant (SA-0MX58U57X007SO0Q):** the linter subprocess cwd must always
+   be the resolved per-audit code root (`--code-root` when supplied, else the
+   owning project root), and **every runner wrapper on the audit path must
+   preserve a `cwd` keyword** and forward it to the base runner
+   (`_cwd_aware_runner`'s wrapper and `_default_runner` both accept and forward
+   `**kwargs`, including `cwd`). Before the wrapper forwarded `cwd`, the
+   `TypeError` retry above silently dropped the pin on every cross-repo audit,
+   so ruff resolved the code-root-relative file list against the launch
+   checkout and filed one phantom high `E902` per scoped file — the audit then
+   reported `Ready to close: No`, skipped Phase 2 and created spurious high
+   work items in the launch repo's worklog. Keep the `cwd` keyword when adding
+   or changing a runner wrapper; the seam is pinned by
+   `tests/test_linter_runner_cwd.py`.
+
 - Persist from stdin: `cat report.md | python3 ./scripts/persist_audit.py --issue-id SA-123`
 - Persist from a file: `python3 ./scripts/persist_audit.py --issue-id SA-123 --file report.md`
 - Persist from a CLI string: `python3 ./scripts/persist_audit.py --issue-id SA-123 --report "Ready to close: Yes\n..."`

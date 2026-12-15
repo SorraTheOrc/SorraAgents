@@ -1707,7 +1707,11 @@ MODEL_SOURCES = frozenset({"remote", "local"})
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
-Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
+#: A subprocess runner: ``runner(cmd)``, optionally ``runner(cmd, cwd=...)``
+#: so a linter's pinned-cwd invocation (``linter_runner._invoke_pinned``)
+#: reaches the child process. Any runner wrapper on the audit path must
+#: preserve the ``cwd`` keyword (SA-0MX58U57X007SO0Q).
+Runner = Callable[..., subprocess.CompletedProcess]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1889,7 +1893,7 @@ def _cwd_aware_runner(git_root: Path,
             cmd = ["git", "-C", str(git_root)] + list(cmd[1:])
         # Forward ``cwd=``/other kwargs so the linter's pinned-cwd invocation
         # (``_invoke_pinned``) reaches the base runner instead of being
-        # dropped here (SA-0MWVZYS4S0006OCN AC3).
+        # dropped here (SA-0MWVZYS4S0006OCN AC3; SA-0MX58U57X007SO0Q AC1).
         return base(cmd, **kwargs)
 
     return _run

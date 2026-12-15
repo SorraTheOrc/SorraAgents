@@ -23,15 +23,23 @@ These tests pin the scope filter (SA-0MVPDTSRV0049KW2):
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from audit.scripts import audit_runner
+from audit.tests.test_audit_runner_launch_context import (
+    _fake_pi_met,
+    _make_cross_repo_pair,
+    _make_minimal_runner,
+)
 
 
 def _proc(returncode: int = 0, stdout: str = ""):
@@ -507,3 +515,132 @@ def test_default_runner_forwards_cwd(monkeypatch):
     audit_runner._default_runner(["ruff", "check"], cwd="/tmp/code-root")
 
     assert captured["kwargs"].get("cwd") == "/tmp/code-root"
+
+
+# ---------------------------------------------------------------------------
+# AC3 (SA-0MX58U57X007SO0Q): cross-repo audit integration — launch cwd differs
+# from the ``--code-root``. The production audit path (``cmd_issue`` →
+# ``_cwd_aware_runner`` → ``run_code_quality`` → ``_invoke_pinned``) must run
+# ruff in the code root, so no phantom ``E902`` findings appear and no
+# code-quality work items are created.
+# ---------------------------------------------------------------------------
+
+_CROSS_REPO_CQ_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the codeb feature exists in the code repository.\n"
+    "\n"
+    "## Key Files (predicted)\n"
+    "- `src/codeb/feature.py`\n"
+)
+
+
+def _ruff_emulated_result(cmd: list[str], cwd: str | None):
+    """Resolve ruff path arguments against its effective subprocess cwd.
+
+    Ruff resolves relative path arguments against the **child** cwd, so this
+    double reports a phantom ``E902`` exactly when the pin did not reach the
+    runner. Paths are the targets in ``cmd[2:]`` up to the first flag.
+    """
+    effective_cwd = Path(cwd) if cwd is not None else Path.cwd()
+    findings: list[dict] = []
+    for arg in cmd[2:]:
+        if arg.startswith("-"):
+            break
+        target = Path(arg)
+        if not target.is_absolute():
+            target = effective_cwd / target
+        if not target.exists():
+            findings.append({
+                "code": "E902",
+                "message": "No such file or directory (os error 2)",
+                "filename": str(target),
+                "location": {"row": 1, "column": 1},
+            })
+    return SimpleNamespace(
+        returncode=1 if findings else 0,
+        stdout=json.dumps(findings),
+        stderr="",
+    )
+
+
+def _cross_repo_cq_runner(
+    *, description: str, git_cwd: Path,
+    ruff_calls: list[dict], wl_creates: list[list[str]],
+):
+    """Runner double for the cross-repo audit's code-quality chain."""
+    base = _make_minimal_runner(
+        description=description, git_cwd=git_cwd,
+    )
+
+    def runner(cmd, cwd=None):
+        cmd = list(cmd)
+        if cmd and cmd[0] == "ruff":
+            ruff_calls.append({"cmd": cmd, "cwd": cwd})
+            return _ruff_emulated_result(cmd, cwd)
+        if cmd[:2] == ["wl", "create"]:
+            wl_creates.append(cmd)
+        return base(cmd)
+
+    return runner
+
+
+def test_cross_repo_audit_scan_pins_cwd_and_creates_no_quality_items(
+    tmp_path, monkeypatch, capsys,
+):
+    """AC3: launching from the worklog owner (repo A) with ``--code-root``
+    (repo B) runs ruff in repo B, yields no ``E902`` findings, and creates no
+    code-quality work items.
+    """
+    from code_review.scripts import code_quality, linter_runner
+
+    worklog_a, repo_a, repo_b = _make_cross_repo_pair(tmp_path)
+    monkeypatch.chdir(repo_a)
+    ruff_calls: list[dict] = []
+    wl_creates: list[list[str]] = []
+    runner = _cross_repo_cq_runner(
+        description=_CROSS_REPO_CQ_DESCRIPTION, git_cwd=repo_b,
+        ruff_calls=ruff_calls, wl_creates=wl_creates,
+    )
+
+    # Deterministic linter discovery: ruff available, python only.
+    probe = lambda name: {"name": name, "available": True}
+    monkeypatch.setattr(linter_runner, "probe_linter", probe)
+    monkeypatch.setattr(
+        linter_runner, "detect_languages", lambda root: ["python"]
+    )
+    monkeypatch.setattr(
+        linter_runner, "get_linters_for_language", lambda lang: ["ruff"]
+    )
+    monkeypatch.setattr(code_quality, "probe_linter", probe)
+    monkeypatch.setattr(
+        code_quality, "detect_languages", lambda root: ["python"]
+    )
+    monkeypatch.setattr(
+        code_quality, "get_linters_for_language", lambda lang: ["ruff"]
+    )
+
+    with (
+        mock.patch.object(audit_runner, "TARGET_PROJECT_ROOT", repo_a),
+        mock.patch.object(
+            audit_runner, "_call_pi_and_maybe_log", side_effect=_fake_pi_met,
+        ),
+        mock.patch.object(audit_runner, "persist_audit", return_value=0),
+    ):
+        rc = audit_runner.cmd_issue(
+            "OSL-1", persist=False, force=True, runner=runner,
+            worklog_dir=str(worklog_a), code_root=str(repo_b),
+        )
+
+    captured = capsys.readouterr()
+    assert rc == 0, f"cross-repo audit failed: {captured.err}"
+    assert ruff_calls, "the audit must have scanned the code-quality scope"
+    for call in ruff_calls:
+        assert call["cwd"] == str(repo_b), (
+            "ruff must run in the per-audit code root, not the launch "
+            f"checkout: {call}"
+        )
+    assert "E902" not in captured.out, captured.out
+    assert wl_creates == [], (
+        "no code-quality work items may be created for a clean scan: "
+        f"{wl_creates}"
+    )
