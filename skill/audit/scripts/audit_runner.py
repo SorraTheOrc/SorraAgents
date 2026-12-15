@@ -11823,6 +11823,145 @@ def _get_child_content_fresh_verdict(
     return verdict, audited_at
 
 
+def _stored_report_is_pending_placeholder(raw_output: str) -> bool:
+    """True when a stored child report is an in-main-slot pending placeholder.
+
+    A pending placeholder carries the unserviced ``partial`` +
+    :data:`MAIN_SLOT_PENDING_EVIDENCE` marker in its AC table (written by the
+    parent run that emitted the child's screen). It is not a real verdict, so
+    it must never be treated as a serviced audit — a fresh pending placeholder
+    stays overwritable by the current run's pending report rather than
+    freezing stale pending state (SA-0MWY4Z4G00052ROF AC5).
+    """
+    if MAIN_SLOT_PENDING_EVIDENCE not in raw_output:
+        return False
+    rows = _parse_audit_report_acs(raw_output)
+    if not rows:
+        # No parseable AC table: the marker alone is the placeholder signature.
+        return True
+    return any(
+        row.get("verdict") == VERDICT_PARTIAL
+        and MAIN_SLOT_PENDING_EVIDENCE in str(row.get("evidence", ""))
+        for row in rows
+    )
+
+
+def _get_child_legacy_time_fresh_verdict(
+    runner: Runner, child_id: str,
+    worklog_dir: str | None = None,
+    child: dict | None = None,
+) -> tuple[bool | None, str | None]:
+    """Legacy time-gate floor for a fingerprint-less stored child audit.
+
+    Compatibility-only fallback for an older ``wl`` (SA-0MWY4Z2060040TLK AC3):
+    a report with NO declared content fingerprint (neither an embedded
+    ``Audit content fingerprint (vN):`` line nor an audit-record digest) may
+    be accepted when ``auditedAt`` is genuinely fresh against the child's
+    ``updatedAt`` (time gate or the persistence-write tolerance).
+
+    Strictly fail-closed, unlike :func:`_get_child_audit_verdict`'s
+    fail-open skip: a report that carries a declared fingerprint is NEVER
+    decided here (the content gate owns it — a stale fingerprint stays
+    stale), and an unavailable/unparseable ``updatedAt`` yields no verdict.
+
+    Returns ``(verdict, audited_at)`` or ``(None, None)``.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return None, None
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not audit:
+        return None, None
+    raw_output = audit.get("rawOutput")
+    audited_at = audit.get("auditedAt")
+    if not raw_output or not audited_at:
+        return None, None
+    # A declared fingerprint (embedded line or audit-record digest) is the
+    # content gate's decision: never fall back to the time gate for it.
+    if _resolve_stored_content_fingerprint(raw_output, audit) is not None:
+        return None, None
+    updated_at = child.get("updatedAt") if isinstance(child, dict) else None
+    if not updated_at:
+        try:
+            wi_data = _run_wl(runner, ["wl", "show", child_id, "--json"],
+                              worklog_dir=worklog_dir)
+        except RuntimeError:
+            return None, None
+        work_item = wi_data.get("workItem") if isinstance(wi_data, dict) else None
+        updated_at = work_item.get("updatedAt") if isinstance(work_item, dict) else None
+    if not updated_at:
+        return None, None
+    audit_time = _parse_iso_utc(audited_at)
+    update_time = _parse_iso_utc(updated_at)
+    if audit_time is None or update_time is None:
+        return None, None
+    fresh = _audit_time_is_fresh(audit_time, update_time)
+    if not fresh:
+        write_delta = update_time - audit_time
+        fresh = (timedelta(0) <= write_delta
+                 <= timedelta(seconds=AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS))
+    if not fresh:
+        return None, None
+    verdict, _reason, _audited_at = _parse_child_audit_verdict(
+        raw_output, audited_at,
+    )
+    if verdict is None:
+        return None, None
+    return verdict, audited_at
+
+
+def _stored_child_verdict_is_serviced(
+    runner: Runner, child_id: str,
+    worklog_dir: str | None = None,
+) -> bool:
+    """Single shared predicate: does *child_id* hold a serviced audit verdict?
+
+    Used by the persist-overwrite guard (SA-0MWY4Z4G00052ROF AC2): a parent
+    re-run must never persist a pending in-main-slot placeholder over a child
+    audit that is already a serviced verdict (SA-0MWWE4XQ8005WM3C AC2).
+
+    A stored audit is **serviced** when ALL of the following hold:
+
+    * it is **fresh** — either by content (embedded versioned fingerprint, or
+      the audit-record digest a session-persisted ``wl audit-set`` report
+      carries) or, for a fingerprint-less legacy report, by the legacy time
+      gate (:func:`_get_child_legacy_time_fresh_verdict`);
+    * the stored report parses a real ``Ready to close:`` verdict; and
+    * the stored report is **not** itself a pending placeholder
+      (:func:`_stored_report_is_pending_placeholder`), so a stale pending
+      placeholder stays overwritable.
+
+    ``--force`` is authoritative and is handled by the caller (the guard skips
+    this check under ``--force``); this predicate never synthesises a
+    fingerprint and never widens a declared-fingerprint gate.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return False
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not audit:
+        return False
+    raw_output = audit.get("rawOutput")
+    if not raw_output:
+        return False
+    if _stored_report_is_pending_placeholder(raw_output):
+        return False
+    if _resolve_stored_content_fingerprint(raw_output, audit) is not None:
+        # Content gate decides (identical to _get_child_content_fresh_verdict).
+        verdict, _audited_at = _get_child_content_fresh_verdict(
+            runner, child_id, worklog_dir=worklog_dir,
+        )
+        return verdict is not None
+    verdict, _audited_at = _get_child_legacy_time_fresh_verdict(
+        runner, child_id, worklog_dir=worklog_dir,
+    )
+    return verdict is not None
+
+
 def _fetch_audited_at(runner: Runner, issue_id: str,
                       worklog_dir: str | None = None) -> str | None:
     """Return the audit's ``auditedAt`` for a work item (None when unavailable).
@@ -19595,14 +19734,24 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         # child's own audit already evaluated its ACs and the
                         # parent can reuse those verdicts without a fresh
                         # Phase 1 screen. The content-fingerprint gate is
-                        # required here (strict — legacy fingerprint-less
-                        # audits are re-screened, preserving prior behaviour).
+                        # strict: a declared fingerprint that no longer matches
+                        # stays stale and is re-screened. A fingerprint-less
+                        # legacy report falls back to the legacy time gate as
+                        # a compatibility floor (SA-0MWY4Z2060040TLK AC3).
                         verdict, audited_at = (None, None)
                         if not force:
                             verdict, audited_at = _get_child_content_fresh_verdict(
                                 runner, child["id"], worklog_dir=worklog_dir,
                                 child=child,
                             )
+                            if verdict is None:
+                                verdict, audited_at = (
+                                    _get_child_legacy_time_fresh_verdict(
+                                        runner, child["id"],
+                                        worklog_dir=worklog_dir,
+                                        child=child,
+                                    )
+                                )
                         if verdict is not None:
                             # Content-fresh stored audit — adopt its verdicts
                             # and skip re-screening (AC1).
@@ -19740,24 +19889,27 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         # content-gate reuse.
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
-                    # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching content fingerprint — embedded
-                    # v2/v3 line OR the audit RECORD's schema-2 digest a
-                    # session-persisted ``wl audit-set`` report carries) and
-                    # carries real, non-pending verdicts. This is the
+                    # in-main-slot) child report over a stored child audit
+                    # that is a SERVICED verdict — one shared predicate
+                    # (_stored_child_verdict_is_serviced): fresh either by
+                    # content (embedded v2/v3 line OR the audit RECORD's
+                    # schema-2 digest a session-persisted ``wl audit-set``
+                    # report carries) or by the legacy time gate, with a real
+                    # ``Ready to close:`` verdict, and not itself a pending
+                    # ``partial``/main-session review placeholder. This is the
                     # loop-breaking guard: a serviced child's authoritative
                     # audit — persisted by the runner or by a session — must
                     # survive a parent re-run that merely re-emitted its
                     # screens (SA-0MWWE4XQ8005WM3C). A genuine (non-pending)
-                    # re-audit result still persists, and legacy
-                    # fingerprint-less audits keep their pre-existing
-                    # behaviour.
+                    # re-audit result still persists, a stored pending
+                    # placeholder stays overwritable, and ``--force``
+                    # re-audits/persists as before.
                     if (not force
                             and _pending_main_slot_child_ids([child])
-                            and _get_child_content_fresh_verdict(
+                            and _stored_child_verdict_is_serviced(
                                 runner, child["id"],
                                 worklog_dir=worklog_dir,
-                            )[0] is not None):
+                            )):
                         continue
                     child_fingerprint = _compute_content_fingerprint(
                         runner, child["id"], worklog_dir=worklog_dir,
