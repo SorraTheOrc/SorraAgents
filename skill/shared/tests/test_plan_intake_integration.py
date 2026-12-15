@@ -234,8 +234,12 @@ class TestCoverageMutationIntegration:
         assert "advanced" not in result
         assert len(result["created_children"]) == 1
 
-        # The new child covers the parent AC, but the gate did not advance.
-        assert run_coverage_review(parent)["coverage"]["fully_covered"] is True
+        # The generated stub is reported separately and is not planned
+        # coverage, so the review still does not proceed (WL-0MXMRF3T60011SVX).
+        followup = run_coverage_review(parent)
+        assert followup["coverage"]["fully_covered"] is False
+        assert followup["stub_children"]
+        assert followup["recommendation"] != "proceed"
         wi = _show(store, parent)
         assert wi["status"] == "open"
         assert wi["stage"] != "plan_complete"
@@ -294,6 +298,9 @@ class TestCoverageReviewIdempotence:
         assert len(_children(store, parent)) == 1
 
     def test_auto_close_rerun_creates_no_duplicates(self, eco_project):
+        """Generated stubs never count as planned coverage, so a re-run
+        stops instead of creating duplicate stubs or proceeding on stub
+        strength (WL-0MXMRF3T60011SVX)."""
         _, store = eco_project
         parent = _create(
             store, "Parent", ["Support user authentication via OAuth login"]
@@ -306,6 +313,6 @@ class TestCoverageReviewIdempotence:
 
         second = apply_coverage_review(parent)
 
-        assert second["action"] == "proceed"
+        assert second["action"] == "stop"
         assert second["created_children"] == []
         assert {c["id"] for c in _children(store, parent)} == children_after_first

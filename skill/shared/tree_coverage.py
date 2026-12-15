@@ -8,9 +8,11 @@ Provides functions for:
   - Extracting acceptance criteria from work item descriptions (the legacy
     fallback used when the table is unavailable)
   - Computing whether child ACs collectively cover parent ACs
-  - Auto-closing unambiguous coverage gaps
+  - Auto-closing unambiguous coverage gaps with tagged coverage stubs
   - Detecting and reporting unresolvable conflicts
-  - Applying the review: closing gaps, commenting, and advancing/stopping
+  - Applying the review: creating stubs, commenting, and reporting the verdict
+    (a pure gate — callers own the stage advance; generated stubs never count
+    as planned coverage)
 
 The module is designed to be called from both the plan and intake skills,
 allowing them to verify that a parent's acceptance criteria are collectively
@@ -110,6 +112,25 @@ TRIAGE_TAG = "test-failure"
 #: Human-readable reason recorded for an excluded triage-generated child.
 TRIAGE_EXCLUSION_REASON = (
     "triage-generated (test-failure tag); not a plan decomposition"
+)
+
+#: Tag carried by work items auto-created by the AC coverage review
+#: (``_create_coverage_child``). A child with this tag is a generated
+#: ``Close coverage gap:`` stub, not a planned decomposition of its parent's
+#: acceptance criteria: it is excluded from the AC comparison and from
+#: "all children terminal" progress accounting (WL-0MXMRF3T60011SVX).
+COVERAGE_STUB_TAG = "coverage-stub"
+
+#: Human-readable reason recorded for an excluded coverage-stub child.
+COVERAGE_STUB_EXCLUSION_REASON = (
+    "generated coverage stub (coverage-stub tag); not planned work"
+)
+
+#: Message recorded when coverage depends on generated stubs: they must be
+#: planned or replaced before the parent can advance.
+COVERAGE_STUB_PENDING_MESSAGE = (
+    "generated coverage stubs must be planned or replaced before the "
+    "parent can advance"
 )
 
 #: Bold label a planned child uses to declare which parent acceptance criteria
@@ -499,6 +520,21 @@ def is_triage_generated_child(child: dict) -> bool:
         # Defensive: accept a comma-separated string as well as a list.
         tags = [t.strip() for t in tags.split(",") if t.strip()]
     return TRIAGE_TAG in tags
+
+
+def is_coverage_stub_child(child: dict) -> bool:
+    """Return True when *child* was auto-created by the coverage review.
+
+    Mirrors :func:`is_triage_generated_child`: the marker is the
+    ``coverage-stub`` tag set by :func:`_create_coverage_child` via
+    ``wl create --tags coverage-stub``, never the ``Close coverage gap:``
+    title prefix and never the child's status. A comma-separated tags string
+    is accepted defensively alongside a list.
+    """
+    tags = child.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    return COVERAGE_STUB_TAG in tags
 
 
 def _append_marker_position(
@@ -1386,6 +1422,9 @@ def run_coverage_review(
           - ``excluded_children``: triage-generated children left out of the
             AC comparison (``id``/``title``/``reason``), kept for the audit
             trail
+          - ``stub_children``: generated ``coverage-stub`` children, reported
+            separately from real children (``id``/``title``/``reason``); they
+            are excluded from the AC comparison and never advance the parent
           - ``coverage``: result from ``compute_coverage``
           - ``resolved_gaps``: list of gap resolutions (from ``resolve_coverage_gaps``)
           - ``unresolvable_conflicts``: list of conflict descriptions
@@ -1447,6 +1486,7 @@ def run_coverage_review(
             "parent_acs": parent_acs,
             "child_summary": [],
             "excluded_children": [],
+            "stub_children": [],
             "coverage": {
                 "coverage_map": {},
                 "uncovered": [],
@@ -1471,10 +1511,13 @@ def run_coverage_review(
     # closed tag-less feature child still takes part and cannot weaken the
     # gate.
     excluded_children: list[dict] = []
+    stub_children_raw: list[dict] = []
     evaluated_children: list[dict] = []
     for child in ordered_children:
         if is_triage_generated_child(child):
             excluded_children.append(child)
+        elif is_coverage_stub_child(child):
+            stub_children_raw.append(child)
         else:
             evaluated_children.append(child)
 
@@ -1519,12 +1562,17 @@ def run_coverage_review(
                 "excluded": False,
             })
         else:
+            exclusion_reason = (
+                COVERAGE_STUB_EXCLUSION_REASON
+                if is_coverage_stub_child(child)
+                else TRIAGE_EXCLUSION_REASON
+            )
             child_summary.append({
                 "id": cid,
                 "title": child.get("title", ""),
                 "ac_count": 0,
                 "excluded": True,
-                "exclusion_reason": TRIAGE_EXCLUSION_REASON,
+                "exclusion_reason": exclusion_reason,
             })
 
     excluded_summary = [
@@ -1536,6 +1584,15 @@ def run_coverage_review(
         for child in excluded_children
     ]
 
+    stub_summary = [
+        {
+            "id": child["id"],
+            "title": child.get("title", ""),
+            "reason": COVERAGE_STUB_EXCLUSION_REASON,
+        }
+        for child in stub_children_raw
+    ]
+
     if ac_section_unparseable:
         result = _fail_closed_review(
             work_item_id,
@@ -1543,6 +1600,7 @@ def run_coverage_review(
             warnings,
             AC_SECTION_UNPARSEABLE_MESSAGE,
             excluded_children=excluded_summary,
+            stub_children=stub_summary,
             modified_criteria=modified_criteria,
             marker_coverage=marker_coverage,
         )
@@ -1551,13 +1609,31 @@ def run_coverage_review(
     # When every direct child is exempt there is no decomposition left to
     # check, so coverage is vacuously complete — the same outcome as a parent
     # with no children. This is what lets a parent whose only children are
-    # reparented triage items reach ``plan_complete`` (AC1).
+    # reparented triage items reach ``plan_complete`` (AC1). A stub-only child
+    # set is NOT vacuously complete: generated stubs are not planned work, so
+    # the review reports them and stops instead of proceeding.
     if not evaluated_children:
+        if stub_summary:
+            return {
+                "work_item_id": work_item_id,
+                "parent_acs": parent_acs,
+                "child_summary": child_summary,
+                "excluded_children": excluded_summary,
+                "stub_children": stub_summary,
+                "coverage": compute_coverage(parent_rows, []),
+                "resolved_gaps": [],
+                "unresolvable_conflicts": [COVERAGE_STUB_PENDING_MESSAGE],
+                "modified_criteria": modified_criteria,
+                "marker_coverage": marker_coverage,
+                "warnings": warnings,
+                "recommendation": "stop",
+            }
         return {
             "work_item_id": work_item_id,
             "parent_acs": parent_acs,
             "child_summary": child_summary,
             "excluded_children": excluded_summary,
+            "stub_children": stub_summary,
             "coverage": {
                 "coverage_map": {},
                 "uncovered": [],
@@ -1614,9 +1690,15 @@ def run_coverage_review(
                 f"No match found for parent AC: '{parent_ac}'"
             )
 
-    # Determine recommendation
+    # Determine recommendation. Existing generated stubs do not count as
+    # planned coverage: when coverage is incomplete and stubs are present, stop
+    # instead of creating duplicate stubs on a re-run (idempotence) or
+    # proceeding on generated work alone.
     if coverage["fully_covered"]:
         recommendation = "proceed"
+    elif stub_summary:
+        unresolvable_conflicts.append(COVERAGE_STUB_PENDING_MESSAGE)
+        recommendation = "stop"
     elif resolved_gaps and not unresolvable_conflicts:
         recommendation = "auto_close"
     else:
@@ -1627,6 +1709,7 @@ def run_coverage_review(
         "parent_acs": parent_acs,
         "child_summary": child_summary,
         "excluded_children": excluded_summary,
+        "stub_children": stub_summary,
         "coverage": coverage,
         "resolved_gaps": resolved_gaps,
         "unresolvable_conflicts": unresolvable_conflicts,
@@ -1643,6 +1726,7 @@ def _fail_closed_review(
     warnings: list[str],
     message: str,
     excluded_children: list[dict] | None = None,
+    stub_children: list[dict] | None = None,
     modified_criteria: list[dict[str, Any]] | None = None,
     marker_coverage: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1658,6 +1742,7 @@ def _fail_closed_review(
         "parent_acs": [],
         "child_summary": child_summary,
         "excluded_children": excluded_children or [],
+        "stub_children": stub_children or [],
         "coverage": {
             "coverage_map": {},
             "uncovered": [],
@@ -1760,12 +1845,12 @@ def _create_coverage_child(
     """Create a child work item whose AC directly covers *parent_ac*.
 
     The child restates the uncovered parent AC verbatim, so it is a direct
-    mapping rather than an invented requirement. Returns the new child ID, or
-    ``None`` on failure.
+    mapping rather than an invented requirement. It carries the
+    ``coverage-stub`` tag so later reviews and progress accounting treat it as
+    generated work, never a planned decomposition. Returns the new child ID,
+    or ``None`` on failure.
     """
-    title = f"Close coverage gap: {parent_ac}"
-    if len(title) > 120:
-        title = title[:117] + "..."
+    title = _coverage_child_title(parent_ac)
     description = (
         "Auto-created by the plan/intake AC coverage review to close an "
         "uncovered parent acceptance criterion.\n\n"
@@ -1780,6 +1865,7 @@ def _create_coverage_child(
             "--parent", parent_id,
             "--issue-type", "task",
             "--priority", "medium",
+            "--tags", COVERAGE_STUB_TAG,
             "--json",
         ],
         runner=runner,
@@ -1788,6 +1874,27 @@ def _create_coverage_child(
         return None
     item = data.get("workItem", data)
     return item.get("id") if isinstance(item, dict) else None
+
+
+def _coverage_child_title(parent_ac: str) -> str:
+    """Return the ``Close coverage gap:`` title for a generated stub child."""
+    title = f"Close coverage gap: {parent_ac}"
+    if len(title) > 120:
+        title = title[:117] + "..."
+    return title
+
+
+def _stub_children_note(review: dict[str, Any]) -> str:
+    """Render generated coverage stubs separately from real children."""
+    entries = review.get("stub_children") or []
+    rendered = [
+        f"\n- {entry.get('id')}: {entry.get('title') or 'generated coverage stub'}"
+        for entry in entries
+        if entry.get("id")
+    ]
+    if not rendered:
+        return ""
+    return "\nGenerated coverage stubs (not planned work):" + "".join(rendered)
 
 
 def _modified_criteria_note(review: dict[str, Any]) -> str:
@@ -1846,8 +1953,12 @@ def apply_coverage_review(
 
       - ``proceed``    — coverage is complete; nothing is mutated.
       - ``auto_close`` — unambiguous gaps are closed by creating a child whose
-        AC restates the uncovered parent AC; a comment records the closure.
-      - ``stop``       — unresolvable conflicts are recorded in a comment; the
+        AC restates the uncovered parent AC (tagged ``coverage-stub``); a
+        comment records the closure and states the generated stubs must be
+        planned or replaced before the parent can advance. Because the review
+        is a pure gate there is no stage write on this path either.
+      - ``stop``       — unresolvable conflicts (including a child set that is
+        only or partly generated coverage stubs) are recorded in a comment; the
         item is left untouched.
 
     Idempotent: re-running does not create duplicate children or comments, and
@@ -1885,13 +1996,21 @@ def apply_coverage_review(
             )
             if child_id:
                 created_children.append(child_id)
+                review.setdefault("stub_children", []).append({
+                    "id": child_id,
+                    "title": _coverage_child_title(gap["parent_ac"]),
+                    "reason": COVERAGE_STUB_EXCLUSION_REASON,
+                })
         gaps = "; ".join(f"'{g['parent_ac']}'" for g in review["resolved_gaps"])
         body = (
             f"{COVERAGE_COMMENT_MARKER} AC coverage review auto-closed "
-            f"{len(created_children)} gap(s): {gaps}"
+            f"{len(created_children)} gap(s) with generated coverage stubs: "
+            f"{gaps}. Generated coverage stubs must be planned or replaced "
+            "before the parent can advance."
         )
         body += _modified_criteria_note(review)
         body += _marker_coverage_note(review)
+        body += _stub_children_note(review)
         _add_comment_if_absent(work_item_id, body, runner=runner)
         return {
             "work_item_id": work_item_id,
@@ -1908,6 +2027,7 @@ def apply_coverage_review(
     )
     body += _modified_criteria_note(review)
     body += _marker_coverage_note(review)
+    body += _stub_children_note(review)
     _add_comment_if_absent(work_item_id, body, runner=runner)
     return {
         "work_item_id": work_item_id,

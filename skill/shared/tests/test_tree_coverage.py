@@ -2772,15 +2772,6 @@ class TestKeyFilesBlockCoverageReview:
 # 10. Parent-AC marker contract, Eight-stub replay and coverage-stub accounting
 # =========================================================================
 
-_STUB_RED = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red tracer bullet: coverage-stub accounting is not implemented yet "
-        "(WL-0MXMREJAL000B1OH)"
-    ),
-)
-
-
 def _ac_section(acs: list[str]) -> str:
     """Render *acs* as a prose ``## Acceptance Criteria`` section."""
     return "## Acceptance Criteria\n" + "\n".join(f"- {ac}" for ac in acs) + "\n"
@@ -3193,7 +3184,6 @@ class TestReplayWL0MXM21EC800532WG:
 class TestCoverageStubAccounting:
     """Generated coverage stubs are tagged, reported separately, and inert."""
 
-    @_STUB_RED
     def test_is_coverage_stub_child_mirrors_the_triage_predicate(self):
         from shared.tree_coverage import is_coverage_stub_child
 
@@ -3216,7 +3206,6 @@ class TestCoverageStubAccounting:
             is False
         )
 
-    @_STUB_RED
     def test_stub_only_closure_tags_stubs_reports_them_and_does_not_advance(self):
         parent_desc = _ac_section(
             ["Support user authentication via OAuth login"]
@@ -3249,8 +3238,13 @@ class TestCoverageStubAccounting:
         # write rather than a result key (SA-0MXN5Y46N007SN78 removed the key).
         assert runner.advanced is False
         assert runner.updates == []
+        # The comment states the generated stubs must be planned or replaced
+        # before the parent can advance, and names them separately.
+        assert any(
+            "must be planned or replaced" in body and created[0] in body
+            for body in runner.comments
+        )
 
-    @_STUB_RED
     def test_stub_only_child_set_is_reported_and_never_vacuously_proceeds(self):
         parent_desc = _ac_section(
             ["Support user authentication via OAuth login"]
@@ -3282,3 +3276,73 @@ class TestCoverageStubAccounting:
         assert result["action"] != "proceed"
         assert apply_runner.advanced is False
         assert apply_runner.updates == []
+        # A re-run on a stub-only parent creates no duplicate stubs.
+        assert apply_runner.created == []
+        assert any(
+            "must be planned or replaced" in body
+            and "SA-STUB" in body
+            for body in apply_runner.comments
+        )
+
+    def test_real_child_coverage_proceeds_while_stubs_are_reported(self):
+        """Stubs are named separately but real children still decide coverage."""
+        parent_desc = _ac_section([
+            "Support user authentication via OAuth login"
+        ])
+        children = [
+            {
+                "id": "SA-02",
+                "title": "Real feature child",
+                "tags": [],
+                "status": "open",
+            },
+            {
+                "id": "SA-STUB",
+                "title": "Close coverage gap: auth",
+                "tags": ["coverage-stub"],
+                "status": "open",
+            },
+        ]
+        descriptions = {
+            "SA-01": parent_desc,
+            "SA-02": parent_desc,
+            "SA-STUB": _ac_section(["OAuth support"]),
+        }
+        review = run_coverage_review(
+            "SA-01",
+            runner=_ProseRunner(descriptions, children={"SA-01": children}),
+        )
+        assert review["recommendation"] == "proceed"
+        assert {entry["id"] for entry in review["stub_children"]} == {
+            "SA-STUB"
+        }
+        assert {entry["id"] for entry in review["excluded_children"]} == set()
+
+    def test_existing_stub_blocks_duplicate_auto_close(self):
+        """Re-running with a real partial child and an existing stub stops."""
+        parent_desc = _ac_section([
+            "Support user authentication via OAuth login"
+        ])
+        child_desc = _ac_section(["OAuth support"])
+        children = [
+            {"id": "SA-02", "title": "Child", "status": "open"},
+            {
+                "id": "SA-STUB",
+                "title": "Close coverage gap: auth",
+                "tags": ["coverage-stub"],
+                "status": "open",
+            },
+        ]
+        descriptions = {
+            "SA-01": parent_desc,
+            "SA-02": child_desc,
+            "SA-STUB": parent_desc,
+        }
+        runner = _ProseRunner(descriptions, children={"SA-01": children})
+        result = apply_coverage_review("SA-01", runner=runner)
+        assert result["action"] == "stop"
+        assert result["created_children"] == []
+        assert runner.created == []
+        assert {entry["id"] for entry in result["review"]["stub_children"]} == {
+            "SA-STUB"
+        }
