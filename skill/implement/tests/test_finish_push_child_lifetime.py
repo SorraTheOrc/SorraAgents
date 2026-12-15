@@ -67,10 +67,17 @@ if str(_SKILL_ROOT) not in sys.path:
 from skill.implement.scripts import implement
 
 # The fixture lives in the sibling module; importing it registers it here.
-from skill.implement.tests.test_implement_push_from_worktree import (  # noqa: F401
+# ``sandbox`` is aliased and rebound below: a direct import of the name is
+# reported as unused-then-redefined (ruff F811) by every test method that
+# requests the fixture as an argument (SA-0MXOZ12IA003IGG9).
+from skill.implement.tests.test_implement_push_from_worktree import (
     _stubbed_finish,
-    sandbox,
 )
+from skill.implement.tests.test_implement_push_from_worktree import (
+    sandbox as _sandbox_fixture,
+)
+
+sandbox = _sandbox_fixture
 
 _REAL_POPEN = subprocess.Popen
 
