@@ -2221,7 +2221,15 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   rootTimer.start();
   const stepTimers = {};
   const emitTimingReport = () => {
-    if (rootTimer.stop && !rootTimer.elapsedNs) rootTimer.stop();
+    // Stop any started-but-unstopped step timer before rendering: early-return
+    // paths (gate failures, a non-zero release-script exit at Step 5, the
+    // timeout/no-exit-status returns) call finish() without stopping the live
+    // step timer, which left its row at 0.000 (SA-0MX6NR66O002XKV7). `stop()`
+    // is idempotent, so already-stopped timers are untouched.
+    for (const timer of Object.values(stepTimers)) {
+      if (timer.startNs !== null && !timer.stopped) timer.stop();
+    }
+    if (!rootTimer.stopped) rootTimer.stop();
     console.error('\n' + rootTimer.render());
   };
   const startStep = (name) => {
@@ -2514,10 +2522,20 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
 
   const exitCode = child.status;
   const stdout = child.stdout || '';
+  const stderr = child.stderr || '';
 
   // Print the release script output so the user can see progress
   if (stdout) {
     process.stdout.write(stdout);
+  }
+
+  // Forward the release script's stderr on EVERY exit path (success and
+  // failure): the merge script reports abort reasons on stderr only, so
+  // discarding it hid the real cause of a failed release behind a bare
+  // "Release script exited with code N." (SA-0MX6NR66O002XKV7). Warnings on a
+  // successful release must not be lost either.
+  if (stderr) {
+    process.stderr.write(stderr);
   }
 
   if (exitCode !== 0) {
