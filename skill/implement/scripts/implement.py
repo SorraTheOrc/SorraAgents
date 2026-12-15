@@ -7289,7 +7289,9 @@ def _resolve_post_push_verification(
         )
 
     # Red wins over missing (a real failure is more actionable than a gap),
-    # and green requires every command to be green.
+    # and green requires every command to be green. This aggregate is a
+    # reporting verdict only: triage routing is decided on the **entries**, not
+    # on this aggregate (SA-0MX2HBO4E009UWGO).
     if POST_PUSH_VERDICT_RED in verdicts:
         verdict = POST_PUSH_VERDICT_RED
     elif POST_PUSH_VERDICT_MISSING in verdicts:
@@ -7316,7 +7318,9 @@ def _post_push_failure_test_name(verification: dict[str, Any]) -> str:
 
     A red entry carries the failing suite's output, so the first ``FAILED``/
     ``✕`` line names the real test; a missing entry has no failing test and is
-    named after the verification itself.
+    named after the verification itself. For a mixed verification (red +
+    missing entries) the red entry always wins, so the cache gap is never the
+    failure signature (SA-0MX2HBO4E009UWGO AC2).
     """
     for entry in verification.get("entries") or []:
         if entry.get("verdict") != POST_PUSH_VERDICT_RED:
@@ -7340,9 +7344,25 @@ def _route_post_push_failure_to_triage(
     Fail-soft by design: a triage hiccup must never mask the verification
     refusal that is being reported. The helper is the skill's canonical
     ``check_or_create.py``, so an existing matching item is enhanced instead of
-    duplicated. A ``verdict=missing`` refusal is routed as a gate/cache
-    artefact (category ``gate_artefact``); a ``verdict=red`` refusal keeps the
-    critical test-failure routing (SA-0MWOTZ17K005RH8P).
+    duplicated.
+
+    **Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
+    aggregate verdict is computed "red wins over missing", so a verification
+    carrying both a red entry and a missing entry aggregates to ``red`` and an
+    aggregate-keyed decision could file a critical test-failure item around
+    the cache gap. This function therefore routes on the verification's
+    **entries**:
+
+    * any ``red`` entry — a genuine regression — is a ``test_failure``
+      (critical, naming the red entry's failing test, blocking the reporting
+      work item via ``parent_work_item_id``); any cache-gap entries in the same
+      verification are forwarded as ``supporting_evidence`` only, never as the
+      signature;
+    * no ``red`` entry (aggregate ``missing`` or any mixed state without a
+      ``red`` entry) is a gate/cache artefact: category ``gate_artefact``
+      (``[gate-artefact]``, high, agent-satisfiable ACs) attached
+      ``discovered-from`` the reporting item — never as a blocking child of it
+      (SA-0MWOTZ17K005RH8P, SA-0MX2HBO4E009UWGO AC3).
     """
     excerpt_parts: list[str] = []
     stack_trace = ""
@@ -7362,17 +7382,35 @@ def _route_post_push_failure_to_triage(
         "stack_trace": stack_trace,
         "commit_hash": commit_hash,
     }
-    # A ``verdict=missing`` refusal is a gate/cache artefact, not a failing
-    # test: the triage helper must file it as a ``[gate-artefact]`` item with
-    # agent-satisfiable ACs instead of a critical ``[test-failure]`` item whose
-    # "the test passes" criteria no agent can meet (SA-0MWOTZ17K005RH8P). A
-    # ``verdict=red`` refusal keeps the critical test-failure routing and blocks
-    # the reporting work item on the created/found item.
-    if verification.get("verdict") == POST_PUSH_VERDICT_MISSING:
-        payload["category"] = "gate_artefact"
-    else:
+    # Entry-level routing wins over the aggregate (SA-0MX2HBO4E009UWGO): a
+    # verification with no ``red`` entry is a gate/cache artefact, regardless
+    # of how the aggregate was computed; a verification with a ``red`` entry is
+    # a genuine regression (critical, blocking) and the cache gap is evidence
+    # only. See the docstring for the full rule.
+    entries = verification.get("entries") or []
+    has_red_entry = any(
+        entry.get("verdict") == POST_PUSH_VERDICT_RED for entry in entries
+    )
+    if has_red_entry:
         payload["category"] = "test_failure"
         payload["parent_work_item_id"] = work_item_id
+        cache_gaps = [
+            f"No valid full-suite cache entry for: {entry.get('command')}"
+            for entry in entries
+            if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+        ]
+        if cache_gaps:
+            # Mixed verification: the cache gap is supporting evidence only —
+            # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
+            payload["supporting_evidence"] = cache_gaps
+    else:
+        payload["category"] = "gate_artefact"
+        # Attach ``discovered-from`` the reporting item instead of parenting it:
+        # a blocking child of a feature child surfaces to ``phase_parent`` as
+        # an epic grandchild and gets offered to the driver as the next child
+        # (SA-0MX2HBO4E009UWGO AC3).
+        if work_item_id:
+            payload["discovered_from_work_item_id"] = work_item_id
     # A verification that observed a moving checkout is a mixed-tree verdict:
     # forward the explicit signal so the triage helper suppresses it instead
     # of minting a phantom critical item (WL-0MVSPZ1FH000RWET AC3). The
