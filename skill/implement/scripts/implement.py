@@ -6950,15 +6950,28 @@ class PushNonFastForwardError(RuntimeError):
 
     Carries commit_hash, branch, and remote stderr so the caller can rebase
     the feature branch onto origin/dev and retry the push.
+
+    ``rebased_commit`` (optional, default ``None``) carries the post-rebase
+    commit hash when a *recovery retry* push is itself rejected as
+    non-fast-forward: ``_recover_non_fast_forward_push`` sets it on the
+    re-raised exception so ``phase_finish`` can advance its ``commit_hash``
+    to the rebased HEAD before the next round's subject guard and push
+    (SA-0MX3CWJ90001KH2O). Every original raise site leaves it ``None``.
     """
 
     def __init__(
-        self, commit_hash: str, branch: str, stderr: str, rebase_cmd: str,
+        self,
+        commit_hash: str,
+        branch: str,
+        stderr: str,
+        rebase_cmd: str,
+        rebased_commit: str | None = None,
     ) -> None:
         self.commit_hash = commit_hash
         self.branch = branch
         self.stderr = stderr
         self.rebase_cmd = rebase_cmd
+        self.rebased_commit = rebased_commit
         super().__init__(
             f"Push to dev failed (non-fast-forward): {stderr}. "
             f"Commit {commit_hash} on branch {branch}. "
@@ -15658,9 +15671,25 @@ def _recover_non_fast_forward_push(
             f"git push to dev failed after rebase (push-subject mismatch): "
             f"{mismatch}"
         ) from mismatch
-    if not git_push_to_dev(
-        worktree_path, branch, new_commit, evidence_out=evidence_out
-    ):
+    try:
+        retry_pushed = git_push_to_dev(
+            worktree_path, branch, new_commit, evidence_out=evidence_out
+        )
+    except PushNonFastForwardError as retry_exc:
+        # A second concurrent advance rejected the *rebased* retry push.
+        # Propagate the rebased HEAD through the exception
+        # (SA-0MX3CWJ90001KH2O): the caller's ``commit_hash`` still names the
+        # pre-rebase commit, so without this the next round's report and
+        # subject guard would carry the stale hash. Message, stderr and
+        # ``rebase_cmd`` are preserved; only the commit identity advances.
+        raise PushNonFastForwardError(
+            new_commit,
+            retry_exc.branch,
+            retry_exc.stderr,
+            retry_exc.rebase_cmd,
+            rebased_commit=new_commit,
+        ) from retry_exc
+    if not retry_pushed:
         # Retry failed — preserve state for manual recovery. A gate refusal
         # keeps its distinct exception so the bounded leaf loop (and the
         # report taxonomy, AC4/AC7) still sees ``gate_reason`` rather than a
@@ -17231,6 +17260,23 @@ def _phase_finish_locked(
                         # conflict is a genuine stop: ``_recover_non_fast_forward_push``
                         # raises with an actionable message and never forces
                         # or mutates silently.
+                        # Propagate the rebased HEAD through the recovery
+                        # retry (SA-0MX3CWJ90001KH2O): when the retry push
+                        # inside ``_recover_non_fast_forward_push`` is itself
+                        # rejected as non-fast-forward, ``exc`` carries the
+                        # rebased commit; prefer it, else read the worktree
+                        # HEAD, so the next round's subject guard, push and
+                        # report all name the rebased commit instead of the
+                        # stale pre-rebase hash.
+                        carried = getattr(exc, "rebased_commit", None)
+                        if carried:
+                            commit_hash = carried
+                        else:
+                            head_now = _resolve_full_commit(
+                                worktree_path, "HEAD"
+                            )
+                            if head_now:
+                                commit_hash = head_now
                         nff_retries += 1
                         if nff_retries > DEFAULT_INFRA_RETRY_LIMIT:
                             report["steps"]["push"] = {

@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXOS4DD5005YMUO
+# smell: simplification
+# severity: medium
+# description: Use a single `with` statement with multiple contexts instead of nested `with` statements
+# -->
 """Git-transport robustness for a leaf ``finish`` (SA-0MW22SEMV00230O5).
 
 Regression tests for the ACs of "Git transport is fragile under concurrent
@@ -1144,4 +1150,106 @@ def test_assert_push_subject_still_refuses_a_stale_commit_after_a_real_rebase(
     # the rebased tree).
     implement._assert_push_subject(
         str(sandbox["wt"]), post, BRANCH, str(sandbox["wt"])
+    )
+
+
+# ---------------------------------------------------------------------------
+# SA-0MX3CWJ90001KH2O — propagate the rebased HEAD through the recovery retry
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error(
+    sandbox,
+):
+    """AC3 (SA-0MX3CWJ90001KH2O): when the post-rebase retry push is itself
+    rejected as non-fast-forward, ``_recover_non_fast_forward_push`` re-raises
+    a ``PushNonFastForwardError`` carrying the rebased commit so the caller
+    can advance its ``commit_hash``; branch, stderr and ``rebase_cmd`` are
+    preserved."""
+    rebase_cmd = "git rebase origin/dev"
+
+    def rejecting_push(cwd, branch, commit_hash=None, **kwargs):
+        raise implement.PushNonFastForwardError(
+            commit_hash or "x", branch, "non-fast-forward", rebase_cmd
+        )
+
+    with (
+        patch.object(implement, "run_cmd", side_effect=_rebase_passthrough()),
+        patch.object(implement, "git_get_commit_hash", return_value="rebased123"),
+        patch.object(implement, "_assert_push_subject"),
+        patch.object(implement, "git_push_to_dev", side_effect=rejecting_push),
+        patch.object(implement, "wl_add_comment", return_value=True),
+    ):
+        with pytest.raises(implement.PushNonFastForwardError) as raised:
+            implement._recover_non_fast_forward_push(
+                worktree_path=str(sandbox["wt"]),
+                repo_root=str(sandbox["main"]),
+                branch=BRANCH,
+                commit_hash=sandbox["feature_short"],
+                exc=implement.PushNonFastForwardError(
+                    sandbox["feature_short"], BRANCH, "nff", rebase_cmd
+                ),
+                work_item_id="SA-TEST",
+            )
+
+    propagated = raised.value
+    assert propagated.commit_hash == "rebased123"
+    assert propagated.rebased_commit == "rebased123"
+    assert propagated.branch == BRANCH
+    assert propagated.stderr == "non-fast-forward"
+    assert propagated.rebase_cmd == rebase_cmd
+
+
+def test_phase_finish_advances_commit_hash_from_a_recovery_rejection(sandbox):
+    """AC1/AC3 (SA-0MX3CWJ90001KH2O): a retry push rejected as non-fast-forward
+    propagates the rebased hash back to ``phase_finish``, so the next round's
+    subject guard and push use the rebased commit instead of the pre-rebase
+    hash, and the success report names it."""
+    pushes: list[tuple] = []
+    seen: list[str | None] = []
+    state = {"rebased": False}
+
+    def nff_propagating_push(cwd, branch, commit_hash=None, **kwargs):
+        seen.append(commit_hash)
+        if len(seen) == 1:
+            # The recovery rebase rewrites HEAD; from now on the worktree
+            # reports the rebased commit hash.
+            state["rebased"] = True
+            raise implement.PushNonFastForwardError(
+                commit_hash or "x", branch, "non-fast-forward", "git rebase origin/dev"
+            )
+        if len(seen) == 2:
+            raise implement.PushNonFastForwardError(
+                commit_hash or "x", branch, "non-fast-forward", "git rebase origin/dev"
+            )
+        return True
+
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(
+            implement,
+            "git_get_commit_hash",
+            side_effect=lambda cwd: (
+                "rebased-carry"
+                if state["rebased"]
+                else sandbox["feature_short"]
+            ),
+        ),
+        patch.object(implement, "_assert_push_subject"),
+        patch.object(
+            implement, "git_push_to_dev", side_effect=nff_propagating_push
+        ),
+        patch.object(implement, "_push_retry_sleep", lambda seconds: None),
+    ):
+        report = implement.phase_finish("SA-TEST", json_output=True, no_refactor=True)
+
+    assert report["success"] is True, report["message"]
+    # The rebased hash carried out of the rejected recovery retry is what the
+    # next round pushes, and what the report records.
+    assert seen == [sandbox["feature_short"], "rebased-carry", "rebased-carry"], seen
+    push_step = report["steps"]["push"]
+    assert push_step["recovered"] == "non_fast_forward", push_step
+    assert push_step["hash"] == "rebased-carry", push_step
+    assert report["steps"]["commit"]["hash"] == "rebased-carry", (
+        report["steps"]["commit"]
     )
