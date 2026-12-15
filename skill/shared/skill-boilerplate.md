@@ -41,6 +41,7 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
   [--notes "<freeform context/caveats/assumptions>"] \
   [--next-action <review|plan|implement|...>] \
   [--use-case "<use-case string>"] \
+  [--user-facing-changes "<what the end user will see, and why>"] \
   [--ac-table]
 ```
 
@@ -61,6 +62,13 @@ Rules for callers:
    next step is just the next workflow phase.
 4. Run it as the **final step**, after all status/stage transitions, so the
    meta-data reflects the end-of-session state.
+5. **User-facing changes.** `--user-facing-changes` states what the end user
+   will see (and why) after the work, rendered as an advisory
+   `## User Facing Changes` section between the headline and the AC table —
+   it never affects the session verdict. When omitted, the renderer falls
+   back to the work item's `## Impact` description section; when neither
+   exists the section is omitted entirely (no empty heading). Omit the flag
+   for purely internal work and let the fallback say so — do not invent text.
 
 **Visibility guarantee.** The script prints the report to stdout — paste it verbatim into
 your final response, so the operator sees the report itself (not just the tool

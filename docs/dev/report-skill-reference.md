@@ -26,6 +26,14 @@ The exact section order is normative: do not reorder, do not rename.
   inserted between the title line and the headline. Omitted entirely (no
   heading) when no use cases are supplied. Each item is a `- <text>` line.
 - **Headline**: 1-3 sentences of prose summarising the session.
+- **User Facing Changes** (optional): what the end user will see (and why)
+  after the work, inserted between the headline and the AC table. Supplied
+  via `--user-facing-changes`; when the argument is omitted the renderer
+  falls back to the work item's level-2 `## Impact` section from its
+  description (only an exact level-2 heading matches — `### Impact` and
+  similar headings are ignored). Omitted entirely (no heading) when neither
+  source exists. **Advisory**: it never changes the session AC table, the
+  pane status or the Conclusion.
 - **AC table**: rows are `| <ac#> | <Description> | <Metric> | <met|unmet> |`
   with the verdict column literally `met` or `unmet`. AC numbers run
   1..N in the order given. When no criteria were evaluated, a single
@@ -277,7 +285,10 @@ than stacking a second one.
 - `render_report(...)` → full report markdown. Accepts an optional
   ``use_cases`` parameter (list of strings or ``None``); when provided,
   a ``## Use Cases`` section is rendered between the title line and the
-  headline. The optional ``audit_verdict`` parameter
+  headline. Accepts an optional ``user_facing_changes`` parameter; when
+  provided (non-blank), a ``## User Facing Changes`` section is rendered
+  between the headline and the AC table — omitted when ``None`` or blank.
+  The optional ``audit_verdict`` parameter
   (``"yes"``/``"no"``/``"unknown"``) gates the Conclusion for the **audit**
   skill (fails closed when omitted — see
   [Audit verdict gate](#audit-verdict-gate)). The optional
@@ -290,28 +301,34 @@ than stacking a second one.
   `render_work_item_acceptance_criteria(rows)` → the rendered section lines
   (``[]`` when no rows).
 - `render_metadata(work_item, children=None, audit_result=None)` → the `## Meta-Data` bullet block. `audit_result` is the **top-level** `auditResult` object from the `wl show --json` envelope; when omitted, the legacy `workItem.auditResult` / `workItem.audit` fallbacks apply (see [Meta-Data sources](#meta-data-sources)).
-- `render_report_from_workitem(work_item, *, skill_name, headline, acceptance_criteria, ..., children=None, audit_result=None, use_cases=None, colour=None)` → full report from an already-fetched work-item dict plus the envelope's structured `auditResult`. It resolves the audit verdict and forwards it to `render_report`, so an audit report's Conclusion always agrees with its Meta-Data `Audit:` line.
+- `render_report_from_workitem(work_item, *, skill_name, headline, acceptance_criteria, ..., children=None, audit_result=None, use_cases=None, colour=None, user_facing_changes=None)` → full report from an already-fetched work-item dict plus the envelope's structured `auditResult`. It resolves the audit verdict and forwards it to `render_report`, so an audit report's Conclusion always agrees with its Meta-Data `Audit:` line. When `user_facing_changes` is omitted (`None`) it falls back to `extract_impact_section(work_item["description"])` — the work item's level-2 `## Impact` section body — and forwards that; when neither exists the section is omitted.
+- `extract_impact_section(description)` → the body of the level-2 `## Impact` section in a description (to the next heading of any level), or `""` when missing/empty/non-string. `### Impact` and headings such as `## Impactful changes` never match, and the read is fail-open.
 - `normalise_producer_actions(producer_actions)` → collapses routine-only
   producer actions to `None needed` (returning genuine blocking text
   verbatim) and writes **one** stderr diagnostic naming the discarded text.
   It delegates to the single shared classifier
   `shared/herdr_pane.py:normalise_producer_actions`, which the pane
   status derivation consumes too, so both paths agree by construction.
-- `render_from_wl(skill_name, work_item_id, ..., use_cases=None, colour=None, include_ac_table=False)` → fetches the `wl show <id> --children --json` envelope and threads its top-level `auditResult` into the metadata. With `include_ac_table=True` it also reads the item's AC table rows through the shared reader (`shared.tree_coverage.fetch_acceptance_criteria`, prose fallback included) for the advisory section; the read is fail-open (a reader failure omits the section with one stderr diagnostic and never breaks the report).
+- `render_from_wl(skill_name, work_item_id, ..., use_cases=None, colour=None, include_ac_table=False, user_facing_changes=None)` → fetches the `wl show <id> --children --json` envelope and threads its top-level `auditResult` into the metadata. With `include_ac_table=True` it also reads the item's AC table rows through the shared reader (`shared.tree_coverage.fetch_acceptance_criteria`, prose fallback included) for the advisory section; the read is fail-open (a reader failure omits the section with one stderr diagnostic and never breaks the report). `user_facing_changes` is forwarded; when omitted the fetched work item's `## Impact` description section is used as the fallback.
 - `colour_enabled(env=None, stream=None)` → whether ANSI colour may be
   emitted into `stream` (see [Colour capability](#colour-capability)).
-- CLI (`render_report.py <id> --skill-name ... --ac ... --use-case ... [--ac-table] [--colour|--no-colour]`): fetches the item
+- CLI (`render_report.py <id> --skill-name ... --ac ... --use-case ... [--user-facing-changes "<text>"] [--ac-table] [--colour|--no-colour]`): fetches the item
   via `wl show <id> --children --json` (worklog store resolved via the
   shared prefix-to-sibling scan, so it works from any cwd incl. git
   worktrees) and prints the report. Use `--use-case` (repeatable) to
-  supply use-case strings; `--ac-table` adds the advisory work-item AC
-  section from the AC table (prose fallback for an un-migrated store);
-  `--colour` forces escapes into a non-terminal
-  sink and `--no-colour` guarantees plain text (default: auto-detect).
+  supply use-case strings; `--user-facing-changes` supplies the advisory
+  `## User Facing Changes` text (omit it to fall back to the work item's
+  `## Impact` description section; neither present omits the section);
+  `--ac-table` adds the advisory work-item AC section from the AC table
+  (prose fallback for an un-migrated store); `--colour` forces escapes into
+  a non-terminal sink and `--no-colour` guarantees plain text (default:
+  auto-detect). The `--json` stdin path accepts `--user-facing-changes`
+  too and performs the same `## Impact` fallback.
 
-Tests: `./tests/test_render_report.py` and
-`./tests/test_render_report_ac_table.py` (offline — fixture JSON and the
-shared `shared.tests.ac_table_fixtures`, no live `wl` calls). Agent test
+Tests: `./tests/test_render_report.py`,
+`./tests/test_render_report_ac_table.py` and
+`./tests/test_render_report_user_facing_changes.py` (offline — fixture JSON
+and the shared `shared.tests.ac_table_fixtures`, no live `wl` calls). Agent test
 execution must go through the
 test skill (`/skill:test`) — the Test execution policy in
 AGENTS_GLOBAL.md prohibits direct `pytest` invocations.
