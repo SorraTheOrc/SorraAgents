@@ -447,6 +447,97 @@ class TestLinterDetection:
 
 
 # ===================================================================
+# Linter rule-code prefix mapping tests
+# ===================================================================
+
+
+class TestLinterCodePrefixMapping:
+    """Tests for ruff rule-code prefix to smell type mapping.
+
+    Useful because the prefix mapping drives the ``smell_type`` of every
+    ruff finding in refactor scans; a missing prefix silently degrades
+    findings to ``unknown`` (work item SA-0MUIBBY3U005JBC4).
+    """
+
+    def test_dtz_prefix_maps_to_security(self):
+        """DTZ (flake8-datetimez) findings are classified as security."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod._linter_code_to_smell_type("ruff", "DTZ001") == "security"
+        assert smell_mod._linter_code_to_smell_type("ruff", "DTZ005") == "security"
+        assert smell_mod._linter_code_to_smell_type("ruff", "DTZ006") == "security"
+
+    def test_plw_prefix_maps_to_bug_risk(self):
+        """PLW (pylint warning) findings are classified as bug_risk."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod._linter_code_to_smell_type("ruff", "PLW1510") == "bug_risk"
+
+    def test_ple_prefix_maps_to_bug_risk(self):
+        """PLE (pylint error) findings are classified as bug_risk."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod._linter_code_to_smell_type("ruff", "PLE1101") == "bug_risk"
+
+    def test_plr_prefix_maps_to_simplification(self):
+        """PLR (pylint refactor) findings are classified as simplification."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod._linter_code_to_smell_type("ruff", "PLR0912") == "simplification"
+
+    def test_existing_prefix_mappings_unchanged(self):
+        """Adding new prefixes does not alter existing mappings."""
+        smell_mod = _import_smell_module()
+
+        expected = {
+            "F401": "unused_import",
+            "E302": "formatting",
+            "W291": "formatting",
+            "D100": "documentation",
+            "N801": "naming",
+            "C901": "complexity",
+            "UP001": "modernization",
+            "ANN101": "annotation",
+            "S101": "security",
+            "B006": "bug_risk",
+            "SIM101": "simplification",
+            "RUF100": "ruff_specific",
+            # Note: "T201" is intentionally absent — prefix extraction stops at
+            # the first non-alphabetic character, so T20 codes extract prefix
+            # "T" and the "T20" mapping entry is unreachable (pre-existing
+            # behaviour, out of scope for this work item).
+        }
+        for code, smell_type in expected.items():
+            assert smell_mod._linter_code_to_smell_type("ruff", code) == smell_type, (
+                f"Existing mapping changed for {code}"
+            )
+
+    def test_unmapped_prefix_still_returns_unknown(self):
+        """Prefixes outside the mapping still fall through to 'unknown'."""
+        smell_mod = _import_smell_module()
+
+        assert smell_mod._linter_code_to_smell_type("ruff", "PTH100") == "unknown"
+
+    def test_dtz_and_plw_findings_flow_through_process_linter_findings(self):
+        """AC4: DTZ/PLW codes processed through the finding pipeline carry
+        proper smell types instead of 'unknown'."""
+        smell_mod = _import_smell_module()
+
+        raw_findings = [
+            {"file": "/project/src/main.py", "line": 3, "severity": "medium",
+             "message": "datetime.datetime() without tzinfo", "code": "DTZ001"},
+            {"file": "/project/src/main.py", "line": 7, "severity": "medium",
+             "message": "subprocess.run called without check", "code": "PLW1510"},
+        ]
+        session_set = {os.path.abspath("/project/src/main.py")}
+
+        result = smell_mod._process_linter_findings("ruff", raw_findings, session_set)
+
+        assert result[0]["smell_type"] == "security"
+        assert result[1]["smell_type"] == "bug_risk"
+
+
+# ===================================================================
 # LLM-based detection tests
 # ===================================================================
 

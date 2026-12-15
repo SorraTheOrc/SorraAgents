@@ -751,6 +751,10 @@ def _linter_code_to_smell_type(linter: str, code: str) -> str:
             "SIM": "simplification",    # flake8-simplify
             "T20": "debug_code",        # flake8-print/debugger
             "PL": "pylint",             # Pylint rules
+            "PLW": "bug_risk",          # Pylint warnings (e.g. PLW1510: subprocess.run without check)
+            "PLE": "bug_risk",          # Pylint errors
+            "PLR": "simplification",    # Pylint refactor suggestions
+            "DTZ": "security",          # flake8-datetimez (datetime without tzinfo)
             "RUF": "ruff_specific",     # Ruff-specific rules
         }
         if prefix in mapping:
