@@ -818,6 +818,18 @@ the item `open` with no assignee and creates no worktree — it never has to
 reset a claim. The snapshot and verdict are recorded in
 `report["main_checkout_pre_check"]`.
 
+A refused start that needs a human operator is a **structured stop**: the
+report also carries `stop_reason: "operator-action-required"` and an
+`operator_action` object (`{reason, paths, remediation}`), where `paths` are
+the offending dirty paths the classifier named and `remediation` names the
+operator's choices — commit, stash, revert or abort — without performing any
+of them (the guard remains read-only). `phase_parent` forwards the same
+`stop_reason` / `operator_action` to the parent and drive reports and records
+a comment on the **parent** epic naming the child, the reason and the
+offending paths. `failed_child` stays reserved for genuine child failures, so
+the two are distinguishable in `--json` (additive fields only; see the
+[implement skill reference](implement-skill-reference.md#structured-operator-action-stop-on-a-refused-child-start-sa-0mx61iylp007ulp3)).
+
 Resuming from inside the item's own linked worktree keeps the historical skip:
 the main checkout is not the surface that session writes to.
 

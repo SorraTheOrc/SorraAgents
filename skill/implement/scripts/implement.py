@@ -4096,6 +4096,68 @@ def _snapshot_main_checkout(repo_root: str) -> dict[str, Any]:
     }
 
 
+#: Stable ``stop_reason`` value for a refusal that needs a human operator
+#: rather than a genuine child failure (SA-0MX61IYLP007ULP3). ``failed_child``
+#: stays reserved for real failures so ``--json`` consumers can distinguish the
+#: two without parsing prose.
+STOP_REASON_OPERATOR_ACTION = "operator-action-required"
+
+#: Operator remediation named by an operator-action stop. It lists the
+#: operator's choices without performing any of them (the guard is read-only).
+OPERATOR_ACTION_REMEDIATION = (
+    "Ask the operator how to proceed: commit, stash, revert or abort. "
+    "Never stash, commit or revert uncommitted changes without explicit "
+    "permission."
+)
+
+
+def _dirty_decision_offending_paths(decision: dict[str, Any]) -> list[str]:
+    """Return the dirty paths a refusal names for a classifier *decision*.
+
+    A Key Files section restricts the named paths to the overlapping
+    ``relevant_files``; without one relevance cannot be judged, so every
+    ``dirty_files`` entry is named conservatively.
+    """
+    if decision.get("key_files"):
+        return list(decision.get("relevant_files") or [])
+    return list(decision.get("dirty_files") or [])
+
+
+def _apply_operator_action_stop(
+    report: dict[str, Any],
+    reason: str,
+    paths: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Record the structured, machine-readable operator-action stop on *report*."""
+    report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+    report["operator_action"] = {
+        "reason": str(reason or ""),
+        "paths": [str(path) for path in paths],
+        "remediation": OPERATOR_ACTION_REMEDIATION,
+    }
+    return report
+
+
+def _operator_action_stop_comment(
+    child_id: str,
+    reason: str,
+    paths: list[str] | tuple[str, ...],
+) -> str:
+    """Render the parent-epic comment for a refused child start.
+
+    Names the child, the reason and the offending paths so the reason survives
+    the background log (SA-0MX61IYLP007ULP3 AC3).
+    """
+    listing = "\n".join(f"- `{path}`" for path in paths) or "- (none reported)"
+    return (
+        f"Start refused for child {child_id}: operator action required.\n"
+        f"Reason: {reason or 'unknown'}\n"
+        f"Offending paths:\n{listing}\n"
+        f"Remediation: {OPERATOR_ACTION_REMEDIATION}\n"
+        "The child was not started; the parent was not advanced."
+    )
+
+
 def _main_checkout_pre_check(
     repo_root: str,
     description: str,
@@ -4140,13 +4202,8 @@ def _main_checkout_pre_check(
     )
     if decision["can_proceed"]:
         offending: list[str] = []
-    elif decision["key_files"]:
-        # A Key Files section exists: name only the overlapping files.
-        offending = list(decision["relevant_files"])
     else:
-        # Relevance cannot be judged without Key Files: every dirty path is
-        # potentially foreign, so name them all.
-        offending = list(decision["dirty_files"])
+        offending = _dirty_decision_offending_paths(decision)
     return {
         "verdict": "pass" if decision["can_proceed"] else "fail",
         "snapshot": snapshot,
@@ -14542,6 +14599,9 @@ def _phase_start_locked(
                 report["message"] = msg
                 report["dirty_worktree"] = True
                 report["dirty_decision"] = pre_check["decision"]
+                _apply_operator_action_stop(
+                    report, pre_check["reason"], offending
+                )
                 if json_output:
                     print(format_json_output(report))
                 return report
@@ -14728,6 +14788,11 @@ def _phase_start_locked(
         report["success"] = False
         report["message"] = msg
         report["dirty_worktree"] = True
+        _apply_operator_action_stop(
+            report,
+            dirty_decision["reason"],
+            _dirty_decision_offending_paths(dirty_decision),
+        )
         wl_add_comment(work_item_id, f"Start phase aborted: dirty working tree detected.\n```\n{status_output}\n```")
         try:
             StatusLifecycle.update_status(work_item_id, "open", assignee="")
@@ -19244,8 +19309,49 @@ def phase_parent(
         LOG.info("Starting child %s of parent %s...", cid, work_item_id)
         start_result = _invoke_implement(
             "start", cid, no_refactor=no_refactor, verbose=verbose,
+            parse_on_failure=True,
         )
-        if start_result is None:
+        if start_result is None or not start_result.get("success", False):
+            if (
+                start_result is not None
+                and start_result.get("stop_reason")
+                == STOP_REASON_OPERATOR_ACTION
+            ):
+                # A refusal that needs a human is a structured stop, not a
+                # generic child failure (SA-0MX61IYLP007ULP3 AC1/AC3): carry
+                # the structured ``operator_action`` to the caller and record
+                # it on the parent epic so it survives the background log.
+                operator_action = start_result.get("operator_action") or {}
+                reason = operator_action.get("reason") or start_result.get(
+                    "message", ""
+                )
+                paths = list(operator_action.get("paths") or [])
+                remediation = operator_action.get(
+                    "remediation", OPERATOR_ACTION_REMEDIATION
+                )
+                msg = start_result.get("message") or (
+                    f"Start of child {cid} needs operator action: {reason}"
+                )
+                LOG.error(msg)
+                report["success"] = False
+                report["message"] = msg
+                report["next_child"] = cid
+                report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+                report["operator_action"] = {
+                    "reason": str(reason),
+                    "paths": paths,
+                    "remediation": str(remediation),
+                }
+                report["children_processed"] = child_results
+                wl_add_comment(
+                    work_item_id,
+                    _operator_action_stop_comment(cid, reason, paths),
+                )
+                if json_output:
+                    print(format_json_output(report))
+                else:
+                    print(f"\n\u26d4 {msg}\n")
+                return report
             msg = f"Failed to start child {cid}"
             LOG.error(msg)
             report["success"] = False
@@ -21958,6 +22064,15 @@ def _emit_phase_report(report: dict[str, Any], json_output: bool) -> None:
             f"{verdict.get('reason', '')}"
         )
     print(f"  Sessions spawned: {report.get('sessions_spawned', 0)}")
+    if report.get("stop_reason") == STOP_REASON_OPERATOR_ACTION:
+        action = report.get("operator_action") or {}
+        print("  Operator action required:")
+        if action.get("reason"):
+            print(f"     reason: {action['reason']}")
+        for path in action.get("paths") or []:
+            print(f"     path: {path}")
+        if action.get("remediation"):
+            print(f"     remediation: {action['remediation']}")
     if report.get("completed_late"):
         print(f"  Completed late: {report['completed_late']}")
     if report.get("terminal_reconciled"):
@@ -23410,6 +23525,39 @@ def phase_drive(
 
         if parent_report.get("success") is False:
             failed_cid = parent_report.get("next_child")
+            if (
+                parent_report.get("stop_reason")
+                == STOP_REASON_OPERATOR_ACTION
+            ):
+                # A refused child ``start`` that needs a human is a structured
+                # operator-action stop, not a genuine child failure: forward
+                # the structured stop and spawn nothing, without setting
+                # ``failed_child`` (SA-0MX61IYLP007ULP3 AC1/AC2). The parent
+                # epic already carries the durable comment (AC3).
+                operator_action = (
+                    parent_report.get("operator_action") or {}
+                )
+                report["success"] = False
+                report["parent_advanced"] = False
+                report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+                report["operator_action"] = {
+                    "reason": str(operator_action.get("reason") or ""),
+                    "paths": list(operator_action.get("paths") or []),
+                    "remediation": str(
+                        operator_action.get("remediation")
+                        or OPERATOR_ACTION_REMEDIATION
+                    ),
+                }
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                report["message"] = parent_report.get(
+                    "message",
+                    f"Start of child {failed_cid or 'unknown'} needs operator "
+                    f"action: {report['operator_action']['reason']}",
+                )
+                LOG.warning("%s", report["message"])
+                break
             if parent_report.get("finishing_failed") and failed_cid:
                 # Classify the finish failure BEFORE the finish-attempt
                 # accounting: an *infrastructure* refusal (local_dev_diverged,

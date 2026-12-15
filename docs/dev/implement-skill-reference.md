@@ -540,6 +540,52 @@ child (read-only `wl show`) immediately before the spawn and classifies it:
   `skip-blocked` path. The human rendering prints
   `⏭ <id> (skipped, no session): <reason>` instead of a session result.
 
+## Structured operator-action stop on a refused child start (SA-0MX61IYLP007ULP3)
+
+A child `start` that is refused by the dirty-main-checkout guard needs a human
+operator, not a code fix. It is therefore reported as a **structured,
+machine-readable stop** rather than collapsed into a generic `start_failed` or
+`failed_child`, so an automated dispatcher can retry the right thing and a
+producer can see what debris to clear.
+
+**Start report (AC1).** Both the pre-claim guard (`_main_checkout_pre_check`)
+and the deferred post-claim dirty-tree gate add these fields to a refused
+`phase_start` report (`success: false`, `dirty_worktree: true`):
+
+```jsonc
+{
+  "stop_reason": "operator-action-required",
+  "operator_action": {
+    "reason": "no Key Files section in the work item description — cannot judge dirty-file relevance",
+    "paths": ["src/dirty-main-checkout.ts"],
+    "remediation": "Ask the operator how to proceed: commit, stash, revert or abort. Never stash, commit or revert uncommitted changes without explicit permission."
+  }
+}
+```
+
+`paths` carries the offending dirty paths the classifier named
+(`relevant_files` when a `## Key Files` section exists, otherwise all
+`dirty_files`). `remediation` names the operator's choices — commit, stash,
+revert or abort — without performing any of them: the guard stays read-only.
+
+**Parent/drive mapping (AC2/AC3/AC4).** `phase_parent` invokes the child
+`start` subprocess with `parse_on_failure=True`, so a non-zero exit whose
+stdout is a JSON report (the pre-claim refusal exits `2`) returns the parsed
+report instead of the `None` sentinel:
+
+- a parsed report carrying `stop_reason: "operator-action-required"` is
+  forwarded as the top-level `stop_reason` / `operator_action` on the parent
+  report (and then on the `drive` report). `phase_parent` also records a
+  comment on the **parent** epic naming the child, the reason and the
+  offending paths, so the reason survives the background log;
+- `phase_drive` forwards the structured stop and stops the chain without
+  spawning a session or setting `failed_child`;
+- a genuine child failure (no parseable report, or a non-operator refusal)
+  keeps the existing `start_failed` (parent report) / `failed_child` (drive
+  report) shape, so the two are distinguishable in `--json`. All new fields
+  are additive; existing consumers that read `success`, `start_failed` or
+  `failed_child` keep working.
+
 ## Spawn-failure evidence: a child that produced nothing is startable again (SA-0MWGZ8NWP009QD8G)
 
 A child whose session died **before writing anything** (spawn error, provider
