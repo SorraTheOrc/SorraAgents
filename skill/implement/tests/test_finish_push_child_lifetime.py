@@ -51,6 +51,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Self
 from unittest.mock import patch
 
 import pytest
@@ -182,7 +183,7 @@ class _SleeperPushHandle:
             self._hook()
         return self._child.communicate(timeout=timeout)
 
-    def __enter__(self) -> _SleeperPushHandle:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info) -> None:
