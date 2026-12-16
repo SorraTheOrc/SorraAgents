@@ -406,6 +406,24 @@ use a hermetic environment (`shared.git_sandbox.fixture_git_env()`) so they do
 not stage into an inherited index — see
 [test-isolation.md](test-isolation.md#92-prevention-layers-defence-in-depth).
 
+**`WL_WORKLOG_DIR` store-pointer scrub (SA-0MXPLVKQA000GLNA).** `WL_WORKLOG_DIR`
+is the worklog analogue of `GIT_DIR`: `wl` (and `shared.project_name`) honours
+it over cwd-based store discovery. A driven child session exports it for its
+*own* store resolution (`implement.py drive`, SA-0MWROFAG800719G4), so the
+child's dev-push full-suite gate spawned through `run_tests.py` inherited the
+pointer and fresh-repo/temp-project fixtures (e.g.
+`skill/intake/tests/test_intake_fresh_repo_e2e.py`, the shared group's temp
+projects) resolved the host store instead of their own temp store — ~8 false
+failures. `subprocess_env_with_scrubbed_overrides()` now also applies
+`shared.store_pointer_env.scrub_store_pointers()`, which strips
+`STORE_POINTER_ENV_VARS` (`WL_WORKLOG_DIR`) from every test subprocess
+environment while leaving the exporting session's own environment untouched
+(so the child's `wl` calls still reach its owning store). `_suite_command_env()`
+(the single suite-command env builder) inherits that scrub; the one-time scrub
+diagnostic names any scrubbed store-pointer variable (never its value).
+Regression coverage: `tests/test_worklog_store_pointer_isolation.py` and
+`skill/shared/tests/test_store_pointer_env.py`.
+
 Query a cached run without executing anything:
 
 ```bash

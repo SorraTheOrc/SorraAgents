@@ -39,14 +39,14 @@ _INTAKE_SCRIPT = _GLOBAL_INTAKE if _GLOBAL_INTAKE.is_file() else (
 _AGENT = "e2e-probe-agent"
 
 
-def _init_store(store: Path) -> None:
+def _init_store(store: Path, project_name: str = "E2E-FRESH-REPO", prefix: str = "E2E") -> None:
     """Non-interactively initialize a minimal .worklog store."""
     proc = subprocess.run(
         [
             "wl", "init",
             "--worklog-dir", str(store),
-            "--project-name", "E2E-FRESH-REPO",
-            "--prefix", "E2E",
+            "--project-name", project_name,
+            "--prefix", prefix,
             "--auto-export", "no",
             "--auto-sync", "no",
             "--json",
@@ -98,9 +98,18 @@ def _show_status(store: Path, item_id: str) -> tuple[str, str]:
 
 
 def _run_intake(project: Path, *args: str) -> subprocess.CompletedProcess:
-    """Run the canonical intake script with cwd in the fresh project."""
+    """Run the canonical intake script with cwd in the fresh project.
+
+    The child environment drops ``WL_WORKLOG_DIR`` so the fixture is hermetic:
+    a driven child session exports that store pointer for its own ``wl``
+    resolution (SA-0MWROFAG800719G4), and ``wl`` honours it over cwd-based
+    discovery — without this pop the intake run would resolve the host
+    project's store instead of the fresh project's ``.worklog``
+    (SA-0MXPLVKQA000GLNA).
+    """
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
+    env.pop("WL_WORKLOG_DIR", None)
     return subprocess.run(
         [sys.executable, str(_INTAKE_SCRIPT), *args],
         cwd=str(project),
@@ -163,6 +172,54 @@ def test_no_skill_dir_copied_into_fresh_repo(tmp_path) -> None:
     for p in project.rglob("*"):
         if p.is_dir() and p.name == "skill":
             raise AssertionError(f"skill directory created in fresh repo: {p}")
+
+
+def test_full_intake_lifecycle_survives_inherited_worklog_dir_pointer(
+    tmp_path, monkeypatch
+) -> None:
+    """The E2E fixture ignores an inherited ``WL_WORKLOG_DIR`` store pointer."""
+    project = tmp_path / "fresh-project"
+    project.mkdir()
+    store = project / ".worklog"
+    _init_store(store)
+    item_id = _create_item(store, "E2E inherited-pointer regression")
+
+    # Simulate the driver-exported store pointer (SA-0MXPLVKQA000GLNA):
+    # ``wl`` honours it over cwd-based discovery unless the fixture drops it.
+    foreign = tmp_path / "foreign-project"
+    foreign.mkdir()
+    foreign_store = foreign / ".worklog"
+    _init_store(foreign_store, "Foreign-Project", "FRN")
+    monkeypatch.setenv("WL_WORKLOG_DIR", str(foreign_store))
+
+    start = _run_intake(project, "start", item_id, "--assignee", _AGENT)
+    assert start.returncode == 0, (
+        f"intake start failed under inherited pointer:\n"
+        f"stdout={start.stdout}\nstderr={start.stderr}"
+    )
+    assert json.loads(start.stdout).get("success") is True
+    status, _ = _show_status(store, item_id)
+    assert status.replace("-", "_") == "in_progress"
+
+    complete = _run_intake(project, "auto-complete", item_id)
+    assert complete.returncode == 0, (
+        f"intake auto-complete failed under inherited pointer:\n"
+        f"stdout={complete.stdout}\nstderr={complete.stderr}"
+    )
+    assert json.loads(complete.stdout).get("success") is True
+    status, stage = _show_status(store, item_id)
+    assert status == "open"
+    assert stage == "intake_complete"
+
+    # The exported foreign store must not have been mutated by the fixture.
+    listing = subprocess.run(
+        ["wl", "list", "--worklog-dir", str(foreign_store), "--json"],
+        capture_output=True, text=True, check=False, timeout=120,
+    )
+    assert listing.returncode == 0, listing.stderr
+    assert json.loads(listing.stdout).get("count") == 0, (
+        "the inherited pointer's foreign store was mutated by the fresh-repo run"
+    )
 
 
 def test_intake_script_path_is_canonical(tmp_path) -> None:

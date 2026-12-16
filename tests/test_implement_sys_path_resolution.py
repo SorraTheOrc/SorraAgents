@@ -147,6 +147,13 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # test_runner re-exports the shared repository-override scrub from it.
     real_gs = (_REPO_ROOT / "skill" / "shared" / "git_sandbox.py").read_text()
     (skill_pkg / "shared" / "git_sandbox.py").write_text(real_gs)
+    # Provide the worklog store-pointer scrub helper (SA-0MXPLVKQA000GLNA) —
+    # test_runner re-exports/imports scrub_store_pointers from it at module
+    # load (WL_WORKLOG_DIR is stripped from every test subprocess env).
+    real_sp = (
+        _REPO_ROOT / "skill" / "shared" / "store_pointer_env.py"
+    ).read_text()
+    (skill_pkg / "shared" / "store_pointer_env.py").write_text(real_sp)
     # Provide the graceful-failure guard (F3, SA-0MSWJ9ZEU001HDVT) —
     # implement.py imports guard_shared_import at module load.
     real_ig = (_REPO_ROOT / "skill" / "import_guard.py").read_text()

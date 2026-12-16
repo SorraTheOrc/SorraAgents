@@ -4588,6 +4588,18 @@ environment is handed to the herdr CLI process itself — the `env -u
 PI_SESSION_ID -u PI_SESSION_FILE` equivalent — so the launched TUI cannot
 inherit the driving session's identity from this process either.
 
+`WL_WORKLOG_DIR` is session-scoped: the driven child keeps the pointer for its
+own `wl` store resolution, but the test subprocesses its dev-push full-suite
+gate spawns do **not** inherit it. `wl` honours the pointer over cwd-based
+discovery, so the inherited value would redirect fresh-repo/temp-project
+fixtures (e.g. `skill/intake/tests/test_intake_fresh_repo_e2e.py`) at the host
+project's store and false-red the gate (~8 failures, SA-0MXPLVKQA000GLNA).
+The runner's `subprocess_env_with_scrubbed_overrides()` (behind
+`_suite_command_env()`) therefore scrubs `WL_WORKLOG_DIR` through
+`shared.store_pointer_env.scrub_store_pointers()` — the scrub touches only the
+test subprocess environment; the child session's own environment keeps the
+variable.
+
 ### Focus
 
 `--focus` / `--no-focus` control whether each new child pane takes focus. The

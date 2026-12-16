@@ -249,6 +249,18 @@ resolution. The variable scopes store *resolution* only — `wl sync` keeps its
 main-checkout-only refusal (a foreign worktree cannot sync) and no second
 store is created inside a managed worktree.
 
+The pointer is **session-scoped**: the child session keeps `WL_WORKLOG_DIR` so
+its `wl` calls resolve the owning store, but the test subprocesses the child's
+dev-push full-suite gate spawns do **not** inherit it. `wl` honours the pointer
+over cwd-based discovery, so an inherited value redirected fresh-repo/temp-project
+fixtures (e.g. `skill/intake/tests/test_intake_fresh_repo_e2e.py`, the shared
+group's temp-project tests) at the host project's store and false-reddened the
+gate (SA-0MXPLVKQA000GLNA). The runner's single suite-command env builder
+(`test_runner.subprocess_env_with_scrubbed_overrides`, used by
+`run_tests._suite_command_env`) therefore scrubs `WL_WORKLOG_DIR` via
+`shared.store_pointer_env.scrub_store_pointers()` — the scrub applies only to
+the test subprocess environment, never to the driven child session itself.
+
 ## The state file: `repo_root` is the main checkout
 
 `<worktree>/.implement_state.json` records the run's metadata. Its
