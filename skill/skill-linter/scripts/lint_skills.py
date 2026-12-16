@@ -641,7 +641,7 @@ def find_documented_elsewhere(
         for left in range(len(members)):
             for right in range(left + 1, len(members)):
                 first, second = sorted((members[left], members[right]))
-                path_a, start_a, text_a = window_list[first]
+                path_a, _, text_a = window_list[first]
                 path_b, start_b, text_b = window_list[second]
                 if path_a == path_b or text_a == text_b:
                     continue
