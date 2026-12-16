@@ -21232,20 +21232,23 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
     # open/plan_complete. Restore writes are re-read after a bounded settle
     # interval and re-applied once if clobbered. The happy-path 'Yes' advance
     # and the deliberate explicit-'No' demotion skip this (no extra read).
-    if last_error is None and restore_write_expected:
-        if not _settle_verify_lifecycle(
+    if (
+        last_error is None
+        and restore_write_expected
+        and not _settle_verify_lifecycle(
             ctx, restore_cmd, expected_status, expected_stage,
-        ):
-            actual = _read_item_lifecycle_state(
-                ctx.runner, ctx.issue_id, ctx.worklog_dir,
-            )
-            last_error = RuntimeError(
-                "restore was clobbered after a verified write and could not "
-                f"be re-established: expected status={expected_status!r} "
-                f"stage={expected_stage!r}, readback "
-                f"status={actual[0] if actual else None!r} "
-                f"stage={actual[1] if actual else None!r}"
-            )
+        )
+    ):
+        actual = _read_item_lifecycle_state(
+            ctx.runner, ctx.issue_id, ctx.worklog_dir,
+        )
+        last_error = RuntimeError(
+            "restore was clobbered after a verified write and could not "
+            f"be re-established: expected status={expected_status!r} "
+            f"stage={expected_stage!r}, readback "
+            f"status={actual[0] if actual else None!r} "
+            f"stage={actual[1] if actual else None!r}"
+        )
 
     if last_error is not None:
         # Never a silent success: surface the failure loudly, restore the
