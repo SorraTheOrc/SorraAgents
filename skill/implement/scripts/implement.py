@@ -9823,7 +9823,11 @@ def _ensure_shared_build(
         result = _run_shared_build(command, build_cwd)
         returncode = int(result.returncode)
         stderr = (result.stderr or "").strip()
-    except Exception as exc:  # pragma: no cover - defensive
+    except (OSError, subprocess.SubprocessError) as exc:
+        # _run_shared_build -> run_cmd -> subprocess.run(check=False,
+        # timeout=300): OSError covers a missing/unexecutable npm
+        # (FileNotFoundError/PermissionError); SubprocessError covers
+        # TimeoutExpired and other subprocess failures.
         returncode = 1
         stderr = str(exc)
     if returncode == 0:

@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from skill.implement.scripts import implement
 from skill.implement.tests.test_node_modules_link_farm import (
@@ -227,6 +230,54 @@ def test_build_failure_emits_one_actionable_diagnostic(tmp_path):
     # ONE message naming the remediation, not a cascade of import errors.
     assert "npm run build:shared" in block["message"]
     assert str(wt / "packages" / "shared") in block["message"]
+
+
+def test_missing_npm_binary_produces_failed_block(tmp_path):
+    """A missing ``npm`` stays a best-effort failure, not an abort."""
+    wt = _make_worktree_with_shared(tmp_path, dist=False)
+
+    with patch.object(
+        implement,
+        "_run_shared_build",
+        side_effect=FileNotFoundError(2, "No such file or directory: 'npm'"),
+    ):
+        block = implement._ensure_shared_build(
+            str(wt), str(tmp_path / "main"), _resolution()
+        )
+
+    assert block["action"] == "failed"
+    assert block["success"] is False
+    assert "npm run build:shared" in block["message"]
+    assert "No such file or directory" in block["message"]
+
+
+def test_build_timeout_produces_failed_block(tmp_path):
+    """A timed-out build is reported as a failed block, not propagated."""
+    wt = _make_worktree_with_shared(tmp_path, dist=False)
+    timeout = subprocess.TimeoutExpired(
+        cmd=["npm", "run", "build:shared"], timeout=300
+    )
+
+    with patch.object(implement, "_run_shared_build", side_effect=timeout):
+        block = implement._ensure_shared_build(
+            str(wt), str(tmp_path / "main"), _resolution()
+        )
+
+    assert block["action"] == "failed"
+    assert block["success"] is False
+    assert "npm run build:shared" in block["message"]
+
+
+def test_unexpected_build_exception_propagates(tmp_path):
+    """Only real build failure modes are caught (SA-0MWWPB94F009O6C0)."""
+    wt = _make_worktree_with_shared(tmp_path, dist=False)
+
+    with patch.object(
+        implement, "_run_shared_build", side_effect=RuntimeError("boom")
+    ), pytest.raises(RuntimeError):
+        implement._ensure_shared_build(
+            str(wt), str(tmp_path / "main"), _resolution()
+        )
 
 
 # ---------------------------------------------------------------------------
