@@ -261,6 +261,18 @@ pre-push hook enforces it alongside the startup thresholds.
 > (the measured body). `SKILL_IMPLEMENT_MD_CAP` stays 23,950 B as the outer
 > ceiling; a future increase above the measured body is a conscious, recorded
 > budget revision.
+>
+> **Auto-implement blockers brief note (2026-12-16, SA-0MX0JBRKG007ZJ8Z /
+> SA-0MX28JSPV000BH05):** the implement brief now states the auto-implement
+> blockers contract — the recursion rule (depth-first, deterministic, bounded,
+> cycle-safe), the eligibility gate, the machine-readable vocabulary
+> (`auto_implemented` / `blocked_auto_implement` / `cycle_detected` /
+> `resumed_item`) and the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out — because it is
+> mandatory always-read content an agent needs when an effort is blocked. That
+> added 1,501 B (`skill_implement_md` `15620` → `17121`, a component excluded
+> from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+> Conscious, recorded revision — the ratchet stays.
 
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):

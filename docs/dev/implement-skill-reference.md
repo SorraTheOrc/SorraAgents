@@ -540,6 +540,13 @@ child (read-only `wl show`) immediately before the spawn and classifies it:
   `skip-blocked` path. The human rendering prints
   `⏭ <id> (skipped, no session): <reason>` instead of a session result.
 
+> **Scope note (SA-0MX0JBRKG007ZJ8Z).** The `skip-blocked` verdicts above
+> apply to **ineligible blockers only**. A blocked child whose blocker passes
+> the eligibility gate is auto-implemented instead — for an
+> auto-implemented blocker the pre-spawn re-validation re-confirms eligibility
+> with the `blocked-auto-implement` verdict. See
+> [Auto-implementing blocking work items](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+
 ## Structured operator-action stop on a refused child start (SA-0MX61IYLP007ULP3)
 
 A child `start` that is refused by the dirty-main-checkout guard needs a human
@@ -5598,7 +5605,10 @@ Scope of the gate: **same-project** edges (the same id prefix, e.g. `SA-` on
 — that is the SA-0MSQBM2FK005NW1T assumption, clarified here: it covers
 *cross-project* edges only, **not** same-project edges recorded on the invoked
 parent itself. A child blocked by a same-project item outside the epic is
-reported as `blocked` (in `blocked_children`) and is not started; `phase_start`
+reported as `blocked` (in `blocked_children`) and is not started — **unless
+the outside blocker is eligible for auto-implementation**, in which case it is
+auto-implemented first
+([below](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z)); `phase_start`
 refuses the equivalent leaf case with the blocker list, before the claim, so no
 orphaned `in_progress` item and no worktree are left behind. A child whose own
 `status` is `blocked` is additionally re-validated against its `Blocked by …`
@@ -5653,6 +5663,12 @@ instead of being treated as startable or honoured forever.
   the report-level fields above, and its message names the blocking ids. If a
   parent report ever offered a `skip-blocked` child as `next_child`, the drive
   loop refuses to spawn it (no lock, no session) and stops.
+
+> **Ineligible blockers only (SA-0MX0JBRKG007ZJ8Z).** The `skip-blocked` /
+> `blocked_children` vocabulary above is retained for genuinely **ineligible**
+> blockers (and for the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out); an eligible
+> outside blocker is auto-implemented before the child. See
+> [Auto-implementing blocking work items](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
 
 **Single-pass, subprocess-isolated orchestration.** Every child's start and
 finish runs through `_invoke_implement` — a **separate `implement.py`
@@ -5839,6 +5855,139 @@ parent itself gets no worktree.
     documented; follow project style; comment on significant decisions.
   - Discovered additional work → `wl create "<title>" --deps discovered-from:<work-item-id> --json`
 - Once all ACs are met: **build** (no errors); **validate via the [test skill](../../skill/test/SKILL.md) — the loop is scope-aware (SA-0MT6BYQHB008DOGC)**: `implement.py finish` runs a **changed-scope** validation (only the tests affected by this change — fast iteration). No full suite runs here: it is **deferred to the dev-push integration gate**, where the **pre-push hook enforces the full suite** (`--scope full`) on the push to `dev`, and the **ship release gate** re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81). The changed-scope execution delegates to the test skill's canonical `guarded_run_all` (the single source of truth for the outer live-repo guard, SA-0MUH1MJL6003767Q), so a green gate always implies the checkout was verified for mutation regardless of which entry point ran it. `run_tests.py` execution must go through the test-skill runner (`/skill:test`, `run_tests.py --scope full`): only the test-skill runner records runs in the per-repo test cache (keyed by git state + scope, 2h TTL) that the audit skill reads read-only via `query_cached()` to auto-verify execution-dependent ACs — an ad-hoc run (`npx vitest run`, `pytest`, …) is invisible to the audit, so the audit either auto-executes the suite itself on a cache miss (F3, SA-0MSTN5KRF0097TVP) or the operator attests with `--green-run HEAD` (it never hard-blocks — F4, SA-0MSTN8CWM003AAU9). If a gate reports full-suite failures: triage helper (`python3 $(skill_path triage)/scripts/check_or_create.py '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...", "parent_work_item_id":"<this-work-item-id>"}'`); implement returned critical issues, re-run until green. Update docs (except `CHANGELOG.md`); summarize changes.
+
+## Auto-implementing blocking work items (SA-0MX0JBRKG007ZJ8Z)
+
+When an implement effort is asked to implement item X and X is blocked by a
+non-terminal item B in the **same repository**, the orchestration implements B
+first — recursively applying the same rule to B's own blockers — and then
+resumes X, with no separate operator command. The behaviour is identical at
+every entry point (plain leaf `implement.py start`, `implement.py parent`,
+`implement.py drive`, including driven child sessions), because every entry
+point inherits one shared, read-only engine: `auto_implement_eligible()` (the
+eligibility gate) plus `build_auto_implement_plan()` (the recursion driver).
+
+### Recursion rule
+
+- **Depth-first.** The target's live, non-terminal blockers are walked
+  depth-first along dependency edges (blockers before dependants); the
+  innermost eligible blocker is started first. A leaf run starts only the
+  innermost blocker — the ordered plan resumes on a later `start <target>`
+  once the blocking edge re-validates.
+- **Deterministic order.** Siblings are ordered by dependency-edge order, then
+  **priority** (critical → high → medium → low), then creation time, then id —
+  the same effort replays identically.
+- **Bounded.** The walk stops with a machine-readable limit error beyond
+  `DEFAULT_MAX_AUTO_BLOCKER_DEPTH` (`max_depth`, default 8) and
+  `DEFAULT_MAX_AUTO_BLOCKER_VISITS` (`max_visits`, default 32) — exceeding a
+  bound is `blocked_auto_implement` (`max-depth` / `max-visits`), never a loop.
+- **Cycle-safe.** A dependency cycle stops the walk with `cycle_detected` (the
+  cycle path) and `blocked_auto_implement` reason `dependency-cycle`.
+- **Plan gate.** A blocker whose `stage` is not `plan_complete` runs the plan
+  skill first; a planning failure stops the recursion with a machine-readable
+  `blocked_auto_implement` (`plan-failed`) rather than guessing.
+- **Read-only engine.** `build_auto_implement_plan` never claims, creates a
+  worktree or changes a status — it returns ordered decisions that the entry
+  points execute through `StatusLifecycle`, the per-child lock and worktree
+  isolation.
+
+### Eligibility gate
+
+A blocker is auto-implemented only when it is **eligible**
+(`auto_implement_eligible`):
+
+- **non-terminal** — not `completed`/`done`/`in_review`, and not soft-deleted;
+- not flagged `needsProducerReview` (a producer-review hold);
+- not held by a non-empty **assignee** belonging to another agent (a
+  scheduling hold — the acting agent's own claim is not a hold);
+- in the **same repository** as the target (same work-item id prefix;
+  cross-project dependency edges are coordination notes, never
+  auto-implemented, while cross-repo `Blocked by …` prose fails closed);
+- permitted by the Code Freeze marker.
+
+Anything undeterminable fails closed with a machine-readable reason. An
+ineligible blocker is never a silent skip: the leaf report carries
+`blocked_auto_implement` naming the blocker id and the reason, and
+`parent`/`drive` fall back to the retained `skip-blocked` /
+`blocked_children` vocabulary for it (see *Blocked-child re-validation* and
+*Verdict rules* above).
+
+### Machine-readable vocabulary
+
+The `--json` reports of every entry point share the same result vocabulary:
+
+| Token | Meaning |
+|---|---|
+| `auto_implemented` | The ordered list of blockers the recursion planned/started, each with its `outcome` (`started` / `planned` / `pending` / `failed`), `action`, `stage` and `planned` flag. |
+| `blocked_auto_implement` | The blocker that stopped the recursion (`id`, `reason`, `detail`) or `null` when the walk completed. |
+| `cycle_detected` | The dependency cycle that stopped the walk (`cycle` id list, `path` string) or `null`. |
+| `resumed_item` | The originally-attempted item the effort resumes once the blocker is terminal (`resumed_child` mirrors it in the parent/drive reports). |
+| `opt_out` | `true` when the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out disabled the feature for this plan. |
+
+Entry-point specifics:
+
+- **Leaf (`phase_start`).** A blocked leaf whose same-repo blocker is eligible
+  auto-starts the innermost blocker through the standard per-item workflow
+  (plan subprocess for a non-`plan_complete` blocker, then the `start`
+  subprocess leaf semantics — claim, per-child lock, worktree) and reports
+  `next_item` (the blocker) beside `resumed_item`; a failed blocker start
+  aborts with `blocked_auto_implement` (`start-failed`) and releases any
+  orphaned claim.
+- **Parent (`phase_parent`).** A child held by an eligible blocker **outside**
+  the parent's child set has that blocker auto-implemented depth-first before
+  the child; a hard stop (cycle, bound, `plan-failed`, `start-failed`) aborts
+  the parent effort with the blocker id and reason, while an ineligible
+  blocker keeps the existing `skip-blocked` / `blocked` vocabulary and lets
+  other startable siblings proceed. In-chain blockers keep the normal parent
+  dependency ordering untouched.
+- **Drive (`phase_drive`).** The parent's `resumed_item` names the
+  auto-implemented blocker as `next_child`; the pre-spawn re-validation
+  (`_revalidate_child_startable`, with `auto_implement_owner` set) skips the
+  direct-children gate and re-confirms the eligibility ruling at the last
+  possible moment — a hold or claim conflict that appeared after planning
+  stops the spawn with action `blocked-auto-implement` and the machine-readable
+  reason (`eligibility`), so a stale parent report can never burn a session
+  slot on an ineligible blocker.
+
+### `blocked_auto_implement` reasons
+
+| `reason` | Meaning |
+|----------|---------|
+| `terminal` | The blocker's status is already terminal — nothing to implement. |
+| `deleted` | The blocker is soft-deleted. |
+| `needs-producer-review` | The blocker carries a producer-review hold. |
+| `assignee-hold` | The blocker is held by another agent's assignee (a scheduling hold). |
+| `cross-repository` | The blocker's project differs from the target's — a coordination note, not auto-implemented work. |
+| `unknown-repository` | The repository cannot be determined from the work-item id prefixes. |
+| `code-freeze` | The Code Freeze marker is active. |
+| `unresolved` | The blocker could not be resolved (or its id does not match). |
+| `dependency-cycle` | A dependency cycle was detected (`cycle_detected` carries the path). |
+| `max-depth` | The recursion exceeded the `max_depth` bound. |
+| `max-visits` | The walk exceeded the `max_visits` bound. |
+| `plan-failed` | The plan gate failed for the blocker — planning is reported, never guessed. |
+| `start-failed` | The blocker's `start` subprocess failed — the effort aborts and the claim is released. |
+
+### Provenance and claim safety
+
+Each auto-implemented blocker records provenance: the originally-attempted
+item gets a worklog comment linking the blocker id and its outcome, and the
+blocker itself carries the normal implementation artefacts (session-id
+comment, commit hash, stage/status transitions). The original blocking edge is
+re-validated after the blocker reaches a terminal stage. The assignee release
+invariant holds for every auto-started blocker on every terminal outcome,
+including abort and failure — a failed auto-implemented blocker aborts the
+parent effort instead of continuing, and no orphaned claim is ever left
+behind.
+
+### Opt-out (`IMPLEMENT_NO_AUTO_BLOCKERS`)
+
+Set `IMPLEMENT_NO_AUTO_BLOCKERS=1` (truthy values: `1`, `true`, `yes`, `on`)
+to disable the feature everywhere. The variable is read once per plan and
+applied to the whole plan, so every entry point inherits the same decision;
+the plan reports `opt_out: true` and the manual `skip-blocked` sequencing is
+retained unchanged. The existing `skip-blocked` / `blocked_children` vocabulary
+in this document therefore always applies to **ineligible blockers** (and to
+the opt-out), never to blockers the engine could have auto-implemented.
 
 ### Relocated: Step 9 — Commit, Push to dev and mark in_review
 
@@ -6983,8 +7132,9 @@ audit dispatch and CI).
 
 **Blocked children are re-validated.** A `blocked`
 child is re-checked against its `wl dep` edges and `Blocked by …` line: a
-non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`);
-all terminal ⇒ the block is stale and the child starts. A future `startOn`
+non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`) —
+for **ineligible blockers only**; an eligible blocker is auto-implemented
+instead; all terminal ⇒ the block is stale and the child starts. A future `startOn`
 is a `skip-not-before` soft wait (`not_before_children`). Precedence:
 `skip-terminal` → `skipped-held` → `skip-in-progress` → `skip-not-before` →
 `skip-blocked` → `implement`. Vocabulary (`blocking_ids`, `blocker_details`,

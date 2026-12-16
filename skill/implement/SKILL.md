@@ -181,6 +181,25 @@ hint, not the completion test.
   ([test skill](../test/SKILL.md)); `run_tests.py` is the only runner that
   records the per-repo cache the audit reads. Update docs (not `CHANGELOG.md`).
 
+**Auto-implementing blockers — opt out with `IMPLEMENT_NO_AUTO_BLOCKERS=1`.**
+A blocked item whose blocker B is in the **same repository** is handled by
+implementing B first (recursing depth-first into B's own blockers) and then
+resuming the item — at every entry point (leaf `start`, `parent`, `drive`).
+The walk is **deterministic** (dependency edges → priority → creation time →
+id), **bounded** (`max_depth` 8 / `max_visits` 32) and **cycle-safe**
+(`cycle_detected`, reason `dependency-cycle`); a non-`plan_complete` blocker
+runs the plan skill first (failure → `blocked_auto_implement`, `plan-failed`).
+A blocker is eligible only when non-terminal, not soft-deleted, not
+`needsProducerReview`, not held by another agent's assignee, in the same
+repository as the target and Code Freeze permissive; an ineligible blocker
+stops recursion with `blocked_auto_implement` (id + reason) — never a silent
+skip. The `--json` reports carry `auto_implemented` (ordered blocker ids with
+outcomes), `blocked_auto_implement`, `cycle_detected` and `resumed_item` (the
+attempted item). Set `IMPLEMENT_NO_AUTO_BLOCKERS` (truthy `1`/`true`/`yes`/`on`)
+for manual sequencing everywhere; `skip-blocked` / `blocked_children` remain
+for ineligible blockers. Contract:
+[reference](../../docs/dev/implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+
 6.1. Parent recursion (epic/parent items only)
 
 Drive every child in one invocation:
@@ -194,7 +213,9 @@ flags (`--pane-sessions`, `--no-pane-sessions`, `--focus`/`--no-focus`,
 `HERDR_ENV=1` + herdr) and fail-open to the headless `pi -p` spawner — the
 default for the downtime worker, audit dispatch and CI. The report names
 `children_driven`, `transport`, `pane_id`, `retained_panes`, `blocked_child`
-and `blocked_pane`; a non-terminal blocker yields `skip-blocked`. Manual
+and `blocked_pane`; a non-terminal blocker **whose blocker is ineligible for
+auto-implementation** yields `skip-blocked` (an eligible blocker is
+auto-implemented instead — see above). Manual
 fallback: `implement.py parent <parent-id>`;
 `--infra-retry-limit N` (5; 2 s doubling to a 30 s cap) bounds retries. Failure
 recovery:
