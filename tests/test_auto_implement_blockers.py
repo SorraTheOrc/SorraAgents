@@ -616,10 +616,6 @@ def _basic_blocked_setup(
 
 
 class TestRecursionOrder:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_recursion_order_is_depth_first_dependency_then_priority(
         self, implement_mod
     ):
@@ -668,10 +664,6 @@ class TestRecursionOrder:
         if TARGET in sim.started:
             assert sim.started.index(TARGET) > sim.started.index("SA-BLOW001")
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_recursion_order_equal_priority_uses_creation_order(
         self, implement_mod
     ):
@@ -706,10 +698,6 @@ class TestRecursionOrder:
 
 
 class TestNestedBlockers:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_transitive_blocker_chain_is_auto_implemented_innermost_first(
         self, implement_mod
     ):
@@ -746,10 +734,6 @@ class TestNestedBlockers:
 
 
 class TestCycleDetection:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_dependency_cycle_is_a_machine_readable_error_and_never_loops(
         self, implement_mod
     ):
@@ -796,10 +780,6 @@ class TestCycleDetection:
 
 
 class TestIneligibleBlocker:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_scheduling_hold_blocker_stops_with_blocked_auto_implement(
         self, implement_mod
     ):
@@ -842,10 +822,6 @@ class TestIneligibleBlocker:
 
 
 class TestBlockerFailure:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_failed_auto_implemented_blocker_aborts_parent_effort(
         self, implement_mod
     ):
@@ -883,10 +859,6 @@ class TestBlockerFailure:
 
 
 class TestDriveRecursion:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_drive_recurses_into_eligible_blocker_instead_of_skip_blocked(
         self, implement_mod
     ):
@@ -929,10 +901,6 @@ class TestDriveRecursion:
 
 
 class TestAssigneeRelease:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_auto_started_blocker_assignee_released_after_success(
         self, implement_mod
     ):
@@ -951,10 +919,6 @@ class TestAssigneeRelease:
         assert sim.items["SA-BLK001"]["assignee"] == ""
         assert sim.items[TARGET]["assignee"] == ""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="T1 red-first contract: auto-implement blocker recursion (V1–V5)",
-    )
     def test_auto_started_blocker_assignee_released_after_failure(
         self, implement_mod
     ):
@@ -998,6 +962,97 @@ class TestAssigneeRelease:
         assert not report.get("parent_advanced")
         assert TARGET not in [entry["id"] for entry in sim.spawned]
         assert sim.items["SA-BLK001"]["assignee"] == ""
+
+
+# ===========================================================================
+# V3 parent wiring: plan gate, resumed child, report shape and provenance
+# ===========================================================================
+
+
+class TestParentRecursionProvenanceAndPlan:
+    def test_non_plan_complete_blocker_is_planned_before_auto_start(
+        self, implement_mod
+    ):
+        """A blocker that is not ``plan_complete`` runs the plan gate first,
+        then starts; the blocker reaches the target before the target starts."""
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-PLAN001"]},
+            blocker_items=[
+                _item("SA-PLAN001", stage="intake_complete", priority="high")
+            ],
+        )
+
+        reports = sim.run_parent_recursion()
+
+        assert sim.planned[:1] == ["SA-PLAN001"]
+        assert sim.started[:2] == ["SA-PLAN001", TARGET]
+        first = reports[0]
+        entry = (first.get("auto_implemented") or [])[0]
+        assert entry.get("id") == "SA-PLAN001"
+        assert entry.get("planned") is True
+
+    def test_report_names_resumed_child_and_provenance_comment(
+        self, implement_mod
+    ):
+        """The report carries the resumed child and the origin item receives a
+        provenance comment linking the blocker id and its outcome; the edge is
+        re-validated once the blocker reaches a terminal stage."""
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-BLK001"]},
+            blocker_items=[_item("SA-BLK001", priority="high")],
+        )
+
+        reports = sim.run_parent_recursion()
+
+        first = reports[0]
+        assert first.get("resumed_item") == TARGET
+        entry = (first.get("auto_implemented") or [])[0]
+        assert entry.get("id") == "SA-BLK001"
+        assert str(entry.get("outcome") or "")
+
+        origin_comments = [
+            comment
+            for wid, comment in sim.comments
+            if wid == TARGET and "SA-BLK001" in comment
+        ]
+        assert any("outcome" in c.lower() for c in origin_comments), (
+            f"expected provenance comment on {TARGET}: {sim.comments}"
+        )
+        assert TARGET in sim.started
+        assert any(
+            wid == TARGET and "Stale block re-validated" in comment
+            for wid, comment in sim.comments
+        ), "expected the blocking edge to be re-validated after completion"
+
+    def test_plan_failure_aborts_parent_effort_with_blocked_auto_implement(
+        self, implement_mod
+    ):
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-PLAN001"]},
+            blocker_items=[
+                _item("SA-PLAN001", stage="intake_complete", priority="high")
+            ],
+        )
+        sim._handle_plan = lambda wid: {
+            "success": False,
+            "reason": "plan-failed",
+            "message": "ill-defined blocker",
+        }
+
+        reports = sim.run_parent_recursion(max_rounds=4)
+
+        assert "SA-PLAN001" not in sim.started
+        assert TARGET not in sim.started
+        assert any(r.get("success") is False for r in reports)
+        records = _blocked_auto_records(reports)
+        assert any(
+            rec.get("id") == "SA-PLAN001"
+            and "plan" in str(rec.get("reason", "")).lower()
+            for rec in records
+        ), f"expected blocked_auto_implement plan failure: {reports}"
 
 
 # ===========================================================================

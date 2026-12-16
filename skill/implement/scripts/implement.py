@@ -2698,6 +2698,14 @@ def build_auto_implement_plan(
             return _fail(
                 node_id, REASON_UNRESOLVED, "blocker could not be resolved"
             )
+        resolved_id = str(node_item.get("id", "") or "").strip()
+        if resolved_id != node_id:
+            return _fail(
+                node_id,
+                REASON_UNRESOLVED,
+                f"resolved item id '{resolved_id or 'missing'}' does not "
+                f"match blocker id '{node_id}'",
+            )
         verdict = auto_implement_eligible(
             node_item,
             owner_id=target_id,
@@ -14488,6 +14496,153 @@ def check_orphaned_stashes(
 # ---------------------------------------------------------------------------
 
 
+def _run_auto_blocker_plan(
+    blocker_id: str, verbose: bool = False
+) -> dict[str, Any]:
+    """Run the plan gate for an auto-implemented blocker subprocess.
+
+    Routes through :func:`_invoke_implement` (``implement.py plan <id>``) so the
+    plan step shares the same subprocess isolation seam as start/finish.
+
+    Args:
+        blocker_id: The blocker work-item id that is not ``plan_complete``.
+        verbose: Pass ``-v`` through to the subprocess.
+
+    Returns:
+        ``{"success": bool, "reason": str, "message": str}``. A failure is
+        machine-readable: ``reason`` defaults to ``plan-failed``.
+    """
+    result = _invoke_implement(
+        "plan", blocker_id, verbose=verbose, parse_on_failure=True
+    )
+    if not isinstance(result, dict):
+        return {
+            "success": False,
+            "reason": REASON_PLAN_FAILED,
+            "message": "plan subprocess failed or produced no report",
+        }
+    if result.get("success"):
+        return {"success": True, "reason": "", "message": ""}
+    return {
+        "success": False,
+        "reason": str(result.get("reason") or REASON_PLAN_FAILED),
+        "message": str(
+            result.get("message")
+            or result.get("detail")
+            or "planning failed"
+        ),
+    }
+
+
+def phase_plan(
+    work_item_id: str,
+    json_output: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Run the plan skill for a non-``plan_complete`` blocker (plan gate).
+
+    Spawns a headless ``pi -p "/skill:plan <id>"`` session and verifies the
+    work item actually reached ``plan_complete`` afterwards (fail closed when
+    it did not), so an unplannable blocker is reported rather than guessed.
+
+    Args:
+        work_item_id: The work item to plan.
+        json_output: If True, print the JSON report.
+        verbose: Pass ``--verbose`` to Pi.
+
+    Returns:
+        Dict with ``phase``, ``work_item_id``, ``success``, ``message`` and a
+        machine-readable ``reason`` on failure.
+    """
+    report: dict[str, Any] = {
+        "phase": "plan",
+        "work_item_id": work_item_id,
+        "success": True,
+        "message": "",
+    }
+
+    def _finish_failure(reason: str, message: str) -> dict[str, Any]:
+        report["success"] = False
+        report["reason"] = reason
+        report["message"] = message
+        LOG.error(message)
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26a0\ufe0f {message}\n")
+        return report
+
+    if not WORK_ITEM_ID_PATTERN.match(work_item_id):
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Invalid work item ID format: {work_item_id}. Expected pattern like SA-XXXXXXXXXXX",
+        )
+    if is_code_freeze_active():
+        report["code_freeze"] = True
+        return _finish_failure(
+            REASON_CODE_FREEZE,
+            "Project is in Code Freeze — planning blocked until the release completes.",
+        )
+    pi_bin = _resolve_pi_bin(os.environ)
+    if not pi_bin:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            "No Pi executable available to run /skill:plan; set "
+            "IMPLEMENT_DRIVE_PI_BIN or ensure 'pi' is on PATH.",
+        )
+    cmd = [
+        pi_bin,
+        "-p",
+        f"/skill:plan {work_item_id}",
+        "--approve",
+        "--no-extensions",
+    ]
+    if verbose:
+        cmd.append("--verbose")
+    repo_root = _get_repo_root() or str(Path.cwd())
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=_resolve_test_timeout(repo_root),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} timed out.",
+        )
+    except OSError as exc:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Failed to spawn plan session for {work_item_id}: {exc}",
+        )
+    if proc.returncode != 0:
+        tail = _tail_lines(proc.stderr or proc.stdout or "", 5)
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} exited with code "
+            f"{proc.returncode}: {tail}",
+        )
+    item = wl_show(work_item_id) or {}
+    stage = str(item.get("stage", "") or "")
+    if stage != "plan_complete":
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} exited successfully but the "
+            f"item stage is {stage or 'unknown'!r}, not 'plan_complete'.",
+        )
+    report["stage"] = stage
+    report["message"] = f"Planned {work_item_id} (stage plan_complete)."
+    if json_output:
+        print(format_json_output(report))
+    else:
+        print(report["message"])
+    return report
+
+
 def phase_start(
     work_item_id: str,
     json_output: bool = False,
@@ -18679,7 +18834,7 @@ def _build_implement_cmd(
     """Build a subprocess command to invoke implement.py.
 
     Args:
-        action: One of 'start', 'finish', 'abort', 'parent'.
+        action: One of 'plan', 'start', 'finish', 'abort', 'parent'.
         work_item_id: The work item ID.
         extra_flags: Additional flags (e.g. '--json', '--no-refactor').
 
@@ -18703,7 +18858,7 @@ def _invoke_implement(
     """Run an implement phase as a subprocess and parse JSON output.
 
     Args:
-        action: One of 'start', 'finish', 'abort', 'parent'.
+        action: One of 'plan', 'start', 'finish', 'abort', 'parent'.
         work_item_id: The work item ID.
         no_refactor: If True, add ``--no-refactor`` flag.
         verbose: If True, add ``-v`` flag.
@@ -19449,26 +19604,262 @@ def phase_parent(
             entry["worktree_path"] = worktree_path
         child_results.append(entry)
 
-    # A held ``blocked`` child is a verdict about this pass, not work in
-    # progress: record every one before the loop so a report that stops at the
-    # started child still names every block and the ids that hold it
-    # (SA-0MVTUFL0U0000NV2 AC1/AC3).
-    for entry in classifications:
-        if entry["action"] != ACTION_SKIP_BLOCKED:
-            continue
-        held_id = str(entry["id"])
+    classification_by_id = {
+        str(entry.get("id", "")): entry for entry in classifications
+    }
+
+    def _record_skip_blocked_entry(
+        held_id: str, entry: dict[str, Any] | None = None
+    ) -> None:
+        """Record a still-held blocked child's pass verdict once."""
+        if any(
+            str(r.get("id")) == held_id
+            and r.get("action") == ACTION_SKIP_BLOCKED
+            for r in child_results
+        ):
+            return
+        classification = entry or classification_by_id.get(held_id, {})
         pending_ids.append(held_id)
         blocked_ids.append(held_id)
         held_entry: dict[str, Any] = {
             "id": held_id,
-            "title": entry.get("title", ""),
+            "title": classification.get("title", ""),
             "action": ACTION_SKIP_BLOCKED,
-            "status": entry.get("status", ""),
-            "blocking_ids": list(entry.get("blocking_ids") or []),
+            "status": classification.get("status", ""),
+            "blocking_ids": list(classification.get("blocking_ids") or []),
         }
-        if entry.get("unvalidated"):
+        if classification.get("unvalidated"):
             held_entry["unvalidated"] = True
         child_results.append(held_entry)
+
+    # Blocked children whose holding blocker lies outside the parent's child
+    # set are candidates for auto-implementation; those with only in-chain
+    # blockers keep the existing parent-recursion handling untouched.
+    auto_candidate_ids: set[str] = set()
+    for entry in classifications:
+        if entry["action"] != ACTION_SKIP_BLOCKED:
+            continue
+        held_id = str(entry.get("id", ""))
+        state_ids = list(
+            blocked_states.get(held_id, {}).get("blocking_ids") or []
+        )
+        if any(bid not in child_ids for bid in state_ids):
+            auto_candidate_ids.add(held_id)
+
+    def _auto_implement_origin_blocker(
+        cid: str, child: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Auto-implement an eligible blocker of *cid* (V3 parent recursion).
+
+        Returns the report to return when the child is handled (blocker
+        started, or the effort aborted on a cycle/limit/plan/start failure),
+        or ``None`` to fall back to the existing ``skip-blocked`` /
+        ``blocked`` vocabulary (ineligible blocker, opt-out or an in-chain
+        step the normal loop already orders).
+        """
+        plan = build_auto_implement_plan(
+            child,
+            agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
+            show=wl_show,
+            dep_blockers=wl_dep_blockers,
+        )
+        if plan.get("opt_out"):
+            return None
+        steps = list(plan.get("auto_implemented") or [])
+        if not plan.get("success"):
+            blocked = plan.get("blocked_auto_implement") or {}
+            bid = str(blocked.get("id", "") or "")
+            reason = str(blocked.get("reason", "") or "")
+            detail = str(blocked.get("detail", "") or "")
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": reason,
+                "detail": detail,
+            }
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            if plan.get("cycle_detected"):
+                report["cycle_detected"] = plan["cycle_detected"]
+            hard_failure = reason in (
+                REASON_DEPENDENCY_CYCLE,
+                REASON_MAX_DEPTH,
+                REASON_MAX_VISITS,
+                REASON_PLAN_FAILED,
+            )
+            if not hard_failure:
+                # Ineligible blocker (hold, cross-repo, deleted, Code Freeze,
+                # unresolved): keep the existing blocked vocabulary and let
+                # other startable siblings proceed.
+                LOG.info(
+                    "Auto-implement skipped for blocker %s of %s: %s",
+                    bid, cid, reason,
+                )
+                return None
+            msg = (
+                f"Auto-implement blocker recursion for {cid} stopped at "
+                f"{bid}: {reason} — {detail}. Parent effort aborted."
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            report["next_child"] = bid
+            report["children_processed"] = child_results
+            wl_add_comment(
+                cid,
+                f"Auto-implement of blocker {bid} stopped before start: "
+                f"{reason} ({detail}). The parent effort was aborted.",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {msg}\n")
+            return report
+        first = steps[0] if steps else None
+        if not first:
+            return None
+        bid = str(first.get("id", "") or "")
+        if not bid:
+            return None
+        if bid in child_ids:
+            # In-chain blocker: the normal parent dependency order starts it.
+            return None
+        action = str(first.get("action", "") or AUTO_ACTION_IMPLEMENT)
+        stage = str(first.get("stage", "") or "")
+        planned = bool(first.get("planned"))
+        if action == AUTO_ACTION_PLAN:
+            plan_result = _run_auto_blocker_plan(bid, verbose=verbose)
+            if not plan_result.get("success"):
+                reason = str(plan_result.get("reason") or REASON_PLAN_FAILED)
+                detail = str(plan_result.get("message") or "planning failed")
+                report["blocked_auto_implement"] = {
+                    "id": bid,
+                    "reason": reason,
+                    "detail": detail,
+                }
+                report["resumed_item"] = cid
+                report["resumed_child"] = cid
+                report["success"] = False
+                report["message"] = (
+                    f"Auto-implemented blocker {bid} for {cid} could not be "
+                    f"planned: {reason} ({detail}). Parent effort aborted."
+                )
+                report["next_child"] = bid
+                report["children_processed"] = child_results
+                _release_orphaned_child_claim(bid)
+                wl_add_comment(
+                    cid,
+                    f"Auto-implement of blocker {bid} stopped: planning "
+                    f"failed ({reason}: {detail}).",
+                )
+                LOG.error(report["message"])
+                if json_output:
+                    print(format_json_output(report))
+                else:
+                    print(f"\n\u26a0\ufe0f {report['message']}\n")
+                return report
+            planned = True
+            action = AUTO_ACTION_IMPLEMENT
+        LOG.info(
+            "Auto-implementing blocker %s for blocked child %s of %s...",
+            bid, cid, work_item_id,
+        )
+        start_result = _invoke_implement(
+            "start", bid, no_refactor=no_refactor, verbose=verbose,
+            parse_on_failure=True,
+        )
+        if start_result is None or not start_result.get("success", False):
+            reason_text = ""
+            if isinstance(start_result, dict):
+                reason_text = str(
+                    start_result.get("message")
+                    or start_result.get("detail")
+                    or ""
+                )
+            if not reason_text:
+                reason_text = "start failed"
+            release = _release_orphaned_child_claim(bid)
+            failed_entry: dict[str, Any] = {
+                "id": bid,
+                "outcome": "failed",
+                "action": action,
+                "stage": stage,
+                "planned": planned,
+            }
+            report["auto_implemented"] = [failed_entry]
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": "start-failed",
+                "detail": reason_text,
+            }
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            report["success"] = False
+            report["next_child"] = bid
+            report["message"] = (
+                f"Failed to start auto-implemented blocker {bid} "
+                f"(needed by {cid}): {reason_text}. Parent effort aborted; "
+                "no later blocker or child was started."
+            )
+            report["children_processed"] = child_results
+            if release.get("released"):
+                report["orphaned_claim_release"] = release
+            wl_add_comment(
+                cid,
+                f"Auto-implemented blocker {bid} failed to start: "
+                f"{reason_text}. Parent effort aborted; outcome: failed.",
+            )
+            LOG.error(report["message"])
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {report['message']}\n")
+            return report
+        worktree_path = str(start_result.get("worktree_path", "") or "")
+        branch = str(start_result.get("branch", "") or "")
+        started_entry: dict[str, Any] = {
+            "id": bid,
+            "outcome": "started",
+            "action": action,
+            "stage": stage,
+            "planned": planned,
+        }
+        if worktree_path:
+            started_entry["worktree_path"] = worktree_path
+        if branch:
+            started_entry["branch"] = branch
+        report["auto_implemented"] = [started_entry]
+        report["resumed_item"] = cid
+        report["resumed_child"] = cid
+        report["children_processed"] = child_results
+        wl_add_comment(
+            cid,
+            f"Auto-implementing blocker {bid} before {cid}: outcome started "
+            f"(stage {stage or 'unknown'}, action {action}). The blocking "
+            f"edge will be re-validated once {bid} reaches a terminal stage.",
+        )
+        return _report_implement_next(
+            bid,
+            worktree_path,
+            branch,
+            f"Blocker {bid} blocks child {cid} of {work_item_id}; "
+            f"auto-implementing {bid} first. Implement in {worktree_path}, "
+            f"then re-run `implement.py parent {work_item_id}`.",
+            start_result=start_result,
+        )
+
+    # A held ``blocked`` child is a verdict about this pass, not work in
+    # progress: record every one before the loop so a report that stops at the
+    # started child still names every block and the ids that hold it
+    # (SA-0MVTUFL0U0000NV2 AC1/AC3). Auto-implement candidates are decided in
+    # the ordered loop below so an eligible blocker is not mis-reported as a
+    # manual ``skip-blocked`` stop.
+    for entry in classifications:
+        if entry["action"] != ACTION_SKIP_BLOCKED:
+            continue
+        held_id = str(entry["id"])
+        if held_id in auto_candidate_ids:
+            continue
+        _record_skip_blocked_entry(held_id, entry)
 
     for child in ordered_children:
         cid = str(child.get("id", ""))
@@ -19496,8 +19887,13 @@ def phase_parent(
             continue
 
         if action == ACTION_SKIP_BLOCKED:
-            # Already recorded up-front with its ``blocking_ids``: a still
-            # valid ``blocked`` hold is never started (AC1).
+            if cid in auto_candidate_ids:
+                handled = _auto_implement_origin_blocker(cid, child)
+                if handled is not None:
+                    return handled
+                _record_skip_blocked_entry(cid)
+            # Otherwise already recorded up-front with its ``blocking_ids``: a
+            # still valid ``blocked`` hold is never started (AC1).
             continue
         if action == ACTION_SKIPPED_HELD:
             # A live holder owns this child's critical section. Stop cleanly
@@ -19617,6 +20013,9 @@ def phase_parent(
         # wait for it (the ``phase_start`` leaf gate would refuse anyway) —
         # report it blocked instead of attempting a start that cannot succeed.
         if out_of_chain_blocked.get(cid):
+            handled = _auto_implement_origin_blocker(cid, child)
+            if handled is not None:
+                return handled
             pending_ids.append(cid)
             blocked_ids.append(cid)
             child_results.append({
@@ -26533,6 +26932,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "action",
         choices=[
+            "plan",
             "start",
             "finish",
             "abort",
@@ -26787,7 +27187,15 @@ def _main(argv: list[str] | None = None) -> int:
         format="%(levelname)s: %(message)s",
     )
 
-    if args.action == "start":
+    if args.action == "plan":
+        with Timer("implement") as _root_timer, Timer("phase_plan"):
+            result = phase_plan(
+                work_item_id=args.work_item_id,
+                json_output=args.json,
+                verbose=args.verbose,
+            )
+            _emit_timing(_root_timer)
+    elif args.action == "start":
         with Timer("implement") as _root_timer, Timer("phase_start"):
             result = phase_start(
                 work_item_id=args.work_item_id,
