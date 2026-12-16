@@ -14538,6 +14538,294 @@ def _run_auto_blocker_plan(
     }
 
 
+def _leaf_auto_blocker_entry(step: dict[str, Any], *, outcome: str) -> dict[str, Any]:
+    """Normalise one auto-implement plan step for the leaf report.
+
+    Args:
+        step: An ordered ``auto_implemented`` entry from
+            :func:`build_auto_implement_plan`.
+        outcome: The execution outcome to record (``started`` / ``pending`` /
+            ``failed``).
+
+    Returns:
+        A copy of the step carrying *outcome*, safe to serialise.
+    """
+    return {
+        "id": str(step.get("id", "") or ""),
+        "outcome": outcome,
+        "action": str(step.get("action", "") or AUTO_ACTION_IMPLEMENT),
+        "stage": str(step.get("stage", "") or ""),
+        "planned": bool(step.get("planned")),
+    }
+
+
+def _auto_implement_leaf_blockers(
+    report: dict[str, Any],
+    work_item_id: str,
+    outbound: dict[str, Any],
+    *,
+    json_output: bool,
+    no_refactor: bool,
+    verbose: bool,
+) -> dict[str, Any] | None:
+    """Auto-implement the gating outbound blockers of a leaf item (V2).
+
+    When the invoked item's own outbound gate blocks it on an unmet
+    same-repo blocker (SA-0MVS1QS9J009DGPT) and the blocker is eligible
+    (V1's gate), the leaf path implements the blocker first through the
+    standard per-item workflow — plan subprocess for a blocker that is not
+    ``plan_complete``, then the ``start`` subprocess leaf semantics (claim,
+    per-child lock, worktree) — and reports the recursion so the target
+    resumes without a separate operator command. Only the innermost blocker
+    is started: the ordered plan resumes on a later ``start <target>`` once
+    the blocker reaches a terminal stage (the blocking edge is re-validated
+    by the outbound gate then).
+
+    Cross-project dependency edges never reach the walk: the outbound gate
+    already classifies them as coordination notes (SA-0MSQBM2FK005NW1T), so
+    they are filtered from the plan's edge resolver rather than failing the
+    recursion with ``cross-repository``. Cross-repo ``Blocked by …`` prose
+    blockers still fail closed through the eligibility gate.
+
+    Args:
+        report: The leaf report to populate.
+        work_item_id: The blocked leaf item (the resumed item).
+        outbound: The :func:`_outbound_gate` result for the item.
+        json_output: Print the JSON report on every terminal path.
+        no_refactor: Passed through to the blocker's ``start`` subprocess.
+        verbose: Passed through to the plan/start subprocesses.
+
+    Returns:
+        The final report when the leaf path must stop here — an auto-started
+        blocker (a success report with ``auto_implemented`` / ``next_item`` /
+        ``resumed_item``) or a fail-closed ``blocked_auto_implement`` stop —
+        or ``None`` when the recursion must not run (the
+        ``IMPLEMENT_NO_AUTO_BLOCKERS`` opt-out), so the caller keeps the
+        legacy ``blocked`` report.
+    """
+    if auto_implement_opt_out():
+        return None
+
+    def _same_repo_dep_blockers(item_id: str) -> list[dict[str, Any]]:
+        return [
+            edge
+            for edge in (wl_dep_blockers(item_id) or [])
+            if _is_same_project(work_item_id, str(edge.get("id", "")))
+        ]
+
+    plan = build_auto_implement_plan(
+        work_item_id,
+        agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
+        show=wl_show,
+        dep_blockers=_same_repo_dep_blockers,
+    )
+    if plan.get("opt_out"):
+        return None
+    steps = list(plan.get(VERDICT_AUTO_IMPLEMENTED) or [])
+
+    if not plan.get("success"):
+        blocked = plan.get(VERDICT_BLOCKED_AUTO_IMPLEMENT) or {}
+        bid = str(blocked.get("id", "") or "")
+        reason = str(blocked.get("reason", "") or "")
+        detail = str(blocked.get("detail", "") or "")
+        report["success"] = False
+        report["blocked"] = True
+        report["blocked_by"] = outbound["blockers"]
+        report[VERDICT_AUTO_IMPLEMENTED] = []
+        report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+            "id": bid,
+            "reason": reason,
+            "detail": detail,
+        }
+        if plan.get(VERDICT_CYCLE_DETECTED):
+            report[VERDICT_CYCLE_DETECTED] = plan[VERDICT_CYCLE_DETECTED]
+        report["resumed_item"] = work_item_id
+        msg = (
+            f"Auto-implement of blocker(s) for {work_item_id} stopped at "
+            f"{bid or 'unknown blocker'}: {reason} — {detail}. No claim and "
+            "no worktree were created for the target. Resolve the blocker "
+            "(or set "
+            f"{AUTO_IMPLEMENT_OPT_OUT_ENV}=1 to keep manual sequencing), "
+            "then re-run."
+        )
+        report["message"] = msg
+        LOG.warning(msg)
+        wl_add_comment(
+            work_item_id,
+            f"Auto-implement of blocker {bid} stopped before start: "
+            f"{reason} ({detail}). The effort remains blocked; no claim was "
+            "left behind.",
+        )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {msg}\n")
+        return report
+
+    if not steps:
+        # Defensive: the gate blocked but the plan found no runnable step —
+        # keep the legacy blocked report.
+        return None
+
+    first = steps[0]
+    bid = str(first.get("id", "") or "")
+    if not bid:
+        return None
+    action = str(first.get("action", "") or AUTO_ACTION_IMPLEMENT)
+    stage = str(first.get("stage", "") or "")
+    planned = bool(first.get("planned"))
+
+    # Plan gate: a blocker that is not ``plan_complete`` is planned first;
+    # a planning failure stops the recursion with a machine-readable reason.
+    if action == AUTO_ACTION_PLAN:
+        plan_result = _run_auto_blocker_plan(bid, verbose=verbose)
+        if not plan_result.get("success"):
+            reason = str(plan_result.get("reason") or REASON_PLAN_FAILED)
+            detail = str(plan_result.get("message") or "planning failed")
+            report["success"] = False
+            report["blocked"] = True
+            report["blocked_by"] = outbound["blockers"]
+            report[VERDICT_AUTO_IMPLEMENTED] = [
+                _leaf_auto_blocker_entry(first, outcome="pending")
+            ]
+            report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+                "id": bid,
+                "reason": reason,
+                "detail": detail,
+            }
+            report["resumed_item"] = work_item_id
+            msg = (
+                f"Auto-implemented blocker {bid} for {work_item_id} could "
+                f"not be planned: {reason} ({detail}). The target was not "
+                "claimed; resolve the planning gap and re-run."
+            )
+            report["message"] = msg
+            LOG.error(msg)
+            wl_add_comment(
+                work_item_id,
+                f"Auto-implement of blocker {bid} stopped: planning failed "
+                f"({reason}: {detail}).",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d4 {msg}\n")
+            return report
+        planned = True
+        action = AUTO_ACTION_IMPLEMENT
+        # Record the post-plan decision on the step so the started entry
+        # reports the executed action, not the plan gate that preceded it.
+        first = dict(first)
+        first["action"] = action
+        first["planned"] = planned
+
+    LOG.info(
+        "Auto-implementing blocker %s before blocked leaf %s...",
+        bid, work_item_id,
+    )
+    start_result = _invoke_implement(
+        "start", bid, no_refactor=no_refactor, verbose=verbose,
+        parse_on_failure=True,
+    )
+    if start_result is None or not start_result.get("success", False):
+        reason_text = ""
+        if isinstance(start_result, dict):
+            reason_text = str(
+                start_result.get("message")
+                or start_result.get("detail")
+                or ""
+            )
+        if not reason_text:
+            reason_text = "start failed"
+        release = _release_orphaned_child_claim(bid)
+        report["success"] = False
+        report["blocked"] = True
+        report["blocked_by"] = outbound["blockers"]
+        report[VERDICT_AUTO_IMPLEMENTED] = [
+            _leaf_auto_blocker_entry(first, outcome="failed")
+        ] + [
+            _leaf_auto_blocker_entry(step, outcome="pending")
+            for step in steps[1:]
+        ]
+        report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+            "id": bid,
+            "reason": "start-failed",
+            "detail": reason_text,
+        }
+        report["resumed_item"] = work_item_id
+        if release.get("released"):
+            report["orphaned_claim_release"] = release
+        msg = (
+            f"Failed to start auto-implemented blocker {bid} (needed by "
+            f"{work_item_id}): {reason_text}. The target was not claimed "
+            "and no later blocker was started."
+        )
+        report["message"] = msg
+        LOG.error(msg)
+        wl_add_comment(
+            work_item_id,
+            f"Auto-implemented blocker {bid} failed to start: "
+            f"{reason_text}. Outcome: failed.",
+        )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {msg}\n")
+        return report
+
+    worktree_path = str(start_result.get("worktree_path", "") or "")
+    branch = str(start_result.get("branch", "") or "")
+    started_entry = _leaf_auto_blocker_entry(first, outcome="started")
+    if worktree_path:
+        started_entry["worktree_path"] = worktree_path
+    if branch:
+        started_entry["branch"] = branch
+    report["success"] = True
+    report[VERDICT_AUTO_IMPLEMENTED] = [started_entry] + [
+        _leaf_auto_blocker_entry(step, outcome="pending")
+        for step in steps[1:]
+    ]
+    report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = None
+    report["resumed_item"] = work_item_id
+    report["next_item"] = bid
+    report["message"] = (
+        f"Auto-implementing blocker {bid} before {work_item_id}: implement "
+        f"and finish {bid} in {worktree_path or 'its worktree'} first, then "
+        f"re-run `implement.py start {work_item_id}` — the blocking edge is "
+        "re-validated once the blocker reaches a terminal stage."
+    )
+    # Provenance (parent AC5): the resumed item records the auto-implemented
+    # blocker and its outcome; the blocker itself carries the normal
+    # implementation artefacts written by its own start/finish lifecycle.
+    wl_add_comment(
+        work_item_id,
+        f"Auto-implementing blocker {bid} before {work_item_id}: outcome "
+        f"started (stage {stage or 'unknown'}, action {action}). The "
+        f"blocking edge will be re-validated once {bid} reaches a terminal "
+        "stage.",
+    )
+    if json_output:
+        print(format_json_output(report))
+    else:
+        print()
+        print("=" * 60)
+        print(f"  Auto-implement blocker: {bid} (blocks {work_item_id})")
+        print("=" * 60)
+        if worktree_path:
+            print(f"  Worktree: {worktree_path}")
+        if branch:
+            print(f"  Branch:   {branch}")
+        print()
+        print("  Next steps:")
+        print(f"  1. Implement {bid} in {worktree_path or 'its worktree'}")
+        print(f"  2. Run: python3 scripts/implement.py finish {bid}")
+        print(
+            f"  3. Re-run: python3 scripts/implement.py start {work_item_id}"
+        )
+        print()
+    return report
+
+
 def phase_plan(
     work_item_id: str,
     json_output: bool = False,
@@ -14795,6 +15083,8 @@ def phase_start(
             worktree_path_override=worktree_path_override,
             force=force,
             verification_only=verification_only,
+            no_refactor=no_refactor,
+            verbose=verbose,
         )
     except Exception as exc:  # noqa: BLE001 - release the claim, then report
         # The claim is written before this point, so an *unexpected* failure
@@ -14834,6 +15124,8 @@ def _phase_start_locked(
     worktree_path_override: str | None,
     force: bool,
     verification_only: bool = False,
+    no_refactor: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Steps 3-9 of :func:`phase_start`, executed under the child lock.
 
@@ -14860,6 +15152,22 @@ def _phase_start_locked(
         )
         report["coordination_blockers"] = outbound["coordination_blockers"]
     if outbound["blocked"]:
+        # V2 (SA-0MX28JO3W008UU4K): an eligible same-repo blocker is
+        # auto-implemented first instead of stopping the effort. The helper
+        # returns the terminal report (auto-started blocker or a
+        # fail-closed ``blocked_auto_implement`` stop); ``None`` means the
+        # opt-out (or a defensive no-plan case) keeps the legacy blocked
+        # report below.
+        auto_handled = _auto_implement_leaf_blockers(
+            report,
+            work_item_id,
+            outbound,
+            json_output=json_output,
+            no_refactor=no_refactor,
+            verbose=verbose,
+        )
+        if auto_handled is not None:
+            return auto_handled
         msg = (
             f"Work item {work_item_id} is blocked by unmet outbound "
             f"dependency: {_format_blockers(outbound['blockers'])}. "
