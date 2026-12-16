@@ -1179,18 +1179,18 @@ def test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error(
         patch.object(implement, "_assert_push_subject"),
         patch.object(implement, "git_push_to_dev", side_effect=rejecting_push),
         patch.object(implement, "wl_add_comment", return_value=True),
+        pytest.raises(implement.PushNonFastForwardError) as raised,
     ):
-        with pytest.raises(implement.PushNonFastForwardError) as raised:
-            implement._recover_non_fast_forward_push(
-                worktree_path=str(sandbox["wt"]),
-                repo_root=str(sandbox["main"]),
-                branch=BRANCH,
-                commit_hash=sandbox["feature_short"],
-                exc=implement.PushNonFastForwardError(
-                    sandbox["feature_short"], BRANCH, "nff", rebase_cmd
-                ),
-                work_item_id="SA-TEST",
-            )
+        implement._recover_non_fast_forward_push(
+            worktree_path=str(sandbox["wt"]),
+            repo_root=str(sandbox["main"]),
+            branch=BRANCH,
+            commit_hash=sandbox["feature_short"],
+            exc=implement.PushNonFastForwardError(
+                sandbox["feature_short"], BRANCH, "nff", rebase_cmd
+            ),
+            work_item_id="SA-TEST",
+        )
 
     propagated = raised.value
     assert propagated.commit_hash == "rebased123"
