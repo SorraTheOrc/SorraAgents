@@ -1653,6 +1653,98 @@ class TestReferenceDocCreep:
             "skill/alpha/SKILL.md"
         }
 
+    def test_creep_bindings_are_per_document(self):
+        # Regression for B023: the creep-finding closure must bind the
+        # per-iteration body_start, path and skill name, so findings from
+        # documents with different frontmatter sizes stay correct.
+        reference = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha reference",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        body = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        # Same body layout, but a longer frontmatter shifts body_start.
+        beta_reference = _doc(
+            "---",
+            "name: beta",
+            'description: "Docs for beta."',
+            "allowed-tools: Read",
+            "---",
+            "",
+            "# Beta reference",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        beta_body = _doc(
+            "---",
+            "name: beta",
+            'description: "Docs for beta."',
+            "allowed-tools: Read",
+            "---",
+            "",
+            "# Beta",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        documents = {
+            "skill/alpha/SKILL.md": body,
+            "skill/beta/SKILL.md": beta_body,
+        }
+
+        findings = lint_skills.scan_documents(
+            documents,
+            reference_docs={
+                "skill/alpha/SKILL.md": reference,
+                "skill/beta/SKILL.md": beta_reference,
+            },
+        )
+        creep = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_REFERENCE_DOC_CREEP
+        ]
+
+        assert len(creep) == 2
+        by_path = {finding.spans[0].path: finding for finding in creep}
+        alpha = by_path["skill/alpha/SKILL.md"]
+        beta = by_path["skill/beta/SKILL.md"]
+        # body_start differs by one frontmatter line, shifting every span.
+        assert alpha.spans[0].start_line == 10
+        assert beta.spans[0].start_line == 11
+        assert alpha.spans[0].end_line == 12
+        assert beta.spans[0].end_line == 13
+        assert alpha.spans[0].text == DUP_TEXT
+        assert beta.spans[0].text == DUP_TEXT
+        # Each finding names its own skill's reference doc.
+        assert "docs/dev/alpha-skill-reference.md" in alpha.rationale
+        assert "docs/dev/beta-skill-reference.md" in beta.rationale
+
     def test_missing_reference_doc_reports_no_creep(self, tmp_path):
         root = _make_repo(
             tmp_path,

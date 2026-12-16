@@ -1092,7 +1092,15 @@ def find_reference_doc_creep(
         ref_lines = reference.splitlines()
         consumed: set[int] = set()
 
-        def _creep(text: str, start_index: int, length: int) -> Finding:
+        def _creep(
+            text: str,
+            start_index: int,
+            length: int,
+            *,
+            body_start: int = body_start,
+            path: str = path,
+            name: str = name,
+        ) -> Finding:
             first_line = body_start + start_index + 1
             return Finding(
                 kind=KIND_REFERENCE_DOC_CREEP,
