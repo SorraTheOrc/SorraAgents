@@ -23926,11 +23926,17 @@ REVALIDATE_STARTABLE = "implement"
 #: spawned (SA-0MX61INXG008DAGV AC3).
 REVALIDATE_SKIP_NOT_DIRECT_CHILD = "skip-not-direct-child"
 
+#: Pre-spawn re-validation verdict: an auto-implemented blocker's eligibility
+#: could not be re-confirmed at the last possible moment (V4, parent AC4).
+REVALIDATE_BLOCKED_AUTO_IMPLEMENT = "blocked-auto-implement"
+
 
 def _revalidate_child_startable(
     child_id: str,
     children: list[dict[str, Any]] | None = None,
     parent_id: str = "",
+    auto_implement_owner: str = "",
+    agent: str = "",
 ) -> dict[str, Any]:
     """Re-fetch a reported ``next_child`` and decide whether it may spawn.
 
@@ -23957,6 +23963,16 @@ def _revalidate_child_startable(
     * **unreadable** fails open (startable), so a transient worklog read
       failure can never stall the chain.
 
+    When *auto_implement_owner* is non-empty the child is an
+    auto-implemented blocker of that owner (V4, parent AC4): it is
+    deliberately **not** a direct child of the driven parent, so the
+    direct-children gate is skipped, and :func:`auto_implement_eligible`
+    re-confirms the eligibility ruling immediately before the spawn. An
+    ineligible blocker stops recursion with
+    ``action: "blocked-auto-implement"`` and the machine-readable reason
+    (``eligibility``), so a claim conflict or a hold that appeared after the
+    parent planned the blocker is caught at the last possible moment.
+
     A live lock holder is deliberately **not** consulted here: the per-child
     lock acquired immediately before the spawn is the authoritative check (it
     also recognises this process's own token-based re-entry), so the holder
@@ -23969,15 +23985,22 @@ def _revalidate_child_startable(
         parent_id: The invoked parent id. When non-empty, a fetched child
             whose ``parentId`` is set and differs from it is a descendant and
             is refused (``skip-not-direct-child``).
+        auto_implement_owner: The originally-attempted work item whose blocker
+            this child is (empty for a normal child). When non-empty the
+            direct-children gate is skipped and eligibility is re-confirmed.
+        agent: The acting agent identity for the eligibility ruling (defaults
+            to :func:`auto_implement_eligible`'s resolution when empty).
 
     Returns:
         A JSON-friendly verdict: ``id``, ``startable`` (bool), ``action``
         (``"implement"`` / ``"skip-terminal"`` / ``"skip-not-before"`` /
-        ``"skip-blocked"``), the fetched ``status`` / ``stage``, a
-        human-readable ``reason`` when the spawn is refused, the
-        ``not_before`` instant for a future-dated child, and for a
-        ``blocked`` child its ``blocking_ids``, ``stale_block_ids`` and
-        ``unvalidated`` flag.
+        ``"skip-blocked"`` / ``"blocked-auto-implement"``), the fetched
+        ``status`` / ``stage``, a human-readable ``reason`` when the spawn is
+        refused, the ``not_before`` instant for a future-dated child, and for
+        a ``blocked`` child its ``blocking_ids``, ``stale_block_ids`` and
+        ``unvalidated`` flag. For an auto-implemented blocker the verdict also
+        carries the ``eligibility`` ruling and, when refused,
+        ``auto_implement_blocked`` (``id`` / ``reason`` / ``detail``).
     """
     verdict: dict[str, Any] = {
         "id": child_id,
@@ -24000,7 +24023,12 @@ def _revalidate_child_startable(
     # *differing* ``parentId`` is a descendant; a missing/empty ``parentId``
     # fails open to the checks below (mirrors split_direct_children).
     child_parent_id = str(child.get("parentId", "") or "").strip()
-    if parent_id and child_parent_id and child_parent_id != parent_id:
+    if (
+        not auto_implement_owner
+        and parent_id
+        and child_parent_id
+        and child_parent_id != parent_id
+    ):
         verdict.update(
             startable=False,
             action=REVALIDATE_SKIP_NOT_DIRECT_CHILD,
@@ -24070,6 +24098,27 @@ def _revalidate_child_startable(
                 startable=False,
                 action=ACTION_SKIP_BLOCKED,
                 reason=f"its block still holds (blocked by {held_by})",
+            )
+            return verdict
+
+    if auto_implement_owner:
+        eligibility = auto_implement_eligible(
+            child,
+            owner_id=auto_implement_owner,
+            agent=agent,
+        )
+        verdict["eligibility"] = eligibility
+        if not eligibility.get("eligible"):
+            reason_token = str(eligibility.get("reason", "") or "ineligible")
+            detail = str(eligibility.get("detail", "") or "")
+            verdict.update(
+                startable=False,
+                action=REVALIDATE_BLOCKED_AUTO_IMPLEMENT,
+                reason=(
+                    "its auto-implement eligibility could not be re-confirmed "
+                    f"({reason_token}: {detail})"
+                ),
+                auto_implement_blocked=dict(eligibility),
             )
             return verdict
 
@@ -24465,7 +24514,12 @@ def phase_drive(
         ``retained_panes`` with its verdict and inspection remedy. A child
         whose driven agent reported ``blocked`` sets ``blocked_child`` /
         ``blocked_pane``, stops the chain and leaves its pane open
-        (SA-0MVPHZ1CI0045QR0 AC2/AC3/AC4/AC5).
+        (SA-0MVPHZ1CI0045QR0 AC2/AC3/AC4/AC5). A driven auto-implemented
+        blocker recurses through the parent plan: ``auto_implemented`` lists
+        the ordered blocker ids with their outcomes, ``blocked_auto_implement``
+        names the blocker that stopped recursion (id + reason + detail) and
+        ``resumed_item`` / ``resumed_child`` name the originally-attempted
+        child (V4, parent AC4/AC5/AC6/AC7/AC8).
     """
     report: dict[str, Any] = {
         "phase": "drive",
@@ -24645,6 +24699,129 @@ def phase_drive(
     # outcomes) are visible to the resolvers and to the final report.
     driven: list[dict[str, Any]] = report["children_driven"]
 
+    # ── Auto-implemented blocker recursion state (V4) ───────────────
+    #: Ordered ``auto_implemented`` entries (id + outcome) accumulated from
+    #: the parent's recursion reports and updated as the driven blocker
+    #: session runs, so ``drive --json`` reports the same vocabulary.
+    auto_implemented_entries: list[dict[str, Any]] = []
+    #: Ordered ``blocked_auto_implement`` records (id + reason + detail) that
+    #: stopped recursion — an ineligible blocker, a re-validation refusal or a
+    #: failed driven blocker session.
+    blocked_auto_implement_records: list[dict[str, Any]] = []
+    #: The originally-attempted child the auto-implemented blocker was needed
+    #: by (the parent report's ``resumed_item``), carried in the drive report.
+    auto_resumed_item: str = ""
+
+    def _record_auto_entry(entry: dict[str, Any]) -> dict[str, Any]:
+        """Upsert an ``auto_implemented`` entry by blocker id (order kept)."""
+        entry_id = str(entry.get("id", "") or "")
+        for existing in auto_implemented_entries:
+            if str(existing.get("id", "")) == entry_id:
+                existing.update(entry)
+                return existing
+        saved = dict(entry)
+        auto_implemented_entries.append(saved)
+        return saved
+
+    def _record_blocked_auto(
+        blocker_id: str, reason: str, detail: str = ""
+    ) -> None:
+        """Record one ``blocked_auto_implement`` verdict (deduplicated)."""
+        record = {
+            "id": str(blocker_id),
+            "reason": str(reason),
+            "detail": str(detail),
+        }
+        if any(
+            existing.get("id") == record["id"]
+            and existing.get("reason") == record["reason"]
+            for existing in blocked_auto_implement_records
+        ):
+            return
+        blocked_auto_implement_records.append(record)
+
+    def _absorb_parent_auto_fields(parent_report: dict[str, Any]) -> None:
+        """Forward the parent report's auto-implement vocabulary into drive.
+
+        ``phase_parent`` names the auto-implemented blocker in
+        ``auto_implemented`` / ``blocked_auto_implement`` / ``resumed_item``
+        (V3); the drive report carries the same fields so a ``drive --json``
+        consumer sees ordered blocker ids with outcomes, the blocker that
+        stopped recursion and the resumed child (V4, parent AC7/AC8).
+        """
+        nonlocal auto_resumed_item
+        resumed = parent_report.get("resumed_item") or parent_report.get(
+            "resumed_child"
+        )
+        if resumed:
+            auto_resumed_item = str(resumed)
+        for entry in parent_report.get("auto_implemented") or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                _record_auto_entry(entry)
+        blocked = parent_report.get("blocked_auto_implement")
+        if isinstance(blocked, dict):
+            blocked_records = [blocked]
+        elif isinstance(blocked, list):
+            blocked_records = [r for r in blocked if isinstance(r, dict)]
+        else:
+            blocked_records = []
+        for record in blocked_records:
+            if record.get("id"):
+                _record_blocked_auto(
+                    str(record["id"]),
+                    str(record.get("reason", "") or ""),
+                    str(record.get("detail", "") or ""),
+                )
+        if parent_report.get("cycle_detected") and not report.get(
+            "cycle_detected"
+        ):
+            report["cycle_detected"] = parent_report["cycle_detected"]
+
+    def _release_auto_blocker_claim(child_id: str) -> dict[str, Any]:
+        """Release *our* claim on an auto-started blocker, never a hold.
+
+        The parent phase claimed the blocker when it started it; when
+        recursion stops before the session can finish, that claim would be an
+        orphaned scheduling hold. Only an ``in-progress`` item whose assignee
+        is empty or our own agent is released — another agent's assignee is a
+        deliberate hold and is left untouched (parent AC4/AC7).
+        """
+        current_agent = os.environ.get("IMPLEMENT_AGENT_NAME") or "implement"
+        item = wl_show(child_id) or {}
+        status = str(item.get("status", "") or "")
+        assignee = str(item.get("assignee", "") or "").strip()
+        if status not in ("in-progress", "in_progress"):
+            return {
+                "released": False,
+                "reason": (
+                    f"child is not in-progress (status={status!r}); "
+                    "no claim to release"
+                ),
+            }
+        if assignee and assignee != current_agent:
+            return {
+                "released": False,
+                "reason": (
+                    f"assignee {assignee!r} is another agent's hold; "
+                    "left untouched"
+                ),
+            }
+        return _release_orphaned_child_claim(child_id)
+
+    def _comment_auto_blocker_outcome(
+        child_id: str, outcome: str, detail: str = ""
+    ) -> None:
+        """Record blocker provenance on the originally-attempted child."""
+        if not auto_resumed_item:
+            return
+        suffix = f" ({detail})" if detail else ""
+        wl_add_comment(
+            auto_resumed_item,
+            f"Auto-implemented blocker {child_id} recorded in this drive "
+            f"with outcome {outcome}{suffix}. The blocking edge will be "
+            "re-validated on the next parent pass.",
+        )
+
     def record_entry(entry: dict[str, Any]) -> None:
         """Append a per-child entry, pinning this run's resolved model.
 
@@ -24696,6 +24873,11 @@ def phase_drive(
                 f"`implement.py parent {work_item_id}` failed (see logs)."
             )
             break
+
+        # Auto-implemented blocker vocabulary from the parent recursion report
+        # is accumulated immediately so every exit path (next child, blocked,
+        # failure, parent advance) carries it into the drive report (V4).
+        _absorb_parent_auto_fields(parent_report)
 
         # Generated coverage stubs the parent excluded are named separately so
         # a ``drive --json`` consumer can see what was set aside
@@ -25229,6 +25411,18 @@ def phase_drive(
                     )
             break
 
+        # Is this ``next_child`` an auto-implemented blocker the parent recursed
+        # into (V3 plan/start step) rather than a normal child? Identified by
+        # the parent report's ``auto_implemented`` entry for this id.
+        current_auto_entry: dict[str, Any] | None = None
+        for entry in auto_implemented_entries:
+            if (
+                str(entry.get("id", "")) == str(child_id)
+                and str(entry.get("outcome", "")) in ("", "started")
+            ):
+                current_auto_entry = entry
+                break
+
         # Defence in depth (AC1): a child the parent classified ``skip-blocked``
         # is never spawned — not even if a future parent implementation offered
         # it as ``next_child``. The block is reported with its ids instead.
@@ -25253,11 +25447,58 @@ def phase_drive(
         # re-classified immediately before the spawn. The verdict is a **soft
         # wait** (``success: true``, no ``failed_child``) unless the parent
         # keeps offering the same non-startable child, which stops the chain.
+        auto_owner = ""
+        if current_auto_entry is not None:
+            auto_owner = auto_resumed_item or work_item_id
         revalidation = _revalidate_child_startable(
-            child_id, children, parent_id=work_item_id
+            child_id,
+            children,
+            parent_id=work_item_id,
+            auto_implement_owner=auto_owner,
+            agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
         )
         report["revalidated_children"].append(revalidation)
         if not revalidation["startable"]:
+            if current_auto_entry is not None:
+                # V4 AC4: the eligibility ruling is re-confirmed at the last
+                # possible moment; an ineligible (or otherwise non-startable)
+                # auto-implemented blocker stops recursion with a machine-
+                # readable ``blocked_auto_implement`` verdict and never leaves
+                # an orphaned claim behind (parent AC4).
+                eligibility = revalidation.get("eligibility") or {}
+                auto_blocked = revalidation.get("auto_implement_blocked") or {}
+                reason = str(
+                    auto_blocked.get("reason")
+                    or eligibility.get("reason")
+                    or revalidation.get("action")
+                    or "revalidation-refused"
+                )
+                detail = str(
+                    auto_blocked.get("detail")
+                    or eligibility.get("detail")
+                    or revalidation.get("reason")
+                    or ""
+                )
+                current_auto_entry["outcome"] = "ineligible"
+                _record_blocked_auto(child_id, reason, detail)
+                release = _release_auto_blocker_claim(child_id)
+                if release.get("released"):
+                    report["claim_release"] = release
+                report["action"] = REVALIDATE_BLOCKED_AUTO_IMPLEMENT
+                report["parent_advanced"] = False
+                report["success"] = False
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                report["message"] = (
+                    f"Auto-implemented blocker {child_id} could not be "
+                    f"started: the pre-spawn re-validation refused it "
+                    f"({reason}: {detail}). Recursion stopped; no session "
+                    "was spawned."
+                )
+                _comment_auto_blocker_outcome(child_id, "ineligible", reason)
+                LOG.error("%s", report["message"])
+                break
             report["action"] = revalidation["action"]
             report["parent_advanced"] = False
             report["success"] = True
@@ -25453,6 +25694,21 @@ def phase_drive(
             entry["agent_status"] = "blocked"
             report["blocked_child"] = child_id
             report["blocked_pane"] = pane_id
+            if current_auto_entry is not None:
+                # V4 AC7: an auto-started blocker's claim is released on this
+                # terminal outcome too — never a lingering assignee hold.
+                current_auto_entry["outcome"] = "blocked"
+                _record_blocked_auto(
+                    child_id,
+                    "agent-blocked",
+                    "the driven session reported `blocked`; a human "
+                    "decision is needed",
+                )
+                release = _release_auto_blocker_claim(child_id)
+                entry["claim_release"] = release
+                if release.get("released"):
+                    report["claim_release"] = release
+                _comment_auto_blocker_outcome(child_id, "blocked")
             if pane_id:
                 _retain_driven_pane(
                     child_id,
@@ -25493,6 +25749,11 @@ def phase_drive(
             # the child's terminal state, which is the signal to remove it
             # without an extra store fetch on the hot path.
             pending_cleanup[child_id] = worktree_path
+            if current_auto_entry is not None:
+                current_auto_entry["outcome"] = "completed"
+                if worktree_path:
+                    current_auto_entry["worktree_path"] = worktree_path
+                _comment_auto_blocker_outcome(child_id, "completed")
             # The pane follows the same terminality signal: close on the
             # confirmed terminal stage, retain (and report) otherwise (AC3).
             if pane_id:
@@ -25516,6 +25777,9 @@ def phase_drive(
                 entry["result"] = "completed-late"
                 entry["reconciled"] = True
                 report["completed_late"] += 1
+                if current_auto_entry is not None:
+                    current_auto_entry["outcome"] = "completed"
+                    _comment_auto_blocker_outcome(child_id, "completed")
                 LOG.info(
                     "Child %s completed late (%s); continuing the drive loop.",
                     child_id, reconciliation["evidence"],
@@ -25663,6 +25927,18 @@ def phase_drive(
                 spawn_failure_note = (
                     f"; the infra-retry budget of {infra_retry_limit} is "
                     f"exhausted. Remedy: {spawn_classification['remedy']}"
+                )
+
+            if current_auto_entry is not None:
+                # V4 AC5: a failed auto-implemented blocker aborts the drive
+                # effort with its id and failure reason in the machine-
+                # readable vocabulary (parent AC7/AC8).
+                current_auto_entry["outcome"] = "failed"
+                _record_blocked_auto(
+                    child_id, "session-failed", failure_reason_text
+                )
+                _comment_auto_blocker_outcome(
+                    child_id, "failed", failure_reason_text
                 )
 
             # Not terminal: record durable evidence that the child produced
@@ -25842,6 +26118,18 @@ def phase_drive(
     report["children_driven"] = driven
     report["finish_attempts"] = dict(finish_attempts)
     report["infra_retries"] = dict(infra_retries)
+    # V4: forward the parent recursion's machine-readable auto-implement
+    # vocabulary — ordered blocker ids + outcomes, the blocker that stopped
+    # recursion (id + reason) and the resumed child (parent AC7/AC8).
+    if auto_implemented_entries:
+        report["auto_implemented"] = list(auto_implemented_entries)
+    if blocked_auto_implement_records:
+        report["blocked_auto_implement"] = list(
+            blocked_auto_implement_records
+        )
+    if auto_resumed_item:
+        report["resumed_item"] = auto_resumed_item
+        report["resumed_child"] = auto_resumed_item
     # A drive that ended before the follow-up parent report resolved a child's
     # queued worktree never strands it silently (SA-0MVTE8XAJ002IUDR AC7).
     _retain_pending_worktree_cleanups(pending_cleanup, report)
