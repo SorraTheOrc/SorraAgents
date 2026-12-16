@@ -41,6 +41,16 @@ before its phase ran — a verdict decided by who ran the suite rather than by
 the code under test. The autouse fixture below drops the variable for every
 test (and every subprocess those tests spawn), keeping the suite deterministic;
 the confinement tests set it themselves.
+
+Inherited-``WL_WORKLOG_DIR`` guard (SA-0MXP7ITI5002RVVH): ``implement.py``
+exports ``WL_WORKLOG_DIR`` into a driven child session so ``wl`` resolves the
+child's owning store (SA-0MWROFAG800719G4). The ``wl`` CLI gives the variable
+precedence over cwd, so a fresh-worklog integration test that builds a
+throwaway store under ``tmp_path`` and drives ``wl``/skill scripts otherwise
+resolves the SorraAgents store and fails with ``Work item not found``. The
+autouse fixture below drops the variable for every test (and every subprocess
+those tests spawn); a test that exercises worklog-dir resolution sets it
+itself inside the test body.
 """
 
 from __future__ import annotations
@@ -242,3 +252,20 @@ def _no_ambient_declared_worktree(monkeypatch):
     the test body, so an in-test ``setenv`` wins.
     """
     monkeypatch.delenv("IMPLEMENT_WORKTREE_PATH", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_worklog_dir(monkeypatch):
+    """Drop an ambient ``WL_WORKLOG_DIR`` for every test.
+
+    ``implement.py`` exports ``WL_WORKLOG_DIR`` into a driven child session so
+    ``wl`` resolves the child's owning store (SA-0MWROFAG800719G4). The ``wl``
+    CLI gives the variable precedence over cwd, so a fresh-worklog integration
+    test that builds a throwaway store under ``tmp_path`` and drives
+    ``wl``/skill scripts otherwise resolves the SorraAgents store and fails
+    with ``Work item not found`` (SA-0MXP7ITI5002RVVH). Deleting the variable
+    here (monkeypatched ``os.environ`` is inherited by the subprocesses a test
+    spawns) keeps the suite deterministic; tests that exercise worklog-dir
+    resolution set the variable themselves inside the test body.
+    """
+    monkeypatch.delenv("WL_WORKLOG_DIR", raising=False)
