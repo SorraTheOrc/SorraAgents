@@ -3,11 +3,24 @@
 Provides:
   - detect_languages(): Scan a project directory for known file extensions
     and return a list of detected language names.
-  - probe_linter(): Resolve a linter from the project root (Node projects:
-    ``node_modules/.bin/<linter>``) or from PATH, and return structured
-    availability information with the resolution source and reason.
+  - probe_linter(): Resolve a linter in the probe order below and return
+    structured availability information with the resolution source and reason.
   - resolve_project_local(): Bounded upward walk from a scan root for a
     project-pinned linter binary.
+
+Probe order
+-----------
+:func:`probe_linter` resolves each linter in one fixed order — project-local
+``node_modules/.bin/<linter>`` → ``PATH`` → unavailable — network-free and
+never spawning a subprocess. The project-local walk starts at the scan root
+and climbs to the enclosing git worktree, so a linter pinned as a devDependency
+always wins over a different binary on the runner's ``PATH``.
+
+The result is additive over the historic ``name`` / ``available`` keys: it
+carries ``name``, ``available``, ``source``, ``command`` and ``reason``, where
+``reason`` is ``project_local``, ``path`` or ``linter_unavailable``. A
+``linter_unavailable`` reason records that the probe found nothing — never
+that the project is clean.
 """
 
 from __future__ import annotations

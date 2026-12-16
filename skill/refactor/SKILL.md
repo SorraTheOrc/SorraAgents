@@ -100,7 +100,24 @@ The report carries a `Detectors:` line (and a `detectors` section in `--json`) n
 | `linter_unavailable` | A covered language was present but no linter executed. |
 | `no_matching_files` | No scanned file belongs to a language a linter covers. |
 
-`0 of 2 detectors ran: linter — linter_unavailable; llm — no_client` is the shape of the line. The wording `No code smells detected after auto-fix` is reserved for a run in which **at least one detector executed**; when none did, the run reports that no detector executed and names each reason, so a surviving zero is never mistaken for quality evidence. Project-local linter resolution is owned by `SA-0MX93LDD7002TGPO`; this contract only records what the probe already decides.
+`0 of 2 detectors ran: linter — linter_unavailable; llm — no_client` is the shape of the line. The wording `No code smells detected after auto-fix` is reserved for a run in which **at least one detector executed**; when none did, the run reports that no detector executed and names each reason, so a surviving zero is never mistaken for quality evidence. Project-local linter resolution is covered by [Linter probe order and skip reporting](#linter-probe-order-and-skip-reporting) below; this contract only records what the probe already decides.
+
+### Linter probe order and skip reporting
+
+`probe_linter` resolves each linter in one fixed order — project-local `node_modules/.bin/<linter>` → `PATH` → unavailable — network-free and without spawning a subprocess. The project-local walk starts at the scan root and climbs to the enclosing git worktree (or the filesystem root when there is none), so a linter pinned as a devDependency always wins over a different binary on the runner's `PATH`.
+
+The `--json` report carries two additive linter sections: `linters` (every linter probed, with `linter`, `families`, `files`, `status`, `reason`, `source`, `command` and `phase`) and `skipped` (only the linters that did not run, with `linter`, `families`, `files`, `reason` and `phase`), alongside the two summary counters `summary.linters_ran` and `summary.linters_skipped`. The human-readable output prints the same information as `Linters ran:`, `Linters probed:` and `Skipped:`.
+
+| `skip` reason | Meaning |
+|---|---|
+| `linter_unavailable` | The probe resolved no project-local binary and none on `PATH`. |
+| `no_matching_files` | No scanned file belongs to a language the linter covers. |
+| `config_missing` | The linter ran but could not find its configuration (e.g. eslint). |
+| `linter_disabled` | `--no-linter` (or `linter.enabled: false`) excluded the whole linter pass. |
+
+**A skipped linter is never a clean result.** A zero-finding report always names the linters that ran and the ones that were skipped with their reason, so `0 smells` alongside `linters_ran: 0` is not evidence of quality — read the `skipped` section before describing a scan as clean.
+
+The probe contract itself (resolution order and the additive result keys `name`, `available`, `source`, `command` and `reason`) is documented in the module docstring of the `code_review` package's `detection` module and its canonical `code-review` copy; the runner-level `skip` payload is documented in the matching `linter_runner` module pair.
 
 ## Configuration
 

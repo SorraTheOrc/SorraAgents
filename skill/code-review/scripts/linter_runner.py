@@ -48,6 +48,21 @@ additive list of ``**/*.<ext>`` globs (TS/JS + ``.yaml``/``.yml``/``.json``/
 ``.toml``/``.md``) passed via ``--extend-exclude`` with ``--force-exclude``.
 Genuine ``.py`` findings are never suppressed (CG-0MSXL2L0T009CA3I,
 SA-0MT2Q10PX0078DEM).
+
+Skip reporting
+--------------
+Linter commands are resolved in the probe order project-local
+``node_modules/.bin/<linter>`` → ``PATH`` → unavailable (see
+``detection.py``). Each runner entry point (``run_ruff``, ``run_eslint``,
+``run_markdownlint``, ``run_shellcheck``, ``run_dotnet_format``) returns an
+additive ``skip`` key — ``{"reason": <code>}`` — whenever it did not lint
+anything, so a linter that never ran can never be read as a clean scan. The
+reason vocabulary is ``linter_unavailable`` (the probe resolved no binary),
+``no_matching_files`` (no scanned file belongs to a language the linter
+covers) and ``config_missing`` (the linter ran but found no configuration,
+e.g. eslint). ``run_linters_for_project`` collects these into the report's
+``skipped`` section; the refactor layer adds ``linter_disabled`` for a pass
+excluded by ``--no-linter``.
 """
 
 from __future__ import annotations
