@@ -285,11 +285,13 @@ class TestGitPushToDevChildLifetime:
 
 def _run_finish_with_push(sandbox, pushes, push_impl):
     """Drive ``phase_finish`` with a substituted dev-push boundary."""
-    with _stubbed_finish(sandbox, sandbox["feature_short"], pushes):
-        with patch.object(implement, "git_push_to_dev", push_impl):
-            return implement.phase_finish(
-                "SA-TEST", json_output=True, no_refactor=True
-            )
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(implement, "git_push_to_dev", push_impl),
+    ):
+        return implement.phase_finish(
+            "SA-TEST", json_output=True, no_refactor=True
+        )
 
 
 class TestFinishSweep:
