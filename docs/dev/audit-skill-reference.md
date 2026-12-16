@@ -710,8 +710,18 @@ digests and the recorded expected bytes, never a skip.
 - A **known-answer** case feeds the fixture-exact payload to ContextHub's
   ``canonicalJson``/``sha256Hex`` and pins the recorded
   ``expected_canonical_json``/``expected_sha256``, catching JS-side
-  ``ensure_ascii``/separator drift; it also matches ContextHub's shipped
-  schema-2 ``computeContentFingerprint``.
+  ``ensure_ascii``/separator drift. Its companion pins ContextHub's shipped
+  **legacy** (v2) ``computeContentFingerprint`` with an explicit
+  ``schema: 2``: ContextHub's shipped default schema advanced to 3 when
+  ``WL-0MWXJH6GF004A7KF`` landed, so an unpinned call would silently start
+  comparing schema 3 against Python's schema-2 digest.
+- A second **known-answer** pins ContextHub's **shipped default** entry point —
+  ``computeContentFingerprint`` called with the fixture payload (ordered AC
+  rows) and **no** ``schema`` argument — against the Python schema-3 digest
+  and the fixture's ``expected_sha256``, and asserts the advertised
+  default-schema constant is 3. A perturbed AC row is asserted to diverge, so
+  a future default bump (e.g. to 4) turns this test red instead of silently
+  comparing a different formula.
 - The **probe contract** ContextHub consumes is asserted: the accepted schema
   set ``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` is serialisable from
   ``python3 -c`` (``[2, 3]``), and ``_compute_content_fingerprint`` still
@@ -726,11 +736,16 @@ source (run with the repo's ``tsx``); discovery lives in
 compiled build/``tsx``, or ``node`` is genuinely unavailable — and the skip
 reason names the missing surface. Whenever the implementation is reachable it
 is exercised and a mismatch fails loudly. The fixture digest is the durable
-contract until ContextHub ``WL-0MWXJH6GF004A7KF`` lands.
+contract; ContextHub's schema-3 landing (``WL-0MWXJH6GF004A7KF``) is in — its
+shipped default schema is 3 — so the two known-answers pin the legacy
+(``schema: 2``) and the default formulas separately. A future default bump
+must update the shipped-default known-answer (and re-record the fixture bytes
+when the formula changes) per the reconcile procedure below; until then that
+test is red by design — the intended signal, not a silent skew.
 
-**Reconciling a ContextHub payload change.** When ContextHub's schema-3
-landing arrives with a different key set or key order, or the two repos
-disagree on the digest:
+**Reconciling a ContextHub payload change.** When a future default bump moves
+ContextHub's fingerprint schema, or the key set or key order changes, or the
+two repos disagree on the digest:
 
 1. **Locate the owning file per side of the contract.** The shared payload
    *shape* (title, description, ordered ``{id, position, text, status}`` rows)
