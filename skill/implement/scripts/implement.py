@@ -10056,11 +10056,15 @@ def _submodule_sync_diagnostic(entry: dict[str, Any]) -> str:
         Multi-line, human-readable diagnostic text.
     """
     lines = [
-        "Submodule composition mismatch in worktree "
-        f"{entry.get('worktree_path')} (reason: {entry.get('reason')}).",
-        "A full-suite run measures the submodule *checkout*, not the gitlink, "
-        "so a mismatch reds the suite against code this tree does not "
-        "record. No local work is ever discarded by the re-sync.",
+        (
+            "Submodule composition mismatch in worktree "
+            f"{entry.get('worktree_path')} (reason: {entry.get('reason')})."
+        ),
+        (
+            "A full-suite run measures the submodule *checkout*, not the gitlink, "
+            "so a mismatch reds the suite against code this tree does not "
+            "record. No local work is ever discarded by the re-sync."
+        ),
     ]
     for item in entry.get("resynced") or []:
         lines.append(
@@ -21300,8 +21304,10 @@ def _format_model_resolution_refusal(
     error = str(data.get("error") or "").strip()
     providers = tuple(data.get("available_providers") or ())
     parts = [
-        f"Refusing to drive {work_item_id}: the child-session model cannot "
-        "be resolved to one concrete available model"
+        (
+            f"Refusing to drive {work_item_id}: the child-session model cannot "
+            "be resolved to one concrete available model"
+        ),
     ]
     if pattern:
         parts.append(f' (pattern "{pattern}", source {source})')
