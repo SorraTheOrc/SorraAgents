@@ -2195,7 +2195,12 @@ class TestFingerprintCLI:
         """AC3: a stored verdict for one tree is a miss for another."""
         repo = _make_repo(tmp_path)
         tree_a = self._tree_sha(repo)
-        (repo / "README.md").write_text("# test repo v2\n")
+        # Edit a file inside the pytest closure: a different tree with a
+        # changed command input must miss (README-only churn is now served
+        # from the unchanged per-command closure — SA-0MXP8JSPC001AAXQ).
+        (repo / "tests" / "test_utils.py").write_text(
+            "import src.utils\n# v2\n"
+        )
         commit_all(repo, "second")
         tree_b = self._tree_sha(repo)
         assert tree_a != tree_b

@@ -407,6 +407,16 @@ Trigger and constraints:
 Implementation: `skill/ship/scripts/release/regenerate-version.js` (invoked by
 `merge-dev-to-main.sh` after the dev merge, before the tag).
 
+### Release Full-Suite Backstop
+
+The full-suite gate in `skill/ship/scripts/release/merge-dev-to-main.sh` is the
+named **true-full-suite backstop** for the per-command test cache
+(SA-0MXP8JSPC001AAXQ AC4). It runs
+`run_tests.py --scope full --no-cache --strict-git-env` **per release**, so
+every resolved suite command executes afresh on the merged dev→main tree
+(nothing is served from cache or stored). `SHIP_TEST_SKIP=1` bypasses it (not
+recommended).
+
 ### Build / Type-Check Gate
 
 The full-suite gate runs the test suite on the merged tree, but **tests do not

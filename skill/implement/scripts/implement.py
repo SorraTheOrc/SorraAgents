@@ -13064,6 +13064,28 @@ def _gate_facts(
     if command:
         facts["command"] = command
 
+    # Per-command executed-vs-cached report (SA-0MXP8JSPC001AAXQ AC3): every
+    # gate run states which resolved commands executed and which were served
+    # from the cache, so a partially cached gate is visible rather than
+    # summarised into a single cached flag.
+    timings: list[dict[str, Any]] = []
+    for suite in suite_results:
+        timings.extend(suite.get("command_timings") or [])
+    timings.extend(guarded.get("command_timings") or [])
+    if timings:
+        executed = [
+            str(t.get("command") or "")
+            for t in timings
+            if t.get("command") and not t.get("cached")
+        ]
+        cached_commands = [
+            str(t.get("command") or "")
+            for t in timings
+            if t.get("command") and t.get("cached")
+        ]
+        facts["commands_executed"] = executed
+        facts["commands_cached"] = cached_commands
+
     signal_number = guarded.get("signal")
     if signal_number is None:
         signal_number = _from_suites("signal")
@@ -13155,6 +13177,19 @@ def _adapt_guarded_result(
     ]
     if excluded:
         result["live_repo_excluded"] = excluded
+    # Per-command timings (SA-0MXP8JSPC001AAXQ AC3): flatten the suites'
+    # command_timings onto the adapted result so later gate reports (which see
+    # only this dict) still state which commands executed and which were
+    # cached.
+    timings: list[dict[str, Any]] = []
+    suites_map = guarded.get("suites")
+    if isinstance(suites_map, dict):
+        for suite_result in suites_map.values():
+            if isinstance(suite_result, dict):
+                timings.extend(suite_result.get("command_timings") or [])
+    timings.extend(guarded.get("command_timings") or [])
+    if timings:
+        result["command_timings"] = timings
     # Infrastructure facts (SA-0MVTET8KQ0031R6Z): the runner states what
     # happened — configured timeout, execution time, queue wait, command, exit
     # code and signal — and the gate must not drop a single one, because they
@@ -13475,6 +13510,15 @@ def _render_gate_facts(facts: dict[str, Any]) -> str:
         )
     if "command" in facts:
         lines.append(f"command: {facts['command']}")
+    if "commands_executed" in facts or "commands_cached" in facts:
+        executed = facts.get("commands_executed") or []
+        cached = facts.get("commands_cached") or []
+        lines.append(
+            "per-command cache: executed="
+            + json.dumps(executed)
+            + " cached="
+            + json.dumps(cached)
+        )
     if "exit_code" in facts:
         lines.append(f"exit code: {facts['exit_code']}")
     if "signal" in facts:

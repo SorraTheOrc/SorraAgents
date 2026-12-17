@@ -3580,13 +3580,18 @@ def _cache_entry_metadata(
         # rebased commit was measured on ``change_set_target_tree``, never on
         # the pushed tree itself — say so rather than implying tree evidence.
         "reused_via_change_set": bool(run.get("reused_via_change_set", False)),
+        "reused_via_command_closure": bool(
+            run.get("reused_via_command_closure", False)
+        ),
         "change_set_target_tree": run.get("change_set_target_tree", ""),
         "change_set_base_tree": run.get("change_set_base_tree", ""),
-        # A tree-kind entry inherited from a change-set hit (so a later gate
-        # run served it under the tree key) states its origin and the tree it
-        # was measured on rather than looking like direct tree evidence.
+        # A tree-kind entry inherited from a change-set or command-closure hit
+        # (so a later gate run served it under the tree key) states its origin
+        # and the tree it was measured on rather than looking like direct tree
+        # evidence.
         "verdict_origin": run.get("verdict_origin", ""),
         "measured_tree": run.get("measured_tree", ""),
+        "command_closure": run.get("command_closure", ""),
     }
 
 
@@ -3930,6 +3935,40 @@ def run_suite(
             notice_code=NOTICE_NO_SUITES_DETECTED,
         )
 
+    # Per-command cache keys (SA-0MXP8JSPC001AAXQ): when this is a tree-bound
+    # run (the dev-push gate and finish gate always pass an explicit tree),
+    # resolve each command's own input closure so an edit outside a command's
+    # closure leaves its cached verdict valid. Any unresolvable command or
+    # state makes the whole resolution conservative and every command falls
+    # back to the whole-tree key (fail closed).
+    command_closures: dict[str, str] = {}
+    if use_cache and not no_cache and fingerprint is not None and commands:
+        try:
+            from command_closure import resolve_command_closures
+
+            resolution = resolve_command_closures(
+                cwd, commands, target_tree=str(fingerprint)
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            resolution = None
+            LOG.warning(
+                "per-command cache closure resolution failed (%s) — "
+                "invalidating every command with the whole-tree key",
+                exc,
+            )
+        if resolution is not None:
+            if resolution.conservative_reason:
+                LOG.info(
+                    "per-command cache closure is conservative (%s) — "
+                    "invalidating every command with the whole-tree key",
+                    resolution.conservative_reason,
+                )
+            else:
+                command_closures = {
+                    cmd: closure.digest
+                    for cmd, closure in resolution.closures.items()
+                }
+
     # Commands of a suite run CONCURRENTLY under the existing bounded test-slot
     # semaphore/lane (SA-0MXP8JG3R002HGQV): the semaphore ceiling stays the
     # only concurrency budget (no new pool), so a full suite pays the slowest
@@ -3999,6 +4038,7 @@ def run_suite(
                     fingerprint=fingerprint,
                     change_set_base_ref=base_ref,
                     abort_classifier=_abort_classifier_for(cmd),
+                    command_closure=command_closures.get(cmd),
                 )
                 record["proc"] = SimpleNamespace(
                     stdout=run["stdout"], stderr=run["stderr"], returncode=run["exit_code"]
@@ -4739,6 +4779,27 @@ def _gate_verdict_facts(
     entries = result.get("cache_entries") or []
     kinds = sorted({entry.get("fingerprint_kind") or "" for entry in entries} - {""})
     cache_hit = bool(result.get("cached"))
+    # Per-command executed-vs-cached report (SA-0MXP8JSPC001AAXQ AC3): every
+    # gate run names exactly which resolved commands executed and which were
+    # served from the cache, in resolved order. Read from each suite's
+    # ``command_timings`` (falling back to a single-suite result's own list).
+    timings: list[dict[str, Any]] = []
+    suites = result.get("suites")
+    if isinstance(suites, dict):
+        for suite_result in suites.values():
+            if isinstance(suite_result, dict):
+                timings.extend(suite_result.get("command_timings") or [])
+    timings.extend(result.get("command_timings") or [])
+    executed_commands = [
+        str(timing.get("command") or "")
+        for timing in timings
+        if timing.get("command") and not timing.get("cached")
+    ]
+    cached_commands = [
+        str(timing.get("command") or "")
+        for timing in timings
+        if timing.get("command") and timing.get("cached")
+    ]
     ages = [
         float(entry["cache_age_seconds"])
         for entry in entries
@@ -4761,6 +4822,12 @@ def _gate_verdict_facts(
         "cache_age_seconds": max(ages) if ages else None,
         "fingerprint_kind": ",".join(kinds) or "tree",
         "entries": len(entries),
+        # Per-command executed-vs-cached (SA-0MXP8JSPC001AAXQ AC3).
+        "commands_executed": executed_commands,
+        "commands_cached": cached_commands,
+        "commands_executed_count": len(executed_commands),
+        "commands_cached_count": len(cached_commands),
+        "partial_cache_hit": bool(executed_commands and cached_commands),
         "pushed": evidence["pushed"],
         "tree": evidence["tree"],
         "reused_from_tree": ",".join(reused_trees) or None,
@@ -4798,7 +4865,11 @@ def _emit_gate_verdict(evidence: dict[str, Any], result: dict[str, Any]) -> None
         f"sha={evidence['pushed']} tree={evidence['tree']} "
         f"fingerprint_kind={facts['fingerprint_kind']} "
         f"cache_hit={'true' if facts['cache_hit'] else 'false'} "
-        f"cache_age_seconds={age} entries={facts['entries']}{reused}",
+        f"cache_age_seconds={age} entries={facts['entries']} "
+        f"commands_executed={facts['commands_executed_count']} "
+        f"commands_cached={facts['commands_cached_count']} "
+        f"executed_commands={json.dumps(facts['commands_executed'])} "
+        f"cached_commands={json.dumps(facts['commands_cached'])}{reused}",
         file=sys.stderr,
     )
 

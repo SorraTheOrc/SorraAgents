@@ -182,10 +182,11 @@ verdict it exists to prevent). The implement finish gate calls it through its
 temporary index and passes the SHA in as the verdict's fingerprint.
 
 **Provenance kinds.** `FINGERPRINT_KIND_WORKTREE` (`"worktree"`),
-`FINGERPRINT_KIND_TREE` (`"tree"`) and `FINGERPRINT_KIND_CHANGE_SET`
-(`"change_set"`) are recorded as `fingerprint_kind` in each entry's
-`metadata.json`. Entries predating the field read as `"worktree"` —
-the historical default — so existing consumers keep their historical hits.
+`FINGERPRINT_KIND_TREE` (`"tree"`), `FINGERPRINT_KIND_CHANGE_SET`
+(`"change_set"`) and `FINGERPRINT_KIND_COMMAND_CLOSURE` (`"command_closure"`)
+are recorded as `fingerprint_kind` in each entry's `metadata.json`. Entries
+predating the field read as `"worktree"` — the historical default — so
+existing consumers keep their historical hits.
 
 **Explicit-fingerprint override.** `run_cached(..., fingerprint=<sha>)` binds
 a run to a caller-supplied fingerprint (normally a would-be-commit tree SHA):
@@ -240,6 +241,41 @@ when `track_change_set=True` (the default):
   An empty change set (target tree == base tree) is never keyed.
 - `run_suite()` threads `base_ref` in as `change_set_base_ref`;
   `track_change_set=False` restores the pre-change behaviour byte for byte.
+
+**Per-command input-closure keys (SA-0MXP8JSPC001AAXQ).** A tree-bound
+`run_suite()`/`run_all()`/`guarded_run_all()` run (the finish gate and the
+dev-push gate pass an explicit `fingerprint`) resolves an **input closure per
+resolved command** (`skill/command_closure.py`) instead of keying every
+command on the whole tree:
+
+- The closure is the test files the command selects (pytest collection, or
+  the explicit node `--test` globs), every source file those tests import
+  transitively (Python AST; static TypeScript/JavaScript `import`/`export …
+  from`), and the language-relevant config/lock files (`pytest.ini`,
+  `pyproject.toml`, `conftest.py`, `package.json`, lockfiles,
+  `.pi/test-config.json`), plus a manifest of every directory in the state.
+- Its SHA-256 is the command's cache key with
+  `fingerprint_kind="command_closure"`. A change inside the closure
+  invalidates that command only; a change outside leaves its cached verdict
+  valid and reusable across trees. A fresh execution is stored under the
+  closure key *and* the tree/change-set keys; a closure-served verdict is
+  mirrored under the target tree's key stamped
+  `verdict_origin="command_closure_reuse"` with `measured_tree` (the tree it
+  was actually measured on).
+- A change-set hit is served only when the command's closure at the measured
+  tree equals the target closure; an upstream edit inside the closure
+  invalidates the command even when the patch itself is identical.
+- **Fail closed:** an unrecognised command kind, an unresolvable relative
+  import or explicit test path, an unreadable file, or a failed state listing
+  makes the whole resolution conservative — every command falls back to the
+  historical whole-tree key (so any state change invalidates all of them).
+  Adding or removing a directory changes the global directory manifest and
+  likewise invalidates every command.
+- The release gate in `merge-dev-to-main.sh` is the **named true-full-suite
+  backstop**: it runs `run_tests.py --scope full --no-cache` per release, so
+  every resolved command executes afresh on the shipping tree. The gate's
+  `gate-verdict` line and JSON `gate` object report the per-command split
+  (`commands_executed`, `commands_cached`, their counts, `partial_cache_hit`).
 
 **CLI surface — `run_tests.py --scope full --fingerprint <sha>`**
 (SA-0MW7C6AYO0062GJB). The flag binds a full-suite run to an explicit
@@ -346,7 +382,7 @@ prefixes; the hook echoes them to the pusher):
 ```text
 run_tests: gate-subject pushed=<sha> checkout=<in-place|worktree> fingerprint_kind=tree tree=<tree sha>
 run_tests: gate-root <absolute path of the resolved checkout>
-run_tests: gate-verdict verdict=<cached|executed> sha=<sha> tree=<tree sha> fingerprint_kind=<tree|change_set> cache_hit=<true|false> cache_age_seconds=<age|n/a> entries=<n>[ reused_from_tree=<tree sha>]
+run_tests: gate-verdict verdict=<cached|executed> sha=<sha> tree=<tree sha> fingerprint_kind=<tree|change_set|command_closure> cache_hit=<true|false> cache_age_seconds=<age|n/a> entries=<n> commands_executed=<n> commands_cached=<n> executed_commands=<json array> cached_commands=<json array>[ reused_from_tree=<tree sha>]
 run_tests: gate-refused <actionable message including TEST_SCOPE_SKIP=1>
 ```
 
@@ -357,8 +393,13 @@ means the verdict was recorded for the identical **change set** of a rebased
 commit and measured on that tree, not on the pushed tree
 (SA-0MWFJS9OL001ZTTC). The same facts appear in the JSON report under `gate`
 (`cache_hit`, `cache_age_seconds`, `fingerprint_kind`, `tree`, `pushed`,
-`entries`, `reused_from_tree`) and in each `cache_entries[]` item (`git_state`,
-`cache_age_seconds`, `reused_via_change_set`, `change_set_target_tree`).
+`entries`, `commands_executed`, `commands_cached`, `commands_executed_count`,
+`commands_cached_count`, `partial_cache_hit`, `reused_from_tree`) and in each
+`cache_entries[]` item (`git_state`, `cache_age_seconds`,
+`reused_via_change_set`, `reused_via_command_closure`,
+`change_set_target_tree`, `measured_tree`, `verdict_origin`). Every gate run
+names which commands executed and which were served cached
+(SA-0MXP8JSPC001AAXQ AC3).
 
 Every refusal path fails closed — a pushed-commit guard failure (`HEAD !=
 local_sha` with no clean checkout holding the commit, a dirty checkout) or an

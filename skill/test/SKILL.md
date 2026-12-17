@@ -166,7 +166,14 @@ Runs are cached per repo (git state + **2-hour TTL**); failed runs use a short
 `124`, signal kill, or no parsable result) **preserves the prior green entry**,
 recording `abort.json` and a `green_preserved_after_abort` notice; a red
 verdict, changed tree or expired TTL still executes fresh. The cache never
-serves a verdict for a git state it could not fingerprint.
+serves a verdict for a git state it could not fingerprint. A tree-bound gate
+run (finish/pre-push) keys each resolved command on its own **input closure**
+(test files, transitively imported sources and config/lock files), so an edit
+outside a command's closure leaves its cached verdict valid; an unresolvable
+path, a new directory or an unknown command fails closed and invalidates every
+command. Every gate reports which commands executed and which were served
+cached. The release gate is the named true-full-suite backstop (`--no-cache`
+per release).
 
 **Evidence runs must bypass the cache (`--no-cache`).** A cache hit executed
 nothing for the tree in front of you; any run consumed as evidence (a RED

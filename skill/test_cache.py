@@ -194,6 +194,13 @@ class GitStateUnavailable(RuntimeError):
 FINGERPRINT_KIND_WORKTREE = "worktree"
 FINGERPRINT_KIND_TREE = "tree"
 FINGERPRINT_KIND_CHANGE_SET = "change_set"
+#: Per-command input-closure key (SA-0MXP8JSPC001AAXQ): the digest of one
+#: resolved command's input closure (its tests, imported sources and
+#: config/lock files plus the directory manifest), so an edit outside that
+#: closure leaves the command's cached verdict valid while an edit inside it
+#: invalidates it. Mirrored under the tree key with ``verdict_origin`` so
+#: tree-keyed read-only consumers still find the command's evidence.
+FINGERPRINT_KIND_COMMAND_CLOSURE = "command_closure"
 
 #: Domain separator mixed into the change-set hash so a patch hash can never
 #: be confused with any other SHA-256 this module computes. Bump the version
@@ -1324,6 +1331,7 @@ def lookup(
         "change_set_paths": list(meta.get("change_set_paths") or []),
         "verdict_origin": meta.get("verdict_origin", ""),
         "measured_tree": meta.get("measured_tree", ""),
+        "command_closure": meta.get("command_closure", ""),
         # Abort observation (SA-0MWEURY420040OMD): a green entry preserved
         # across a hang/abort carries the aborted run's exit code and time, so
         # the served green verdict is never silent about the abort.
@@ -1598,6 +1606,7 @@ def run_cached(
     track_change_set: bool = True,
     change_set_base_ref: str = "origin/dev",
     abort_classifier: Callable[[int, str, str], bool] | None = None,
+    command_closure: str | None = None,
 ) -> dict[str, Any]:
     """Run *command* through the cache.
 
@@ -1656,6 +1665,20 @@ def run_cached(
     ``change_set_target_tree`` — the tree the reused verdict was actually
     measured on — while ``fingerprint_kind`` reports ``"change_set"``.
 
+    *command_closure* (default ``None``, only with *fingerprint*) is the
+    command's input-closure digest (see :mod:`command_closure`). When supplied
+    the exact tree key and a closure-safe change-set hit are consulted first;
+    on a tree miss a verdict recorded under the same closure on an earlier
+    tree is served (``reused_via_command_closure: True``, with the same
+    provenance mirror under the target tree key and ``verdict_origin=
+    "command_closure_reuse"``). A fresh execution stores the verdict under
+    the closure key as well as the existing tree and change-set keys, so a
+    later tree with the same closure is served without executing. A change-set
+    hit is served only when the command's closure at the measured tree equals
+    the target closure — an upstream edit inside the closure must invalidate
+    the command even when the patch is identical. Callers that pass nothing
+    keep the historical whole-tree behaviour byte for byte.
+
     *abort_classifier* (default ``None``) classifies an executed result as a
     **hang/abort** rather than a verdict: it is called once, only when the
     command exits non-zero, with ``(exit_code, stdout, stderr)``. When it
@@ -1689,6 +1712,7 @@ def run_cached(
     cwd_path = Path(cwd or os.getcwd()).resolve()
     cwd_str = str(cwd_path)
     normalized = normalize_test_command(command)
+    closure_active = bool(command_closure) and fingerprint is not None and not no_cache
 
     # ``no_cache`` never reads or writes the cache, so it needs no fingerprint
     # (and must not fail when the tree cannot be fingerprinted).
@@ -1741,6 +1765,28 @@ def run_cached(
                 fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
             )
             if change_hit is not None and change_hit.get("scope", "full") == scope:
+                if closure_active:
+                    # Per-command closure guard: the change-set key proves the
+                    # patch is identical, but an upstream change to a file in
+                    # this command's closure must still invalidate it.
+                    measured_tree = str(
+                        change_hit.get("change_set_target_tree") or ""
+                    )
+                    measured_closure: str | None = None
+                    if measured_tree:
+                        try:
+                            from command_closure import (
+                                compute_command_closure_digest,
+                            )
+
+                            measured_closure = compute_command_closure_digest(
+                                cwd_str, command, target_tree=measured_tree
+                            )
+                        except Exception:  # noqa: BLE001 - fail closed
+                            measured_closure = None
+                    if measured_closure != command_closure:
+                        change_hit = None
+            if change_hit is not None and change_hit.get("scope", "full") == scope:
                 # Mirror the inherited verdict under the pushed tree's key so
                 # consumers that look for tree-kind evidence (post-push
                 # verification refuses the terminal transition on ``missing``)
@@ -1774,6 +1820,43 @@ def run_cached(
                     **change_hit,
                     "state_changed_during_run": None,
                     "reused_via_change_set": True,
+                    "primary_fingerprint_missed": str(fingerprint),
+                }
+        if closure_active:
+            closure_hit = lookup(
+                command,
+                str(command_closure),
+                cwd=cwd_str,
+                ttl=ttl,
+                test_type=test_type,
+                fingerprint_kind=FINGERPRINT_KIND_COMMAND_CLOSURE,
+            )
+            if closure_hit is not None and closure_hit.get("scope", "full") == scope:
+                measured_tree = str(closure_hit.get("measured_tree") or "")
+                if fingerprint is not None and not no_cache:
+                    store(
+                        normalized,
+                        str(fingerprint),
+                        cwd=cwd_str,
+                        stdout=closure_hit.get("stdout", ""),
+                        stderr=closure_hit.get("stderr", ""),
+                        exit_code=closure_hit.get("exit_code", 0),
+                        completed_at=closure_hit.get("completed_at"),
+                        scope=closure_hit.get("scope", scope),
+                        test_type=test_type,
+                        interpreter=closure_hit.get("interpreter", ""),
+                        git_state_at_start=str(fingerprint),
+                        fingerprint_kind=FINGERPRINT_KIND_TREE,
+                        extra_metadata={
+                            "verdict_origin": "command_closure_reuse",
+                            "measured_tree": measured_tree,
+                            "command_closure": str(command_closure),
+                        },
+                    )
+                return {
+                    **closure_hit,
+                    "state_changed_during_run": None,
+                    "reused_via_command_closure": True,
                     "primary_fingerprint_missed": str(fingerprint),
                 }
 
@@ -1883,6 +1966,35 @@ def run_cached(
             green_preserved = _abort_preserved_after_store(
                 tree_entry, abort_result, completed_at
             )
+            if closure_active:
+                # Key the freshly measured verdict on this command's input
+                # closure too, recording the tree it was actually measured on
+                # so a later tree with an unchanged closure can be served with
+                # honest provenance.
+                closure_entry = store(
+                    normalized,
+                    str(command_closure),
+                    cwd=cwd_str,
+                    stdout=proc.stdout or "",
+                    stderr=proc.stderr or "",
+                    exit_code=proc.returncode,
+                    completed_at=completed_at,
+                    scope=scope,
+                    test_type=test_type,
+                    interpreter=interpreter,
+                    git_state_at_start=str(fingerprint),
+                    fingerprint_kind=FINGERPRINT_KIND_COMMAND_CLOSURE,
+                    extra_metadata={
+                        "measured_tree": str(fingerprint),
+                        "command_closure": str(command_closure),
+                    },
+                    abort=abort_result,
+                    ttl=ttl,
+                )
+                if not green_preserved:
+                    green_preserved = _abort_preserved_after_store(
+                        closure_entry, abort_result, completed_at
+                    )
             # Mirror the same verdict under the change-set key so a later
             # rebase of the identical patch is served instead of re-executed
             # (SA-0MWFJS9OL001ZTTC). The entry records both trees, so a
@@ -2124,6 +2236,7 @@ __all__ = [
     "DEFAULT_TTL_SECONDS",
     "FAILED_RUN_TTL_SECONDS",
     "FINGERPRINT_KIND_CHANGE_SET",
+    "FINGERPRINT_KIND_COMMAND_CLOSURE",
     "FINGERPRINT_KIND_TREE",
     "FINGERPRINT_KIND_WORKTREE",
     "STATE_CHANGED_EXIT_CODE",
