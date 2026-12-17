@@ -124,6 +124,7 @@ import contextvars
 import fnmatch
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -133,6 +134,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -3682,15 +3684,24 @@ def run_suite(
     consumer never infers what happened:
 
     * ``configured_timeout`` — the per-command timeout that was applied
-      (seconds). ``timeoutPerCommand`` is deliberately per command: a
-      changed-scope selection can union several groups' commands and they
-      run sequentially, so the worst-case budget is ``configured_timeout ×
-      command_count``. The report states both rather than a single
-      cumulative cap, which would truncate a legitimate multi-group run
-      (SA-0MWGB3MMZ006HX3D).
+      (seconds). ``timeoutPerCommand`` is deliberately per command: a suite's
+      resolved commands run concurrently under the lane's existing test-slot
+      semaphore ceiling (no new concurrency budget), so the worst-case budget
+      is ``configured_timeout x ceil(command_count / ceiling)`` — the number
+      of timeout waves the command set can take under that ceiling, never the
+      sequential sum ``configured_timeout x command_count``
+      (SA-0MWGB3MMZ006HX3D, SA-0MXP8JG3R002HGQV AC4). The report states both
+      rather than a single cumulative cap, which would truncate a legitimate
+      multi-group run.
     * ``command_count`` — how many commands this suite executed (or would
       have executed); ``total_timeout_seconds`` — the per-command timeout
-      multiplied by that count, i.e. the multi-group worst case.
+      multiplied by those waves, i.e. the concurrent worst case.
+    * ``command_timings`` — one mapping per resolved command, in resolved
+      order: ``command``, ``cached``, ``elapsed_seconds`` (measured
+      execution wall time, ``None`` when not executed) and
+      ``slot_wait_seconds`` (queue wait). Surfaced so the per-command split
+      is measurable rather than truncated to a single suite total
+      (SA-0MXP8JG3R002HGQV AC5).
     * ``elapsed_seconds`` — wall time of the command executions only, queue
       wait excluded; ``None`` (never ``0``) when nothing executed (a fully
       cache-served suite, or a slot wait that expired before spawning).
@@ -3828,6 +3839,9 @@ def run_suite(
     #: exactly what it measured (SA-0MVU8XRBQ000DG9D).
     elapsed_samples: list[float] = []
     slot_waits: list[float] = []
+    #: Per-command measurements in resolved command order
+    #: (SA-0MXP8JG3R002HGQV AC5).
+    command_timings: list[dict[str, Any]] = []
 
     def _result(**overrides: Any) -> dict[str, Any]:
         """Suite result carrying the shared facts and diagnostics.
@@ -3861,15 +3875,17 @@ def run_suite(
                 sorted(changed_files) if resolvable_scope == "changed" else []
             ),
             "configured_timeout": timeout,
-            # Per-command timeout stays per command; the report also states
-            # how many commands the suite runs and the resulting sequential
-            # worst case, so a multi-group changed-scope union (N groups, N
-            # commands) is never mistaken for a single-command budget
-            # (SA-0MWGB3MMZ006HX3D).
+            # Per-command timeout stays per command; commands execute
+            # concurrently under the lane's existing semaphore ceiling, so the
+            # worst case is one timeout per wave of commands under that
+            # ceiling — never the sequential sum (SA-0MWGB3MMZ006HX3D,
+            # SA-0MXP8JG3R002HGQV AC4).
             "command_count": len(commands),
-            "total_timeout_seconds": timeout * len(commands),
+            "total_timeout_seconds": timeout
+            * _concurrent_command_waves(len(commands), slot_lane),
             "elapsed_seconds": _measured_seconds(elapsed_samples),
             "slot_wait_seconds": sum(slot_waits),
+            "command_timings": list(command_timings),
             "slot_lane": slot_lane,
             "exit_code": None,
             "signal": None,
@@ -3914,19 +3930,29 @@ def run_suite(
             notice_code=NOTICE_NO_SUITES_DETECTED,
         )
 
+    # Commands of a suite run CONCURRENTLY under the existing bounded test-slot
+    # semaphore/lane (SA-0MXP8JG3R002HGQV): the semaphore ceiling stays the
+    # only concurrency budget (no new pool), so a full suite pays the slowest
+    # command's wall time instead of the sequential sum. Each command's
+    # outcome is recorded independently, then aggregated below in RESOLVED
+    # command order — never completion order — so the returned result (exit
+    # code, failures, cache entries, notices) is identical to the sequential
+    # path (AC1-AC3).
+    #
     # Bound before the loop so the post-loop read below is defined even when a
     # future path skips execution entirely (belt-and-braces for the zero-suite
     # guard above — SA-0MWNZLB07007S8QU).
     state_changed_flag: dict[str, Any] | None = None
 
-    for cmd in commands:
+    def _execute_command(cmd: str) -> dict[str, Any]:
+        """Execute one command, returning its outcome without shared mutation.
+
+        Runs on a worker thread, so it only touches its own record: the
+        aggregation below folds records into the suite containers in resolved
+        order on the calling thread.
+        """
         command_waits: list[float] = []
         command_elapsed: list[float] = []
-        # Set when run_cached reports the guarded checkout moved while this
-        # command executed (SA-0MW3FF18I003KGZE). Reset per command; the
-        # pre-loop binding (SA-0MWNZLB07007S8QU) keeps the post-loop read
-        # defined when no command runs at all.
-        state_changed_flag = None
 
         def _record_wait(
             _queued_at: float,
@@ -3938,6 +3964,20 @@ def run_suite(
             # folded into the command's own elapsed time (SA-0MVU8XRBQ000DG9D).
             _sink.append(wait_seconds)
 
+        record: dict[str, Any] = {
+            "command": cmd,
+            "exception": None,
+            "exception_kind": None,
+            "slot_busy_wait": None,
+            "proc": None,
+            "cached": None,
+            "cache_entry": None,
+            "abort_preserved": None,
+            "interpreter": None,
+            "state_changed": None,
+            "elapsed": command_elapsed,
+            "waits": command_waits,
+        }
         paced = paced_runner(
             runner=_timed_suite_runner(command_elapsed),
             on_wait=_record_wait,
@@ -3960,78 +4000,135 @@ def run_suite(
                     change_set_base_ref=base_ref,
                     abort_classifier=_abort_classifier_for(cmd),
                 )
-                proc = SimpleNamespace(
+                record["proc"] = SimpleNamespace(
                     stdout=run["stdout"], stderr=run["stderr"], returncode=run["exit_code"]
                 )
-                cached_flags.append(run["cached"])
-                state_changed_flag = run.get("state_changed_during_run")
+                record["cached"] = run["cached"]
+                record["state_changed"] = run.get("state_changed_during_run")
                 if run["cached"]:
-                    cache_entries.append(_cache_entry_metadata(run, cmd))
+                    record["cache_entry"] = _cache_entry_metadata(run, cmd)
                     # A green verdict served after an earlier abort on the same
                     # git state (SA-0MWEURY420040OMD): report it as a non-fatal
                     # notice so the gate never silently accepts an abort as
                     # green.
                     if run.get("abort_observed"):
-                        abort_preserved_flags.append(
-                            {
-                                "command": run.get("command") or cmd,
-                                "abort_exit_code": run.get("abort_exit_code"),
-                                "abort_completed_at": run.get("abort_completed_at"),
-                                "abort_notice": run.get("abort_notice", ""),
-                            }
-                        )
+                        record["abort_preserved"] = {
+                            "command": run.get("command") or cmd,
+                            "abort_exit_code": run.get("abort_exit_code"),
+                            "abort_completed_at": run.get("abort_completed_at"),
+                            "abort_notice": run.get("abort_notice", ""),
+                        }
                 if run.get("interpreter"):
-                    interpreters.add(run["interpreter"])
+                    record["interpreter"] = run["interpreter"]
             else:
-                proc = paced(cmd, str(cwd), timeout)
-                cached_flags.append(False)
+                record["proc"] = paced(cmd, str(cwd), timeout)
+                record["cached"] = False
                 if is_pytest_command(cmd):
-                    interpreters.add(resolve_pytest_executable())
+                    record["interpreter"] = resolve_pytest_executable()
         except FileNotFoundError as exc:
-            slot_waits.extend(command_waits)
-            elapsed_samples.extend(command_elapsed)
-            return _result(
-                command=command,
-                notice=f"command not found: {exc.filename}",
-                notice_code=NOTICE_COMMAND_NOT_FOUND,
-            )
-        except subprocess.TimeoutExpired:
-            slot_waits.extend(command_waits)
-            elapsed_samples.extend(command_elapsed)
-            return _result(
-                notice=f"suite timed out after {timeout}s: {name}",
-                notice_code=NOTICE_SUITE_TIMEOUT,
-            )
+            record["exception"] = exc
+            record["exception_kind"] = "not_found"
+        except subprocess.TimeoutExpired as exc:
+            record["exception"] = exc
+            record["exception_kind"] = "timeout"
         except TestConcurrencyTimeout as exc:
             # Concurrency ceiling stayed saturated past the bounded wait:
             # report a clear failure notice (never a crash, never fail-fast
             # before the bound) — SA-0MTG5U75A001F1RG AC1. Nothing executed,
             # so the whole bounded window was queue wait (SA-0MVU8XRBQ000DG9D).
-            slot_waits.append(time.monotonic() - queued_at)
-            return _result(notice=str(exc), notice_code=NOTICE_SLOT_BUSY)
-        slot_waits.extend(command_waits)
-        elapsed_samples.extend(command_elapsed)
+            record["exception"] = exc
+            record["exception_kind"] = "slot_busy"
+            record["slot_busy_wait"] = time.monotonic() - queued_at
+        return record
 
+    # One worker per resolved command. The shared test-slot semaphore (still
+    # acquired inside ``paced_runner`` for every real execution) remains the
+    # only concurrency budget, so cache hits never consume a slot and host-wide
+    # contention is bounded exactly as on the sequential path.
+    if len(commands) > 1:
+        with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+            command_records = list(pool.map(_execute_command, commands))
+    else:
+        command_records = [_execute_command(commands[0])]
+
+    def _command_timing(record: dict[str, Any]) -> dict[str, Any]:
+        """Per-command measurement in resolved order (AC5)."""
+        waits = list(record["waits"])
+        if record["slot_busy_wait"] is not None:
+            waits.append(record["slot_busy_wait"])
+        return {
+            "command": record["command"],
+            "cached": bool(record["cached"]),
+            "elapsed_seconds": _measured_seconds(record["elapsed"]),
+            "slot_wait_seconds": sum(waits),
+        }
+
+    # Deterministic aggregation in RESOLVED command order (AC2). An exception
+    # record mirrors the sequential early return exactly: only the prefix up
+    # to and including that command contributes measurements, and the result
+    # carries default (empty) failures.
+    early_result: dict[str, Any] | None = None
+    for record in command_records:
+        if record["exception_kind"] is not None:
+            slot_waits.extend(record["waits"])
+            elapsed_samples.extend(record["elapsed"])
+            if record["slot_busy_wait"] is not None:
+                slot_waits.append(record["slot_busy_wait"])
+            command_timings.append(_command_timing(record))
+            if record["exception_kind"] == "not_found":
+                exc = record["exception"]
+                early_result = _result(
+                    command=command,
+                    notice=f"command not found: {exc.filename}",
+                    notice_code=NOTICE_COMMAND_NOT_FOUND,
+                )
+            elif record["exception_kind"] == "timeout":
+                early_result = _result(
+                    notice=f"suite timed out after {timeout}s: {name}",
+                    notice_code=NOTICE_SUITE_TIMEOUT,
+                )
+            else:
+                early_result = _result(
+                    notice=str(record["exception"]),
+                    notice_code=NOTICE_SLOT_BUSY,
+                )
+            break
+        if record["cached"] is not None:
+            cached_flags.append(record["cached"])
+        if record["cache_entry"] is not None:
+            cache_entries.append(record["cache_entry"])
+        if record["abort_preserved"] is not None:
+            abort_preserved_flags.append(record["abort_preserved"])
+        if record["interpreter"]:
+            interpreters.add(record["interpreter"])
+        slot_waits.extend(record["waits"])
+        elapsed_samples.extend(record["elapsed"])
+        proc = record["proc"]
         output = f"{proc.stdout}\n{proc.stderr}"
         stdout_parts.append(proc.stdout or "")
         stderr_parts.append(proc.stderr or "")
+        command_timings.append(_command_timing(record))
         # A checkout that moved mid-run (SA-0MW3FF18I003KGZE) makes this
         # command's output a mixed-tree verdict: its content is evidence for
         # no single commit. No failure is parsed from it (the parser would
         # happily match failures that exist in neither tree), the suite is
         # forced non-green with the distinct STATE_CHANGED_EXIT_CODE, and the
         # detail is carried on the result for consumers.
-        if state_changed_flag:
+        if record["state_changed"]:
             overall_returncode = STATE_CHANGED_EXIT_CODE
-            # One moved command invalidates the whole suite: the remaining
-            # commands would run against the same unstable checkout and
-            # contribute nothing usable.
+            state_changed_flag = record["state_changed"]
+            # One moved command invalidates the whole suite: later commands'
+            # failures are never parsed into the verdict, exactly as the
+            # sequential loop stopped here.
             break
-        failures, discarded = parse_failures_with_retry_verdict(cmd, output)
+        failures, discarded = parse_failures_with_retry_verdict(record["command"], output)
         all_failures.extend(failures)
         all_discarded.extend(discarded)
         if proc.returncode != 0:
             overall_returncode = proc.returncode
+
+    if early_result is not None:
+        return early_result
 
     state_changed_detail = (
         state_changed_flag if state_changed_flag is not None else None
@@ -4134,6 +4231,23 @@ def _render_seconds(value: float | None) -> str:
     return "n/a (not measured)" if value is None else f"{value:.2f}s"
 
 
+def _concurrent_command_waves(command_count: int, lane: str) -> int:
+    """Number of per-command timeout waves a concurrent suite can take.
+
+    A suite's resolved commands run concurrently under the lane's existing
+    test-slot semaphore ceiling (:func:`_lane_semaphore_config`), so the
+    worst-case wall-clock budget is ``per-command timeout x ceil(command_count
+    / ceiling)`` — the number of times the ceiling divides the command set —
+    rather than the sequential sum ``timeout x command_count``
+    (SA-0MXP8JG3R002HGQV AC4). The ceiling is the host-wide concurrency
+    budget already in force, never a new one.
+    """
+    if command_count <= 0:
+        return 0
+    ceiling = max(1, _lane_semaphore_config(lane)[2])
+    return math.ceil(command_count / ceiling)
+
+
 def _render_suite_facts(result: dict[str, Any]) -> str:
     """One-line human rendering of a suite result's diagnostic facts.
 
@@ -4157,8 +4271,8 @@ def _render_suite_facts(result: dict[str, Any]) -> str:
         parts.append(f"configured_timeout={result['configured_timeout']}s")
     command_count = result.get("command_count")
     if command_count and command_count > 1 and result.get("total_timeout_seconds"):
-        # Per-command timeout × command count: the sequential worst case for
-        # a multi-group changed-scope selection (SA-0MWGB3MMZ006HX3D).
+        # Per-command timeout x command waves under the lane ceiling: the
+        # concurrent worst case, not the sequential sum (SA-0MXP8JG3R002HGQV).
         parts.append(
             f"commands={command_count} "
             f"total_timeout={result['total_timeout_seconds']}s"

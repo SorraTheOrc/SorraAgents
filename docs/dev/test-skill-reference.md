@@ -709,6 +709,29 @@ dependency inclusive), so a real regression on a stable checkout is never
 swallowed. `tests/test_triage_phantom_suppression.py` pins the
 suppressed-without-any-wl-call and no-parenting behaviour.
 
+#### Concurrent suite-command execution (SA-0MXP8JG3R002HGQV)
+
+A suite's resolved commands (e.g. the repo's pytest command plus its three
+node suite commands) run **concurrently** under the existing bounded test-slot
+semaphore/lane — the same ceiling that already bounds host-wide suite
+executions, with no new concurrency budget. A full suite therefore pays the
+slowest command's wall time instead of the sum.
+
+Equivalence is preserved by construction: each command records its outcome
+independently and results are aggregated in **resolved command order**, never
+completion order, so exit code, parsed failures (pytest vs node parser chosen
+per command), cache entries, notices and early-return verdicts (timeout,
+command-not-found, slot-busy, moved checkout) are identical to the sequential
+path. The timeout budget stays **per command**: `total_timeout_seconds` is the
+per-command timeout times the number of waves (`ceil(command_count / lane
+ceiling)`), not the sequential sum, and the per-command split is surfaced in
+`command_timings`.
+
+The repo's four full-suite commands share no fixture, port or fixed temp
+directory (each node suite runs in its own directory with per-test temp dirs
+and ephemeral ports; pytest uses its own per-process roots), so no pair needs
+serialising.
+
 #### Diagnostic fact fields
 
 Every `run_suite` result (and therefore every `run_all` per-suite entry)
@@ -717,9 +740,10 @@ to infer what happened from prose:
 
 | Field | Unit / semantics |
 | --- | --- |
-| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. It is deliberately **per command**, never a cumulative cap: a multi-group changed-scope union runs its N command sets sequentially. |
+| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. It is deliberately **per command**, never a cumulative cap: a suite's resolved commands run concurrently under the lane's existing test-slot semaphore ceiling (SA-0MXP8JG3R002HGQV), so the worst case is one timeout per wave of commands under that ceiling. |
 | `command_count` | Commands this suite runs (int). A changed-scope group union selects one command set per matched group, so this equals the group count when the selection is group-only. |
-| `total_timeout_seconds` | Seconds (int) — `configured_timeout × command_count`: the sequential worst case for the suite. Reported, never enforced — the repo raises `timeoutPerCommand` rather than capping a legitimate multi-group run (SA-0MWGB3MMZ006HX3D). Non-green CLI output prints `commands=N total_timeout=…` when `N > 1`. |
+| `total_timeout_seconds` | Seconds (int) — `configured_timeout × ceil(command_count / lane ceiling)`: the concurrent worst case (the number of timeout waves the resolved commands take under the existing host-wide semaphore ceiling), never the sequential `configured_timeout × command_count` sum. Reported, never enforced — the repo raises `timeoutPerCommand` rather than capping a legitimate multi-group run (SA-0MWGB3MMZ006HX3D, SA-0MXP8JG3R002HGQV AC4). Non-green CLI output prints `commands=N total_timeout=…` when `N > 1`. |
+| `command_timings` | One mapping per resolved command, in resolved order: `command`, `cached`, `elapsed_seconds` (measured execution wall time, `null` when not executed) and `slot_wait_seconds` (queue wait). Surfaced so the per-command split is measurable instead of collapsed into one suite total (SA-0MXP8JG3R002HGQV AC5). |
 | `elapsed_seconds` | Seconds (float) — wall time of the **command executions only**, queue wait excluded. `null` (never `0`) when nothing executed: a fully cache-served suite, or a slot wait that expired before spawning. On a `suite_timeout` result it is how long the command had been running when it was cut off. |
 | `slot_wait_seconds` | Seconds (float) — time spent queued for a host test slot, measured **once** by the pacer's `on_wait` callback (`paced_runner`) and never folded into `elapsed_seconds`. On a `slot_busy` result it is the elapsed bounded wait (nothing executed, so the whole window was queue wait). `0` when no wait occurred. |
 | `exit_code` | The command's process exit code (int), `null` when no child ran (timeout/slot busy/command not found). Negative means signal-terminated. |
