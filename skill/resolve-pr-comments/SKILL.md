@@ -118,7 +118,7 @@ This skill does not ship an orchestrator script. Use `gh` + local edit/build/tes
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name resolve-pr-comments --headline "<1-3 sentence headline summary>" --ac "PR review comments fetched | gh pr view/comments | met" --ac "Fixes proposed and applied where approved | diffs | met" --ac "Threads resolved after approval | gh api resolve | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

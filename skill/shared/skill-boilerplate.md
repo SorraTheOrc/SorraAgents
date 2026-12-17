@@ -72,10 +72,13 @@ Rules for callers:
 
 **Visibility guarantee.** The script prints the report to stdout — paste it verbatim into
 your final response, so the operator sees the report itself (not just the tool
-call), then close with `<work-item-id>: <one-line summary>`. Do NOT re-summarise
-the report in a different format — the report is the summary. A terminal
-session ends with `</end_session>` on its own line as the very last line; a
-session that ends with questions for the operator does not emit the marker.
+call). Do NOT re-summarise the report in a different format — the report is the
+summary. **End-of-session ordering (marker last):** after the pasted report,
+emit the `<work-item-id>: <one-line summary>` line, then — for a terminal
+session — emit `</end_session>` on its own line as the **very last line of your
+final message, with nothing after it**. The marker is emitted by the agent as
+the last line, not by the tool output; no text may follow it. A session that
+ends with questions for the operator does not emit the marker.
 
 Renderer detail that only the helper needs (colour/icon vocabulary, pane-title
 status derivation) lives in [`../report/SKILL.md`](../report/SKILL.md) and its

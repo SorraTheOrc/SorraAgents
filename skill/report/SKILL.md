@@ -23,9 +23,9 @@ examples, pane-title derivation and the renderer API — lives in
 
 ## When to use
 
-- **Always at the end of a work-item skill session** — the report is the
-  **last thing the skill puts in its final response** (paste it verbatim; never
-  leave it only as tool output).
+- **Always at the end of a work-item skill session** — the report drives the
+  skill's final response (paste it verbatim; never leave it only as tool
+  output), followed by the summary line and `</end_session>` as the last line.
 - When a producer asks "what happened in that session?" — the report is the
   single place to look.
 
@@ -230,9 +230,10 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
 
 > **Note:** `--ac` records the skill session's own deliverables, not the work
 > item's feature ACs (shown in Use Cases); paste it verbatim into your final
-> response, then close with `<work-item-id>: <one-line summary>`. The rendered
-> report ends with `</end_session>` for terminal sessions; question-ended
-> sessions do not render the marker.
+> response, then close with `<work-item-id>: <one-line summary>`, followed by
+> `</end_session>` on its own line as the very last line — nothing after it. The
+> rendered report ends with `</end_session>` for terminal sessions;
+> question-ended sessions do not render the marker.
 
 ## Pane-title status indicator
 

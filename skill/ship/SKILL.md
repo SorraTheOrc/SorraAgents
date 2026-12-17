@@ -487,7 +487,7 @@ GitHub PR `release/dev-to-main-<timestamp>` → `main`; worklog audit comment
 Render the canonical report from [skill
 boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report);
 `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with
-`<work-item-id>: <one-line summary>`.
+`<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name ship --headline "<1-3 sentence headline summary>" --ac "Pre-release gates passed | release script output | met" --ac "Dev-to-main merge performed | git log | met" --ac "Audit comment posted and operator notified | wl comment | met" --ac "CHANGELOG updated | release notes | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

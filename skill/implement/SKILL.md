@@ -276,7 +276,8 @@ session-introduced smells; pre-existing ones become REFACTOR work items
 
   **Why rebuild?** `dist/` is gitignored.
 - **Close your response with:** `<work-item-id>: <concise-summary>` then
-  `Work committed to dev`. Without `finish`, mark `in_review` via
+  `Work committed to dev`, followed by `</end_session>` on its own line as the
+  very last line — nothing after it. Without `finish`, mark `in_review` via
   `StatusLifecycle.update_status(<work-item-id>, "completed", stage="in_review")`
   — never after `finish` returns.
 
@@ -285,10 +286,7 @@ Full finish contract:
 
 ## Final step: standardized end-of-session report
 
-Render the report from
-[skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report);
-`--ac` records the skill session's own deliverables (not feature acceptance
-criteria) — paste it verbatim into your final response.
+Render the report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature acceptance criteria) — paste it verbatim into your final response, then close with `<work-item-id>: <concise-summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name implement --headline "<1-3 sentence summary>" --ac "Worktree created | implement.py start | met" --ac "Build and tests green | build/test output | met" --ac "Commit pushed to dev | git log | met" [--producer-actions "<blocking, current-stage actions only>"] [--next-action <review|plan|implement|...>]

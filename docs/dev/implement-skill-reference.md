@@ -6776,8 +6776,12 @@ For plain leaf sessions the report render is followed by the
 
 The script prints the rendered report to stdout — **paste it verbatim into
 your final response**, so the operator sees the report itself (not just the
-tool call), then close with: `<work-item-id>: <one-line summary>`. Do NOT
-re-summarize the report in a different format — the report is the summary. When the session ends in a terminal state with no open questions for the operator, end your final response with `</end_session>` on its own line as the very last line after the summary; if the session ends with questions for the operator, do not emit the marker.
+tool call), then close with: `<work-item-id>: <one-line summary>`, followed by
+`</end_session>` on its own line as the very last line — nothing after it. Do
+NOT re-summarize the report in a different format — the report is the summary.
+When the session ends in a terminal state with no open questions for the
+operator, emit the marker; if the session ends with questions for the operator,
+do not emit the marker.
 
 ### Relocated: Final cleanup step — remove the retained worktree (plain leaf sessions)
 
@@ -7256,7 +7260,7 @@ No single orchestrator; use project-local build/test/linters
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name implement --headline "<1-3 sentence summary>" --ac "Worktree created | implement.py start | met" --ac "Build and tests green | build/test output | met" --ac "Commit pushed to dev | git log | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]
