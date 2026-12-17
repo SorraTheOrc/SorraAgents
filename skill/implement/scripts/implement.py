@@ -303,6 +303,7 @@ except ImportError:  # pragma: no cover - older test skill
     _classify_gate_result = None  # type: ignore[assignment]
     _GATE_REMEDIATION = {}  # type: ignore[assignment]
 
+import build_cache
 from test_cache import (
     FINGERPRINT_KIND_CHANGE_SET,
     FINGERPRINT_KIND_TREE,
@@ -9829,6 +9830,43 @@ def _run_shared_build(command: list[str], cwd: Path) -> Any:
     )
 
 
+def _shared_build_cache_key(cwd: str) -> str | None:
+    """Content-addressed key for the shared-package build at *cwd*, or ``None``.
+
+    Fail-closed: when the inputs or toolchain cannot be resolved (or the
+    shared-package layout is absent) the cache is not applicable and the
+    caller builds normally.
+    """
+    try:
+        computed = build_cache.compute_input_hash(cwd)
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning(
+            "Build cache: input hash failed (%s); building without cache.", exc
+        )
+        return None
+    if not computed:
+        return None
+    return str(computed.get("key") or "") or None
+
+
+def _restore_shared_build_cache(cwd: str, key: str) -> bool:
+    """Restore *key*'s cached ``packages/shared/dist`` into *cwd* (best-effort)."""
+    try:
+        return build_cache.restore(cwd, key)
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning("Build cache: restore of %s failed (%s).", key, exc)
+        return False
+
+
+def _store_shared_build_cache(cwd: str, key: str) -> bool:
+    """Publish *cwd*'s built ``packages/shared/dist`` under *key*."""
+    try:
+        return build_cache.store(cwd, key) is not None
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning("Build cache: store of %s failed (%s).", key, exc)
+        return False
+
+
 def _ensure_shared_build(
     worktree_path: str, repo_root: str | None, resolution: dict[str, Any]
 ) -> dict[str, Any]:
@@ -9902,6 +9940,24 @@ def _ensure_shared_build(
         )
         return block
 
+    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): a hit is
+    # served only for a complete entry whose key equals the recomputed inputs;
+    # any miss/corruption falls through to the real build (fail-closed).
+    cache_key = _shared_build_cache_key(str(wt))
+    if cache_key and _restore_shared_build_cache(str(wt), cache_key):
+        block["action"] = "cache_hit"
+        block["skipped"] = True
+        block["reason"] = "build_cache_hit"
+        block["cache_key"] = cache_key
+        block["dist_mtime"] = _newest_mtime(shared_dir / "dist")
+        block["message"] = (
+            f"Restored {SHARED_WORKSPACE_PACKAGE_NAME} dist from the "
+            f"content-addressed build cache (key={cache_key}) — no rebuild."
+        )
+        return block
+    if cache_key:
+        block["cache_key"] = cache_key
+
     command = _shared_build_command(wt, shared_dir)
     if command is None:
         block["action"] = "no_build_script"
@@ -9930,6 +9986,8 @@ def _ensure_shared_build(
             f"Built {SHARED_WORKSPACE_PACKAGE_NAME} "
             f"({freshness['reason']})."
         )
+        if cache_key and _shared_build_cache_key(str(wt)) == cache_key:
+            block["cache_stored"] = _store_shared_build_cache(str(wt), cache_key)
         return block
 
     block["action"] = "failed"
@@ -12482,6 +12540,27 @@ def run_build(cwd: str) -> dict[str, Any]:
             "exit_code": 0,
             "skipped": True,
         }
+    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): the build
+    # output is keyed by the shared package's inputs and shared between
+    # worktrees. A hit is served only when the recomputed key equals the
+    # entry's key and the entry passes full manifest validation; anything else
+    # falls through to the real build (fail-closed).
+    cache_key = _shared_build_cache_key(cwd)
+    if cache_key and _restore_shared_build_cache(cwd, cache_key):
+        msg = (
+            "Build output restored from the content-addressed build cache "
+            f"(key={cache_key}) — build skipped."
+        )
+        LOG.info(msg)
+        return {
+            "success": True,
+            "stdout": msg,
+            "stderr": "",
+            "exit_code": 0,
+            "skipped": True,
+            "reason": "build_cache_hit",
+            "cache_key": cache_key,
+        }
     # Inject the resolved disk-backed TMPDIR into the build child env so the
     # build (and anything it spawns) never lands on the inode-starved tmpfs.
     # Fail-open: a resolution failure leaves the ambient env unchanged and the
@@ -12490,21 +12569,29 @@ def run_build(cwd: str) -> dict[str, Any]:
     _finish_tmpdir = _resolved_finish_tmpdir()
     if _finish_tmpdir is not None:
         build_env = {"TMPDIR": _finish_tmpdir}
-    result = run_cmd(
-        ["npm", "run", "build"],
-        cwd=cwd,
-        check=False,
-        timeout=300,
-        capture=True,
-        env=build_env,
-    )
-    return {
+    # The ``build`` timing phase is recorded only when a real build runs: a
+    # cache hit skips it, so the finish Timing Report shows no build phase.
+    with Timer("build"):
+        result = run_cmd(
+            ["npm", "run", "build"],
+            cwd=cwd,
+            check=False,
+            timeout=300,
+            capture=True,
+            env=build_env,
+        )
+    payload: dict[str, Any] = {
         "success": result.returncode == 0,
         "stdout": result.stdout.strip(),
         "stderr": result.stderr.strip(),
         "exit_code": result.returncode,
         "skipped": False,
     }
+    if cache_key:
+        payload["cache_key"] = cache_key
+        if payload["success"] and _shared_build_cache_key(cwd) == cache_key:
+            payload["cache_stored"] = _store_shared_build_cache(cwd, cache_key)
+    return payload
 
 
 # ---------------------------------------------------------------------------

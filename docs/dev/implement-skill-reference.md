@@ -5340,6 +5340,30 @@ actionable diagnostic naming `npm run build:shared` and the resolved
 `shared_build`) — never a cascade of import errors. Regression pins:
 `skill/implement/tests/test_worktree_shared_build.py`.
 
+**Content-addressed build cache shared across worktrees (SA-0MXP8JP250008CSV).**
+Because every worktree rebuilds its own gitignored `packages/shared/dist` at
+`start`, at `finish` and again after a recovery rebase, identical trees paid
+for the same cold build repeatedly. `skill/build_cache.py` stores that output
+under a key hashed from the package **inputs** — `packages/shared/src/**`
+contents, the repository lockfile(s), the build config (root and shared
+`package.json` plus every `tsconfig*.json`), and the toolchain version (`node`,
+`npm`, installed `typescript`) — in the repository's shared namespace
+(`<main>/.worklog/build-cache` for linked worktrees, else
+`<git-common-dir>/build-cache`, else a checkout-local `.build-cache`), mirroring
+`test_cache.cache_dir`. Both `run_build` and `_ensure_shared_build` consult it:
+a hit restores `packages/shared/dist` into the worktree and returns
+`skipped: true` with `reason: "build_cache_hit"` and `cache_key` (start reports
+action `cache_hit`), and the `build` timing phase is entered only when a real
+build runs, so a cache hit leaves the finish Timing Report's build phase
+absent. A hit is served only when the recomputed key equals the entry's key and
+the entry passes full manifest validation (no missing/extra/tampered file);
+missing, partial, corrupt or unresolvable inputs (including an unavailable
+toolchain) fall back to a real build — fail-closed. Writers assemble entries
+in a private `.publish.*` temp directory and publish atomically, so concurrent
+same-key writers never corrupt an entry. The `built_tree`/`churn` reporting and
+the post-rebase/freshness-guard rebuild path are unchanged. Regression pins:
+`skill/implement/tests/test_build_cache_reuse.py`.
+
 See [AGENTS_GLOBAL](../../AGENTS_GLOBAL.md#implement-the-work-item).
 
 ### Relocated: Submodule bootstrap ordering (SA-0MVTOR53E003IIEQ)

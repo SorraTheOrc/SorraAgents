@@ -141,6 +141,10 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # implement.py's run_tests() routes through the cache at import time.
     real_tc = (_REPO_ROOT / "skill" / "test_cache.py").read_text()
     (skill_pkg / "test_cache.py").write_text(real_tc)
+    # Provide the shared build cache (SA-0MXP8JP250008CSV) — implement.py
+    # imports it at module load to reuse content-addressed shared builds.
+    real_bc = (_REPO_ROOT / "skill" / "build_cache.py").read_text()
+    (skill_pkg / "build_cache.py").write_text(real_bc)
     real_tr = (_REPO_ROOT / "skill" / "test_runner.py").read_text()
     (skill_pkg / "test_runner.py").write_text(real_tr)
     # Provide the stdlib-only git sandbox helper (SA-0MUIA3OE40001QJX) —
