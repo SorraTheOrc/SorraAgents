@@ -16,8 +16,8 @@ and docs, committed to `dev` and left `in_review`. The work-item id is required
 
 Security note — **protected branches** (`main`/`master`/`HEAD`) and **creating
 PRs** require explicit operator permission; pushing to `dev` (Step 9) is
-**pre-authorized** once build and tests are green (`finish` gates changed scope
-only; the full suite runs at the dev-push gate).
+**pre-authorized** once build and tests are green (`finish` runs the full suite
+once on a gated push, else changed scope).
 
 Privacy note: avoid secrets/tokens/PII in comments or PR bodies.
 
@@ -236,9 +236,9 @@ session-introduced smells; pre-existing ones become REFACTOR work items
 
 - **Plain leaf flow — run the finish with the deferral flag:**
   `python3 $(skill_path implement)/scripts/implement.py finish <work-item-id> --keep-worktree`.
-  `finish` builds, tests (changed scope), commits, pushes to `dev`, verifies
-  post-push and marks the item `in_review`; the terminal write and assignee release are its
-  **last** lifecycle action. `--keep-worktree` (or `IMPLEMENT_KEEP_WORKTREE=1`)
+  `finish` builds, tests (full once if gated, else changed), commits, pushes
+  to `dev`, verifies post-push and marks it `in_review`; terminal write/assignee
+  release are its **last** lifecycle action. `--keep-worktree` (or `IMPLEMENT_KEEP_WORKTREE=1`)
   defers worktree removal; driven children never pass it
   (`IMPLEMENT_DRIVE_ACTIVE=1` defers).
 

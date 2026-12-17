@@ -1097,7 +1097,8 @@ is preserved: a finished item is never left on a hold.
 `phase_finish` performs, in order (all inside the `StatusLifecycle` window
 until the terminal write):
 
-1. build → changed-scope test gate → commit → dev push (pre-existing)
+1. build → test gate (full scope on a gated dev/main push, changed scope
+   otherwise) → commit → dev push (pre-existing)
 
    The changed-scope gate's node/vitest selection order (group → convention
    mapping → full fallback) and its real-gate proof are documented in
@@ -1105,6 +1106,9 @@ until the terminal write):
    (SA-0MW0LNT970057DM9); the union of every matched group that the gate runs
    is documented in
    [Changed-scope group union in the finish gate](#changed-scope-group-union-in-the-finish-gate-sa-0mvejihig003wth9).
+   A gated push runs the full suite at the gate itself and Step 3b reuses
+   that tree-bound verdict — one suite execution per finish
+   (SA-0MXP8JKL6006U6W8).
 2. local `dev` fast-forward and post-push ancestry assertion (pre-existing)
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
@@ -1843,13 +1847,14 @@ configured runner):
 - `IMPLEMENT_TEST_COMMAND` overrides detection entirely (per-repo test
   command, e.g. a Unity test runner invoked via a repo-local script).
 - **Paced execution (SA-0MUKHCO02009EQFG):** every real suite execution
-  triggered by `implement.py` (changed-scope by the finish workflow;
-  full-scope remains supported by the library for fallbacks and direct
-  callers) acquires the shared `"test"` semaphore from the test skill via
-  `paced_runner`, before spawning. Cache hits never invoke the runner and so
-  never consume a slot (parity with `run_tests.py`). The finish workflow
-  itself runs changed-scope only — the full suite is deferred to the
-  dev-push integration gate (SA-0MVECQUGF0064U81). The ceiling and bounded
+  triggered by `implement.py` (changed-scope on an ungated finish, full-scope
+  on a gated dev/main finish — SA-0MXP8JKL6006U6W8; full-scope also remains
+  supported by the library for fallbacks and direct callers) acquires the
+  shared `"test"` semaphore from the test skill via `paced_runner`, before
+  spawning. Cache hits never invoke the runner and so never consume a slot
+  (parity with `run_tests.py`). A gated push's full-suite gate IS the finish
+  gate (Step 3), resolved outside the lock and reused by Step 3b rather than
+  executed twice (SA-0MVECQUGF0064U81, SA-0MXP8JKL6006U6W8). The ceiling and bounded
   wait come from `TEST_MAX_CONCURRENCY` / `TEST_LOCK_TIMEOUT`; on saturation
   the gate returns a clear failed result (logged with an actionable retry
   hint) and stores no cache entry, so a saturated host cannot be
@@ -2050,11 +2055,33 @@ meaningful together, and both are pinned by regression tests.
   `index_unchanged`; `report["steps"]["would_be_commit_assertion"]` records
   the real-index verification (`success`, `tree`, `expected`, `verified`).
 
-**Scope stays changed-only at finish.** The gate runs `scope="changed"` as the
-development-time (pre-commit) gate; the **full** suite is deferred to the
-dev-push integration gate — the pre-push hook's `run_tests.py --scope full`
-and the ship release gate (SA-0MVECQUGF0064U81). The tree-binding contract
-applies to whichever scope the gate runs.
+**Finish gate scope — one suite execution per finish (SA-0MXP8JKL6006U6W8).**
+The gate's scope is selected before it runs (`gate_scope` in
+`phase_finish`, decided by `_prelock_full_suite_expected`):
+
+- A push that will resolve the dev-push full-suite verdict in Step 3b
+  (parent branch in `FULL_SUITE_GATE_BRANCHES`, no `TEST_SCOPE_SKIP` bypass,
+  inside a git work tree — the same conditions as
+  `_prelock_full_suite_skip_reason`) runs the gate with **`scope="full"`**.
+  The full suite is a strict superset of any changed-scope subset and runs on
+  the same would-be-commit tree, so Step 3b then **reuses** that verdict
+  (`reuse_result`) instead of running every command again: each full-suite
+  command executes at most once. `report["suite_execution"]` records the
+  assertion (`each_full_suite_command_executed_at_most_once`), the counted
+  `suite_runs`, the `gate_scope` and whether the pre-lock verdict was reused.
+  Reuse is fail-closed: `_gate_result_bound_to_tree()` accepts a result only
+  when it is a full-scope verdict whose `git_fingerprint` is this tree and
+  whose `tree` is this worktree — and never a `skipped` interactive
+  attempt; otherwise the resolver runs the suite as before.
+- Every other finish (ungated parent branch, explicit bypass, no git work
+  tree) keeps the fast **`scope="changed"`** gate and skips Step 3b — so an
+  ungated finish never runs zero tests.
+
+The **full** suite is still the dev-push integration gate's verdict — the
+pre-push hook's `run_tests.py --scope full` serves the tree-bound cache entry
+the finish gate wrote, and the ship release gate re-runs it on the merged
+dev→main tree (SA-0MVECQUGF0064U81). The tree-binding contract applies to
+either scope.
 
 **Repeat finish (no diff, already pushed) and the full-scope fallback
 (SA-0MW0V9PEP004EJYV).** Re-running `finish` on a clean, fully-committed
@@ -2100,7 +2127,7 @@ Every finish-gate verdict is self-describing. Each entry of
 | `failures` | Structured failures reported by the suite (empty on green). |
 | `skipped` | `true` only when a human chose `skip` in the interactive fix loop. |
 | `tooling` | Suite tooling that ran (`"suite"`, a legacy runner name, or `null`). |
-| `scope` | `"changed"` for the finish gate (the full suite runs at the dev-push gate). |
+| `scope` | `"full"` on a gated dev/main finish (the single execution — Step 3b reuses the verdict) and `"changed"` on an ungated / bypassed finish (SA-0MXP8JKL6006U6W8). |
 | `tree` | Absolute path of the worktree the suite ran in (`.resolve()`d). |
 | `git_fingerprint` | The **would-be-commit tree** SHA (`git write-tree` of the staged temporary index) the verdict is bound to — not the loose working-tree state. `null` outside a git work tree. |
 | `cached` | `true` only when the whole verdict was served from the per-repo test cache. |
@@ -2155,16 +2182,21 @@ the gate found it:
 The work item is reset to `open` on a failed gate (`StatusLifecycle` abort
 semantics), so a red gate never leaves a stranded `in_progress` item.
 
-#### Single-execution guarantee (SA-0MVL2NH1G0094FA2 AC5)
+#### Single-execution guarantee (SA-0MVL2NH1G0094FA2 AC5, SA-0MXP8JKL6006U6W8)
 
 A clean change set costs exactly **one** suite execution per gate verdict:
 
 - `phase_finish` calls `run_gate_suite()` once, then `stage_tested_tree()`, then
-  commits. There is no second, duplicate run of the changed-scope suite. The
-  only **full**-scope run in `finish` is the dev-push gate's verdict, resolved
-  **once** before the main-checkout lock and bound to the would-be-commit tree
-  (SA-0MWFJS3820032YB4) — the push then serves it and does not execute it
-  again.
+  commits. There is no second, duplicate run. On a gated push the gate itself
+  runs `scope="full"` and the pre-lock dev-push verdict (Step 3b) **reuses**
+  that tree-bound result (`reused: true`) instead of running the suite a
+  second time; the pre-push hook then serves the cache entry the gate wrote.
+  `report["suite_execution"]` asserts the invariant
+  (`each_full_suite_command_executed_at_most_once`, `suite_runs`, `gate_scope`,
+  `prelock_reused_gate_verdict`). On an ungated path the changed-scope gate is
+  the single execution. Either way the verdict is bound to the would-be-commit
+  tree and resolved before the main-checkout lock
+  (SA-0MWFJS3820032YB4).
 - A **cache-served** verdict is served, not produced: the suite does not run a
   second time, and the attempt is recorded with `cached: true` plus the served
   entry's metadata so the reuse is visible rather than implicit.
@@ -5854,7 +5886,7 @@ parent itself gets no worktree.
   - External constraints prevent complete tests → harnesses/mocks/placeholders,
     documented; follow project style; comment on significant decisions.
   - Discovered additional work → `wl create "<title>" --deps discovered-from:<work-item-id> --json`
-- Once all ACs are met: **build** (no errors); **validate via the [test skill](../../skill/test/SKILL.md) — the loop is scope-aware (SA-0MT6BYQHB008DOGC)**: `implement.py finish` runs a **changed-scope** validation (only the tests affected by this change — fast iteration). No full suite runs here: it is **deferred to the dev-push integration gate**, where the **pre-push hook enforces the full suite** (`--scope full`) on the push to `dev`, and the **ship release gate** re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81). The changed-scope execution delegates to the test skill's canonical `guarded_run_all` (the single source of truth for the outer live-repo guard, SA-0MUH1MJL6003767Q), so a green gate always implies the checkout was verified for mutation regardless of which entry point ran it. `run_tests.py` execution must go through the test-skill runner (`/skill:test`, `run_tests.py --scope full`): only the test-skill runner records runs in the per-repo test cache (keyed by git state + scope, 2h TTL) that the audit skill reads read-only via `query_cached()` to auto-verify execution-dependent ACs — an ad-hoc run (`npx vitest run`, `pytest`, …) is invisible to the audit, so the audit either auto-executes the suite itself on a cache miss (F3, SA-0MSTN5KRF0097TVP) or the operator attests with `--green-run HEAD` (it never hard-blocks — F4, SA-0MSTN8CWM003AAU9). If a gate reports full-suite failures: triage helper (`python3 $(skill_path triage)/scripts/check_or_create.py '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...", "parent_work_item_id":"<this-work-item-id>"}'`); implement returned critical issues, re-run until green. Update docs (except `CHANGELOG.md`); summarize changes.
+- Once all ACs are met: **build** (no errors); **validate via the [test skill](../../skill/test/SKILL.md) — the loop is scope-aware (SA-0MT6BYQHB008DOGC)**: `implement.py finish`'s test gate runs **full scope** on a gated `dev`/`main` push — the single suite execution for the finish, whose tree-bound verdict Step 3b reuses (SA-0MXP8JKL6006U6W8) — and **changed scope** otherwise (ungated parent branch or explicit bypass; fast iteration). The **pre-push hook enforces the full suite** (`--scope full`) on the push to `dev` (serving the finish gate's cached tree-bound verdict), and the **ship release gate** re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81). The suite execution delegates to the test skill's canonical `guarded_run_all` (the single source of truth for the outer live-repo guard, SA-0MUH1MJL6003767Q), so a green gate always implies the checkout was verified for mutation regardless of which entry point ran it. `run_tests.py` execution must go through the test-skill runner (`/skill:test`, `run_tests.py --scope full`): only the test-skill runner records runs in the per-repo test cache (keyed by git state + scope, 2h TTL) that the audit skill reads read-only via `query_cached()` to auto-verify execution-dependent ACs — an ad-hoc run (`npx vitest run`, `pytest`, …) is invisible to the audit, so the audit either auto-executes the suite itself on a cache miss (F3, SA-0MSTN5KRF0097TVP) or the operator attests with `--green-run HEAD` (it never hard-blocks — F4, SA-0MSTN8CWM003AAU9). If a gate reports full-suite failures: triage helper (`python3 $(skill_path triage)/scripts/check_or_create.py '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...", "parent_work_item_id":"<this-work-item-id>"}'`); implement returned critical issues, re-run until green. Update docs (except `CHANGELOG.md`); summarize changes.
 
 ## Auto-implementing blocking work items (SA-0MX0JBRKG007ZJ8Z)
 
@@ -6399,9 +6431,11 @@ Pre-push blocking check
 The dev-push pre-push hook enforces the full suite **deterministically** at
 push time — a push to `dev`/`main` with a red full tree is refused (see
 `.githooks/pre-push`). You therefore do **not** pre-run the full suite during
-implementation: `implement.py finish`'s changed-scope validation is the
-development-time gate, and the full suite first runs at the push (integration)
-(SA-0MVECQUGF0064U81). If the hook reports failures on your push: (1) create
+implementation: `implement.py finish`'s test gate is the development-time gate
+(`scope="full"` on a gated dev/main push — the single execution for the
+finish, reused by Step 3b — and `scope="changed"` otherwise), and the full
+suite is enforced at the push (integration) (SA-0MVECQUGF0064U81,
+SA-0MXP8JKL6006U6W8). If the hook reports failures on your push: (1) create
 a critical `test-failure` work item with
 `python3 $(skill_path triage)/scripts/check_or_create.py
 '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...",
@@ -6872,10 +6906,11 @@ PRs** require explicit operator permission: never push to them or open PRs
 automatically. Pushing the feature branch into `dev` (Step 9) is
 **pre-authorized by this workflow** — the pre-push hook blocks
 `main`/`master`/`HEAD` only — and needs no further approval when the build
-passes and the test gate is green. `implement.py finish` validates with
-**changed scope only**; the **full suite first runs at the dev-push
-integration gate** (`run_tests.py --scope full` in the pre-push hook), and the
-ship release gate re-runs it on the merged dev→main tree.
+passes and the test gate is green. `implement.py finish` validates with the
+**full suite on a gated dev/main push** (once — the pre-lock verdict reuses
+the gate's tree-bound result) or **changed scope otherwise**; the **dev-push
+integration gate** (`run_tests.py --scope full` in the pre-push hook) serves
+that verdict and the ship release gate re-runs it on the merged dev→main tree.
 
 Privacy note: avoid secrets/tokens/PII in comments or PR bodies; mask/redact
 sensitive values.
@@ -7183,9 +7218,10 @@ Worklog items with REFACTOR comments. Skip with `--no-refactor`. See
   python3 $(skill_path implement)/scripts/implement.py finish <work-item-id> --keep-worktree
   ```
 
-  `finish` builds, tests (changed scope), commits, pushes to `dev`, verifies
-  post-push and marks the item `in_review`; the terminal write and assignee
-  release are its **last lifecycle action** — nothing
+  `finish` builds, tests (the full suite once on a gated dev/main push, the
+  changed-scope gate otherwise), commits, pushes to `dev`, verifies post-push
+  and marks the item `in_review`; the terminal write and assignee release are
+  its **last lifecycle action** — nothing
   lifecycle-relevant runs after it. A commit-less finish is refused unless the
   verification-only opt-in is present — see
   [No-op finish](#no-op-finish-refusal-by-default---verification-only-opt-in).

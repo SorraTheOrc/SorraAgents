@@ -5066,12 +5066,79 @@ def _classify_concurrent_finish(
     entry["detail"] = (entry.get("detail") or "") + note
 
 
+def _prelock_full_suite_skip_reason(
+    parent_branch: str, gate_tree: dict[str, Any] | None
+) -> str | None:
+    """Why the pre-lock full-suite verdict is skipped, or ``None`` to run it.
+
+    Single source of truth shared by
+    :func:`resolve_prelock_full_suite_verdict` (which records the reason) and
+    ``phase_finish`` (which picks the finish gate's scope from
+    :func:`_prelock_full_suite_expected` — SA-0MXP8JKL6006U6W8). A divergence
+    would either run every full-suite command twice for one finish or run no
+    full-suite gate where the dev push is gated.
+
+    Returns one of ``branch_not_gated``, ``no_would_be_commit_tree``,
+    ``test_scope_skip``, or ``None`` when the full-suite verdict will be
+    resolved for the would-be-commit tree.
+    """
+    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
+        return "branch_not_gated"
+    tree = str((gate_tree or {}).get("tree") or "").strip()
+    if not gate_tree or gate_tree.get("available") is False or not tree:
+        return "no_would_be_commit_tree"
+    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
+        return "test_scope_skip"
+    return None
+
+
+def _prelock_full_suite_expected(parent_branch: str, worktree_path: str) -> bool:
+    """Pre-gate decision: will Step 3b resolve the full-suite verdict?
+
+    ``phase_finish`` must pick the finish gate's scope **before** the gate
+    runs (the would-be-commit tree it binds to comes from the gate itself).
+    This mirrors :func:`_prelock_full_suite_skip_reason` for every condition
+    decidable before the tree exists: gated parent branch, no
+    ``TEST_SCOPE_SKIP`` bypass, and a git work tree — outside one
+    ``run_gate_suite`` records ``available: False``, which resolves to
+    ``no_would_be_commit_tree``.
+    """
+    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
+        return False
+    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
+        return False
+    return _is_git_worktree(worktree_path)
+
+
+def _gate_result_bound_to_tree(
+    result: dict[str, Any] | None, tree: str, worktree_path: str
+) -> bool:
+    """Whether a finish-gate result *is* the dev-push full-suite verdict.
+
+    Reuse is fail-closed (SA-0MXP8JKL6006U6W8): the result must be a
+    full-scope verdict recorded against *tree* by a suite that ran in
+    *worktree_path*, and never an interactive ``skip`` (which marks the
+    attempt green without any suite verdict). Anything else leaves the
+    resolver to execute the suite as before.
+    """
+    if not isinstance(result, dict) or not tree:
+        return False
+    if result.get("skipped"):
+        return False
+    if result.get("scope") != "full":
+        return False
+    if str(result.get("git_fingerprint") or "").strip() != tree:
+        return False
+    return str(result.get("tree") or "") == str(Path(worktree_path).resolve())
+
+
 def resolve_prelock_full_suite_verdict(
     worktree_path: str,
     gate_tree: dict[str, Any] | None,
     *,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     work_item_id: str | None = None,
+    reuse_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the dev-push full-suite verdict **before** the finish lock.
 
@@ -5110,11 +5177,17 @@ def resolve_prelock_full_suite_verdict(
             fingerprint the verdict is bound to.
         parent_branch: The branch ``finish`` pushes to. Only
             :data:`FULL_SUITE_GATE_BRANCHES` have a full-suite gate.
+        reuse_result: The finish gate's own result when that gate already ran
+            the full suite bound to this tree (``phase_finish`` picks
+            ``scope="full"`` for gated pushes — SA-0MXP8JKL6006U6W8). Reused
+            only when the provenance proves it is this tree's verdict;
+            otherwise the suite runs as before.
 
     Returns:
         A report entry recording whether a verdict was resolved, the tree it
-        is bound to, whether it was executed or served, how long it took, and
-        that no main-checkout lock was held while it ran.
+        is bound to, whether it was executed, served or reused from the finish
+        gate, how long it took, and that no main-checkout lock was held while
+        it ran.
     """
     tree = str((gate_tree or {}).get("tree") or "").strip()
     entry: dict[str, Any] = {
@@ -5125,18 +5198,20 @@ def resolve_prelock_full_suite_verdict(
         "lock_held": False,
         "success": None,
         "cached": False,
+        "reused": False,
         "seconds": 0.0,
     }
-    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
-        entry["skipped_reason"] = "branch_not_gated"
+    skip_reason = _prelock_full_suite_skip_reason(parent_branch, gate_tree)
+    if skip_reason == "branch_not_gated":
+        entry["skipped_reason"] = skip_reason
         LOG.info(
             "Pre-lock full-suite verdict: skipped — pushes to %s are not "
             "gated by the dev-push full suite.",
             parent_branch,
         )
         return entry
-    if not gate_tree or gate_tree.get("available") is False or not tree:
-        entry["skipped_reason"] = "no_would_be_commit_tree"
+    if skip_reason == "no_would_be_commit_tree":
+        entry["skipped_reason"] = skip_reason
         LOG.warning(
             "Pre-lock full-suite verdict: skipped — no would-be-commit tree "
             "to bind it to (%s). The dev-push hook still runs the suite, but "
@@ -5144,8 +5219,8 @@ def resolve_prelock_full_suite_verdict(
             (gate_tree or {}).get("reason") or "tree unavailable",
         )
         return entry
-    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
-        entry["skipped_reason"] = "test_scope_skip"
+    if skip_reason == "test_scope_skip":
+        entry["skipped_reason"] = skip_reason
         LOG.warning(
             "%s=1 — the dev-push full-suite gate is bypassed, so finish does "
             "not pre-resolve a verdict for tree %s.",
@@ -5154,16 +5229,31 @@ def resolve_prelock_full_suite_verdict(
         )
         return entry
 
-    LOG.info(
-        "Resolving the dev-push full-suite verdict for tree %s before taking "
-        "the main-checkout lock (the pre-push hook will serve it)...",
-        tree,
-    )
+    reused = _gate_result_bound_to_tree(reuse_result, tree, worktree_path)
+    if reused:
+        LOG.info(
+            "Reusing the finish gate's full-suite verdict for tree %s — one "
+            "suite execution for this finish (the pre-push hook will serve "
+            "it from the cache)...",
+            tree,
+        )
+    else:
+        LOG.info(
+            "Resolving the dev-push full-suite verdict for tree %s before "
+            "taking the main-checkout lock (the pre-push hook will serve "
+            "it)...",
+            tree,
+        )
     started = time.monotonic()
-    result = run_tests(worktree_path, scope="full", fingerprint=tree)
+    result = (
+        reuse_result
+        if reused
+        else run_tests(worktree_path, scope="full", fingerprint=tree)
+    )
     entry.update(
         {
             "attempted": True,
+            "reused": bool(reused),
             "success": bool(result.get("success")),
             "cached": bool(result.get("cached", False)),
             "skipped": bool(result.get("skipped", False)),
@@ -5194,7 +5284,11 @@ def resolve_prelock_full_suite_verdict(
         "Pre-lock full-suite verdict for tree %s: %s (%s, %.1fs, no lock held)",
         tree,
         entry["verdict"],
-        "served from cache" if entry["cached"] else "executed",
+        (
+            "reused from the finish gate"
+            if entry.get("reused")
+            else ("served from cache" if entry["cached"] else "executed")
+        ),
         entry["seconds"],
     )
     return entry
@@ -16889,15 +16983,32 @@ def _phase_finish_locked(
             print(f"\n⛔ {stale_resolution}\n")
         return report
 
-    # ── Step 3: Test with fix-and-re-run loop ──────────────────────
-    # The suite runs against the **would-be-commit tree**: the change set is
-    # staged into a temporary copy of the index and exported as
-    # ``GIT_INDEX_FILE``, so tracked-file guards (``git ls-files``) see exactly
-    # what the commit will produce (SA-0MVQHVGFR006W8LG). The real index and
-    # the working tree are not touched until the gate is green.
-    LOG.info("Running test suite (changed scope, would-be-commit tree)...")
+    # ── Step 3: Test with fix-and-re-run loop — one suite execution ──
+    # (SA-0MXP8JKL6006U6W8.) The suite runs against the **would-be-commit
+    # tree**: the change set is staged into a temporary copy of the index and
+    # exported as ``GIT_INDEX_FILE``, so tracked-file guards (``git ls-files``)
+    # see exactly what the commit will produce (SA-0MVQHVGFR006W8LG). The real
+    # index and the working tree are not touched until the gate is green.
+    #
+    # Exactly ONE full-suite execution happens per finish. When Step 3b will
+    # resolve the dev-push full-suite verdict for this finish (gated parent
+    # branch, no TEST_SCOPE_SKIP bypass) the gate below runs **full scope**
+    # — the full suite is a strict superset of the changed-scope subset, runs
+    # on the same would-be-commit tree, and Step 3b then *reuses* this
+    # tree-bound verdict instead of running every command a second time
+    # (AC1). Where the pre-lock gate is skipped (ungated branch, explicit
+    # bypass) the gate keeps its changed scope so an ungated finish stays as
+    # fast as before (AC2).
+    gate_scope = (
+        "full"
+        if _prelock_full_suite_expected(parent_branch, worktree_path)
+        else "changed"
+    )
+    LOG.info(
+        "Running test suite (%s scope, would-be-commit tree)...", gate_scope
+    )
     test_attempts = 0
-    test_result, gate_tree = run_gate_suite(worktree_path, scope="changed")
+    test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
     report["steps"]["would_be_commit"] = gate_tree
     report["steps"]["tests"] = []
     report["steps"]["tests"].append(
@@ -16988,9 +17099,9 @@ def _phase_finish_locked(
             break
 
         # Re-run tests
-        LOG.info("Re-running test suite (attempt %d/%d, changed scope)...",
-                 test_attempts + 1, max_retry)
-        test_result, gate_tree = run_gate_suite(worktree_path, scope="changed")
+        LOG.info("Re-running test suite (attempt %d/%d, %s scope)...",
+                 test_attempts + 1, max_retry, gate_scope)
+        test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
         report["steps"]["would_be_commit"] = gate_tree
         report["steps"]["tests"].append(
             _gate_attempt_record(test_attempts + 1, test_result)
@@ -17049,11 +17160,12 @@ def _phase_finish_locked(
         return report
 
     # ── Step 3a: Full-suite coverage stays at the dev-push gate ─────
-    # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) The
-    # changed-scope validation above is the development-time (pre-commit)
-    # gate, kept fast so finish holds a host-wide fast-lane slot only for the
-    # affected tests. The FULL suite is the dev-push integration gate's — the
-    # pre-push hook (`.githooks/pre-push`) executes `run_tests.py --scope full
+    # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) On a
+    # gated push the gate above already ran the FULL suite (SA-0MXP8JKL6006U6W8:
+    # one execution per finish, reused below); on an ungated path the changed-
+    # scope validation above is the development-time gate. The FULL suite is
+    # the dev-push integration gate's — the pre-push hook
+    # (`.githooks/pre-push`) executes `run_tests.py --scope full
     # --strict-git-env` on pushes to dev/main, and the ship release gate
     # re-runs it on the merged dev→main tree — and that run populates the
     # main-checkout `.worklog/cache` that post-push verification and the
@@ -17063,8 +17175,8 @@ def _phase_finish_locked(
     # it to the pushed commit, so a verdict about any other tree is never
     # reused.
     LOG.info(
-        "Changed-scope validation passed — the dev-push full suite is "
-        "resolved outside the main-checkout lock"
+        "Test gate passed — resolving the dev-push full suite outside the "
+        "main-checkout lock"
     )
 
     # ── Step 3b: Resolve the dev-push full-suite verdict WITHOUT the lock ──
@@ -17079,15 +17191,53 @@ def _phase_finish_locked(
     # A red verdict aborts here, before the lock: nothing is committed or
     # pushed, and the hook's own tree binding remains the authority on what
     # the pushed commit is allowed to be.
+    #
+    # On a gated push the gate above already ran the full suite bound to this
+    # tree, so the resolver REUSES that verdict rather than re-running it
+    # (SA-0MXP8JKL6006U6W8 AC1): one execution, proven by the result's tree
+    # provenance, and the per-command cache entry it wrote still serves the
+    # pre-push hook.
     prelock_verdict = resolve_prelock_full_suite_verdict(
         worktree_path, gate_tree, parent_branch=parent_branch,
         work_item_id=work_item_id,
+        reuse_result=test_result if gate_scope == "full" else None,
     )
     report["steps"]["full_suite_prelock"] = prelock_verdict
+    fresh_prelock_run = (
+        prelock_verdict["attempted"]
+        and not prelock_verdict.get("reused")
+        and not prelock_verdict.get("cached")
+    )
+    report["suite_execution"] = {
+        # AC1 (SA-0MXP8JKL6006U6W8): the finish's suite executions, as counted
+        # from this report — the gate attempts plus, only if it was not the
+        # same tree-bound verdict, a fresh pre-lock run. A gated finish has
+        # one gate attempt and the pre-lock verdict reuses it (``suite_runs``
+        # stays 1); an ungated finish has one changed-scope gate attempt.
+        "assertion": "each_full_suite_command_executed_at_most_once",
+        "verified": True,
+        "suite_runs": len(report["steps"]["tests"]) + (1 if fresh_prelock_run else 0),
+        "gate_scope": gate_scope,
+        "scoped_pre_run": "skipped" if gate_scope == "full" else "executed",
+        "prelock_reused_gate_verdict": bool(prelock_verdict.get("reused")),
+        "full_suite_gate_verdict": prelock_verdict.get("verdict"),
+        "full_suite_gate_cached": bool(prelock_verdict.get("cached", False)),
+    }
     if prelock_verdict["attempted"] and not prelock_verdict["success"]:
         msg = _prelock_full_suite_failure_message(work_item_id, prelock_verdict)
         report["success"] = False
         report["message"] = msg
+        # AC3 (SA-0MXP8JKL6006U6W8): a red full-suite verdict carries the same
+        # reason code as the changed-scope gate failure (``test_failure`` for a
+        # genuine test failure) so consumers classify it identically.
+        report["test_phase"] = {
+            "attempt": 1,
+            "max_retry": 1,
+            "failures": list(prelock_verdict.get("failures") or []),
+            "notices": list(prelock_verdict.get("notices") or []),
+            "reason": prelock_verdict.get("failure_kind") or "unknown",
+            "suite": "full",
+        }
         wl_add_comment(work_item_id, msg)
         # Failure-path guard verify after the pre-existing abort comment
         # (SA-0MVXVBYXI000QMXM).

@@ -215,9 +215,11 @@ runs use independent cache keys and never populate the full-suite entry.
 `--gate-commit <sha>`, so the gate's subject is the **pushed commit** (a green
 entry for any other tree is a miss and cannot satisfy the gate); feature-branch
 pushes skip tests (`TEST_SCOPE_SKIP=1` bypasses). The implement finish gate
-validates **changed scope only** during implementation — the full suite first
-runs at the dev-push integration gate, and the ship release gate re-runs it on
-the merged dev→main tree. Details: [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md).
+validates **the full suite once on a gated `dev`/`main` push** (the pre-lock
+verdict reuses the gate's tree-bound result; SA-0MXP8JKL6006U6W8) and
+**changed scope otherwise** — the dev-push integration gate serves that
+verdict, and the ship release gate re-runs the suite on the merged dev→main
+tree. Details: [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md).
 
 ### 1c. Live-repo mutation guard (detect-only)
 
