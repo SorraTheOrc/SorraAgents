@@ -20892,7 +20892,7 @@ def _parse_model_catalogue(text: str) -> tuple[tuple[str, str], ...]:
         if not line:
             continue
         lowered = line.lower()
-        if lowered.startswith("warning:") or lowered.startswith("error:"):
+        if lowered.startswith(("warning:", "error:")):
             continue
         columns = _CATALOGUE_COLUMNS_RE.search(line)
         if columns is None:

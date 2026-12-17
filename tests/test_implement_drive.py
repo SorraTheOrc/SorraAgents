@@ -2235,6 +2235,25 @@ class TestParseModelCatalogue:
         assert len(catalogue) == 8
         assert ("opencode", "beam-free") in catalogue
 
+    def test_ignores_lowercase_warning_and_error_prefixes(self, implement_mod):
+        """Both non-row prefixes are skipped whatever their case.
+
+        The parser lowercases the line once and skips a single set of
+        prefixes; this pins that both prefixes are in that set (PIE810 keeps
+        them merged into one ``startswith`` call).
+        """
+        parse = _require_helper(implement_mod, "_parse_model_catalogue")
+        catalogue = parse(
+            "warning: something went sideways\n"
+            "error: no such provider\n"
+            + _CAPTURED_LIST_MODELS
+        )
+
+        providers = {provider for provider, _ in catalogue}
+        assert not any("arning:" in provider for provider in providers)
+        assert not any("rror:" in provider for provider in providers)
+        assert len(catalogue) == 8
+
     def test_available_providers_are_unique_in_catalogue_order(
         self, implement_mod,
     ):
