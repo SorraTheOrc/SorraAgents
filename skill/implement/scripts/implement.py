@@ -9945,16 +9945,30 @@ def _ensure_shared_build(
     # any miss/corruption falls through to the real build (fail-closed).
     cache_key = _shared_build_cache_key(str(wt))
     if cache_key and _restore_shared_build_cache(str(wt), cache_key):
-        block["action"] = "cache_hit"
-        block["skipped"] = True
-        block["reason"] = "build_cache_hit"
-        block["cache_key"] = cache_key
-        block["dist_mtime"] = _newest_mtime(shared_dir / "dist")
-        block["message"] = (
-            f"Restored {SHARED_WORKSPACE_PACKAGE_NAME} dist from the "
-            f"content-addressed build cache (key={cache_key}) — no rebuild."
+        # Re-check freshness after restore (SA-0MXSN3CJA005IX8K): restore
+        # stamps the restored subtree with the restore time, but clock skew
+        # (e.g. sources carrying future mtimes) can still leave the dist
+        # looking stale — fail closed to the real build instead of reporting
+        # a cache hit the shared-dist preflight would reject.
+        restored = _shared_dist_freshness(shared_dir)
+        if restored["fresh"]:
+            block["action"] = "cache_hit"
+            block["skipped"] = True
+            block["reason"] = "build_cache_hit"
+            block["cache_key"] = cache_key
+            block["dist_mtime"] = restored["dist_mtime"]
+            block["message"] = (
+                f"Restored {SHARED_WORKSPACE_PACKAGE_NAME} dist from the "
+                f"content-addressed build cache (key={cache_key}) — no rebuild."
+            )
+            return block
+        LOG.warning(
+            "Build cache: restored %s dist is still %s (key=%s); "
+            "falling through to a real build.",
+            SHARED_WORKSPACE_PACKAGE_NAME,
+            restored["reason"],
+            cache_key,
         )
-        return block
     if cache_key:
         block["cache_key"] = cache_key
 
@@ -9982,6 +9996,10 @@ def _ensure_shared_build(
         stderr = str(exc)
     if returncode == 0:
         block["action"] = "built"
+        # Refresh the reported mtime so a fall-through rebuild (or a stale
+        # cache-restore attempt) reports the freshly built dist, not the
+        # pre-build value.
+        block["dist_mtime"] = _newest_mtime(shared_dir / "dist")
         block["message"] = (
             f"Built {SHARED_WORKSPACE_PACKAGE_NAME} "
             f"({freshness['reason']})."

@@ -532,12 +532,39 @@ def store(worktree_path: str | Path, key: str) -> Path | None:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _stamp_tree_mtime(root: Path, when: float | None = None) -> None:
+    """Stamp every file and directory under *root* with *when* (default: now).
+
+    ``shutil.copytree`` uses copy2 semantics and preserves the source's
+    original mtimes. When the source is a build-cache entry published before
+    the current worktree was checked out, the restored ``dist`` would be older
+    than the worktree's sources and mtime-based freshness checks (ContextHub's
+    ``tests/global-setup.ts`` shared-dist preflight) would reject a usable
+    build. Stamping the restored subtree with the restore time keeps those
+    checks meaningful; it is safe because entry integrity is validated by the
+    content manifest, never by mtime. Any ``OSError`` propagates so the
+    caller's restore fails closed to a real build.
+    """
+    stamp = time.time() if when is None else float(when)
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
+        for name in filenames:
+            os.utime(Path(dirpath) / name, (stamp, stamp))
+        os.utime(dirpath, (stamp, stamp))
+
+
 def restore(worktree_path: str | Path, key: str) -> bool:
     """Restore a validated cache entry into the worktree's ``dist``.
 
     Returns ``True`` only when the entry validated and its ``dist`` tree was
     copied into place. Any error leaves the caller to build normally
     (fail-closed); the previous ``dist`` is put back if the swap fails.
+
+    Restored files and directories are stamped with the restore time: plain
+    ``copytree`` (copy2) would preserve the cache entry's original mtimes, so
+    a worktree checked out after the entry was published would receive a
+    ``dist`` older than its sources — tripping the mtime-based shared-dist
+    freshness preflight (ContextHub ``tests/global-setup.ts``) on a usable
+    build (SA-0MXSN3CJA005IX8K).
     """
     root = Path(worktree_path).resolve()
     cache_root = cache_dir(str(root))
@@ -552,6 +579,10 @@ def restore(worktree_path: str | Path, key: str) -> bool:
     backup: Path | None = None
     try:
         shutil.copytree(entry / "dist", tmp)
+        # Stamp the restored subtree with the restore time so an entry older
+        # than this worktree's checkout does not look stale to the mtime-based
+        # shared-dist freshness preflight (SA-0MXSN3CJA005IX8K).
+        _stamp_tree_mtime(tmp)
         if target.exists() or target.is_symlink():
             backup = parent / f".dist.backup.{os.getpid()}.{uuid.uuid4().hex}"
             os.rename(target, backup)

@@ -43,8 +43,10 @@ Hermetic by construction: throwaway temp repositories/worktrees (the real
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -554,3 +556,142 @@ def test_store_replaces_an_incomplete_preexisting_entry(tmp_path):
     assert (entry / "dist" / "index.js").read_text(encoding="utf-8") == (
         "exports.FRESH = true;\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# SA-0MXSN3CJA005IX8K — restore stamps mtimes; post-restore freshness re-check
+# ---------------------------------------------------------------------------
+#
+# ``shutil.copytree`` in ``build_cache.restore`` preserves the cache entry's
+# original mtimes (copy2 semantics). On a worktree checked out after the
+# entry was published the restored ``dist`` is therefore older than the
+# sources and the mtime-based shared-dist freshness preflight
+# (``tests/global-setup.ts``) rejects a perfectly usable build. These tests
+# pin: (1) restore stamps every restored file and directory with the restore
+# time, (2) a cache entry older than the checkout yields a dist the
+# freshness check accepts after restore, (3) a cache hit whose restored dist
+# is still stale (clock skew) falls through to the real build (fail-closed),
+# and (4) a genuinely stale non-cached dist still fails the freshness check.
+
+_OLD_EPOCH = 1_600_000_000.0  # 2020 — older than any checkout in this suite
+
+
+def _age_tree(path: Path, when: float) -> None:
+    """Set the mtime of every file and directory under *path* to *when*."""
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
+        for name in filenames:
+            os.utime(Path(dirpath) / name, (when, when))
+        os.utime(dirpath, (when, when))
+    os.utime(path, (when, when))
+
+
+def _resolution_for(wt: Path) -> dict:
+    shared = wt / "packages" / "shared"
+    return {
+        "applicable": True,
+        "ok": True,
+        "package": "@worklog/shared",
+        "expected_root": str(shared),
+        "resolved_root": str(shared),
+        "stale_dist": None,
+    }
+
+
+def test_restore_stamps_every_restored_file_and_directory(tmp_path):
+    """AC1: restore stamps the whole restored subtree with the restore time."""
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    source = tmp_path / "source"
+    _write_shared_sources(source)
+    dist = source / "packages" / "shared" / "dist"
+    _write(dist / "nested" / "deep.js", "exports.D = 1;\n")
+    _write(dist / "index.js", "exports.V = 1;\n")
+
+    key = "f00dcafe" * 4
+    with patch.object(build_cache, "cache_dir", return_value=cache_root):
+        assert build_cache.store(str(source), key) is not None
+        entry = cache_root / key
+        # Simulate an entry published long before the target worktree.
+        _age_tree(entry, _OLD_EPOCH)
+
+        target = tmp_path / "target"
+        (target / "packages" / "shared").mkdir(parents=True)
+        before_restore = time.time()
+        assert build_cache.restore(str(target), key) is True
+        restored = target / "packages" / "shared" / "dist"
+        for path in [restored, *restored.rglob("*")]:
+            assert path.stat().st_mtime >= before_restore - 1, (
+                f"{path} kept a stale mtime after restore"
+            )
+
+
+def test_cache_entry_older_than_checkout_yields_fresh_dist_after_restore(tmp_path):
+    """AC1/AC3: the freshness preflight accepts a cache-hit restore even when
+    the entry predates the worktree checkout."""
+    _main, wt_a, wt_b = _git_fixture(tmp_path)
+    run_cmd, _calls = _fake_build("exports.V = 'stale-entry';\n")
+
+    with patch.object(implement, "run_cmd", side_effect=run_cmd):
+        first = implement.run_build(str(wt_a))
+    key = first["cache_key"]
+    # The entry's dist files predate anything in the fresh worktree.
+    _age_tree(_entry_dir(wt_a, key), _OLD_EPOCH)
+
+    shared_b = wt_b / "packages" / "shared"
+    assert implement._shared_dist_freshness(shared_b)["reason"] == "missing_dist"
+
+    def _forbidden_build(*_args, **_kwargs):  # pragma: no cover - must not run
+        raise AssertionError("a fresh cache hit must not run the build")
+
+    with patch.object(implement, "_run_shared_build", side_effect=_forbidden_build) as run_mock:
+        result = implement._ensure_shared_build(str(wt_b), None, _resolution_for(wt_b))
+
+    assert result["action"] == "cache_hit", result
+    assert result["success"] is True
+    assert result["reason"] == "build_cache_hit"
+    assert run_mock.call_count == 0
+    freshness = implement._shared_dist_freshness(shared_b)
+    assert freshness["fresh"] is True, (
+        f"the restored dist must pass the freshness preflight: {freshness}"
+    )
+    restored_file = shared_b / "dist" / "index.js"
+    assert restored_file.read_text(encoding="utf-8") == "exports.V = 'stale-entry';\n"
+
+
+def test_cache_hit_falls_through_when_restored_dist_is_still_stale(tmp_path):
+    """AC2: a restore that leaves the dist stale (clock skew — sources with
+    future mtimes) falls through to the real build, never a false cache_hit."""
+    _main, wt_a, wt_b = _git_fixture(tmp_path)
+    run_cmd, _calls = _fake_build("exports.V = 'rebuilt';\n")
+
+    with patch.object(implement, "run_cmd", side_effect=run_cmd):
+        first = implement.run_build(str(wt_a))
+    assert first["skipped"] is False
+
+    # Clock skew: the worktree's sources claim a future mtime, so even a
+    # restore-time-stamped dist remains older than the sources.
+    future = time.time() + 10 * 365 * 24 * 3600
+    os.utime(wt_b / "packages" / "shared" / "src" / "index.js", (future, future))
+
+    with patch.object(implement, "run_cmd", side_effect=run_cmd):
+        result = implement._ensure_shared_build(str(wt_b), None, _resolution_for(wt_b))
+
+    assert result["action"] == "built", (
+        f"a still-stale restored dist must fail closed to a real build: {result}"
+    )
+    assert result["cache_key"] == first["cache_key"]
+    assert result["dist_mtime"] is not None
+    rebuilt = wt_b / "packages" / "shared" / "dist" / "index.js"
+    assert rebuilt.read_text(encoding="utf-8") == "exports.V = 'rebuilt';\n"
+
+
+def test_genuinely_stale_non_cached_dist_still_fails_freshness(tmp_path):
+    """AC3: the freshness check is not weakened — a real stale dist is stale."""
+    _main, wt_a, _wt_b = _git_fixture(tmp_path)
+    shared = wt_a / "packages" / "shared"
+    _write(shared / "dist" / "index.js", "exports.V = 'old';\n")
+    _age_tree(shared / "dist", _OLD_EPOCH)
+
+    freshness = implement._shared_dist_freshness(shared)
+    assert freshness["fresh"] is False
+    assert freshness["reason"] == "stale_dist"
