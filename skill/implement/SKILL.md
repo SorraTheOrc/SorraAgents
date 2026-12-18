@@ -10,7 +10,9 @@ and docs, committed to `dev` and left `in_review`. The work-item id is required
 (validate `<prefix>-<hash>`).
 
 - Deep detail (guard matrices, rationale):
-  [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md).
+  [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md)
+  — never open the whole file; open only the section named in the
+  [reference map](#reference-map-open-only-the-named-section) when its trigger fires.
 - Intake/interview helpers: `intake`, `plan`, `interview`.
 - [Tool output budget](../shared/tool-output-budget.md) — size before you read.
 
@@ -34,9 +36,45 @@ Privacy note: avoid secrets/tokens/PII in comments or PR bodies.
 One completion-driven wait via `../shared/wait_for_job.py`; never poll with
 `sleep N` ([etiquette](../shared/background-job-etiquette.md)).
 - A red finish gate reports a `reason`; read it first
-  ([reference](../../docs/dev/implement-skill-reference.md)). Keep changes
-  focused on the ACs; never edit `dist/`/`node_modules/`; CLI/API work always
-  provides JSON.
+  (see the [reference map](#reference-map-open-only-the-named-section)). Keep
+  changes focused on the ACs; never edit `dist/`/`node_modules/`; CLI/API work
+  always provides JSON.
+
+## Batching rule (round trips)
+
+Each tool call is a full LLM turn. Batch independent work into one call:
+
+- **One `bash` call for independent probes.** Chain them (`cmd1; echo ---; cmd2`)
+  instead of one call per question; a second call is justified only when its
+  input depends on the first result.
+- **No per-file `read` when one command answers the question.** Use
+  `rg -n '<pattern>' <paths>`, `rg --files -g '<glob>'`, `wc -l`, or
+  `sed -n '<start>,<end>p' <file>`; read a file to edit it or when no command
+  can answer.
+- **One `wl --json` call per question** (`wl ac show <id> --json`,
+  `wl show <id> --json`); never `wl list` without a search term and never
+  several `wl` calls when one JSON answer covers the question.
+- Cap probe output per the [tool output budget](../shared/tool-output-budget.md).
+
+## Reference map (open only the named section)
+
+`docs/dev/implement-skill-reference.md` is a lookup, not a read-through —
+**never open the whole file**. Grep the exact heading
+(`grep -n '^#* <heading>' docs/dev/implement-skill-reference.md`) and read
+only that section's line range, only when its trigger fires:
+
+| Trigger | Open only this section |
+|---|---|
+| `finish` refused a gate (`steps.*.reason`) | `### When \`finish\` refuses` and `## Gate failure diagnosis` |
+| `finish` push race, local-dev advance or ancestry assertion | `### Relocated: Finish lock, verified sync and refusal recovery` |
+| `IMPLEMENT_WORKTREE_PATH` / `confinement-check` refusal | `## Driven-child confinement enforcement (\`IMPLEMENT_WORKTREE_PATH\`) (SA-0MX0G26S4001V4VR)` and `### Pre-edit confinement extension (SA-0MX0G2AL0007WKPX)` |
+| submodule re-sync mismatch comment | `### Worktree submodule re-sync (RISE-0MX62RNN4006XX1M)` |
+| no-op finish refusal (`no_commit_no_signal`) | `### No-commit finalisation: refusal by default, \`--verification-only\` opt-in` |
+| blocked item, auto-implementation ineligible | `## Auto-implementing blocking work items (SA-0MX0JBRKG007ZJ8Z)` |
+| drive failure, child reset or reconciliation | `## Drive failure recovery: bounded finish attempts, reconciliation and reset` |
+| dirty main checkout or orphaned stashes | `## Dirty main-checkout recovery playbook` |
+| worktree cleanup or removal ownership | `## Worktree removal ownership (SA-0MVTE8XAJ002IUDR)` |
+| `start` base ref or unpushed dev commits | `## Worktree base-ref resolution (\`start\`)` |
 
 ## Steps
 
@@ -241,6 +279,14 @@ session-introduced smells; pre-existing ones become REFACTOR work items
   release are its **last** lifecycle action. `--keep-worktree` (or `IMPLEMENT_KEEP_WORKTREE=1`)
   defers worktree removal; driven children never pass it
   (`IMPLEMENT_DRIVE_ACTIVE=1` defers).
+
+  **A foreground `finish` outlives the Bash-tool timeout.** The full-suite gate
+  medians ~24 min, so a foreground call cut off at the tool timeout (300–1800 s)
+  leaves the run incomplete and relaunching duplicates it. Start it once in the
+  background (`nohup … > /tmp/finish.log 2>&1 &`), wait once with
+  `wait_for_job.py --pid … --log /tmp/finish.log --timeout …`, and before any
+  relaunch check `pgrep -af 'implement.py finish <id>'` — never start a second
+  `finish` for an item whose first process is still alive.
 
   **One bounded wait — never a retry loop.** `finish` waits **inside the call**
   for the main-checkout lock (default 15 minutes,

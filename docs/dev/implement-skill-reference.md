@@ -6918,6 +6918,76 @@ ownership](#worktree-removal-ownership-sa-0mvte8xaj002iudr) in Step 9 and
 [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md#the-session-side-removal-action-implementpy-cleanup-id)
 for the full contract.
 
+## Agent round trips and skill-read overhead (SA-0MXP8K3O80070YAN)
+
+The implement leaf brief (`skill/implement/SKILL.md`) carries the concrete
+batching rule and a reference map so a leaf run does not open the whole
+reference:
+
+- **Batching rule.** One `bash` call for independent probes; no per-file
+  `read` when one command (`rg -n`, `rg --files`, `wc -l`, `sed -n`) answers
+  the question; one `wl --json` call per question; capped probe output.
+- **Reference map.** `docs/dev/implement-skill-reference.md` is a lookup:
+  grep the named heading and read only that section's line range, only when
+  its trigger fires (finish refusal, push race, confinement refusal, submodule
+  re-sync, no-op finish, auto-blocker refusal, drive recovery, dirty main
+  checkout, worktree removal, `start` base ref).
+
+### Tracked measure: `scripts/measure_agent_round_trips.py`
+
+The tracked metric is the per-session median of the agent's round trips and
+non-bash time, computed identically before and after:
+
+| Metric | Definition |
+|---|---|
+| implement session | first record in `[since, until)` under a matching project path whose bash calls invoke the implement skill (`implement.py start\|finish\|drive\|parent\|cleanup\|clean` or `skill:implement`) — the same selection as `measure_finish_contention.py` |
+| `read_search_calls` | paired `bash` calls whose first executable (after an optional `cd … &&` prefix) is a file read/search utility (`rg`, `grep`, `find`, `cat`, `sed`, `head`, `tail`, `ls`, `wc`, `stat`, `file`, `tree`, `du`, `jq`, `awk`, `less`, `nl`, `cut`, `sort`, `uniq`, `diff`, `readlink`, `realpath`), excluding `implement.py`/`run_tests.py` commands |
+| `non_bash_minutes` | `(session span − summed paired bash call duration) / 60`: the LLM turns' wall-clock time |
+| `evaluable` | `sessions >= --min-sessions` (default 20) — the cohort size the tracked measure requires |
+
+```bash
+# Re-derive the recorded baseline (2026-11-25 to 2026-12-15).
+python3 scripts/measure_agent_round_trips.py --project SorraAgents \
+    --since 2026-11-25T00:00:00Z --until 2026-12-16T00:00:00Z --json
+
+# After >=20 implement sessions have run on the landed guidance:
+python3 scripts/measure_agent_round_trips.py --project SorraAgents \
+    --since <landing ISO timestamp> --baseline before.json --json
+```
+
+**Recorded baseline window (2026-11-25T00:00Z to 2026-12-16T00:00Z, 222
+implement sessions):** median read/search rounds **19** per session (5,301
+total), median bash calls **59**, median non-bash minutes **13.1** (matching
+the 13 min non-bash baseline in the epic evidence), median session span
+**61.5 min**. The evidence's 31 read/search calls/session came from a narrower
+worktree-only selection; the tool's selection and definition are the
+comparable before/after pair. The **after** window is measured on the first
+`>=20` implement sessions that start after the guidance lands and recorded on
+the work item.
+
+### Finish retry rate (1.7×) — cause recorded
+
+Measured over the same window (222 implement sessions, 155 of which launched
+`finish`): **261 `finish` launches** = 155 first launches + **106 relaunches**
+(1.68 launches per finishing session — the recorded ~1.7×). Broadcast
+classification of the relaunches:
+
+| Cause preceding a relaunch | Relaunches | Share |
+|---|---|---|
+| previous launch was backgrounded (outcome arrived via `wait_for_job.py`; agent relaunched) | 50 | 47% |
+| foreground Bash-tool timeout (`Command timed out after 300–1800 s`, shorter than the 1,449 s median gate) | 32 | 30% |
+| documented refusal (`test_failure` 4, `no_commit_no_signal` 2, `full_suite_red` 2, `no_client` 2, `no_refactor_flag` 1, `placement_violation` 1, unknown 3) | 13 | 12% |
+| interrupted mid-run (SIGTERM/SIGINT) | 7 | 7% |
+| rerun after a completed run | 3 | 3% |
+
+So ~77% of relaunches are orchestration timeouts/relaunches, not genuine
+fix-and-retry loops: the full-suite gate (median 24 min) outlives a foreground
+Bash-tool call, and a backgrounded launch leaves the agent to relaunch.
+`SKILL.md` Step 9 now states the fix — launch `finish` once in the background,
+wait once with `wait_for_job.py`, and `pgrep` before any relaunch; never start
+a second `finish` while the first is alive. The 13 refusal-driven relaunches
+are legitimate: each names a documented gate reason and is fixed before retry.
+
 ## Appendix — pre-condensation implement brief (SA-0MWY541XK002SV8V)
 
 This appendix archives the `skill/implement/SKILL.md` body **verbatim** as it

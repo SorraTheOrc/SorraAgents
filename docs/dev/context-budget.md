@@ -274,6 +274,19 @@ pre-push hook enforces it alongside the startup thresholds.
 > [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
 > Conscious, recorded revision — the ratchet stays.
 
+> **Batching rule and reference map brief note (2026-12-18,
+> SA-0MXP8K3O80070YAN):** the implement brief now states the concrete
+> batching rule (one `bash` call for independent probes, no per-file `read`
+> when one command answers, one `wl --json` call per question) and a
+> reference map naming the exact `docs/dev/implement-skill-reference.md`
+> section to open per trigger — so a leaf run stops opening the whole
+> 7,000-line reference — plus the Step 9 background-launch/`wait_for_job`
+> rule that removes the dominant finish-relaunch cause (77% of the 1.7×
+> retry rate). That added 3,096 B (`skill_implement_md` `17353` → `20449`, a
+> component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#agent-round-trips-and-skill-read-overhead-sa-0mxp8k3o80070yan).
+> Conscious, recorded revision — the ratchet stays.
+
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):
 
