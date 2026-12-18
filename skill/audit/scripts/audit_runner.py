@@ -4625,6 +4625,29 @@ def _max_citations_prompt_snippet(max_citations: int) -> str:
     )
 
 
+#: The one shared `partial`-vs-`adjusted` verdict boundary rule
+#: (WL-0MXMGGPZC009V7RS AC1). Interpolated verbatim into every verdict-
+#: eliciting prompt — phase-1 batch/child/parent screens and phase-2
+#: batch/parent deep analysis — and stated in ``skill/audit/SKILL.md``
+#: § Report format -> Verdict guidance, so a future edit cannot silently drop
+#: the boundary from one phase. The two directions are separate constants so
+#: the prompt-contract test (WL-0MXMRGS3H001LA66) can pin both while matching on
+#: interpolation rather than duplicated prose.
+_VERDICT_BOUNDARY_RULE_PARTIAL = (
+    "when a criterion's stated requirement is not literally satisfied but "
+    "its underlying intent is, the verdict is 'partial'"
+)
+_VERDICT_BOUNDARY_RULE_ADJUSTED = (
+    "'adjusted' is permitted only when the audit emits an explicit variance "
+    "justification (something beyond a restatement of the evidence) for the "
+    "difference"
+)
+_VERDICT_BOUNDARY_RULE = (
+    f"VERDICT BOUNDARY (partial vs adjusted): "
+    f"{_VERDICT_BOUNDARY_RULE_PARTIAL}; {_VERDICT_BOUNDARY_RULE_ADJUSTED}."
+)
+
+
 def _resolve_parent_timeout(cli_value: int | None) -> int | None:
     """Resolve an explicit cumulative elapsed-time guard override (seconds).
 
@@ -12156,10 +12179,9 @@ def _phase1_review_children_batched(
         f"{children_block}\n\n"
         f"{_SCANNING_BLOCK}"
         f"{green_run_block or ''}"
-        f"If a criterion has acceptable variance (implementation differs from "
-        f"original spec but still satisfies user story intent), use verdict "
-        f"'adjusted' instead of 'unmet'. Include justification in the "
-        f"evidence field.\n\n"
+        f"{_VERDICT_BOUNDARY_RULE}\n"
+        f"State the variance justification in the evidence field when the "
+        f"verdict is 'adjusted'.\n\n"
         f"Criteria: {json.dumps(entries)}"
     )
 
@@ -12332,9 +12354,9 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
             f"{file_scope}\n\n"
             f"{_SCANNING_BLOCK}"
             f"{green_run_block or ''}"
-            f"If a criterion has acceptable variance (implementation differs from original "
-            f"spec but still satisfies user story intent), use verdict 'adjusted' instead of 'unmet'. "
-            f"Include justification in the evidence field.\n\n"
+            f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"State the variance justification in the evidence field when the "
+            f"verdict is 'adjusted'.\n\n"
             f"Criteria: {child_ac_list}"
         )
         if child_in_main_slot:
@@ -13297,8 +13319,8 @@ def _run_batch_phase2(
         "specific file:line reference as evidence.\n\n"
         "Verdict guidance: 'met' only if the code genuinely satisfies the "
         "criterion; 'unmet' if not satisfied at all; 'partial' if partially "
-        "satisfied; 'adjusted' if the implementation differs from the original "
-        "spec but the user story intent is preserved.\n\n"
+        "satisfied.\n"
+        f"{_VERDICT_BOUNDARY_RULE}\n\n"
         f"Criteria: {json.dumps(ac_list)}"
     )
 
@@ -13589,7 +13611,7 @@ def _run_phase2_deep_analysis(
             "- Use 'met' ONLY if the code genuinely satisfies the criterion.\n"
             "- Use 'unmet' if the criterion is not satisfied at all.\n"
             "- Use 'partial' if the criterion is partially satisfied (e.g., documented but not implemented, or implemented with gaps).\n"
-            "- Use 'adjusted' if the implementation differs from the original specification but the user story intent is preserved.\n"
+            f"- {_VERDICT_BOUNDARY_RULE}\n"
             "- Evidence MUST include a file path and line number. If no line number is available, state why.\n"
             "- If a criterion says 'X is implemented' but the code only has scaffolding/stubs, use 'partial' not 'met'.\n\n"
             f"Criteria: {ac_list_json}"
@@ -18678,9 +18700,9 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
             f"(a one-line note with file:line reference).\n\n"
             f"Evaluate criteria against user story intent and actual implementation quality, "
             f"not just literal matching of the original specification. "
-            f"If a criterion has acceptable variance (implementation differs from original "
-            f"spec but still satisfies user story intent), use verdict 'adjusted' instead of 'unmet'. "
-            f"Include justification in the evidence field.\n\n"
+            f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"State the variance justification in the evidence field when the "
+            f"verdict is 'adjusted'.\n\n"
             f"FILE SCOPE — Read ONLY the files listed in the manifest below. "
             f"Do not explore the whole repository (no unbounded `find`, `grep -r`, "
             f"or `ls -R` across the repo). If a criterion requires a file not listed "

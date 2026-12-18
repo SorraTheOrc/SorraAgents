@@ -246,6 +246,7 @@ Automatically added by the runner; do NOT construct manually (empty: `No code qu
 ### Verdict guidance
 
 - **met** — satisfied (both phases confirm); **unmet** — not satisfied, blocks closure; **partial** — partially satisfied, blocks closure; **adjusted** — adapted but satisfies intent, does **not** block closure.
+- **Boundary rule (partial vs adjusted):** when a criterion's stated requirement is not literally satisfied but its underlying intent is, the verdict is 'partial'; 'adjusted' is permitted only when the audit emits an explicit variance justification (something beyond a restatement of the evidence) for the difference.
 
 ## Success Criteria
 
