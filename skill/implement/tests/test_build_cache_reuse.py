@@ -695,3 +695,88 @@ def test_genuinely_stale_non_cached_dist_still_fails_freshness(tmp_path):
     freshness = implement._shared_dist_freshness(shared)
     assert freshness["fresh"] is False
     assert freshness["reason"] == "stale_dist"
+
+
+# ---------------------------------------------------------------------------
+# SA-0MXSY3NEF0089L2S — a shared-dist cache hit must not skip a compound build
+# ---------------------------------------------------------------------------
+
+
+def _compound_root_package_json() -> dict:
+    """A root build script that emits more than the shared package dist
+    (ContextHub shape: shared + root CLI dist + generated version)."""
+    return {
+        **_ROOT_PACKAGE_JSON,
+        "scripts": {
+            **_ROOT_PACKAGE_JSON["scripts"],
+            "build": (
+                "npm run build:shared && tsc && node scripts/gen-version.cjs"
+            ),
+        },
+    }
+
+
+def test_compound_root_build_still_runs_on_shared_cache_hit(tmp_path):
+    """AC1/AC2: a shared-dist cache hit may only skip a shared-only build.
+
+    ContextHub's root ``build`` also produces the root ``dist/`` (``cli.js``)
+    and other artefacts; skipping it on a hit leaves a fresh worktree
+    unbuilt and the CLI tests fail (SA-0MXSY3NEF0089L2S).
+    """
+    _main, wt_a, wt_b = _git_fixture(tmp_path)
+    for wt in (wt_a, wt_b):
+        _write(
+            wt / "package.json",
+            json.dumps(_compound_root_package_json()) + "\n",
+        )
+    calls: list[list[str]] = []
+
+    def _compound_build(cmd, cwd=None, **_kwargs):
+        calls.append(list(cmd))
+        shared_dist = Path(cwd) / "packages" / "shared" / "dist"
+        shared_dist.mkdir(parents=True, exist_ok=True)
+        (shared_dist / "index.js").write_text(
+            "exports.V = 'compound';\n", encoding="utf-8"
+        )
+        root_dist = Path(cwd) / "dist"
+        root_dist.mkdir(parents=True, exist_ok=True)
+        (root_dist / "cli.js").write_text(
+            "console.log('cli');\n", encoding="utf-8"
+        )
+        return MagicMock(returncode=0, stdout="built", stderr="")
+
+    with patch.object(implement, "run_cmd", side_effect=_compound_build):
+        first = implement.run_build(str(wt_a))
+        assert first["skipped"] is False
+        key = first["cache_key"]
+        assert build_cache.lookup(str(wt_a), key) is not None, (
+            "the first build must publish the shared-dist cache entry"
+        )
+
+        second = implement.run_build(str(wt_b))
+
+    assert second["skipped"] is False, (
+        "a compound root build must not be skipped on a shared-dist cache hit"
+    )
+    assert second.get("reason") != "build_cache_hit"
+    assert second["success"] is True
+    assert len(calls) == 2, "the root build must run in the second worktree"
+    assert (wt_b / "dist" / "cli.js").is_file(), (
+        "the compound build's root dist/cli.js must exist in the fresh worktree"
+    )
+
+
+def test_shared_only_root_build_keeps_cache_hit_skip(tmp_path):
+    """AC2: the shared-only fixture (root build = `npm run build:shared`) still
+    skips the build on a cache hit."""
+    _main, wt_a, wt_b = _git_fixture(tmp_path)
+    run_cmd, calls = _fake_build()
+
+    with patch.object(implement, "run_cmd", side_effect=run_cmd):
+        first = implement.run_build(str(wt_a))
+        second = implement.run_build(str(wt_b))
+
+    assert first["skipped"] is False
+    assert second["skipped"] is True
+    assert second["reason"] == "build_cache_hit"
+    assert len(calls) == 1

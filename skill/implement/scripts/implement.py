@@ -12602,6 +12602,28 @@ def _has_test_script(cwd: str) -> bool:
     return bool(_package_script(cwd, "test"))
 
 
+def _root_build_is_shared_only(cwd: str | Path) -> bool:
+    """True only when the root ``build`` script emits just the shared ``dist``.
+
+    A shared-dist build-cache hit may skip ``npm run build`` only when that is
+    the build's sole output. Compound root builds (e.g. ContextHub's
+    ``npm run build:shared && npm run build:herdr && tsc && node
+    ./scripts/generate-version.cjs``) also emit the root CLI ``dist/`` and
+    other artefacts; skipping them leaves a fresh worktree unbuilt
+    (SA-0MXSY3NEF0089L2S). Fail-closed: anything unrecognised runs the build.
+    """
+    scripts = _read_package_json(Path(cwd)).get("scripts")
+    if not isinstance(scripts, dict):
+        return False
+    build = scripts.get("build")
+    if not isinstance(build, str):
+        return False
+    return " ".join(build.split()) in {
+        "npm run build:shared",
+        "cd packages/shared && npm run build",
+    }
+
+
 def run_build(cwd: str) -> dict[str, Any]:
     """Run the project build script.
 
@@ -12629,13 +12651,17 @@ def run_build(cwd: str) -> dict[str, Any]:
             "exit_code": 0,
             "skipped": True,
         }
-    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): the build
-    # output is keyed by the shared package's inputs and shared between
-    # worktrees. A hit is served only when the recomputed key equals the
-    # entry's key and the entry passes full manifest validation; anything else
-    # falls through to the real build (fail-closed).
+    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): the cache
+    # covers only the shared package's ``dist``. A hit may skip the whole
+    # ``npm run build`` only when that script builds nothing else; a compound
+    # root build (root CLI dist, herdr dist, ...) must still run
+    # (SA-0MXSY3NEF0089L2S), so a fresh worktree gets all its build outputs.
     cache_key = _shared_build_cache_key(cwd)
-    if cache_key and _restore_shared_build_cache(cwd, cache_key):
+    if (
+        cache_key
+        and _root_build_is_shared_only(cwd)
+        and _restore_shared_build_cache(cwd, cache_key)
+    ):
         msg = (
             "Build output restored from the content-addressed build cache "
             f"(key={cache_key}) — build skipped."
