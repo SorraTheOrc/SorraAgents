@@ -4792,6 +4792,20 @@ FULL_SUITE_GATE_BRANCHES: tuple[str, ...] = ("dev", "main")
 #: still enforces its verdict.
 ENV_TEST_SCOPE_SKIP = "TEST_SCOPE_SKIP"
 
+#: Opt-in merge-queue landing (SA-0MXP8JZKW001CBSW). When enabled, ``finish``
+#: commits the item, enqueues the branch instead of pushing/running the
+#: per-item full-suite gate, and leaves the item in its current status until
+#: the serialised lander (``merge_queue.py drain``) gates the merged batch once
+#: and lands it. Fail closed: anything other than an explicit truthy value
+#: leaves the historical per-item push path unchanged.
+ENV_MERGE_QUEUE = "IMPLEMENT_MERGE_QUEUE"
+_MERGE_QUEUE_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _merge_queue_mode() -> bool:
+    """Whether ``finish`` should enqueue instead of pushing to dev."""
+    return os.environ.get(ENV_MERGE_QUEUE, "").strip().lower() in _MERGE_QUEUE_TRUTHY
+
 #: Override for the per-work-item child-lock store (test isolation).
 #: Unset in production; the worklog store resolved from the item id is used.
 #: ``phase_start`` acquires a real ``flock`` before its mocked steps, so an
@@ -5086,6 +5100,10 @@ def _prelock_full_suite_skip_reason(
     """
     if parent_branch not in FULL_SUITE_GATE_BRANCHES:
         return "branch_not_gated"
+    if _merge_queue_mode():
+        # Merge-queue mode: the full suite is the batch lander's gate, run
+        # once against the merged result of the queue (SA-0MXP8JZKW001CBSW).
+        return "merge_queue_deferred"
     tree = str((gate_tree or {}).get("tree") or "").strip()
     if not gate_tree or gate_tree.get("available") is False or not tree:
         return "no_would_be_commit_tree"
@@ -5108,6 +5126,8 @@ def _prelock_full_suite_expected(parent_branch: str, worktree_path: str) -> bool
     if parent_branch not in FULL_SUITE_GATE_BRANCHES:
         return False
     if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
+        return False
+    if _merge_queue_mode():
         return False
     return _is_git_worktree(worktree_path)
 
@@ -7172,6 +7192,25 @@ class PushTransportExhaustedError(RuntimeError):
             f"{branch} is local. This is an infrastructure condition, not a "
             f"content rejection — re-running finish retries automatically."
         )
+
+
+class MergeQueueEnqueued(Exception):
+    """Finish deferred landing to the serialised merge queue.
+
+    Raised after the item's commit is enqueued so the enclosing
+    ``StatusLifecycle`` restores the item's current status (in-progress) and
+    releases the claim, and the outer handler returns a success report without
+    pushing, marking ``in_review`` or removing the worktree
+    (SA-0MXP8JZKW001CBSW). The queue lander later gates the merged batch and
+    performs the terminal transition.
+    """
+
+    def __init__(self, entry: dict[str, Any], report_entry: dict[str, Any]) -> None:
+        super().__init__(
+            f"Enqueued {entry.get('item_id')} for merge-queue landing"
+        )
+        self.entry = entry
+        self.report_entry = report_entry
 
 
 class PushSubjectMismatchError(RuntimeError):
@@ -17803,6 +17842,51 @@ def _phase_finish_locked(
             # commit to name — ``commit`` stays empty so the record never
             # misattributes the ambient HEAD. ``pushed`` is set once Step 6
             # confirms the push.
+            # ── Merge-queue deferral (SA-0MXP8JZKW001CBSW) ─────────────
+            # In queue mode the item is committed and enqueued; the
+            # serialised lander runs the full-suite gate once on the merged
+            # batch, lands it on dev and performs the terminal transition.
+            if _merge_queue_mode():
+                if not has_item_commit:
+                    raise RuntimeError(
+                        "merge-queue mode requires a commit attributable to "
+                        f"{work_item_id}; verification-only items cannot be "
+                        "queued"
+                    )
+                import merge_queue as _mq
+
+                enqueued = _mq.enqueue(
+                    repo_root,
+                    work_item_id,
+                    branch,
+                    commit_hash,
+                    worktree_path=worktree_path,
+                )
+                report_entry = {
+                    "enqueued": True,
+                    "duplicate": bool(enqueued.get("duplicate")),
+                    "entry": enqueued.get("entry"),
+                    "state_path": str(
+                        _mq.default_state_path(repo_root)
+                    ),
+                }
+                report["steps"]["merge_queue"] = report_entry
+                wl_add_comment(
+                    work_item_id,
+                    "Finish deferred to merge queue (SA-0MXP8JZKW001CBSW): "
+                    f"commit {commit_hash} on branch {branch} enqueued for "
+                    "batch gating. The item keeps its current status until the "
+                    "batch verdict is known.",
+                )
+                _set_finish_progress(
+                    work_item_id=work_item_id,
+                    worktree_path=worktree_path,
+                    branch=branch,
+                    commit=commit_hash,
+                    pushed=False,
+                )
+                raise MergeQueueEnqueued(enqueued.get("entry") or {}, report_entry)
+
             _set_finish_progress(
                 work_item_id=work_item_id,
                 worktree_path=worktree_path,
@@ -18897,6 +18981,22 @@ def _phase_finish_locked(
             work_item_id
         )
 
+    except MergeQueueEnqueued as exc:
+        # StatusLifecycle restored the item's current status (in-progress) and
+        # released the claim on the exception exit; the queue owns landing and
+        # the terminal transition.
+        report["success"] = True
+        report["hash"] = commit_hash
+        report["message"] = (
+            f"Enqueued in merge queue: commit {commit_hash} on branch {branch}. "
+            "The item keeps its current status until the batch verdict is known."
+        )
+        report["steps"]["merge_queue"] = exc.report_entry
+        if json_output:
+            print(format_json_output(report))
+        else:
+            LOG.info("%s", report["message"])
+        return report
     except RuntimeError as e:
         msg = str(e)
         report["success"] = False
