@@ -50,12 +50,14 @@ def tree_of(repo: Path, sha: str) -> str:
     return proc.stdout.strip()
 
 
-def recording_runner(calls: list[str], output: str = SUMMARY_OUTPUT):
+def recording_runner(
+    calls: list[str], output: str = SUMMARY_OUTPUT, *, exit_code: int = 0
+):
     """Return a cache-protocol runner that records each invocation in *calls*."""
 
     def runner(command: str, cwd: str | Path, timeout: int) -> SimpleNamespace:
         calls.append(command)
-        return SimpleNamespace(stdout=output, stderr="", returncode=0)
+        return SimpleNamespace(stdout=output, stderr="", returncode=exit_code)
 
     return runner
 
@@ -441,13 +443,45 @@ def _rev(repo: Path, rev: str) -> str:
     return gs.run_git(repo, ["rev-parse", rev], check=True).stdout.strip()
 
 
-def _advance_dev(repo: Path, path: str, content: str, message: str) -> None:
-    """Commit a concurrent dev advance at *path*; leave ``feature`` checked out."""
+def _advance_dev(repo: Path, path: str, content: str, message: str) -> str:
+    """Commit a concurrent dev advance at *path*; leave ``feature`` checked out.
+
+    Returns the new ``dev`` commit sha (the incoming commit a rebased push
+    must prove was already gated green, SA-0MXP8JWJN002T3XA AC3).
+    """
     git(repo, "checkout", "-q", "dev")
     (repo / path).write_text(content, encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", message)
+    sha = _rev(repo, "dev")
     git(repo, "checkout", "-q", "feature")
+    return sha
+
+
+def _record_gate_green(repo: Path, tree: str, *, exit_code: int = 0) -> None:
+    """Record the green gate verdict a landed dev commit carries for *tree*.
+
+    The dev-push gate records a tree-keyed verdict for the pushed commit's
+    tree; this stands in for that entry (one fake execution). A non-zero
+    *exit_code* records a red verdict instead.
+    """
+    calls: list[str] = []
+    result = tc.run_cached(
+        rt.pytest_command(),
+        cwd=str(repo),
+        fingerprint=tree,
+        scope="full",
+        runner=recording_runner(calls, exit_code=exit_code),
+    )
+    assert calls, "recording a gate verdict must execute the fake suite"
+    assert result["cached"] is False
+
+
+def _record_gate_green_for_commit(repo: Path, sha: str, *, exit_code: int = 0) -> str:
+    """Record a gate verdict for the tree of commit *sha*; return that tree."""
+    tree = tree_of(repo, sha)
+    _record_gate_green(repo, tree, exit_code=exit_code)
+    return tree
 
 
 def test_rebased_push_is_served_from_the_change_set_verdict(
@@ -467,11 +501,16 @@ def test_rebased_push_is_served_from_the_change_set_verdict(
     """
     repo = gate_repo
     would_be_tree = tree_of(repo, pushed_sha)
+    base_commit = _rev(repo, "dev")
     git(repo, "checkout", "-q", "dev")
     record_tree_verdict(repo, would_be_tree)  # the pre-lock verdict
     assert not executed
 
-    _advance_dev(repo, "unrelated.txt", "unrelated\n", "concurrent dev advance")
+    incoming = _advance_dev(
+        repo, "unrelated.txt", "unrelated\n", "concurrent dev advance"
+    )
+    # The incoming dev commit was itself gated green on dev when it landed.
+    _record_gate_green_for_commit(repo, incoming)
     pre_rebase = _rev(repo, "feature")
     git(repo, "rebase", "-q", "dev")
     rebased_sha = _rev(repo, "feature")
@@ -517,6 +556,10 @@ def test_rebased_push_is_served_from_the_change_set_verdict(
     assert mirrored is not None
     assert mirrored["verdict_origin"] == "change_set_reuse"
     assert mirrored["measured_tree"] == would_be_tree
+    # AC1: the reuse records the base and target trees it was proven against.
+    assert mirrored["change_set_base_commit"] == base_commit
+    assert mirrored["change_set_base_tree"] == tree_of(repo, base_commit)
+    assert mirrored["change_set_target_tree"] == would_be_tree
 
 
 def test_rebased_push_with_a_content_change_still_executes(
@@ -538,6 +581,11 @@ def test_rebased_push_with_a_content_change_still_executes(
     assert not executed
 
     _advance_dev(repo, "unrelated.txt", "unrelated\n", "concurrent dev advance")
+    # The incoming dev commit WAS gated green, so the only thing that fails
+    # here is the change set itself: the pushed tree differs from the measured
+    # tree (SA-0MXP8JWJN002T3XA AC2).
+    incoming = _rev(repo, "dev")
+    _record_gate_green_for_commit(repo, incoming)
     (repo / "file.txt").write_text("three\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "change the content")
@@ -602,6 +650,8 @@ def test_post_push_verification_accepts_a_change_set_served_push(
     assert verdict["skipped"] is False, verdict
 
     _advance_dev(repo, "unrelated.txt", "unrelated\n", "concurrent dev advance")
+    incoming = _rev(repo, "dev")
+    _record_gate_green_for_commit(repo, incoming)
     git(repo, "rebase", "-q", "dev")
     rebased_sha = _rev(repo, "feature")
     assert tree_of(repo, rebased_sha) != would_be_tree
@@ -625,3 +675,396 @@ def test_post_push_verification_accepts_a_change_set_served_push(
     # key it was read from (the change-set hit mirrors a flagged tree entry).
     measured = entry["change_set_target_tree"] or entry["measured_tree"]
     assert measured == would_be_tree
+
+
+# ── SA-0MXP8JWJN002T3XA: fail-closed proof on the rebase-recovery reuse ──────
+#
+# The rebase-recovery push reuses the pre-race verdict through the change-set
+# key (AC1), but only when the proof holds: the verdict's recorded base is an
+# ancestor of the pushed commit and the pushed tree covers the recorded change
+# set (AC2), and every incoming dev commit was itself gated green on dev (AC3).
+# Anything unprovable is a miss and the suite executes.
+
+
+def _rewritten_history_with_same_patch(repo: Path) -> str:
+    """Rebuild the change on an unrelated orphan history; return the new tree.
+
+    The orphan root carries the same pre-image content for ``file.txt`` (so the
+    patch — and therefore the change-set key — is byte-identical) plus an
+    extra file, so the pushed tree differs from the recorded one and the tree
+    key misses. The recorded base commit (``dev``) is NOT an ancestor of this
+    history.
+    """
+    git(repo, "checkout", "-q", "--orphan", "rewritten")
+    (repo / "file.txt").write_text("one\n", encoding="utf-8")
+    (repo / "extra.txt").write_text("extra\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "unrelated root")
+    (repo / "file.txt").write_text("two\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "same patch on unrelated history")
+    return tree_of(repo, _rev(repo, "rewritten"))
+
+
+def test_change_set_reuse_refused_when_recorded_base_is_not_an_ancestor(
+    gate_repo: Path,
+) -> None:
+    """AC2: an unrelated history never inherits a recorded change-set verdict."""
+    repo = gate_repo
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, tree_of(repo, _rev(repo, "feature")))
+
+    rewritten_tree = _rewritten_history_with_same_patch(repo)
+    state = tc.compute_change_set_state(repo, target_tree=rewritten_tree)
+    assert state is not None
+    # Same patch, so the change-set key would hit — the ancestry proof is the
+    # only thing that refuses it.
+    recorded_base = _rev(repo, "dev")
+    assert (
+        tc.lookup(
+            rt.pytest_command(),
+            state["fingerprint"],
+            cwd=str(repo),
+            fingerprint_kind=tc.FINGERPRINT_KIND_CHANGE_SET,
+        )
+        is not None
+    )
+
+    recorded_entry = tc.lookup(
+        rt.pytest_command(),
+        state["fingerprint"],
+        cwd=str(repo),
+        fingerprint_kind=tc.FINGERPRINT_KIND_CHANGE_SET,
+    )
+    assert recorded_entry is not None
+    assert tc.change_set_reuse_refusal(
+        repo, state, recorded_entry, command=rt.pytest_command()
+    ) == "base_not_ancestor", (
+        f"recorded base {recorded_base[:9]} must not be treated as an ancestor"
+    )
+
+    calls: list[str] = []
+    result = tc.run_cached(
+        rt.pytest_command(),
+        cwd=str(repo),
+        fingerprint=rewritten_tree,
+        scope="full",
+        runner=recording_runner(calls),
+    )
+
+    assert calls, "an unproven change-set reuse must execute the suite"
+    assert result["cached"] is False
+    assert result["fingerprint_kind"] == tc.FINGERPRINT_KIND_TREE
+
+
+def test_change_set_reuse_refusal_names_every_fail_closed_reason(
+    gate_repo: Path,
+) -> None:
+    """AC2: each proof failure is a distinct, explicit refusal."""
+    repo = gate_repo
+    feature_tree = tree_of(repo, _rev(repo, "feature"))
+    git(repo, "checkout", "-q", "dev")
+    state = tc.compute_change_set_state(repo, target_tree=feature_tree)
+    assert state is not None
+    complete = {
+        "fingerprint_kind": tc.FINGERPRINT_KIND_CHANGE_SET,
+        "git_state": state["fingerprint"],
+        "change_set_base_commit": state["base_commit"],
+        "change_set_base_tree": state["base_tree"],
+        "change_set_target_tree": state["target_tree"],
+        "change_set_paths": state["paths"],
+        "scope": "full",
+        "exit_code": 0,
+    }
+    command = rt.pytest_command()
+    assert (
+        tc.change_set_reuse_refusal(repo, state, complete, command=command)
+        is None
+    )
+
+    # Pushed tree differs from the measured change set.
+    different = {
+        **complete,
+        "change_set_fingerprint": "0" * 64,
+    }
+    assert (
+        tc.change_set_reuse_refusal(repo, state, different, command=command)
+        == "pushed_tree_differs_from_measured"
+    )
+
+    # Recorded base is not an ancestor of the pushed commit.
+    unrelated_base = {**complete, "change_set_base_commit": "f" * 40}
+    assert (
+        tc.change_set_reuse_refusal(
+            repo, state, unrelated_base, command=command
+        )
+        == "base_not_ancestor"
+    )
+
+    # Missing provenance is refused, never assumed green.
+    no_base = {k: v for k, v in complete.items() if k != "change_set_base_commit"}
+    assert (
+        tc.change_set_reuse_refusal(repo, state, no_base, command=command)
+        == "missing_change_set_provenance"
+    )
+    assert (
+        tc.change_set_reuse_refusal(repo, None, complete, command=command)
+        == "missing_change_set_state"
+    )
+
+
+def test_tree_mirror_is_reverified_and_refused_when_its_base_is_not_ancestor(
+    gate_repo: Path,
+) -> None:
+    """AC2: a tree-keyed mirror is inherited evidence, re-verified on read."""
+    repo = gate_repo
+    would_be_tree = tree_of(repo, _rev(repo, "feature"))
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, would_be_tree)
+
+    incoming = _advance_dev(repo, "unrelated.txt", "unrelated\n", "verified")
+    _record_gate_green_for_commit(repo, incoming)
+    git(repo, "rebase", "-q", "dev")
+    rebased_tree = tree_of(repo, _rev(repo, "feature"))
+    state = tc.compute_change_set_state(repo, target_tree=rebased_tree)
+    assert state is not None
+
+    calls: list[str] = []
+    served = tc.run_cached(
+        rt.pytest_command(),
+        cwd=str(repo),
+        fingerprint=rebased_tree,
+        scope="full",
+        runner=recording_runner(calls),
+    )
+    assert calls == []
+    assert served["reused_via_change_set"] is True
+
+    # Overwrite the mirror with a recorded base that is not an ancestor of the
+    # pushed commit, and make the incoming commit's verdict red so no
+    # inherited proof holds: the next read must refuse and execute.
+    tc.store(
+        rt.pytest_command(),
+        rebased_tree,
+        cwd=str(repo),
+        stdout=SUMMARY_OUTPUT,
+        stderr="",
+        exit_code=0,
+        fingerprint_kind=tc.FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "change_set_reuse",
+            "measured_tree": would_be_tree,
+            "change_set_fingerprint": state["fingerprint"],
+            "change_set_base_commit": "f" * 40,
+            "change_set_base_tree": state["base_tree"],
+            "change_set_target_tree": would_be_tree,
+            "change_set_paths": state["paths"],
+        },
+    )
+    tc.store(
+        rt.pytest_command(),
+        tree_of(repo, incoming),
+        cwd=str(repo),
+        stdout="",
+        stderr="FAILED",
+        exit_code=1,
+        fingerprint_kind=tc.FINGERPRINT_KIND_TREE,
+    )
+    mirror = tc.lookup(
+        rt.pytest_command(),
+        rebased_tree,
+        cwd=str(repo),
+        fingerprint_kind=tc.FINGERPRINT_KIND_TREE,
+    )
+    assert mirror is not None
+    assert (
+        tc.change_set_reuse_refusal(
+            repo, state, mirror, command=rt.pytest_command()
+        )
+        == "base_not_ancestor"
+    )
+    recheck_calls: list[str] = []
+    refused = tc.run_cached(
+        rt.pytest_command(),
+        cwd=str(repo),
+        fingerprint=rebased_tree,
+        scope="full",
+        runner=recording_runner(recheck_calls),
+    )
+
+    assert recheck_calls, "a mirror whose proof fails must not be served"
+    assert refused["cached"] is False
+
+
+def test_unverified_incoming_dev_commit_refuses_change_set_reuse(
+    gate_repo: Path,
+    pushed_sha: str,
+    executed: list[dict[str, str]],
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """AC3: an incoming commit with no recorded green verdict is not trusted."""
+    repo = gate_repo
+    would_be_tree = tree_of(repo, pushed_sha)
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, would_be_tree)
+    assert not executed
+
+    _advance_dev(repo, "unrelated.txt", "unrelated\n", "un-gated advance")
+    git(repo, "rebase", "-q", "dev")
+    rebased_sha = _rev(repo, "feature")
+
+    code, payload, stderr = run_gate(capsys, repo, rebased_sha)
+
+    assert code == 0, stderr
+    assert executed, (
+        "the incoming dev commit has no recorded green gate verdict, so the "
+        "change-set reuse must be refused and the suite must execute"
+    )
+    assert payload.get("cached") is False
+    assert payload["gate"]["cache_hit"] is False
+    assert payload["gate"].get("reused_from_tree") is None
+
+
+def test_red_incoming_verdict_does_not_count_as_gated_green(
+    gate_repo: Path,
+    pushed_sha: str,
+    executed: list[dict[str, str]],
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """AC3: only a *green* recorded verdict counts as already-verified."""
+    repo = gate_repo
+    would_be_tree = tree_of(repo, pushed_sha)
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, would_be_tree)
+
+    incoming = _advance_dev(repo, "unrelated.txt", "unrelated\n", "red advance")
+    _record_gate_green_for_commit(repo, incoming, exit_code=1)
+    git(repo, "rebase", "-q", "dev")
+    rebased_sha = _rev(repo, "feature")
+
+    code, payload, stderr = run_gate(capsys, repo, rebased_sha)
+
+    assert code == 0, stderr
+    assert executed, "a red incoming verdict must never be treated as verified"
+    assert payload.get("cached") is False
+    assert payload["gate"].get("reused_from_tree") is None
+
+
+def test_incoming_verdict_measured_on_another_tree_does_not_count(
+    gate_repo: Path,
+    pushed_sha: str,
+    executed: list[dict[str, str]],
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """AC3: a mirror measured on a different tree is not that commit's verdict."""
+    repo = gate_repo
+    would_be_tree = tree_of(repo, pushed_sha)
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, would_be_tree)
+
+    incoming = _advance_dev(repo, "unrelated.txt", "unrelated\n", "mirrored advance")
+    incoming_tree = tree_of(repo, incoming)
+    recorded_state = tc.compute_change_set_state(
+        repo, target_tree=would_be_tree
+    )
+    assert recorded_state is not None
+    # A change-set mirror recorded under the incoming commit's tree, but
+    # measured on the pre-race tree — not a verdict measured on its own tree.
+    tc.store(
+        rt.pytest_command(),
+        incoming_tree,
+        cwd=str(repo),
+        stdout=SUMMARY_OUTPUT,
+        stderr="",
+        exit_code=0,
+        fingerprint_kind=tc.FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "change_set_reuse",
+            "measured_tree": would_be_tree,
+            "change_set_fingerprint": recorded_state["fingerprint"],
+            "change_set_base_commit": recorded_state["base_commit"],
+            "change_set_base_tree": recorded_state["base_tree"],
+            "change_set_target_tree": would_be_tree,
+            "change_set_paths": recorded_state["paths"],
+        },
+    )
+    git(repo, "rebase", "-q", "dev")
+    rebased_sha = _rev(repo, "feature")
+
+    code, payload, stderr = run_gate(capsys, repo, rebased_sha)
+
+    assert code == 0, stderr
+    assert executed, (
+        "an incoming tree whose only verdict was measured on another tree is "
+        "not already-verified; the suite must execute"
+    )
+    assert payload.get("cached") is False
+    assert payload["gate"].get("reused_from_tree") is None
+
+
+def test_post_push_verification_refuses_a_change_set_verdict_whose_base_is_not_ancestor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC2: the read-only verification also refuses an unproven inherited verdict."""
+    from skill.implement.scripts import implement
+
+    repo = gs.init_repo(tmp_path / "repo")
+    # A declared suite is committed on the parent branch so the verification
+    # resolves the same full-suite command the gate ran.
+    (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_sample.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "file.txt").write_text("one\n", encoding="utf-8")
+    gs.commit_all(repo, "A")
+    git(repo, "checkout", "-q", "-b", "feature")
+    (repo / "file.txt").write_text("two\n", encoding="utf-8")
+    gs.commit_all(repo, "B")
+
+    monkeypatch.setattr(rt, "REPO_ROOT", repo)
+    monkeypatch.setenv("PI_SEMAPHORE_DIR", str(rt.nested_semaphore_dir(tmp_path)))
+    monkeypatch.delenv("IMPLEMENT_TEST_COMMAND", raising=False)
+
+    would_be_tree = tree_of(repo, "feature")
+    git(repo, "checkout", "-q", "dev")
+    record_tree_verdict(repo, would_be_tree)
+    # The incoming commit has no recorded verdict, so neither the change-set
+    # entry nor the (poisoned) mirror can prove the pushed tree.
+    _advance_dev(repo, "unrelated.txt", "unrelated\n", "un-gated advance")
+    git(repo, "rebase", "-q", "dev")
+    rebased_sha = _rev(repo, "feature")
+    rebased_tree = tree_of(repo, rebased_sha)
+    state = tc.compute_change_set_state(repo, target_tree=rebased_tree)
+    assert state is not None
+
+    # A mirror with an unproven recorded base: verification must report
+    # ``missing`` rather than a green inherited verdict.
+    tc.store(
+        rt.pytest_command(),
+        rebased_tree,
+        cwd=str(repo),
+        stdout=SUMMARY_OUTPUT,
+        stderr="",
+        exit_code=0,
+        fingerprint_kind=tc.FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "change_set_reuse",
+            "measured_tree": would_be_tree,
+            "change_set_fingerprint": state["fingerprint"],
+            "change_set_base_commit": "f" * 40,
+            "change_set_base_tree": state["base_tree"],
+            "change_set_target_tree": would_be_tree,
+            "change_set_paths": state["paths"],
+        },
+    )
+
+    verification = implement._resolve_post_push_verification(
+        str(repo), str(repo), rebased_sha
+    )
+
+    assert verification["verdict"] == implement.POST_PUSH_VERDICT_MISSING, (
+        verification
+    )
+    assert verification["success"] is False

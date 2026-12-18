@@ -307,6 +307,7 @@ import build_cache
 from test_cache import (
     FINGERPRINT_KIND_CHANGE_SET,
     FINGERPRINT_KIND_TREE,
+    change_set_reuse_refusal,
     compute_change_set_state,
     query_cached,
     run_cached,
@@ -7460,6 +7461,55 @@ def _resolve_commit_change_set_fingerprint(
     return state["fingerprint"] if state else None
 
 
+def _full_suite_cache_entry(
+    cwd: str, commit_hash: str | None = None
+) -> dict[str, Any] | None:
+    """First valid full-suite cache entry for *cwd*'s git state (read-only).
+
+    Shares :func:`_full_suite_cache_present`'s query order: tree-keyed first,
+    then the change-set key (a rebased push served for its identical patch),
+    then the legacy loose-worktree key. Fail-soft: evidence plumbing never
+    decides a push's outcome, so a resolution or query failure is a miss.
+    """
+    try:
+        commands = _resolve_full_suite_commands(cwd) or []
+    except Exception:  # noqa: BLE001 - evidence must never break a push
+        return None
+    if not commands:
+        return None
+    tree = _resolve_commit_tree(cwd, commit_hash)
+    change_set = (
+        _resolve_commit_change_set_fingerprint(cwd, commit_hash)
+        if tree is not None
+        else None
+    )
+    for command in commands:
+        try:
+            entry = None
+            if tree is not None:
+                entry = query_cached(
+                    command,
+                    cwd=cwd,
+                    fingerprint=tree,
+                    fingerprint_kind=FINGERPRINT_KIND_TREE,
+                )
+            if entry is None and change_set is not None:
+                entry = query_cached(
+                    command,
+                    cwd=cwd,
+                    fingerprint=change_set,
+                    fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
+                )
+            if entry is None:
+                entry = query_cached(command, cwd=cwd)
+            if entry is not None:
+                return entry
+        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
+            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
+            continue
+    return None
+
+
 def _full_suite_cache_present(
     cwd: str, commit_hash: str | None = None
 ) -> bool:
@@ -7480,40 +7530,7 @@ def _full_suite_cache_present(
     historical loose-worktree query is kept as a fallback so legacy entries
     and pre-tree-keying repos still report evidence.
     """
-    try:
-        commands = _resolve_full_suite_commands(cwd) or []
-    except Exception:  # noqa: BLE001 - evidence must never break a push
-        return False
-    if not commands:
-        return False
-    tree = _resolve_commit_tree(cwd, commit_hash)
-    change_set = (
-        _resolve_commit_change_set_fingerprint(cwd, commit_hash)
-        if tree is not None
-        else None
-    )
-    for command in commands:
-        try:
-            if tree is not None and query_cached(
-                command,
-                cwd=cwd,
-                fingerprint=tree,
-                fingerprint_kind=FINGERPRINT_KIND_TREE,
-            ) is not None:
-                return True
-            if change_set is not None and query_cached(
-                command,
-                cwd=cwd,
-                fingerprint=change_set,
-                fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
-            ) is not None:
-                return True
-            if query_cached(command, cwd=cwd) is not None:
-                return True
-        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
-            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
-            continue
-    return False
+    return _full_suite_cache_entry(cwd, commit_hash) is not None
 
 
 def _dev_push_gate_evidence(
@@ -7533,13 +7550,22 @@ def _dev_push_gate_evidence(
     * still none after a successful push → ``no-evidence`` (warned — never
       silently reported as green).
 
+    When an entry exists its provenance is carried too: ``fingerprint_kind``
+    (``tree`` / ``change_set``), ``verdict_origin`` (empty for a directly
+    measured verdict, ``change_set_reuse`` for an inherited mirror) and the
+    recorded ``change_set_base_commit`` / ``change_set_base_tree`` /
+    ``change_set_target_tree`` / ``measured_tree`` — so a recovered rebase
+    push records which trees its reused verdict was measured between
+    (SA-0MXP8JWJN002T3XA AC1).
+
     Args:
         cwd: The push cwd (the pushed tree).
         commit_hash: The pushed commit (short or full).
         before_present: Whether a valid full-suite entry existed pre-push.
 
     Returns:
-        Dict with ``root``, ``head``, ``pushed``, ``tree`` and ``full_suite``.
+        Dict with ``root``, ``head``, ``pushed``, ``tree`` and ``full_suite``
+        (plus the entry provenance when an entry exists).
     """
     root = str(Path(cwd).resolve())
     head = _resolve_full_commit(cwd, "HEAD") or "unknown"
@@ -7547,7 +7573,8 @@ def _dev_push_gate_evidence(
         _resolve_full_commit(cwd, commit_hash) if commit_hash else None
     ) or (commit_hash or "unknown")
     tree = _resolve_commit_tree(cwd, commit_hash)
-    after_present = _full_suite_cache_present(cwd, commit_hash)
+    entry = _full_suite_cache_entry(cwd, commit_hash)
+    after_present = entry is not None
     if before_present:
         classification = "cached"
     elif after_present:
@@ -7561,6 +7588,21 @@ def _dev_push_gate_evidence(
         "tree": tree,
         "full_suite": classification,
     }
+    if entry is not None:
+        evidence.update(
+            {
+                "fingerprint_kind": entry.get("fingerprint_kind", ""),
+                "verdict_origin": entry.get("verdict_origin", ""),
+                "measured_tree": entry.get("measured_tree", ""),
+                "change_set_base_commit": entry.get(
+                    "change_set_base_commit", ""
+                ),
+                "change_set_base_tree": entry.get("change_set_base_tree", ""),
+                "change_set_target_tree": entry.get(
+                    "change_set_target_tree", ""
+                ),
+            }
+        )
     line = (
         f"dev-push gate evidence: root={root} head={head} "
         f"pushed={pushed} full-suite={classification}"
@@ -7717,6 +7759,16 @@ def _resolve_post_push_verification(
         return verification
 
     verdicts: list[str] = []
+    # The pushed commit's change-set state, used to re-verify any inherited
+    # (change-set or tree-mirror) verdict before it may finalise the run
+    # (SA-0MXP8JWJN002T3XA AC2: fail closed unless the proof still holds).
+    change_set_state = (
+        compute_change_set_state(
+            worktree_path, target_tree=tree, base_ref="origin/dev"
+        )
+        if tree
+        else None
+    )
     for command in commands:
         entry: dict[str, Any] | None = None
         cached_at: str | None = None
@@ -7752,6 +7804,25 @@ def _resolve_post_push_verification(
                     exc,
                 )
                 entry = None
+            if entry is not None and (
+                entry.get("fingerprint_kind") == FINGERPRINT_KIND_CHANGE_SET
+                or entry.get("verdict_origin") == "change_set_reuse"
+            ):
+                refusal = change_set_reuse_refusal(
+                    worktree_path,
+                    change_set_state,
+                    entry,
+                    command=command,
+                )
+                if refusal is not None:
+                    LOG.warning(
+                        "Post-push verification: refusing inherited "
+                        "change-set verdict for %s (%s) — the pushed tree "
+                        "is not provably covered by the recorded verdict",
+                        command,
+                        refusal,
+                    )
+                    entry = None
             if entry is not None:
                 cached_at = cwd
                 break

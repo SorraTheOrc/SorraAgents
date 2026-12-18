@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXS8HID3007JDG6
+# smell: simplification
+# severity: medium
+# description: Return the condition `not (origin and measured != tree)` directly
+# -->
 """Per-repo cache for full test-suite runs.
 
 The test skill, ship release gates, and implement loops repeatedly execute the
@@ -660,10 +666,14 @@ def compute_change_set_state(
 
     Returns:
         ``{"fingerprint", "base_commit", "base_tree", "target_tree",
-        "paths"}`` or ``None`` when there is nothing to key on: an unusable
-        or missing tree, git cannot answer, or the change set is empty (base
-        tree == target tree) — an empty patch must never become a cache key,
-        because every empty change set would then share one verdict.
+        "head_commit", "paths"}`` or ``None`` when there is nothing to key on:
+        an unusable or missing tree, git cannot answer, or the change set is
+        empty (base tree == target tree) — an empty patch must never become a
+        cache key, because every empty change set would then share one verdict.
+        ``head_commit`` is the resolved commit the state was measured in (the
+        pushed commit when the tree is checked out, otherwise the checkout's
+        tip); :func:`change_set_reuse_refusal` anchors its ancestry proof on
+        it.
     """
     cwd_str = str(Path(cwd or os.getcwd()).resolve())
     tree = (target_tree or "").strip().lower()
@@ -752,8 +762,153 @@ def compute_change_set_state(
         "base_commit": base_commit,
         "base_tree": base_tree,
         "target_tree": tree,
+        "head_commit": head,
         "paths": [line for line in (paths or "").splitlines() if line],
     }
+
+
+def _commit_tree_of(cwd: str, commit: str) -> str | None:
+    """Tree SHA of *commit* in *cwd*, or ``None`` when it does not resolve."""
+    commit = (commit or "").strip().lower()
+    if not _OBJECT_NAME_RE.fullmatch(commit):
+        return None
+    tree = (
+        _run_git(cwd, "rev-parse", "--verify", f"{commit}^{{tree}}") or ""
+    ).strip()
+    return tree or None
+
+
+def _is_ancestor_commit(cwd: str, ancestor: str, descendant: str) -> bool:
+    """Whether *ancestor* is an ancestor of *descendant* (fail closed)."""
+    ancestor = (ancestor or "").strip().lower()
+    descendant = (descendant or "").strip().lower()
+    if not _OBJECT_NAME_RE.fullmatch(ancestor):
+        return False
+    if not _OBJECT_NAME_RE.fullmatch(descendant):
+        return False
+    return (
+        _run_git(cwd, "merge-base", "--is-ancestor", ancestor, descendant)
+        is not None
+    )
+
+
+def _entry_is_direct_green_verdict(
+    entry: dict[str, Any] | None, tree: str
+) -> bool:
+    """Whether *entry* is a recorded green full-suite verdict for *tree*.
+
+    Fail closed: a missing entry, a non-full scope, a non-zero exit code, or a
+    verdict whose measured tree differs from *tree* (a reuse mirror) never
+    counts as that tree having been gated green on dev (SA-0MXP8JWJN002T3XA
+    AC3).
+    """
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("scope", "full") != "full":
+        return False
+    try:
+        if int(entry.get("exit_code")) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    origin = str(entry.get("verdict_origin") or "")
+    measured = str(entry.get("measured_tree") or tree)
+    if origin and measured != tree:
+        return False
+    return True
+
+
+def change_set_reuse_refusal(
+    cwd: str | Path,
+    state: dict[str, Any] | None,
+    entry: dict[str, Any] | None,
+    *,
+    command: str,
+    ttl: float = DEFAULT_TTL_SECONDS,
+    test_type: str = "full",
+) -> str | None:
+    """Return why a change-set verdict may NOT be reused for *state*, else ``None``.
+
+    *state* is the current :func:`compute_change_set_state` for the tree being
+    gated or verified; *entry* is the cache entry that would be served (a
+    change-set-keyed verdict, or its tree-keyed mirror).
+
+    Fail closed (SA-0MXP8JWJN002T3XA): every precondition must be provable, or
+    the caller executes the suite instead of serving the verdict:
+
+    * the entry must carry its recorded change-set provenance (base commit,
+      measured tree and patch fingerprint);
+    * the verdict's **recorded base** must be an **ancestor** of the commit
+      being gated — a rewritten or unrelated history never inherits a verdict
+      (AC2);
+    * the pushed tree must cover the **same change set** the verdict measured
+      (identical patch fingerprint and paths) — a pushed tree that differs from
+      the measured change set is refused (AC2);
+    * when the pushed tree **differs from the measured tree** (the rebased
+      case), every incoming commit between the recorded base and the current
+      base must itself carry a recorded **green gate verdict measured on its
+      own tree** — only commits gated green on dev count as already-verified
+      (AC3).
+    """
+    cwd_str = str(Path(cwd or os.getcwd()).resolve())
+    if not isinstance(state, dict) or not isinstance(entry, dict):
+        return "missing_change_set_state"
+    target_tree = str(state.get("target_tree") or "").strip().lower()
+    base_commit = str(state.get("base_commit") or "").strip().lower()
+    head_commit = str(state.get("head_commit") or "").strip().lower()
+    fingerprint = str(state.get("fingerprint") or "")
+    if not target_tree or not base_commit or not head_commit or not fingerprint:
+        return "incomplete_change_set_state"
+    recorded_base = (
+        str(entry.get("change_set_base_commit") or "").strip().lower()
+    )
+    measured_tree = (
+        str(
+            entry.get("change_set_target_tree")
+            or entry.get("measured_tree")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    if not recorded_base or not measured_tree:
+        return "missing_change_set_provenance"
+    recorded_fingerprint = str(entry.get("change_set_fingerprint") or "")
+    if not recorded_fingerprint and (
+        entry.get("fingerprint_kind") == FINGERPRINT_KIND_CHANGE_SET
+    ):
+        recorded_fingerprint = str(entry.get("git_state") or "")
+    if not recorded_fingerprint:
+        return "missing_change_set_provenance"
+    if not _is_ancestor_commit(cwd_str, recorded_base, head_commit):
+        return "base_not_ancestor"
+    if recorded_fingerprint != fingerprint:
+        return "pushed_tree_differs_from_measured"
+    recorded_paths = list(entry.get("change_set_paths") or [])
+    state_paths = list(state.get("paths") or [])
+    if recorded_paths and state_paths and recorded_paths != state_paths:
+        return "pushed_tree_differs_from_measured"
+    if target_tree != measured_tree:
+        incoming = _run_git(
+            cwd_str, "rev-list", f"{recorded_base}..{base_commit}"
+        )
+        if incoming is None:
+            return "incoming_unverified"
+        for commit in incoming.split():
+            commit_tree = _commit_tree_of(cwd_str, commit)
+            if not commit_tree:
+                return f"incoming_unverified:{commit}"
+            verdict = lookup(
+                command,
+                commit_tree,
+                cwd=cwd_str,
+                ttl=ttl,
+                test_type=test_type,
+                fingerprint_kind=FINGERPRINT_KIND_TREE,
+            )
+            if not _entry_is_direct_green_verdict(verdict, commit_tree):
+                return f"incoming_not_verified:{commit}"
+    return None
 
 
 def _status_entries(cwd: str, *, strict: bool = False) -> list[tuple[str, str]]:
@@ -1326,6 +1481,8 @@ def lookup(
         # (``"change_set_reuse"``, with ``measured_tree`` naming the tree the
         # suite really ran against) so it is never read as directly executed
         # tree evidence.
+        "change_set_base_commit": meta.get("change_set_base_commit", ""),
+        "change_set_fingerprint": meta.get("change_set_fingerprint", ""),
         "change_set_base_tree": meta.get("change_set_base_tree", ""),
         "change_set_target_tree": meta.get("change_set_target_tree", ""),
         "change_set_paths": list(meta.get("change_set_paths") or []),
@@ -1652,14 +1809,14 @@ def run_cached(
     that same patch (SA-0MWFJS9OL001ZTTC). A pure rebase onto a concurrently
     advanced parent rewrites the commit and its tree but not the patch, so
     the verification a lost push race used to pay for again is served instead
-    of re-executed. The reuse is provable rather than heuristic: the patch
-    records every changed path plus its pre- and post-image object ids, so a
-    change in this work *or* an upstream change to a file the patch touches
-    yields a different key and misses. A change set identical to its base has
-    an empty patch and is never keyed (an empty key would be shared by every
-    empty change set). *change_set_base_ref* names the parent ref the patch is
-    computed against (default ``origin/dev``), falling back to ``HEAD`` /
-    ``HEAD^`` when it does not resolve.
+    of re-executed — but only when the reuse proof holds
+    (:func:`change_set_reuse_refusal`, SA-0MXP8JWJN002T3XA): the verdict's
+    recorded base must be an ancestor of the pushed commit, the pushed tree
+    must cover the recorded change set, and every incoming dev commit between
+    the recorded and the current base must carry its own recorded green gate
+    verdict. An unprovable reuse is a miss and the suite executes (fail
+    closed). The same proof is re-verified when a tree-keyed mirror of a
+    change-set verdict is served or a tree has to be verified.
 
     On a change-set hit the result carries ``reused_via_change_set: True`` and
     ``change_set_target_tree`` — the tree the reused verdict was actually
@@ -1751,7 +1908,28 @@ def run_cached(
         # command+state, so this only matters if command sets ever converge —
         # never serve a partial run as a full-suite result and vice versa).
         if hit is not None and hit.get("scope", "full") == scope:
-            return {**hit, "state_changed_during_run": None}
+            if hit.get("verdict_origin") == "change_set_reuse":
+                # A tree-keyed mirror is inherited evidence, not a direct
+                # measurement: re-verify its change-set proof before serving it
+                # (SA-0MXP8JWJN002T3XA AC2).
+                refusal = change_set_reuse_refusal(
+                    cwd_str,
+                    change_set,
+                    hit,
+                    command=normalized,
+                    ttl=ttl,
+                    test_type=test_type,
+                )
+                if refusal is not None:
+                    LOG.info(
+                        "test cache: refusing change-set mirror for tree %s "
+                        "(%s)",
+                        git_state_before,
+                        refusal,
+                    )
+                    hit = None
+            if hit is not None:
+                return {**hit, "state_changed_during_run": None}
         # Tree-keyed miss: the exact tree has no verdict, but a verdict exists
         # for the identical *change set* (a rebase rewrote the tree, not the
         # patch). Serving it is what makes a lost push race cheap.
@@ -1764,6 +1942,27 @@ def run_cached(
                 test_type=test_type,
                 fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
             )
+            if change_hit is not None and change_hit.get("scope", "full") == scope:
+                # Fail closed on the base proof (SA-0MXP8JWJN002T3XA): the
+                # recorded base must be an ancestor of the pushed commit, the
+                # pushed tree must be the recorded change set, and every
+                # incoming dev commit must carry a recorded green verdict.
+                refusal = change_set_reuse_refusal(
+                    cwd_str,
+                    change_set,
+                    change_hit,
+                    command=normalized,
+                    ttl=ttl,
+                    test_type=test_type,
+                )
+                if refusal is not None:
+                    LOG.info(
+                        "test cache: refusing change-set verdict for tree %s "
+                        "(%s)",
+                        git_state_before,
+                        refusal,
+                    )
+                    change_hit = None
             if change_hit is not None and change_hit.get("scope", "full") == scope:
                 if closure_active:
                     # Per-command closure guard: the change-set key proves the
@@ -1814,6 +2013,21 @@ def run_cached(
                             )
                             or "",
                             "change_set_fingerprint": change_set["fingerprint"],
+                            "change_set_base_commit": change_hit.get(
+                                "change_set_base_commit"
+                            )
+                            or "",
+                            "change_set_base_tree": change_hit.get(
+                                "change_set_base_tree"
+                            )
+                            or "",
+                            "change_set_target_tree": change_hit.get(
+                                "change_set_target_tree"
+                            )
+                            or "",
+                            "change_set_paths": list(
+                                change_hit.get("change_set_paths") or []
+                            ),
                         },
                     )
                 return {

@@ -2218,7 +2218,21 @@ def test_run_cached_serves_a_change_set_verdict_after_a_rebase(
         fingerprint_kind=test_cache.FINGERPRINT_KIND_CHANGE_SET,
     ) is not None, "the run must also record the change-set verdict"
 
-    _advance_dev(repo, "unrelated.txt", "unrelated\n", "A2 (unrelated file)")
+    incoming = _advance_dev(
+        repo, "unrelated.txt", "unrelated\n", "A2 (unrelated file)"
+    )
+    # SA-0MXP8JWJN002T3XA AC3: the incoming dev commit was itself gated green
+    # on dev when it landed — record that green tree verdict.
+    incoming_tree = _tree_of(repo, incoming)
+    incoming_calls: list[str] = []
+    incoming_verdict = run_cached(
+        "pytest",
+        cwd=str(repo),
+        fingerprint=incoming_tree,
+        runner=make_runner(incoming_calls),
+        change_set_base_ref="dev",
+    )
+    assert incoming_calls and incoming_verdict["cached"] is False
     git(repo, "rebase", "-q", "dev")
     rebased_tree = _tree_of(repo, "feature")
     assert rebased_tree != would_be_tree
@@ -2258,6 +2272,11 @@ def test_run_cached_serves_a_change_set_verdict_after_a_rebase(
     assert mirrored["completed_at"] == second["completed_at"], (
         "mirroring must not extend the verdict's lifetime"
     )
+    # AC1: the reuse records the base and target trees it was proven against.
+    assert mirrored["change_set_base_commit"] == pre_lock["base_commit"]
+    assert mirrored["change_set_base_tree"] == pre_lock["base_tree"]
+    assert mirrored["change_set_target_tree"] == would_be_tree
+    assert mirrored["change_set_paths"] == pre_lock["paths"]
 
 
 def test_run_cached_never_serves_a_change_set_verdict_for_a_different_patch(

@@ -3943,6 +3943,35 @@ What makes the reuse *evidence* rather than a guess:
   `_resolve_post_push_verification` (which refuses the terminal transition on
   `missing`) and `_full_suite_cache_present` (executed-vs-cached
   classification) accept a change-set-served push instead of misreporting it.
+  The push's `gate_evidence` also carries the entry's provenance —
+  `fingerprint_kind`, `verdict_origin`, `measured_tree` and the recorded
+  `change_set_base_commit` / `change_set_base_tree` / `change_set_target_tree`
+  — so a recovered rebase records which trees its reused verdict was measured
+  between (SA-0MXP8JWJN002T3XA AC1).
+
+**The reuse proof is fail-closed (SA-0MXP8JWJN002T3XA).** A matching patch
+key is necessary but not sufficient; before serving the change-set verdict (or
+its tree mirror) `test_cache.change_set_reuse_refusal()` proves:
+
+- the verdict's **recorded base commit** (`change_set_base_commit`) is an
+  **ancestor of the pushed commit** (`git merge-base --is-ancestor`) — a
+  rewritten or unrelated history never inherits a verdict;
+- the **pushed tree covers the recorded change set** (identical patch
+  fingerprint and paths) — a pushed tree that differs from the measured change
+  set is refused;
+- when the pushed tree **differs from the measured tree** (the rebased case),
+  every incoming commit between the recorded base and the current base has a
+  **recorded green full-suite gate verdict measured on its own tree** — only
+  commits gated green on dev count as already-verified. A missing verdict, a
+  red verdict, or a reuse mirror measured on another tree does not count.
+
+Anything unprovable is a miss and the suite executes. A tree-keyed mirror
+(`verdict_origin="change_set_reuse"`) is inherited evidence, not a direct
+measurement: it is re-verified by the same proof on every read, and
+`_resolve_post_push_verification` refuses a mirror whose proof no longer
+holds (reported as `missing`, never green). Per-command closure reuse
+(`fingerprint_kind="command_closure"`) is a separate, content-addressed proof
+for one command's inputs and is not gated on the incoming-commit range.
 
 Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `test_run_cached_serves_a_change_set_verdict_after_a_rebase`,
@@ -3951,7 +3980,14 @@ Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `tests/test_pre_push_gate_reuse.py`
 (`test_rebased_push_is_served_from_the_change_set_verdict`,
 `test_rebased_push_with_a_content_change_still_executes`,
-`test_post_push_verification_accepts_a_change_set_served_push`).
+`test_post_push_verification_accepts_a_change_set_served_push`,
+`test_change_set_reuse_refused_when_recorded_base_is_not_an_ancestor`,
+`test_change_set_reuse_refusal_names_every_fail_closed_reason`,
+`test_tree_mirror_is_reverified_and_refused_when_its_base_is_not_ancestor`,
+`test_unverified_incoming_dev_commit_refuses_change_set_reuse`,
+`test_red_incoming_verdict_does_not_count_as_gated_green`,
+`test_incoming_verdict_measured_on_another_tree_does_not_count`,
+`test_post_push_verification_refuses_a_change_set_verdict_whose_base_is_not_ancestor`).
 
 **The change-set reuse only hides the *cost*, never the *build staleness***
 (SA-0MWMRHW01009Q22Q). When the change-set fingerprint **also** differs — the

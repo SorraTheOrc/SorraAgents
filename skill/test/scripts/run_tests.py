@@ -3585,6 +3585,7 @@ def _cache_entry_metadata(
         ),
         "change_set_target_tree": run.get("change_set_target_tree", ""),
         "change_set_base_tree": run.get("change_set_base_tree", ""),
+        "change_set_base_commit": run.get("change_set_base_commit", ""),
         # A tree-kind entry inherited from a change-set or command-closure hit
         # (so a later gate run served it under the tree key) states its origin
         # and the tree it was measured on rather than looking like direct tree

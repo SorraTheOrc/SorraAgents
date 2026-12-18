@@ -239,6 +239,17 @@ when `track_change_set=True` (the default):
   its pre- and post-image object ids, so any content difference — ours or an
   upstream change to a file the patch touches — changes the key and misses.
   An empty change set (target tree == base tree) is never keyed.
+- The reuse proof is fail-closed (`change_set_reuse_refusal()`,
+  SA-0MXP8JWJN002T3XA): on a tree miss the change-set verdict is served only
+  when (a) its recorded `change_set_base_commit` is an **ancestor** of the
+  commit being gated, (b) the pushed tree covers the recorded change set
+  (identical patch fingerprint/paths), and (c) when the pushed tree differs
+  from the measured `change_set_target_tree`, every incoming commit between
+  the recorded base and the current base has a **recorded green full-suite
+  gate verdict measured on its own tree**. An unprovable reuse is a miss and
+  the command executes. The same proof is re-verified when a tree-keyed mirror
+  (`verdict_origin="change_set_reuse"`) is read, and the mirror stores the
+  recorded `change_set_base_commit` alongside the base/target trees.
 - `run_suite()` threads `base_ref` in as `change_set_base_ref`;
   `track_change_set=False` restores the pre-change behaviour byte for byte.
 
