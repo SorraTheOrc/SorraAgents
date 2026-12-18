@@ -1688,6 +1688,117 @@ def _normalize_verdict(verdict: str | None) -> str:
     }
     return synonyms.get(v, v)
 
+
+#: File path / ``file:line`` citation tokens stripped when judging whether a
+#: variance justification says anything beyond the evidence.
+_JUSTIFICATION_CITATION_RE = re.compile(
+    r"\b[\w./\\-]+\.[A-Za-z0-9_]+(?::\d+(?:-\d+)?)?\b"
+)
+
+
+def _normalise_justification_text(text: str | None) -> str:
+    """Normalise a justification/evidence fragment for restatement checks.
+
+    Strips ``file:line``-style citations and punctuation, lowercases and
+    collapses whitespace so a citation-only fragment normalises to empty and
+    a verbatim restatement normalises to its source text.
+    """
+    if not isinstance(text, str):
+        return ""
+    stripped = _JUSTIFICATION_CITATION_RE.sub(" ", text.lower())
+    stripped = re.sub(r"[^a-z0-9]+", " ", stripped)
+    return " ".join(stripped.split())
+
+
+def _is_non_trivial_justification(
+    text: str | None, evidence: str | None,
+) -> bool:
+    """Return True when *text* is a variance justification beyond *evidence*.
+
+    Empty text and text that merely restates *evidence* (identical after
+    normalisation) are trivial and fail the verdict-boundary rule.
+    """
+    normalised = _normalise_justification_text(text)
+    if not normalised:
+        return False
+    other = _normalise_justification_text(evidence)
+    if other and normalised == other:
+        return False
+    return True
+
+
+def _downgrade_unjustified_adjusted(ac_results: list[dict]) -> list[dict]:
+    """Downgrade ``adjusted`` verdicts whose variance justification is trivial.
+
+    Deterministic and pure — a function of the model output plus stored state
+    only (no I/O, clock or sampling order); returns a new list. An ``adjusted``
+    row stands only when it carries a non-trivial variance justification — the
+    ``justification`` metadata for table-sourced rows, or the ``evidence``
+    field for prompt-sourced verdicts — that neither restates its evidence nor
+    merely echoes the criterion text. Offending rows are rewritten to
+    ``partial`` with a ``downgraded_from: "adjusted"`` marker so the report
+    can state the downgrade.
+    """
+    downgraded: list[dict] = []
+    for result in ac_results:
+        if (
+            not isinstance(result, dict)
+            or result.get("verdict") != VERDICT_ADJUSTED
+        ):
+            downgraded.append(result)
+            continue
+        criterion = _normalise_justification_text(result.get("text"))
+        evidence = result.get("evidence") or ""
+        table_sourced = (
+            result.get("table_status") == "modified"
+            or "justification" in result
+        )
+        if table_sourced:
+            candidate = result.get("justification") or ""
+            comparison = evidence
+        else:
+            candidate = evidence
+            comparison = ""
+        candidate_norm = _normalise_justification_text(candidate)
+        stands = _is_non_trivial_justification(candidate, comparison)
+        if stands and criterion and candidate_norm:
+            # A justification that is an echo of the criterion wording adds
+            # no variance reason and must not stand.
+            if candidate_norm == criterion or candidate_norm in criterion:
+                stands = False
+        if stands:
+            downgraded.append(result)
+        else:
+            rewritten = dict(result)
+            rewritten["verdict"] = VERDICT_PARTIAL
+            rewritten["downgraded_from"] = VERDICT_ADJUSTED
+            downgraded.append(rewritten)
+    return downgraded
+
+
+def _downgrade_child_ac_results(
+    child_results: list[dict],
+) -> list[dict]:
+    """Apply ``_downgrade_unjustified_adjusted`` to every child's AC rows.
+
+    Returns copies so the caller's child dicts are never mutated.
+    """
+    adjusted_children: list[dict] = []
+    for child in child_results:
+        if (
+            isinstance(child, dict)
+            and child.get("ac_results") is not None
+        ):
+            adjusted_children.append({
+                **child,
+                "ac_results": _downgrade_unjustified_adjusted(
+                    child.get("ac_results", [])
+                ),
+            })
+        else:
+            adjusted_children.append(child)
+    return adjusted_children
+
 # ---------------------------------------------------------------------------
 # Closing-sentence constants (AC1–3)
 # ---------------------------------------------------------------------------
@@ -10124,7 +10235,9 @@ def _child_acs_assessed_in_run(child: dict) -> bool:
     ):
         return False
     return all(
-        a.get("verdict") in (VERDICT_MET, VERDICT_ADJUSTED) for a in acs
+        a.get("verdict") in (VERDICT_MET, VERDICT_ADJUSTED)
+        or a.get("downgraded_from") == VERDICT_ADJUSTED
+        for a in acs
     )
 
 
@@ -10352,6 +10465,12 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         ("Ready to close: No"). Medium and low findings produce warnings
         but do NOT block closure.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): the assembler,
+    # not the model's sampling, decides whether an `adjusted` label stands, so
+    # the downgrade has to happen before closure is computed.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
+    child_results = _downgrade_child_ac_results(child_results)
+
     # UN-SERVICED in-main-slot children (SA-0MVAWFUU0004VW45 AC2): a child
     # whose screens were left pending by a PREVIOUS run (stale
     # pending-screens signal) and whose ac_results still carry the unserviced
@@ -10745,35 +10864,68 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         lines.append("")
 
     # Variance Decisions section: appears when any parent or child criterion
-    # has 'adjusted' verdict
+    # has an 'adjusted' verdict, or was downgraded from one. A downgraded row
+    # stays visible (stated as downgraded) rather than silently vanishing.
+    def _is_variance_row(r: dict) -> bool:
+        return (
+            r.get("verdict") == VERDICT_ADJUSTED
+            or r.get("downgraded_from") == VERDICT_ADJUSTED
+        )
+
     variance_criteria = [
-        {"index": i + 1, "source": "parent", "text": r["text"], "evidence": r.get("evidence", "") or ""}
+        {
+            "index": i + 1,
+            "source": "parent",
+            "text": r["text"],
+            "evidence": r.get("evidence", "") or "",
+            "justification": (
+                r.get("justification") or r.get("evidence", "") or ""
+            ),
+            "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
+        }
         for i, r in enumerate(ac_results)
-        if r["verdict"] == VERDICT_ADJUSTED
+        if _is_variance_row(r)
     ]
     for child in child_results:
         for i, r in enumerate(child.get("ac_results", [])):
-            if r["verdict"] == VERDICT_ADJUSTED:
+            if _is_variance_row(r):
                 variance_criteria.append({
                     "index": i + 1,
                     "source": f"child ({child.get('id', '')})",
                     "text": r["text"],
                     "evidence": r.get("evidence", "") or "",
+                    "justification": (
+                        r.get("justification") or r.get("evidence", "") or ""
+                    ),
+                    "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
                 })
 
     if variance_criteria:
         lines.append("")
         lines.append("## Variance Decisions")
         lines.append("")
-        lines.append("The following acceptance criteria have acceptable variance."
-                      " These criteria were adjusted during implementation but"
-                      " satisfy the user story intent.")
+        lines.append(
+            "The following acceptance criteria were adjusted during "
+            "implementation. A row marked 'downgraded to partial' lacked a "
+            "variance justification beyond its evidence and now blocks "
+            "closure."
+        )
         lines.append("")
-        lines.append("| # | Source | Criterion | Justification |")
-        lines.append("|---|--------|-----------|---------------|")
+        lines.append("| # | Source | Criterion | Status | Justification |")
+        lines.append("|---|--------|-----------|--------|---------------|")
         for vc in variance_criteria:
+            if vc["downgraded"]:
+                status = "downgraded to partial"
+                justification = (
+                    "downgraded to partial — no variance justification "
+                    "beyond the evidence"
+                )
+            else:
+                status = "adjusted"
+                justification = vc["justification"]
             lines.append(
-                f"| {vc['index']} | {vc['source']} | {vc['text']} | {vc['evidence']} |"
+                f"| {vc['index']} | {vc['source']} | {vc['text']} | "
+                f"{status} | {justification} |"
             )
 
     lines.append("")
@@ -11027,6 +11179,9 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
       - All acceptance criteria must be ``met`` or ``adjusted``.
         ``adjusted`` criteria represent acceptable variance and do not block closure.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): downgrade
+    # unjustified `adjusted` verdicts before closure is computed.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
     all_acceptable = all(r["verdict"] in _ACCEPTABLE_VERDICTS for r in ac_results) if ac_results else False
     ready = "Yes" if all_acceptable else "No"
 
@@ -11089,21 +11244,47 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     lines.extend(_modified_criteria_note(ac_results))
 
     variance_criteria = [
-        {"index": i + 1, "text": r["text"], "evidence": r.get("evidence", "") or ""}
+        {
+            "index": i + 1,
+            "text": r["text"],
+            "evidence": r.get("evidence", "") or "",
+            "justification": (
+                r.get("justification") or r.get("evidence", "") or ""
+            ),
+            "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
+        }
         for i, r in enumerate(ac_results)
-        if r["verdict"] == VERDICT_ADJUSTED
+        if (
+            r["verdict"] == VERDICT_ADJUSTED
+            or r.get("downgraded_from") == VERDICT_ADJUSTED
+        )
     ]
     if variance_criteria:
         lines.append("")
         lines.append("## Variance Decisions")
         lines.append("")
-        lines.append("The following acceptance criteria have acceptable variance:")
+        lines.append(
+            "The following acceptance criteria were adjusted during "
+            "implementation; a row marked 'downgraded to partial' lacked a "
+            "variance justification beyond its evidence and now blocks "
+            "closure:"
+        )
         lines.append("")
-        lines.append("| # | Criterion | Justification |")
-        lines.append("|---|-----------|---------------|")
+        lines.append("| # | Criterion | Status | Justification |")
+        lines.append("|---|-----------|--------|---------------|")
         for vc in variance_criteria:
+            if vc["downgraded"]:
+                status = "downgraded to partial"
+                justification = (
+                    "downgraded to partial — no variance justification "
+                    "beyond the evidence"
+                )
+            else:
+                status = "adjusted"
+                justification = vc["justification"]
             lines.append(
-                f"| {vc['index']} | {vc['text']} | {vc['evidence']} |"
+                f"| {vc['index']} | {vc['text']} | {status} | "
+                f"{justification} |"
             )
 
     lines.append("")
@@ -12785,6 +12966,11 @@ def _build_issue_json(
         do NOT block closure — only pre-review stages (``idea``,
         ``intake_complete``, ``plan_complete``) block.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): keep the JSON
+    # payload's ready-to-close consistent with both markdown assemblers.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
+    child_results = _downgrade_child_ac_results(child_results)
+
     # UN-SERVICED in-main-slot children (SA-0MVAWFUU0004VW45 AC2): a child
     # whose screens were left pending by a PREVIOUS run (stale
     # pending-screens signal) and whose ac_results still carry the unserviced

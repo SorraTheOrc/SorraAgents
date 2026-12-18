@@ -315,3 +315,231 @@ class TestSkillMdVerdictGuidanceContract:
             "Verdict guidance must state that 'adjusted' requires an explicit "
             "variance justification"
         )
+
+
+# ===========================================================================
+# AC2/AC5 (WL-0MXMRHCD9005J8EH) — unjustified adjusted verdicts downgrade
+# ===========================================================================
+#
+# The pass/fail boundary must not depend on which label the model sampled: an
+# `adjusted` verdict with no variance justification (or one that merely
+# restates its evidence) assembles as `partial` in both assemblers, and the
+# downgrade is visible in the report (`## Variance Decisions` row + AC table
+# verdict + `Ready to close:` line).
+
+_PARENT_ISSUE = {
+    "id": "TEST-PARENT",
+    "title": "Parent test item",
+    "description": "## Acceptance Criteria\n1. Support four release channels\n",
+}
+_CHILD_ITEM = {
+    "id": "TEST-CHILD",
+    "title": "Child test item",
+    "status": "in_review",
+    "stage": "in_review",
+}
+_CRITERION = "Support four release channels"
+#: Evidence saying the literal requirement is unmet while the intent survives.
+_LITERAL_UNMET_EVIDENCE = (
+    "cli.py:10 — only two of the four release channels are implemented, so "
+    "the stated requirement is not literally met; the sequenced-release "
+    "intent survives."
+)
+#: A genuine variance justification, distinct from the evidence text.
+_GENUINE_JUSTIFICATION = (
+    "the two implemented channels ship in paired blocks covering the same "
+    "release sequence the criterion intended, accepted as equivalent variance"
+)
+
+
+def _issue_report(ac_results: list[dict]) -> str:
+    return audit_runner._assemble_issue_report(
+        _PARENT_ISSUE, ac_results, [], model="test-model",
+        model_source="local",
+    )
+
+
+def _child_report(ac_results: list[dict]) -> str:
+    return audit_runner._assemble_child_audit_report(
+        _CHILD_ITEM, ac_results, model="test-model", model_source="local",
+    )
+
+
+def _ac_table_verdict(report: str, criterion: str) -> str:
+    """Return the verdict cell of *criterion*'s AC-table row."""
+    for line in report.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) >= 3 and cells[1] == criterion:
+            return cells[2]
+    raise AssertionError(f"no AC table row for criterion {criterion!r}")
+
+
+def _variance_row(report: str, criterion: str) -> str | None:
+    """Return *criterion*'s row inside the `## Variance Decisions` table."""
+    lines = report.splitlines()
+    try:
+        start = next(
+            i for i, line in enumerate(lines)
+            if line.strip() == "## Variance Decisions"
+        )
+    except StopIteration:
+        return None
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        if criterion in line:
+            return line
+    return None
+
+
+def _ready_line(report: str) -> str:
+    return report.splitlines()[0]
+
+
+class TestUnjustifiedAdjustedDowngrade:
+    """AC2: adjusted without a real justification assembles as partial."""
+
+    def _row(self, **extra) -> dict:
+        return {"text": _CRITERION, "verdict": "adjusted", **extra}
+
+    def test_case_a_adjusted_without_justification_is_partial(self):
+        report = _issue_report([self._row(evidence="")])
+
+        assert _ac_table_verdict(report, _CRITERION) == "partial"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None, (
+            "a downgraded criterion must stay visible in Variance Decisions"
+        )
+        assert "downgrad" in variance.lower(), variance
+        assert _ready_line(report) == "Ready to close: No"
+
+    def test_case_b_justification_restating_evidence_is_partial(self):
+        row = self._row(
+            evidence=_LITERAL_UNMET_EVIDENCE,
+            justification=_LITERAL_UNMET_EVIDENCE,
+        )
+        report = _issue_report([row])
+
+        assert _ac_table_verdict(report, _CRITERION) == "partial"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None
+        assert "downgrad" in variance.lower(), variance
+        assert _ready_line(report) == "Ready to close: No"
+
+    def test_case_c_genuine_justification_stays_adjusted(self):
+        row = self._row(
+            evidence=_LITERAL_UNMET_EVIDENCE,
+            justification=_GENUINE_JUSTIFICATION,
+        )
+        report = _issue_report([row])
+
+        assert _ac_table_verdict(report, _CRITERION) == "adjusted"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None
+        assert "downgrad" not in variance.lower(), variance
+        assert _GENUINE_JUSTIFICATION in variance
+        assert _ready_line(report) == "Ready to close: Yes"
+
+    def test_prompt_sourced_genuine_justification_stays_adjusted(self):
+        """A prompt-sourced adjusted verdict (justification in `evidence`)
+        stands when its evidence is not a bare citation or criterion echo."""
+        report = _issue_report([self._row(evidence=_GENUINE_JUSTIFICATION)])
+
+        assert _ac_table_verdict(report, _CRITERION) == "adjusted"
+        assert _ready_line(report) == "Ready to close: Yes"
+
+    def test_case_d_modified_row_without_justification_matches_case_a(self):
+        modified = {
+            "text": _CRITERION,
+            "verdict": "adjusted",
+            "evidence": _LITERAL_UNMET_EVIDENCE,
+            "table_status": "modified",
+            "table_verdict": "adjusted",
+            "original_text": "Support four release channels with docs",
+            "justification": None,
+        }
+        modified_report = _issue_report([modified])
+        unjustified_report = _issue_report([self._row(evidence="")])
+
+        assert _ac_table_verdict(modified_report, _CRITERION) == "partial"
+        assert _ac_table_verdict(modified_report, _CRITERION) == (
+            _ac_table_verdict(unjustified_report, _CRITERION)
+        )
+        assert _ready_line(modified_report) == _ready_line(unjustified_report)
+        variance = _variance_row(modified_report, _CRITERION)
+        assert variance is not None
+        assert "downgrad" in variance.lower(), variance
+
+    def test_modified_row_with_justification_stays_adjusted(self):
+        """AC5: a `modified` row keeps its mapping when it has a justification."""
+        modified = {
+            "text": _CRITERION,
+            "verdict": "adjusted",
+            "evidence": _LITERAL_UNMET_EVIDENCE,
+            "table_status": "modified",
+            "table_verdict": "adjusted",
+            "original_text": "Support four release channels with docs",
+            "justification": "Docs move to the follow-on slice",
+        }
+        report = _issue_report([modified])
+
+        assert _ac_table_verdict(report, _CRITERION) == "adjusted"
+        assert _ready_line(report) == "Ready to close: Yes"
+
+
+class TestChildAssemblerDowngrade:
+    """AC2: the child assembler enforces the same downgrade rule."""
+
+    def test_child_unjustified_adjusted_downgrades_to_partial(self):
+        report = _child_report([
+            {"text": _CRITERION, "verdict": "adjusted", "evidence": ""},
+        ])
+
+        assert _ac_table_verdict(report, _CRITERION) == "partial"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None
+        assert "downgrad" in variance.lower(), variance
+        assert _ready_line(report) == "Ready to close: No"
+
+    def test_child_genuine_justification_stays_adjusted(self):
+        report = _child_report([{
+            "text": _CRITERION,
+            "verdict": "adjusted",
+            "evidence": _LITERAL_UNMET_EVIDENCE,
+            "justification": _GENUINE_JUSTIFICATION,
+        }])
+
+        assert _ac_table_verdict(report, _CRITERION) == "adjusted"
+        assert _ready_line(report) == "Ready to close: Yes"
+
+
+class TestDowngradeHelperContract:
+    """The pure downgrade helper returns marked copies, never mutating input."""
+
+    def test_returns_new_list_and_marks_downgraded_rows(self):
+        original = [
+            {"text": _CRITERION, "verdict": "adjusted", "evidence": ""},
+        ]
+        snapshot = [dict(original[0])]
+
+        result = audit_runner._downgrade_unjustified_adjusted(original)
+
+        assert original == snapshot, "the helper must not mutate its input"
+        assert result[0]["verdict"] == "partial"
+        assert result[0]["downgraded_from"] == "adjusted"
+
+    def test_keeps_met_and_genuine_adjusted_rows_unchanged(self):
+        rows = [
+            {"text": _CRITERION, "verdict": "met", "evidence": "cli.py:1"},
+            {
+                "text": _CRITERION,
+                "verdict": "adjusted",
+                "evidence": _LITERAL_UNMET_EVIDENCE,
+                "justification": _GENUINE_JUSTIFICATION,
+            },
+        ]
+
+        assert audit_runner._downgrade_unjustified_adjusted(rows) == rows
