@@ -224,7 +224,12 @@ Only when at least one criterion is `adjusted`:
 
 | # | Source | Criterion | Justification |
 |---|--------|-----------|---------------|
-| 1 | `<id>` | `<text>` | `<reason>` |
+| 1 | `<id>` | `<text>` | `<explicit variance justification — something beyond a restatement of the evidence>` |
+
+Every row must state an explicit variance justification for the difference
+between the criterion's literal requirement and the delivered work — something
+beyond a restatement of the evidence. An `adjusted` verdict with no such
+justification is downgraded to `partial` and blocks closure.
 
 ## Children Status
 

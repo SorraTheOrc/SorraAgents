@@ -78,6 +78,21 @@ def _verdict_guidance_section() -> str:
     return "\n".join(lines[start:end])
 
 
+def _variance_decisions_section() -> str:
+    """Return the ``## Variance Decisions`` section of ``skill/audit/SKILL.md``."""
+    lines = SKILL_MD.read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(lines)
+        if line.strip() == "## Variance Decisions"
+    )
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("## "):
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
 def _capture_phase1_batch_prompt() -> str:
     """Build the phase-1 batch prompt via the production helper and return it."""
     prompts: list[str] = []
@@ -314,6 +329,16 @@ class TestSkillMdVerdictGuidanceContract:
         assert adjusted_clause in section, (
             "Verdict guidance must state that 'adjusted' requires an explicit "
             "variance justification"
+        )
+
+    def test_variance_decisions_section_requires_explicit_justification(self):
+        section = _variance_decisions_section()
+        assert "explicit variance justification" in section, (
+            "Variance Decisions must require an explicit variance justification"
+        )
+        assert "restatement of the evidence" in section, (
+            "Variance Decisions justification must be more than a restatement "
+            "of the evidence"
         )
 
 
