@@ -543,3 +543,103 @@ class TestDowngradeHelperContract:
         ]
 
         assert audit_runner._downgrade_unjustified_adjusted(rows) == rows
+
+
+# ===========================================================================
+# WL-0MXMRHM66007C18G (AC2, AC5) — downgrade wired into both assemblers
+# ===========================================================================
+
+def _issue_report_with_children(
+    ac_results: list[dict], child_results: list[dict],
+) -> str:
+    return audit_runner._assemble_issue_report(
+        _PARENT_ISSUE, ac_results, child_results, model="test-model",
+        model_source="local",
+    )
+
+
+def _child_result(verdict: str | None, **ac_extra) -> dict:
+    ac = {"text": _CRITERION, "verdict": verdict, "evidence": ""}
+    ac.update(ac_extra)
+    return {
+        "id": "TEST-CHILD",
+        "title": "Child test item",
+        "status": "in_progress",
+        "stage": "in_review",
+        "ac_results": [ac],
+    }
+
+
+class TestParentAssemblerChildDowngrade:
+    """The parent assembler downgrades child `ac_results` before closure."""
+
+    def test_unjustified_child_adjusted_blocks_parent_closure(self):
+        parent_acs = [
+            {"text": "Parent AC", "verdict": "met", "evidence": "p.py:1"},
+        ]
+        child = _child_result(
+            "adjusted", justification=None,
+            evidence=_LITERAL_UNMET_EVIDENCE,
+        )
+        report = _issue_report_with_children(parent_acs, [child])
+
+        assert _ready_line(report) == "Ready to close: No"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None
+        assert "TEST-CHILD" in variance, variance
+        assert "downgrad" in variance.lower(), variance
+
+    def test_genuine_child_justification_keeps_parent_closure_open(self):
+        parent_acs = [
+            {"text": "Parent AC", "verdict": "met", "evidence": "p.py:1"},
+        ]
+        child = _child_result(
+            "adjusted",
+            justification=_GENUINE_JUSTIFICATION,
+            evidence=_LITERAL_UNMET_EVIDENCE,
+        )
+        report = _issue_report_with_children(parent_acs, [child])
+
+        assert _ready_line(report) == "Ready to close: Yes"
+        variance = _variance_row(report, _CRITERION)
+        assert variance is not None
+        assert "downgrad" not in variance.lower(), variance
+        assert _GENUINE_JUSTIFICATION in variance
+
+    def test_parent_report_does_not_mutate_child_ac_results(self):
+        parent_acs = [
+            {"text": "Parent AC", "verdict": "met", "evidence": "p.py:1"},
+        ]
+        child = _child_result("adjusted", justification=None, evidence="")
+        snapshot = [dict(child["ac_results"][0])]
+
+        report = _issue_report_with_children(parent_acs, [child])
+
+        assert child["ac_results"] == snapshot, (
+            "downgrade must operate on copies, never mutate caller rows"
+        )
+        assert "downgrad" in (_variance_row(report, _CRITERION) or "").lower()
+
+
+class TestChildAcResultsHelperContract:
+    """`_downgrade_child_ac_results` is pure across nested child rows."""
+
+    def test_returns_copies_with_downgraded_child_rows(self):
+        children = [_child_result("adjusted", justification=None, evidence="")]
+        snapshot = [
+            {**child, "ac_results": [dict(ac) for ac in child["ac_results"]]}
+            for child in children
+        ]
+
+        result = audit_runner._downgrade_child_ac_results(children)
+
+        assert children == snapshot, "helper must not mutate its input"
+        assert result is not children
+        assert result[0]["ac_results"][0]["verdict"] == "partial"
+        assert result[0]["ac_results"][0]["downgraded_from"] == "adjusted"
+        assert children[0]["ac_results"][0]["verdict"] == "adjusted"
+
+    def test_non_dict_child_rows_pass_through_unchanged(self):
+        rows = ["not-a-child-dict"]
+        result = audit_runner._downgrade_child_ac_results(rows)
+        assert result == rows
