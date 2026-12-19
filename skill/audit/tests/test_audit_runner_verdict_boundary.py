@@ -1086,3 +1086,258 @@ class TestPhaseReportPriorVerdictDiff:
         assert "| met | adjusted |" in section, section
         assert "| met | partial |" not in section
         assert audit_runner.VERDICT_CHANGED_PREFIX in err
+
+
+# ===========================================================================
+# WL-0MXMRIO5Y0087VAW (AC4) — assembler determinism across repeated runs
+# ===========================================================================
+#
+# The whole point of the downgrade and the previous-audit diff is that the
+# verdict gate is a pure function of the model output and the evidence: the
+# same inputs assembled again (or assembled from the same independent rows in
+# another order) must yield the same verdict-bearing report and the same
+# ready-to-close value. These tests drive the production assemblers and diff
+# helpers directly, reusing the downgrade and diff fixtures above — no
+# re-implementation and no wall-clock or ordering inputs.
+
+#: Assemblies per determinism assertion. Two is the minimum the AC names;
+#: three avoids passing by luck on a single repeated call.
+_DETERMINISM_RUNS = 3
+
+_MET_CRITERION = "Keep the CLI flags stable"
+
+
+def _determinism_ac_results() -> list[dict]:
+    """Mixed downgrade fixtures: met, genuine adjusted, unjustified adjusted."""
+    return [
+        {
+            "text": _MET_CRITERION,
+            "verdict": "met",
+            "evidence": "cli.py:1",
+        },
+        {
+            "text": _CRITERION,
+            "verdict": "adjusted",
+            "evidence": _LITERAL_UNMET_EVIDENCE,
+            "justification": _GENUINE_JUSTIFICATION,
+        },
+        {
+            "text": _OTHER_CRITERION,
+            "verdict": "adjusted",
+            "evidence": _LITERAL_UNMET_EVIDENCE,
+            "justification": "",
+        },
+    ]
+
+
+def _assemble_repeatedly(assemble, runs: int = _DETERMINISM_RUNS) -> list[str]:
+    """Assemble the same inputs *runs* times and return every report body."""
+    return [assemble() for _ in range(runs)]
+
+
+def _section(report: str, heading: str) -> str | None:
+    """Return the *heading* section of *report*, stopping at the next heading."""
+    lines = report.splitlines()
+    try:
+        start = next(
+            i for i, line in enumerate(lines) if line.strip() == heading
+        )
+    except StopIteration:
+        return None
+    body = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _verdict_bearing_report_view(report: str) -> str:
+    """Return the verdict-bearing parts of *report* in document order.
+
+    Used where the stream around the report carries per-run metadata (such as
+    the ``_phase_report`` reliability summary) that is deliberately not part of
+    the determinism contract.
+    """
+    parts = [_ready_line(report)]
+    for heading in (
+        "## Acceptance Criteria Status",
+        "## Variance Decisions",
+        "## Verdict Changes vs Previous Audit",
+    ):
+        section = _section(report, heading)
+        if section is not None:
+            parts.append(section)
+    return "\n\n".join(parts)
+
+
+def _variance_status_and_justification(row: str | None) -> str:
+    """Return a variance row's order-independent cells (status + justification)."""
+    assert row is not None, "expected a Variance Decisions row"
+    cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+    # | # | Source | Criterion | Status | Justification |
+    return " | ".join(cells[3:])
+
+
+class TestAssemblerDeterminism:
+    """AC4: repeated assembly from the same model output is byte-identical."""
+
+    def test_issue_assembly_repeated_is_byte_identical(self):
+        ac_results = _determinism_ac_results()
+        child = _child_result(
+            "adjusted", justification=None, evidence=_LITERAL_UNMET_EVIDENCE,
+        )
+
+        bodies = _assemble_repeatedly(
+            lambda: _issue_report_with_children(
+                [dict(r) for r in ac_results],
+                [{**child, "ac_results": [dict(a) for a in child["ac_results"]]}],
+            )
+        )
+
+        assert all(body == bodies[0] for body in bodies[1:]), (
+            "repeated assembly of the same inputs must be byte-identical"
+        )
+        assert _ready_line(bodies[0]) == "Ready to close: No"
+
+    def test_child_assembly_repeated_is_byte_identical(self):
+        bodies = _assemble_repeatedly(
+            lambda: _child_report(
+                [dict(r) for r in _determinism_ac_results()],
+            )
+        )
+
+        assert all(body == bodies[0] for body in bodies[1:]), (
+            "repeated child assembly of the same inputs must be byte-identical"
+        )
+        assert _ready_line(bodies[0]) == "Ready to close: No"
+
+    def test_issue_assembly_with_previous_audit_diff_is_byte_identical(self):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        current = [{
+            "text": _PRIOR_CRITERION, "verdict": "partial",
+            "evidence": "cli.py:1",
+        }]
+        changes = audit_runner._diff_previous_audit_verdicts(current, stored)
+        assert len(changes) == 1
+
+        bodies = _assemble_repeatedly(
+            lambda: _report_with_diff(
+                [dict(r) for r in current], [dict(c) for c in changes],
+            )
+        )
+
+        assert all(body == bodies[0] for body in bodies[1:])
+        assert _ready_line(bodies[0]) == "Ready to close: No"
+        section = _verdict_changes_section(bodies[0])
+        assert section is not None
+        assert all(
+            _verdict_changes_section(body) == section for body in bodies[1:]
+        )
+
+    def test_adjusted_without_justification_is_partial_on_every_run(self):
+        for _ in range(_DETERMINISM_RUNS):
+            issue_report = _issue_report([
+                {"text": _CRITERION, "verdict": "adjusted", "evidence": ""},
+            ])
+            assert _ac_table_verdict(issue_report, _CRITERION) == "partial"
+            variance = _variance_row(issue_report, _CRITERION)
+            assert variance is not None
+            assert "downgrad" in variance.lower(), variance
+            assert _ready_line(issue_report) == "Ready to close: No"
+
+            child_report = _child_report([
+                {"text": _CRITERION, "verdict": "adjusted", "evidence": ""},
+            ])
+            assert _ac_table_verdict(child_report, _CRITERION) == "partial"
+            assert _ready_line(child_report) == "Ready to close: No"
+
+    def test_reverse_element_order_keeps_order_independent_verdicts(self):
+        rows = _determinism_ac_results()
+
+        forward = _issue_report([dict(r) for r in rows])
+        backward = _issue_report([dict(r) for r in reversed(rows)])
+
+        for row in rows:
+            assert _ac_table_verdict(backward, row["text"]) == (
+                _ac_table_verdict(forward, row["text"])
+            )
+        assert _ready_line(backward) == _ready_line(forward)
+        assert _ready_line(forward) == "Ready to close: No"
+
+        for criterion in (_CRITERION, _OTHER_CRITERION):
+            assert _variance_status_and_justification(
+                _variance_row(backward, criterion)
+            ) == _variance_status_and_justification(
+                _variance_row(forward, criterion)
+            )
+        assert _variance_status_and_justification(
+            _variance_row(forward, _CRITERION)
+        ).startswith("adjusted |")
+        assert _variance_status_and_justification(
+            _variance_row(forward, _OTHER_CRITERION)
+        ).startswith("downgraded to partial |")
+
+    def test_reverse_element_order_diff_yields_same_change_set(self):
+        stored_rows = [(_PRIOR_CRITERION, "met"), (_OTHER_CRITERION, "met")]
+        current_rows = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+            {"text": _OTHER_CRITERION, "verdict": "unmet",
+             "evidence": "docs/release.md:1"},
+        ]
+
+        forward = audit_runner._diff_previous_audit_verdicts(
+            [dict(r) for r in current_rows],
+            _stored_audit_report(*stored_rows),
+        )
+        backward = audit_runner._diff_previous_audit_verdicts(
+            [dict(r) for r in reversed(current_rows)],
+            _stored_audit_report(*reversed(stored_rows)),
+        )
+
+        def _key(change: dict) -> tuple[str, str, str]:
+            return (change["text"], change["before"], change["after"])
+
+        assert len(forward) == len(backward) == 2
+        assert sorted(forward, key=_key) == sorted(backward, key=_key)
+
+    def test_previous_audit_diff_emits_exactly_one_stderr_line_per_run(
+        self, capsys,
+    ):
+        stored = _stored_audit_report(
+            (_PRIOR_CRITERION, "met"),
+            (_OTHER_CRITERION, "met"),
+        )
+        ac_results = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+            {"text": _OTHER_CRITERION, "verdict": "met",
+             "evidence": "docs/release.md:1"},
+        ]
+
+        emitted: list[str] = []
+        views: list[str] = []
+        for _ in range(_DETERMINISM_RUNS):
+            ctx = _phase_report_ctx(
+                [dict(r) for r in ac_results],
+                _prior_audit_with_report(stored),
+            )
+            rc, out, err = _run_phase_report(ctx, capsys)
+
+            assert rc == 0
+            lines = [
+                line for line in err.splitlines()
+                if audit_runner.VERDICT_CHANGED_PREFIX in line
+            ]
+            assert len(lines) == 1, err
+            assert _PRIOR_CRITERION in lines[0]
+            assert "met -> partial" in lines[0]
+            assert _ready_line(out) == "Ready to close: No"
+            assert _verdict_changes_section(out) is not None
+
+            emitted.append(lines[0])
+            views.append(_verdict_bearing_report_view(out))
+
+        assert len(set(emitted)) == 1
+        assert all(view == views[0] for view in views[1:])
