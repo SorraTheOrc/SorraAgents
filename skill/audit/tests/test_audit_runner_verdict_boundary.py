@@ -698,3 +698,250 @@ class TestDocsDescribeDowngradeReportRow:
             assert site in text, f"missing downgrade call site {site}"
         assert "modified" in text and "adjusted" in text
         assert "downgraded to `partial`" in text or "downgraded to partial" in text
+
+
+# ===========================================================================
+# WL-0MXMRHZ2K007LFAL (AC3) — advisory previous-audit verdict diff
+# ===========================================================================
+#
+# A forced/stale re-audit must make a residual verdict flip visible without
+# changing the gate: compare current AC verdicts with the stored report's
+# table (reusing `_parse_audit_report_acs`), keyed on unchanged criterion
+# text, print one `Verdict changed vs previous audit:` line per changed
+# criterion on stderr, and record the same difference in a report section.
+# Absent/unparsable stored audits and identical verdict sets emit nothing.
+
+_PRIOR_CRITERION = "Support four release channels"
+_OTHER_CRITERION = "Document the release sequence"
+
+
+def _stored_audit_report(*rows: tuple[str, str]) -> str:
+    """Build a stored audit report with the canonical AC table."""
+    table = "\n".join(
+        f"| {i} | {text} | {verdict} | evidence.py:{i} |"
+        for i, (text, verdict) in enumerate(rows, 1)
+    )
+    return (
+        "Ready to close: No\n\n"
+        "Audit report for work item TEST-PARENT\n\n"
+        "## Acceptance Criteria Status\n\n"
+        "| # | Criterion | Verdict | Evidence |\n"
+        "|---|-----------|---------|----------|\n"
+        f"{table}\n"
+    )
+
+
+def _report_with_diff(ac_results: list[dict],
+                      prior_verdict_changes: list[dict] | None) -> str:
+    return audit_runner._assemble_issue_report(
+        _PARENT_ISSUE, ac_results, [], model="test-model",
+        model_source="local",
+        prior_verdict_changes=prior_verdict_changes,
+    )
+
+
+def _verdict_changes_section(report: str) -> str | None:
+    """Return the body of the previous-audit verdict-changes section."""
+    lines = report.splitlines()
+    try:
+        start = next(
+            i for i, line in enumerate(lines)
+            if line.strip() == "## Verdict Changes vs Previous Audit"
+        )
+    except StopIteration:
+        return None
+    body: list[str] = []
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+class TestPreviousAuditVerdictDiffHelper:
+    """The pure diff helper compares keyed on unchanged criterion text."""
+
+    def test_reports_changed_verdict_with_before_and_after(self):
+        stored = _stored_audit_report(
+            (_PRIOR_CRITERION, "met"),
+            (_OTHER_CRITERION, "met"),
+        )
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+            {"text": _OTHER_CRITERION, "verdict": "met",
+             "evidence": "docs/release.md:1"},
+        ]
+
+        changes = audit_runner._diff_previous_audit_verdicts(current, stored)
+
+        assert changes == [{
+            "text": _PRIOR_CRITERION,
+            "before": "met",
+            "after": "partial",
+        }]
+
+    def test_identical_verdict_set_yields_no_changes(self):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "met",
+             "evidence": "cli.py:1"},
+        ]
+
+        assert audit_runner._diff_previous_audit_verdicts(current, stored) == []
+
+    def test_absent_and_unparsable_stored_audit_yields_nothing(self):
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+        ]
+        for stored in (
+            None,
+            "",
+            "   ",
+            "Ready to close: No\nNo acceptance criteria table here.",
+            "| # | Criterion | Verdict | Evidence |\n|---|---|---|---|\n",
+        ):
+            assert audit_runner._diff_previous_audit_verdicts(current, stored) == []
+
+    def test_reworded_criterion_is_skipped_not_reported_as_flip(self):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        current = [{
+            "text": _PRIOR_CRITERION + " with docs",
+            "verdict": "partial",
+            "evidence": "cli.py:1",
+        }]
+
+        assert audit_runner._diff_previous_audit_verdicts(current, stored) == []
+
+    def test_helper_never_mutates_current_rows(self):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+        ]
+        snapshot = [dict(current[0])]
+
+        audit_runner._diff_previous_audit_verdicts(current, stored)
+
+        assert current == snapshot
+
+
+class TestPreviousAuditVerdictDiffReport:
+    """The diff renders a report section and never changes ready-to-close."""
+
+    def test_section_appears_only_when_a_difference_exists(self):
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+        ]
+        changes = [{
+            "text": _PRIOR_CRITERION,
+            "before": "met",
+            "after": "partial",
+        }]
+
+        with_diff = _report_with_diff(current, changes)
+        without_diff = _report_with_diff(current, [])
+
+        section = _verdict_changes_section(with_diff)
+        assert section is not None
+        assert _PRIOR_CRITERION in section
+        assert "met" in section and "partial" in section
+        assert _verdict_changes_section(without_diff) is None
+        assert "## Verdict Changes vs Previous Audit" not in without_diff
+
+    def test_prior_no_current_yes_still_assembles_ready_yes(self, capsys):
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "met",
+             "evidence": "cli.py:1"},
+        ]
+        stored = _stored_audit_report((_PRIOR_CRITERION, "partial"))
+
+        changes = audit_runner._diff_previous_audit_verdicts(current, stored)
+        audit_runner._emit_prior_verdict_changes(changes)
+        with_diff = _report_with_diff(current, changes)
+        err = capsys.readouterr().err
+
+        assert _ready_line(with_diff) == "Ready to close: Yes"
+        assert _ready_line(with_diff) == _ready_line(
+            _report_with_diff(current, None)
+        )
+        assert _ac_table_verdict(with_diff, _PRIOR_CRITERION) == "met"
+        assert _verdict_changes_section(with_diff) is not None
+        assert err.count(audit_runner.VERDICT_CHANGED_PREFIX) == 1
+
+    def test_prior_yes_current_no_still_assembles_ready_no(self, capsys):
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+        ]
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+
+        changes = audit_runner._diff_previous_audit_verdicts(current, stored)
+        audit_runner._emit_prior_verdict_changes(changes)
+        with_diff = _report_with_diff(current, changes)
+        err = capsys.readouterr().err
+
+        assert _ready_line(with_diff) == "Ready to close: No"
+        assert _ready_line(with_diff) == _ready_line(
+            _report_with_diff(current, None)
+        )
+        assert _ac_table_verdict(with_diff, _PRIOR_CRITERION) == "partial"
+        assert _verdict_changes_section(with_diff) is not None
+        assert err.count(audit_runner.VERDICT_CHANGED_PREFIX) == 1
+
+
+class TestPreviousAuditVerdictDiffStderr:
+    """Each changed criterion emits exactly one advisory stderr line."""
+
+    def test_emits_exactly_once_per_changed_criterion(self, capsys):
+        stored = _stored_audit_report(
+            (_PRIOR_CRITERION, "met"),
+            (_OTHER_CRITERION, "met"),
+        )
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "partial",
+             "evidence": "cli.py:1"},
+            {"text": _OTHER_CRITERION, "verdict": "unmet",
+             "evidence": "docs/release.md:1"},
+        ]
+
+        changes = audit_runner._diff_previous_audit_verdicts(current, stored)
+        audit_runner._emit_prior_verdict_changes(changes)
+        err = capsys.readouterr().err
+
+        lines = [
+            line for line in err.splitlines()
+            if audit_runner.VERDICT_CHANGED_PREFIX in line
+        ]
+        assert len(lines) == 2, err
+        assert sum(_PRIOR_CRITERION in line for line in lines) == 1
+        assert sum(_OTHER_CRITERION in line for line in lines) == 1
+        assert all("met -> partial" in line or "met -> unmet" in line
+                   for line in lines)
+
+    def test_identical_or_missing_audit_emits_nothing(self, capsys):
+        current = [
+            {"text": _PRIOR_CRITERION, "verdict": "met",
+             "evidence": "cli.py:1"},
+        ]
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+
+        for report in (stored, None, "", "unparsable stored audit"):
+            changes = audit_runner._diff_previous_audit_verdicts(current, report)
+            audit_runner._emit_prior_verdict_changes(changes)
+
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert audit_runner.VERDICT_CHANGED_PREFIX not in captured.out
+
+    def test_summary_preserves_stored_report_text_for_reuse(self):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        summary = audit_runner._summarise_prior_audit({
+            "readyToClose": False,
+            "auditedAt": "2026-12-18T00:00:00Z",
+            "rawOutput": stored,
+        })
+
+        assert summary["rawOutput"] == stored

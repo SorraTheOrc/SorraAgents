@@ -3674,14 +3674,16 @@ def _summarise_prior_audit(audit: object) -> dict | None:
     """Normalise a ``wl audit-show`` audit object for the review predicate.
 
     Returns ``{"readyToClose": bool, "fingerprint": str | None,
-    "fingerprint_schema": int | None, "auditedAt": str | None}`` (no
-    ``currentFingerprint`` yet — the caller attaches it once the pre-audit
-    work item is known), or ``None`` when no audit record exists. The
-    fingerprint is the stored report's declared versioned content
-    fingerprint with its schema, so the caller can re-derive the CURRENT
-    digest with the same formula (SA-0MX1TWA02003XA6F); a
+    "fingerprint_schema": int | None, "auditedAt": str | None,
+    "rawOutput": str}`` (no ``currentFingerprint`` yet — the caller attaches
+    it once the pre-audit work item is known), or ``None`` when no audit
+    record exists. The fingerprint is the stored report's declared versioned
+    content fingerprint with its schema, so the caller can re-derive the
+    CURRENT digest with the same formula (SA-0MX1TWA02003XA6F); a
     legacy/manual fingerprint-less report yields ``None`` so the predicate
-    fails safe and flags (Constraint: fail-safe direction).
+    fails safe and flags (Constraint: fail-safe direction). ``rawOutput``
+    preserves the stored report text so the forced/stale re-audit path can
+    diff verdicts with ``_parse_audit_report_acs`` without a new store call.
     """
     if not isinstance(audit, dict):
         return None
@@ -3692,6 +3694,7 @@ def _summarise_prior_audit(audit: object) -> dict | None:
         "fingerprint": declared[1] if declared is not None else None,
         "fingerprint_schema": declared[0] if declared is not None else None,
         "auditedAt": audit.get("auditedAt"),
+        "rawOutput": raw_output,
     }
 
 
@@ -10365,7 +10368,8 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
                            snapshot_exempt: set[str] | None = None,
                            stale_pending_ids: set[str] | None = None,
                            classification: str | None = None,
-                           audit_scope: str | None = None) -> str:
+                           audit_scope: str | None = None,
+                           prior_verdict_changes: list[dict] | None = None) -> str:
     """Assemble the canonical issue-mode audit report.
 
     *ac_results* is a list of ``{"text": ..., "verdict": ..., "evidence": ...}``.
@@ -10437,6 +10441,13 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
       report always records which repository the evidence came from
       (LP-0MVZ6R5H8007NYLR AC4 / child LP-0MWDDRWX6006YE0Z AC1). The caller
       resolves the roots from ``_AuditContext`` before assembly.
+
+    *prior_verdict_changes* is the optional advisory list produced by
+      ``_diff_previous_audit_verdicts`` (``{"text", "before", "after"}``) for
+      a forced/stale re-audit whose verdict changed against the stored report
+      (WL-0MXMGGPZC009V7RS AC3). When non-empty it renders a
+      ``## Verdict Changes vs Previous Audit`` section; it never changes any
+      verdict or the ready-to-close computation.
 
     *classification* is the optional transient cause token (``timeout`` /
       ``provider_error`` / ``unparseable_output`` / ``concurrency_cap``) for
@@ -10852,6 +10863,26 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     # audit's ``adjusted`` verdict. Advisory only — never a closure gate; the
     # section is omitted entirely when no criterion is ``modified``.
     lines.extend(_modified_criteria_note(ac_results))
+
+    # Advisory previous-audit verdict diff (WL-0MXMGGPZC009V7RS AC3): shown
+    # only when a forced/stale re-audit moved a criterion's verdict for
+    # unchanged criterion text. Advisory only — it never feeds closure.
+    if prior_verdict_changes:
+        lines.append("")
+        lines.append("## Verdict Changes vs Previous Audit")
+        lines.append("")
+        lines.append(
+            "Advisory only — these verdict changes against the stored audit "
+            "do not change ready-to-close."
+        )
+        lines.append("")
+        lines.append("| Criterion | Previous verdict | Current verdict |")
+        lines.append("|-----------|------------------|-----------------|")
+        for change in prior_verdict_changes:
+            lines.append(
+                f"| {change.get('text', '')} | {change.get('before', '')} | "
+                f"{change.get('after', '')} |"
+            )
 
     # Merge gate evidence (SA-0MT456M27001LRTL): the Phase 1 gate's
     # integration check command + result, recorded in the persisted report
@@ -12216,6 +12247,69 @@ def _parse_audit_report_acs(raw_output: str) -> list[dict] | None:
             "evidence": match.group(4).strip(),
         })
     return rows if rows else None
+
+
+#: Exact stderr marker for a verdict that moved since the stored audit
+#: (WL-0MXMGGPZC009V7RS AC3). Advisory only — never changes ready-to-close.
+VERDICT_CHANGED_PREFIX = "Verdict changed vs previous audit:"
+
+
+def _criterion_text_key(text: object) -> str:
+    """Normalise criterion text for exact-text matching across audits."""
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text.split())
+
+
+def _diff_previous_audit_verdicts(
+    current_acs: list[dict] | None,
+    stored_report: str | None,
+) -> list[dict]:
+    """Return advisory verdict changes vs the stored audit report.
+
+    Pure and deterministic: reuses :func:`_parse_audit_report_acs` over
+    *stored_report* (no new store call), keys on unchanged criterion text
+    (a re-worded criterion is skipped rather than reported as a flip), and
+    returns ``[{"text", "before", "after"}]`` in current-AC order. An absent,
+    empty or unparsable stored report yields ``[]`` and never raises.
+    """
+    if not isinstance(stored_report, str) or not stored_report.strip():
+        return []
+    previous_rows = _parse_audit_report_acs(stored_report)
+    if not previous_rows:
+        return []
+    previous: dict[str, str] = {}
+    for row in previous_rows:
+        key = _criterion_text_key(row.get("text"))
+        if key and key not in previous:
+            previous[key] = _normalize_verdict(row.get("verdict"))
+    changes: list[dict] = []
+    for ac in current_acs or []:
+        if not isinstance(ac, dict):
+            continue
+        text = ac.get("text")
+        key = _criterion_text_key(text)
+        if not key or key not in previous:
+            continue
+        before = previous[key]
+        after = _normalize_verdict(ac.get("verdict"))
+        if before and after and before != after:
+            changes.append({
+                "text": " ".join(str(text).split()),
+                "before": before,
+                "after": after,
+            })
+    return changes
+
+
+def _emit_prior_verdict_changes(changes: list[dict] | None) -> None:
+    """Print one advisory ``Verdict changed vs previous audit:`` line each."""
+    for change in changes or []:
+        print(
+            f"{VERDICT_CHANGED_PREFIX} {change.get('text', '')} — "
+            f"{change.get('before', '')} -> {change.get('after', '')}",
+            file=sys.stderr,
+        )
 
 
 def _child_acs_from_own_audit(child: dict, runner: Runner,
@@ -20284,6 +20378,20 @@ def _phase_report(ctx: _AuditContext) -> int:
             + (f"\n{unresolved_scope}" if unresolved_scope else "")
         )
 
+        # Advisory previous-audit verdict diff (WL-0MXMGGPZC009V7RS AC3):
+        # compare the current (post-downgrade) AC verdicts with the stored
+        # audit report already fetched into ctx.prior_audit by the forced or
+        # stale path. A fresh re-audit returned its stored report before this
+        # phase, so the diff only appears after a forced/stale re-audit.
+        stored_prior_report = (
+            ctx.prior_audit.get("rawOutput", "")
+            if isinstance(ctx.prior_audit, dict) else ""
+        )
+        prior_verdict_changes = _diff_previous_audit_verdicts(
+            _downgrade_unjustified_adjusted(ac_results), stored_prior_report,
+        )
+        _emit_prior_verdict_changes(prior_verdict_changes)
+
         def _assemble_report() -> str:
             # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): re-attach
             # the parent's per-criterion table metadata from the rows read at
@@ -20312,6 +20420,7 @@ def _phase_report(ctx: _AuditContext) -> int:
                 snapshot_exempt=ctx.snapshot_exempt_children,
                 stale_pending_ids=stale_pending_ids,
                 audit_scope=audit_scope,
+                prior_verdict_changes=prior_verdict_changes,
             )
             # Wrap report with failure notice if any subprocess calls failed
             if ctx.script_failure:
