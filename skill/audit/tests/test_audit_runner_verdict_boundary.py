@@ -668,3 +668,33 @@ class TestChildAcResultsHelperContract:
         rows = ["not-a-child-dict"]
         result = audit_runner._downgrade_child_ac_results(rows)
         assert result == rows
+
+# ===========================================================================
+# WL-0MXMRHS0X007ZZFB (AC6) — documentation matches the shipped downgrade
+# ===========================================================================
+
+SKILL_REF = REPO_ROOT / "docs" / "dev" / "audit-skill-reference.md"
+
+
+class TestDocsDescribeDowngradeReportRow:
+    """AC6: the skill doc and reference describe the downgrade evidence."""
+
+    def test_skill_md_variance_decisions_documents_status_and_downgraded_row(self):
+        section = _variance_decisions_section()
+        assert "| Status |" in section
+        assert "downgraded to partial" in section
+        assert "no variance justification beyond the evidence" in section
+        assert "Acceptance Criteria Status" in section
+
+    def test_reference_doc_documents_predicate_call_sites_and_modified_mapping(self):
+        text = " ".join(SKILL_REF.read_text().split())
+        assert "_downgrade_unjustified_adjusted" in text
+        assert "restates the evidence" in text
+        for site in (
+            "_assemble_issue_report",
+            "_assemble_child_audit_report",
+            "_build_issue_json",
+        ):
+            assert site in text, f"missing downgrade call site {site}"
+        assert "modified" in text and "adjusted" in text
+        assert "downgraded to `partial`" in text or "downgraded to partial" in text

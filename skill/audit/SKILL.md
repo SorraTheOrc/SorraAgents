@@ -220,16 +220,21 @@ If no ACs found: "No acceptance criteria defined."
 
 ## Variance Decisions
 
-Only when at least one criterion is `adjusted`:
+Appears when at least one parent or child criterion is `adjusted`, or was
+adjusted and downgraded to `partial`:
 
-| # | Source | Criterion | Justification |
-|---|--------|-----------|---------------|
-| 1 | `<id>` | `<text>` | `<explicit variance justification — something beyond a restatement of the evidence>` |
+| # | Source | Criterion | Status | Justification |
+|---|--------|-----------|--------|---------------|
+| 1 | `<id>` | `<text>` | adjusted | `<explicit variance justification — something beyond a restatement of the evidence>` |
+| 2 | `<id>` | `<text>` | downgraded to partial | `downgraded to partial — no variance justification beyond the evidence` |
 
-Every row must state an explicit variance justification for the difference
-between the criterion's literal requirement and the delivered work — something
-beyond a restatement of the evidence. An `adjusted` verdict with no such
-justification is downgraded to `partial` and blocks closure.
+Every `adjusted` row must state an explicit variance justification for the
+difference between the criterion's literal requirement and the delivered work
+— something beyond a restatement of the evidence. An `adjusted` verdict whose
+justification is missing, only cites files, repeats its evidence, or echoes
+the criterion text is downgraded to `partial` and blocks closure; the
+`## Acceptance Criteria Status` row reads `partial`, and the criterion stays
+visible here with Status `downgraded to partial` rather than disappearing.
 
 ## Children Status
 
@@ -251,7 +256,7 @@ Automatically added by the runner; do NOT construct manually (empty: `No code qu
 ### Verdict guidance
 
 - **met** — satisfied (both phases confirm); **unmet** — not satisfied, blocks closure; **partial** — partially satisfied, blocks closure; **adjusted** — adapted but satisfies intent, does **not** block closure.
-- **Boundary rule (partial vs adjusted):** when a criterion's stated requirement is not literally satisfied but its underlying intent is, the verdict is 'partial'; 'adjusted' is permitted only when the audit emits an explicit variance justification (something beyond a restatement of the evidence) for the difference.
+- **Boundary rule (partial vs adjusted):** when a criterion's stated requirement is not literally satisfied but its underlying intent is, the verdict is 'partial'; 'adjusted' is permitted only when the audit emits an explicit variance justification (something beyond a restatement of the evidence) for the difference. An unjustified `adjusted` verdict is downgraded to `partial` by the assembler before closure (see [audit skill reference](../../docs/dev/audit-skill-reference.md#verdict-boundary-downgrade-wl-0mxmggpzc009v7rs-ac2ac5)).
 
 ## Success Criteria
 

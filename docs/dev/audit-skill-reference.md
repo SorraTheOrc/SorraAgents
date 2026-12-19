@@ -451,7 +451,11 @@ one-for-one except `modified` ↔ `adjusted`, which both mean "implemented with
 acceptable variance from the original wording" (`AC_STATUS_TO_VERDICT` /
 `_table_status_to_verdict`). A `modified` row is reported under the audit's
 `adjusted` verdict, carrying its preserved `original_text` and the
-`justification` for the change.
+`justification` for the change. That mapping is unchanged by the
+verdict-boundary downgrade: a `modified` row with a non-trivial `justification`
+stays `adjusted`, while one whose justification is missing or restates its
+evidence is downgraded to `partial` exactly like any other unjustified
+`adjusted` verdict.
 
 **Reconciliation in the report.** When at least one criterion came from the
 table, the `## Acceptance Criteria Status` table gains a `Table status` column.
@@ -470,6 +474,45 @@ code-quality findings, and a `met` table status never overrides a failing
 verdict. A prose (un-migrated) report keeps its historical layout byte-for-byte
 — the table-status column and the modified-criteria section appear only when
 table statuses exist.
+
+## Verdict-boundary downgrade (WL-0MXMGGPZC009V7RS AC2/AC5)
+
+The audit's pass/fail boundary is enforced by the assembler rather than left to
+model sampling: an `adjusted` verdict without a real variance justification is
+rewritten to `partial` before `Ready to close` is computed, so it blocks
+closure. `_downgrade_unjustified_adjusted` (with `_downgrade_child_ac_results`
+for nested child rows) is pure and deterministic: it returns marked copies
+(`verdict: "partial"`, `downgraded_from: "adjusted"`) and never mutates its
+input.
+
+**Predicate.** For a table-sourced row (`table_status == "modified"` or a
+`justification` key is present), the justification is the candidate and is
+compared against the row's `evidence`; for a prompt-sourced verdict, the
+`evidence` field is the candidate. The verdict stands only when the candidate,
+after stripping `file:line` citations, punctuation and case, is non-empty, does
+not merely restate the evidence, and does not echo the criterion text.
+Anything else — a missing or citation-only justification, or one that restates
+the evidence — downgrades to `partial` with `downgraded_from: "adjusted"` so
+the report can state the downgrade. An `adjusted` verdict whose justification
+stands remains acceptable variance and does **not** block closure.
+
+**Where it runs (before closure).** The downgrade is applied at the top of
+each assembler, before its ready-to-close computation:
+
+- `_assemble_issue_report` — the parent markdown report (parent and child AC
+  rows, via `_downgrade_child_ac_results`);
+- `_assemble_child_audit_report` — the child markdown report;
+- `_build_issue_json` — the `--json` payload (parent and child rows), so the
+  JSON `readyToClose` agrees with the markdown reports.
+
+**Report evidence.** A downgraded row stays visible in `## Variance Decisions`
+with Status `downgraded to partial` and the justification
+`downgraded to partial — no variance justification beyond the evidence`; its
+`## Acceptance Criteria Status` verdict reads `partial`. The section appears
+whenever a parent or child criterion is `adjusted` or was downgraded from one.
+A `modified` table row keeps its `adjusted` mapping and is subject to the same
+predicate: a missing or evidence-restating justification downgrades it exactly
+like any other unjustified `adjusted` verdict.
 
 ## Freshness Gate
 
