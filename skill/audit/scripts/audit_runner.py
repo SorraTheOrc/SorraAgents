@@ -20379,20 +20379,23 @@ def _phase_report(ctx: _AuditContext) -> int:
         )
 
         # Advisory previous-audit verdict diff (WL-0MXMGGPZC009V7RS AC3):
-        # compare the current (post-downgrade) AC verdicts with the stored
-        # audit report already fetched into ctx.prior_audit by the forced or
-        # stale path. A fresh re-audit returned its stored report before this
-        # phase, so the diff only appears after a forced/stale re-audit.
+        # compare the current AC verdicts with the stored audit report already
+        # fetched into ctx.prior_audit by the forced or stale path. A fresh
+        # re-audit returned its stored report before this phase, so the diff
+        # only appears after a forced/stale re-audit. Computed inside
+        # ``_assemble_report`` from the same post-reconciliation AC rows the
+        # report renders (table metadata attached, unjustified ``adjusted``
+        # downgraded) so the diff's current verdict matches the AC table, and
+        # recomputed on the bounded re-ask path. The stderr lines are emitted
+        # once, on the first assembly.
         stored_prior_report = (
             ctx.prior_audit.get("rawOutput", "")
             if isinstance(ctx.prior_audit, dict) else ""
         )
-        prior_verdict_changes = _diff_previous_audit_verdicts(
-            _downgrade_unjustified_adjusted(ac_results), stored_prior_report,
-        )
-        _emit_prior_verdict_changes(prior_verdict_changes)
+        prior_verdict_emitted = False
 
         def _assemble_report() -> str:
+            nonlocal prior_verdict_emitted
             # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): re-attach
             # the parent's per-criterion table metadata from the rows read at
             # fetch time so Phase 2 (which rebuilds verdict dicts) and the
@@ -20400,6 +20403,13 @@ def _phase_report(ctx: _AuditContext) -> int:
             # or justification. Child criteria are attached when their verdicts
             # are built, and Phase 2 preserves those keys.
             _attach_ac_table_metadata(ac_results, ctx.ac_rows)
+            prior_verdict_changes = _diff_previous_audit_verdicts(
+                _downgrade_unjustified_adjusted(ac_results),
+                stored_prior_report,
+            )
+            if not prior_verdict_emitted:
+                _emit_prior_verdict_changes(prior_verdict_changes)
+                prior_verdict_emitted = True
             assembled = _assemble_issue_report(
                 work_item, ac_results, child_results,
                 code_quality_findings=cq_findings,

@@ -945,3 +945,144 @@ class TestPreviousAuditVerdictDiffStderr:
         })
 
         assert summary["rawOutput"] == stored
+
+
+# ===========================================================================
+# WL-0MXMRIAOK0090R8C (AC3) — forced/stale re-audit wiring of the diff
+# ===========================================================================
+#
+# The helper-level tests above pin the pure diff and its report section. These
+# drive `_phase_report` with `ctx.prior_audit` as populated by the existing
+# `_fetch_prior_audit` / `_check_audit_freshness` path (the forced and stale
+# re-audit paths), asserting the real stderr emit + report section and that
+# the diff "after" matches the report's post-reconciliation AC verdict.
+
+def _prior_audit_with_report(stored_report: str | None) -> dict:
+    return {
+        "readyToClose": False,
+        "fingerprint": None,
+        "fingerprint_schema": None,
+        "auditedAt": None,
+        "rawOutput": stored_report,
+    }
+
+
+def _phase_report_ctx(ac_results: list[dict], prior_audit: dict | None, *,
+                      ac_rows: list[dict] | None = None
+                      ) -> audit_runner._AuditContext:
+    ctx = _make_ctx()
+    ctx.issue_id = "TEST-PARENT"
+    ctx.work_item = dict(_PARENT_ISSUE)
+    ctx.wi = {"id": "TEST-PARENT", "title": "Parent test item"}
+    ctx.owning_root = "."
+    ctx.ac_results = ac_results
+    ctx.ac_rows = ac_rows or []
+    ctx.prior_audit = prior_audit
+    return ctx
+
+
+def _run_phase_report(ctx: audit_runner._AuditContext, capsys):
+    with mock.patch.object(
+        audit_runner, "_compute_content_fingerprint", return_value="fp",
+    ):
+        rc = audit_runner._phase_report(ctx)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+class TestPhaseReportPriorVerdictDiff:
+    """`_phase_report` consumes ctx.prior_audit without a new store call."""
+
+    def test_forced_reaudit_emits_one_stderr_line_and_report_section(
+        self, capsys,
+    ):
+        stored = _stored_audit_report(
+            (_PRIOR_CRITERION, "met"),
+            (_OTHER_CRITERION, "met"),
+        )
+        ctx = _phase_report_ctx(
+            [
+                {"text": _PRIOR_CRITERION, "verdict": "partial",
+                 "evidence": "cli.py:1"},
+                {"text": _OTHER_CRITERION, "verdict": "met",
+                 "evidence": "docs/release.md:1"},
+            ],
+            _prior_audit_with_report(stored),
+        )
+
+        rc, out, err = _run_phase_report(ctx, capsys)
+
+        assert rc == 0
+        lines = [
+            line for line in err.splitlines()
+            if audit_runner.VERDICT_CHANGED_PREFIX in line
+        ]
+        assert len(lines) == 1, err
+        assert _PRIOR_CRITERION in lines[0]
+        assert "met -> partial" in lines[0]
+        section = _verdict_changes_section(out)
+        assert section is not None, out
+        assert "| met | partial |" in section
+        assert "Ready to close: No" in out
+
+    def test_diff_never_changes_ready_to_close(self, capsys):
+        stored = _stored_audit_report((_PRIOR_CRITERION, "partial"))
+        ctx = _phase_report_ctx(
+            [{"text": _PRIOR_CRITERION, "verdict": "met",
+              "evidence": "cli.py:1"}],
+            _prior_audit_with_report(stored),
+        )
+
+        rc, out, err = _run_phase_report(ctx, capsys)
+
+        assert rc == 0
+        assert "Ready to close: Yes" in out
+        assert _verdict_changes_section(out) is not None
+        assert audit_runner.VERDICT_CHANGED_PREFIX in err
+
+    def test_missing_or_identical_prior_audit_emits_nothing(self, capsys):
+        current_row = {
+            "text": _PRIOR_CRITERION, "verdict": "met",
+            "evidence": "cli.py:1",
+        }
+        stored_same = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        cases = [
+            None,
+            _prior_audit_with_report(None),
+            _prior_audit_with_report(""),
+            _prior_audit_with_report("unparsable stored audit"),
+            _prior_audit_with_report(stored_same),
+        ]
+        for prior in cases:
+            ctx = _phase_report_ctx([dict(current_row)], prior)
+            rc, out, err = _run_phase_report(ctx, capsys)
+            assert rc == 0
+            assert audit_runner.VERDICT_CHANGED_PREFIX not in err, err
+            assert "## Verdict Changes vs Previous Audit" not in out, out
+
+    def test_diff_after_matches_report_post_reconciliation_verdict(
+        self, capsys,
+    ):
+        """The diff's "after" is the report's AC verdict, not a pre-metadata
+        downgrade of an adjusted row whose justification lives in ac_rows."""
+        stored = _stored_audit_report((_PRIOR_CRITERION, "met"))
+        ctx = _phase_report_ctx(
+            [{"text": _PRIOR_CRITERION, "verdict": "adjusted",
+              "evidence": "cli.py:10"}],
+            _prior_audit_with_report(stored),
+            ac_rows=[{
+                "text": _PRIOR_CRITERION,
+                "status": "modified",
+                "justification": _GENUINE_JUSTIFICATION,
+            }],
+        )
+
+        rc, out, err = _run_phase_report(ctx, capsys)
+
+        assert rc == 0
+        assert _ac_table_verdict(out, _PRIOR_CRITERION) == "adjusted"
+        section = _verdict_changes_section(out)
+        assert section is not None, out
+        assert "| met | adjusted |" in section, section
+        assert "| met | partial |" not in section
+        assert audit_runner.VERDICT_CHANGED_PREFIX in err
