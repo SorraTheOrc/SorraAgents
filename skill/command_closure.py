@@ -854,7 +854,6 @@ def _resolve_ts_specifier(
     if base in ("", ".", "..") or base.startswith("../"):
         return set()  # handled by caller as unresolved? see below
     candidates: list[str] = []
-    stem = base
     for ext in (".js", ".mjs", ".cjs", ".jsx"):
         if base.endswith(ext):
             candidates.append(base[: -len(ext)] + ".ts")
