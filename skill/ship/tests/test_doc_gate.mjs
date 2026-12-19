@@ -26,10 +26,15 @@
  *       * passes the blocking gaps and the guarded worklog to runDocReview;
  *       * re-validates items that were blocking and fails with exit code 15
  *         when any blocking verdict remains;
- *       * a doc-review failure (including an unreachable author model) or a
- *         refused worklog mutation is exit code 15, never a skipped pass;
+ *       * a doc-review failure (including an unreachable author model), a
+ *         refused worklog mutation or a failed push to dev is exit code 15,
+ *         never a skipped pass;
+ *       * a successful editing-pass commit is pushed fast-forward to dev
+ *         (`git push origin HEAD:refs/heads/dev`, never main, never forced) so
+ *         the release merge captures it;
  *       * returns { ok, exitCode, verdicts, hasBlockingItems, changed,
- *         changedFiles, commitHash, workItemId, error?, skipped?, warning? }.
+ *         changedFiles, commitHash, workItemId, pushed, error?, skipped?,
+ *         warning? }.
  *
  * The runDocReview boundary returns the doc-review release report shape used
  * by `doc_review.py --release --json`:
@@ -326,6 +331,7 @@ function makeWorkspace({ version = '1.2.3', model = null, env = cleanEnv() } = {
     gapsSeen: [],
     assessedItems: [],
     gitCommits: [],
+    pushes: [],
     createdItems: [],
     comments: [],
     updateCalls: 0,
@@ -341,6 +347,10 @@ function makeWorkspace({ version = '1.2.3', model = null, env = cleanEnv() } = {
       };
       workspace.gitCommits.push(commit);
       return commit;
+    },
+    pushToDev(hash) {
+      workspace.pushes.push(hash);
+      return { ref: 'refs/heads/dev' };
     },
   };
 
@@ -443,6 +453,7 @@ describe('runDocGate', () => {
     assert.equal(result.changed, true);
     assert.equal(result.commitHash, 'deadbeef1');
     assert.equal(result.workItemId, 'SA-DOCWORK1');
+    assert.equal(result.pushed, true);
 
     // The item's own description/ACs/Impact were assessed (not the docs).
     assert.equal(workspace.assessedItems[0].id, FEATURE_ITEM.id);
@@ -463,6 +474,11 @@ describe('runDocGate', () => {
     assert.ok(
       workspace.comments.some((c) => c.id === 'SA-DOCWORK1' && c.text.includes('deadbeef1')),
       'commit hash should be recorded on the release docs work item',
+    );
+    assert.deepEqual(
+      workspace.pushes,
+      ['deadbeef1'],
+      'the release doc commit must be pushed to dev before the merge',
     );
 
     // The re-validated verdict for the gap item is documented.
@@ -541,6 +557,7 @@ describe('runDocGate', () => {
     assert.equal(verdict.blocking, true);
     assert.equal(workspace.gitCommits.length, 0);
     assert.equal(workspace.createdItems.length, 0);
+    assert.equal(workspace.pushes.length, 0, 'a failed gate must not push docs to dev');
   });
 
   it('is idempotent: a second consecutive run makes no commit, no work item and no diff', async () => {
@@ -564,6 +581,7 @@ describe('runDocGate', () => {
     assert.equal(workspace.gitCommits.length, 1, 'second run must not create a commit');
     assert.equal(workspace.createdItems.length, 1, 'second run must not create a work item');
     assert.equal(workspace.comments.length, 1, 'second run must not re-record a commit');
+    assert.equal(workspace.pushes.length, 1, 'second run must not push again');
     assert.equal(
       readFileSync(join(workspace.dir, 'README.md'), 'utf8'),
       readmeAfterFirstRun,
@@ -614,6 +632,51 @@ describe('runDocGate', () => {
     assert.match(result.error, /unreachable/i);
     assert.equal(workspace.gitCommits.length, 0);
     assert.equal(workspace.createdItems.length, 0);
+  });
+
+  it('fails the gate with exit 15 when pushing the docs commit to dev fails', async () => {
+    const workspace = makeWorkspace();
+    workspace.git.pushToDev = () => {
+      throw new Error('push rejected: non-fast-forward');
+    };
+
+    const result = await workspace.runGate();
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 15);
+    assert.match(result.error, /push rejected/);
+  });
+
+  it('default git boundary pushes the doc commit fast-forward to dev (never main, never forced)', async () => {
+    const workspace = makeWorkspace();
+    const binDir = makeTempDir('doc-gate-git-bin-');
+    const logPath = join(binDir, 'git.log');
+    writeFileSync(
+      join(binDir, 'git'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${logPath}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${originalPath}`;
+    try {
+      const result = await runDocGate({
+        version: workspace.version,
+        getCandidateItemsFn: () => [FEATURE_ITEM],
+        assessCompleteness: workspace.assessCompleteness,
+        runDocReview: workspace.invokeDocReview,
+        worklog: workspace.worklog,
+        env: workspace.env,
+      });
+      assert.equal(result.ok, true, `expected gate ok, got ${JSON.stringify(result)}`);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+
+    const commands = readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(commands.length, 1, `expected one git call, got: ${commands.join(' | ')}`);
+    assert.equal(commands[0], 'push origin HEAD:refs/heads/dev');
+    assert.doesNotMatch(commands[0], /--force|-f\b/);
+    assert.doesNotMatch(commands[0], /\bmain\b/);
   });
 
   it('--skip-doc-review logs a loud emergency-only warning and skips validation and the editing pass', async () => {

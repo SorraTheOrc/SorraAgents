@@ -9,8 +9,10 @@
  * `getCandidateItems()` query) it validates each item's shipped capability has
  * a documentation entry reachable from `README.md`, judged by the doc-review
  * skill's completeness stage, then hands the blocking gaps to the doc-review
- * editing pass before re-validating. Any surviving `missing`/`partial` verdict
- * blocks the release with exit code 15.
+ * editing pass before re-validating. A successful editing-pass commit is
+ * pushed to `dev` (fast-forward, never force) so the release merge captures
+ * it; any surviving `missing`/`partial` verdict blocks the release with exit
+ * code 15.
  *
  * Every external boundary (worklog query/mutation, git, filesystem, doc-review
  * invoker, completeness assessor) is injectable so unit tests never touch a
@@ -257,6 +259,13 @@ function defaultGitBoundary(projectRoot) {
       run(['commit', '-m', message]);
       const hash = run(['rev-parse', 'HEAD']).trim();
       return { hash, message, files };
+    },
+    pushToDev() {
+      // Push the documentation commit to dev only, fast-forward (never a
+      // force-push or history rewrite). The release merge script merges
+      // `origin/dev`, so the doc commit must land there before the merge.
+      run(['push', 'origin', 'HEAD:refs/heads/dev']);
+      return { ref: 'refs/heads/dev' };
     },
   };
 }
@@ -600,6 +609,17 @@ export async function runDocGate(options = {}) {
       };
     }
 
+    let pushed = false;
+    if (changed && commitHash) {
+      if (!git || typeof git.pushToDev !== 'function') {
+        throw new Error(
+          'Documentation commit was created but the git boundary cannot push it to dev',
+        );
+      }
+      git.pushToDev(commitHash);
+      pushed = true;
+    }
+
     return {
       ok: true,
       exitCode: 0,
@@ -609,6 +629,7 @@ export async function runDocGate(options = {}) {
       changedFiles,
       commitHash,
       workItemId,
+      pushed,
     };
   } catch (err) {
     return failure({
