@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXS5XM8R003DDB7
+# smell: unused_import
+# severity: critical
+# description: Local variable `stem` is assigned to but never used
+# -->
 """Input-closure resolution for per-command test-cache keys.
 
 The gate cache used to key *every* resolved suite command on the whole git
@@ -46,6 +52,7 @@ import subprocess
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from shared.git_sandbox import git_env_for_repo
 
@@ -254,7 +261,7 @@ class _GitTreeState:
         self.files = files
         self.dirs = tuple(sorted(dirs))
 
-    def __enter__(self) -> "_GitTreeState":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -385,7 +392,7 @@ class _WorktreeState:
         self._token_cache: dict[str, str] = {}
         self._text_cache: dict[str, str] = {}
 
-    def __enter__(self) -> "_WorktreeState":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -723,9 +730,7 @@ def _iter_python_imports(tree: object) -> Iterable[object]:
             continue
         for attr in _PYTHON_STMT_BODY_ATTRS:
             value = getattr(node, attr, None)
-            if isinstance(value, list):
-                stack.extend(value)
-            elif value is not None and attr == "handlers":
+            if isinstance(value, list) or value is not None and attr == "handlers":
                 stack.extend(value)
 
 
@@ -1027,10 +1032,10 @@ def compute_command_closure_digest(
 
 
 __all__ = [
-    "CommandClosure",
+    "EXCLUDED_DIRS",
     "ClosureResolution",
     "ClosureUnavailable",
-    "EXCLUDED_DIRS",
+    "CommandClosure",
     "compute_command_closure_digest",
     "resolve_command_closures",
 ]

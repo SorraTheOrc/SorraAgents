@@ -9,9 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from shared import git_sandbox as gs
-
 from command_closure import compute_command_closure_digest, resolve_command_closures
+from shared import git_sandbox as gs
 
 PYTEST_CMD = "pytest -q -r a --disable-warnings"
 NODE_NODE_CMD = 'node --test "tests/node/**/*.mjs"'
@@ -175,3 +174,14 @@ def test_unknown_command_kind_is_conservative(tmp_path: Path) -> None:
 
     assert resolution.conservative_reason
     assert resolution.closures == {}
+
+
+def test_context_manager_enter_is_annotated_as_self(tmp_path: Path) -> None:
+    """PYI034: __enter__ returns the instance, so annotate it as ``Self``."""
+    from command_closure import _GitTreeState, _WorktreeState
+
+    for cls in (_GitTreeState, _WorktreeState):
+        assert cls.__enter__.__annotations__["return"] == "Self"
+
+    with _WorktreeState(str(tmp_path)) as state:
+        assert isinstance(state, _WorktreeState)
