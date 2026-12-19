@@ -198,6 +198,7 @@ def test_template_parses_with_systemd_tmpfiles() -> None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     output = proc.stdout + proc.stderr
     assert "Invalid" not in output, f"systemd-tmpfiles parse errors:\n{output}"
