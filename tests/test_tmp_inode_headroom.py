@@ -115,7 +115,7 @@ def test_template_has_valid_tmpfiles_lines() -> None:
             f"{TEMPLATE.name}:{lineno}: expected 6 fields "
             f"(type path mode uid gid age), got {len(fields)}: {line!r}"
         )
-        _, _, mode, uid, gid, age = fields
+        _, _, _mode, _uid, _gid, age = fields
         # AC1: age >= 1 day; AC3: threshold must exceed the ~48 min worst
         # case, so enforce at least a full day.
         match = re.fullmatch(r"(\d+)([smhdw]?)", age)
