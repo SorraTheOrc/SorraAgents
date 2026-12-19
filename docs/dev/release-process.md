@@ -118,7 +118,25 @@ Before merging `dev` into `main`, the Release Manager **must** verify:
 
    - Use `--skip-checks` to bypass the gate in exceptional circumstances.
 
-9. **Producer-review gate — no items flagged for producer review**
+9. **Documentation gate — every release candidate item is documented (exit 15)**
+   - The automated release script (`run-release.js`) enforces this gate at exit
+     code 15, after the audit readiness gate and before the merge commit: each
+     release candidate item's shipped capability must have a documentation
+     entry reachable from `README.md`.
+   - Blocking `missing`/`partial` gaps feed the doc-review editing pass, which
+     records its work on one release-scoped work item and pushes its docs
+     commit to `dev` before the merge; a surviving gap aborts the release — the
+     merge and the whole post-release tail never run.
+   - Run the gate manually to check:
+
+     ```bash
+     node skill/ship/scripts/run-release.js --dry-run
+     ```
+
+   - `--skip-doc-review` is an **emergency-only** bypass of this gate alone;
+     `--skip-checks` bypasses every gate.
+
+10. **Producer-review gate — no items flagged for producer review**
    - The automated release script (`run-release.js`) enforces this gate at exit code 9.
    - Items with `needsProducerReview = true`, `null`, or `undefined` are blocking.
    - Run the gate manually to check:
@@ -130,7 +148,7 @@ Before merging `dev` into `main`, the Release Manager **must** verify:
    - If the gate fails, review the blocking items and either resolve them
      by setting `needsProducerReview = false` or use `--skip-checks` to bypass.
 
-10. **Verify CHANGELOG.md is up to date**
+11. **Verify CHANGELOG.md is up to date**
    - The release script now generates `CHANGELOG.md` automatically from
      worklog items (completed / in_review) during the release flow.
    - Verify that the generated `CHANGELOG.md` section reflects the correct

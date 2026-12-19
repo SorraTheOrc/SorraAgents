@@ -139,6 +139,14 @@ export function classifyItemVerdict(item, evidence) {
 
 const FORBIDDEN_MUTATION_KEYS = ['title', 'description', 'acceptanceCriteria', 'acceptance_criteria'];
 
+/**
+ * Throw when any update payload touches a forbidden field (title, description or
+ * acceptance criteria). Guards every worklog mutation the editing pass can
+ * attempt during a release.
+ *
+ * @param {Array<object|string>} args - Arguments passed to the worklog boundary.
+ * @throws {WorklogImmutabilityError} On any forbidden mutation attempt.
+ */
 function assertNoForbiddenMutation(args) {
   for (const arg of args) {
     if (!arg || typeof arg !== 'object') continue;
@@ -181,6 +189,12 @@ export function guardWorklogImmutability(worklog) {
 
 // ── Default boundaries ───────────────────────────────────────────────────────
 
+/**
+ * Run the `wl` CLI and return its raw stdout.
+ *
+ * @param {string[]} args - CLI arguments.
+ * @returns {string} Captured stdout.
+ */
 function runWl(args) {
   return execFileSync('wl', args, {
     encoding: 'utf-8',
@@ -200,6 +214,13 @@ function parseStdoutJson(output) {
   return JSON.parse(body);
 }
 
+/**
+ * Default worklog boundary backed by the `wl` CLI: reads (`get`), one
+ * release-scoped item creation (`createItem`) and comments (`comment`) — the
+ * only mutations the release gate permits.
+ *
+ * @returns {object} Worklog boundary.
+ */
 function defaultWorklogBoundary() {
   return {
     get(id) {
@@ -237,6 +258,14 @@ function defaultWorklogBoundary() {
   };
 }
 
+/**
+ * Default worklog update: maps each camelCase payload key to its `--kebab-case`
+ * CLI flag and invokes `wl update`.
+ *
+ * @param {string} id - Work item id.
+ * @param {object} [payload] - Field updates.
+ * @returns {object} Parsed `wl update` response.
+ */
 function defaultWorklogUpdate(id, payload) {
   const args = ['update', id];
   for (const [key, value] of Object.entries(payload)) {
@@ -289,6 +318,14 @@ function extractKeyFiles(item) {
     .filter(Boolean);
 }
 
+/**
+ * Map an item's Key Files paths to capability ids (`skill:<name>`,
+ * `command:<name>`, `script:<name>`) so the completeness verdicts can be
+ * matched by capability rather than by prose.
+ *
+ * @param {string[]} keyFiles - Paths from the `## Key Files` section.
+ * @returns {Set<string>} Capability ids.
+ */
 function capabilityIdsForKeyFiles(keyFiles) {
   const ids = new Set();
   for (const file of keyFiles) {
@@ -302,6 +339,14 @@ function capabilityIdsForKeyFiles(keyFiles) {
   return ids;
 }
 
+/**
+ * Lower-cased searchable text of a work item (title, description, impact,
+ * acceptance criteria) used for capability word-matching. Deliberately never
+ * includes the docs themselves.
+ *
+ * @param {object} item - Work item.
+ * @returns {string} Haystack text.
+ */
 function itemHaystack(item) {
   const parts = [
     item?.title,
@@ -312,6 +357,14 @@ function itemHaystack(item) {
   return parts.filter((p) => typeof p === 'string').join('\n').toLowerCase();
 }
 
+/**
+ * Classify obviously exempt items (chore/dependency bumps, pure internal
+ * refactor tasks) so they are recorded `not-applicable` with a reason rather
+ * than blocking.
+ *
+ * @param {object} item - Work item.
+ * @returns {string|null} Exemption reason, or `null` when not obviously exempt.
+ */
 function isObviouslyExempt(item) {
   const type = String(item?.issueType ?? '').toLowerCase();
   if (type === 'chore') {
@@ -324,6 +377,13 @@ function isObviouslyExempt(item) {
   return null;
 }
 
+/**
+ * Run the doc-review skill's completeness stage in report-only mode and return
+ * its capability verdicts. Read-only: never mutates the repo or the worklog.
+ *
+ * @param {string} projectRoot - Project root directory.
+ * @returns {Array<object>} Completeness verdicts.
+ */
 function loadCompletenessVerdicts(projectRoot) {
   const output = execFileSync('python3', [
     DOC_REVIEW_SCRIPT,
@@ -340,6 +400,13 @@ function loadCompletenessVerdicts(projectRoot) {
   return report?.completeness?.verdicts ?? [];
 }
 
+/**
+ * Normalise a completeness verdict and its evidence into the assessor's
+ * `{ verdict, docFile, heading, anchor, reason }` evidence shape.
+ *
+ * @param {object} verdict - Completeness verdict from the doc-review stage.
+ * @returns {object} Normalised evidence.
+ */
 function normalizeEvidence(verdict) {
   const ev = verdict && typeof verdict.evidence === 'object' && verdict.evidence
     ? verdict.evidence
@@ -464,7 +531,10 @@ function defaultRunDocReview({ projectRoot, model, env = process.env }) {
  * @param {NodeJS.ProcessEnv} [options.env] - Environment.
  * @param {boolean} [options.skipDocReview] - Emergency-only bypass.
  * @param {(message: string) => void} [options.logWarning] - Warning sink.
- * @returns {Promise<object>} Gate result.
+ * @returns {Promise<object>} Gate result: `ok`, `exitCode`, `verdicts`,
+ *   `hasBlockingItems`, `changed`, `changedFiles`, `commitHash`, `workItemId`
+ *   and `pushed` (plus `error`/`message` on failure, `skipped`/`warning` on the
+ *   `--skip-doc-review` bypass).
  */
 export async function runDocGate(options = {}) {
   const {

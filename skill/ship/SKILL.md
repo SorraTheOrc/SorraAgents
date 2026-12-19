@@ -123,8 +123,12 @@ capability must have a documentation entry reachable from `README.md`. A
 and the whole post-release tail; obviously exempt items (chore/dependency
 bumps, pure internal refactors) are recorded `not-applicable` with a reason,
 never silently skipped. Blocking gaps feed the doc-review editing pass, which
-commits docs to `dev` before the merge; re-validation must still find any
-remaining gap or the gate exits 15. The gate runs inside the Code Freeze window
+runs the doc-review skill in release mode: it records its work on **one
+release-scoped doc-review work item** (`--issue-type task`; the release itself
+stays work-item-exempt), rewrites the documentation, commits it and pushes that
+commit fast-forward to `dev` (never force, never `main`) so the release merge
+captures it; re-validation must still find any remaining gap or the gate exits
+15. The gate runs inside the Code Freeze window
 and the marker is cleared on both success and exit 15.
 
 `--skip-doc-review` is an **emergency-only** escape: it skips this gate only
@@ -321,9 +325,11 @@ overrides it. No git mutation happens before the choice is settled.
 3. **Critical-priority items** — exit 7 if non-terminal critical items exist.
 4. **Final validation sweep** — exit 12 (see Gating check 6).
 4b. **Documentation gate** — exit 15: per-item documentation validation feeds
-   the doc-review editing pass; a surviving `missing`/`partial` verdict blocks
-   before the merge and the post-release tail never runs. `--skip-doc-review`
-   skips only this gate with a loud emergency-only warning.
+   the doc-review editing pass, which records its work on one release-scoped
+   doc-review work item (the release itself stays work-item-exempt) and pushes
+   its docs commit to `dev` before the merge; a surviving `missing`/`partial`
+   verdict blocks before the merge and the post-release tail never runs.
+   `--skip-doc-review` skips only this gate with a loud emergency-only warning.
 5. **Merge commit** — fetch dev/main, `--no-ff` merge, then regenerate derived
    files: when `scripts.build` exists, build the merged tree and commit the
    regenerated *tracked* files (`git add -u`; submodule pointers/pins restored).

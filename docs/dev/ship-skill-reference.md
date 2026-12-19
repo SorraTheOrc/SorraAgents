@@ -256,18 +256,36 @@ its code surface (`## Key Files`), never from the docs themselves. Each item
 gets a verdict — `documented`, `missing`, `partial` or `not-applicable` (with a
 reason) — plus the satisfying doc file/heading/anchor where present.
 
+**Verdict schema** — each row (`classifyItemVerdict`) carries `id`, `verdict`,
+`blocking` (`true` for `missing`/`partial`), `docFile`, `heading`, `anchor`
+(the satisfying entry; `null` unless one was found) and `reason`. The gate
+result (`runDocGate`) adds `ok`, `exitCode`, `verdicts`, `hasBlockingItems`,
+`changed`, `changedFiles`, `commitHash`, `workItemId` and `pushed`.
+
 `missing` and `partial` block the release with **exit 15**: the merge and the
 entire verified post-release tail never run, and the marker is cleared on both
 success and exit 15. Obviously exempt items (chore/dependency bumps, pure
 internal refactors) are explicitly classified `not-applicable` with a recorded
 reason and are never silently skipped; `not-applicable` without a reason is
-refused. Blocking gaps feed the doc-review editing pass (Feature 2), then the
-blocking items are re-validated — any surviving gap exits 15. A doc-review
-failure, including an unreachable author model (default `Local Proxy/author`,
-overridable via `--model`/`DOC_REVIEW_MODEL`), also exits 15 rather than
-passing. Worklog title/description/acceptance-criteria mutations are refused
-before reaching `wl` (`WorklogImmutabilityError`); only reads, one
-release-scoped work item (`--issue-type task`) and comments are allowed.
+refused. Blocking gaps feed the doc-review editing pass (Feature 2), which
+creates one release-scoped doc-review work item, rewrites the documentation,
+commits it and pushes that commit fast-forward to `dev` (never force, never
+`main`) so the release merge captures it; the completeness evidence is then
+re-read and the blocking items re-validated — any surviving gap exits 15, and a
+failing gate never pushes. A doc-review failure, including an unreachable
+author model (default `Local Proxy/author`, overridable via
+`--model`/`DOC_REVIEW_MODEL`), also exits 15 rather than passing. Worklog
+title/description/acceptance-criteria mutations are refused before reaching
+`wl` (`WorklogImmutabilityError`); only reads, one release-scoped work item
+(`--issue-type task`) and comments are allowed.
+
+**Idempotency contract:** a second consecutive run against an unchanged tree
+classifies every item `documented`/`not-applicable` and makes no commit, no
+work item, no comment, no push and no diff (unit-tested in
+`test_doc_gate.mjs`); re-running after a successful gate is a no-op, and
+re-running after exit 15 re-assesses and re-attempts the editing pass fresh.
+The completeness cache is invalidated whenever the editing pass ran, so
+re-validation always judges the updated docs.
 
 `--skip-doc-review` is a wrapper-only, **emergency-only** flag: it skips only
 this gate (Features 1-2), logs a loud warning, is stripped from the merge script
@@ -320,7 +338,7 @@ the shared `runVerifiedPostReleaseTail()` helper.
 2. **Pre-flight checks** — verifies `gh`, `wl`, clean worktree.
 3. **Critical-priority items check** — aborts with exit 7 if non-terminal critical items exist.
 3.5. **Final-validation sweep** — aborts with exit 12 if any top-level or **uncovered child** `in_review` item has a missing/stale/failing audit or a producer-review flag after conservative auto-remediation. Children covered by a passing `in_review` parent audit, or excluded (parent deleted / not `in_review`), are skipped and reported.
-3.8. **Documentation gate** — per-item documentation validation over `getCandidateItems()` feeds the doc-review editing pass; a surviving `missing`/`partial` verdict aborts with exit 15 before the merge and the post-release tail. `--skip-doc-review` skips only this gate with a loud emergency-only warning.
+3.8. **Documentation gate** — per-item documentation validation over `getCandidateItems()` feeds the doc-review editing pass (one release-scoped work item; its docs commit is pushed to `dev` before the merge); a surviving `missing`/`partial` verdict aborts with exit 15 before the merge and the post-release tail. `--skip-doc-review` skips only this gate with a loud emergency-only warning.
 4. **Merge commit** — fetch latest dev/main, create `--no-ff` merge commit.
 5. **PR creation** — push to `release/dev-to-main-<timestamp>`, create PR targeting `main`.
 6. **Status check wait & merge** — if the PR has status checks, waits for them to pass (default 10 min), then `gh pr merge --merge --delete-branch`. If the PR has **no** status checks (no CI configured), the merge proceeds immediately. `--force` skips the wait.

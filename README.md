@@ -146,10 +146,12 @@ cleanup and sync `dev` — idempotently for the closure. See
 [docs/dev/release-process.md](docs/dev/release-process.md#partial-release-recovery---finish-release).
 
 Before merging, the release process runs local gates (worklog refs, audit
-readiness, critical items, producer review). Tests are run locally before
-release; there is no CI pipeline. After the gates pass, the script merges
-`dev` into `main`, pushes the result, and records an audit comment in the
-worklog.
+readiness, critical items, producer review, and the documentation gate —
+exit 15, which blocks the merge when a release candidate item's shipped
+capability has no documentation reachable from `README.md`; `--skip-doc-review`
+is an emergency-only bypass). Tests are run locally before release; there is
+no CI pipeline. After the gates pass, the script merges `dev` into `main`,
+pushes the result, and records an audit comment in the worklog.
 
 While a release runs, the ship skill sets a **Code Freeze marker** at
 `.worklog/code-freeze.json` (contract WL-0MSBU4KMA004PKSR). The marker is
