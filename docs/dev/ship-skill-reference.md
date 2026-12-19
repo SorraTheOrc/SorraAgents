@@ -37,6 +37,7 @@ All scripts below are internal implementation details — they are not exposed a
 | `./skill/ship/scripts/release/merge-dev-to-main.sh` | Canonical release merge script |
 | `./skill/ship/scripts/release/assert-build.mjs` | Fatal build/type-check gate on the merged dev→main tree (`readBuildScript`, `assertBuild`) — blocks the release on a build failure, independent of the non-fatal derived-file regeneration (SA-0MWKQ5TXL005CLX5) |
 | `./skill/ship/scripts/release/changelog-merge.js` | CHANGELOG.md dev→main merge helper and post-merge release-section guard (`extractReleaseSection`, `insertReleaseSection`, `mergeReleaseSection`, `guardReleaseSection`; SA-0MVXY0VPC002B0MO) |
+| `./skill/ship/scripts/release/doc-gate.js` | Release documentation gate (`runDocGate`, `classifyItemVerdict`, `resolveAuthorModel`, `guardWorklogImmutability`, `DOC_GATE_EXIT_CODE = 15`) — per-item verdicts from the doc-review completeness stage, then the doc-review editing pass; injectable worklog/git/filesystem/doc-review boundaries (SA-0MXN5RUOQ001KYE1) |
 | `./skill/ship/scripts/release/bump-preflight.js` | Version-bump preflight (read-only): gathers `stage: in_review` release candidates, enriches each with `## Impact`/user story, type, priority and a description excerpt, and renders the review packet with the `patch`/`minor`/`major` outcomes computed by `bump-version.js` (`gatherReleaseCandidates`, `enrichCandidate`, `renderReviewPacket`, `runBumpPreflight`; SA-0MWFVQWGN006G4KA) |
 | `./skill/ship/scripts/release/bump-decision.js` | Pure version-bump decision rules for the evaluation step (`shouldAskProducer`, `buildJustification`, `resolveApproval`, `normaliseProducerDecision`) — no subprocess, no filesystem access, no mutation (SA-0MWFVQX4W0080O86) |
 | `./skill/ship/scripts/release/bump-version.js` | Version bump arithmetic and version-source resolution (`bumpVersion`, `resolveVersionSource`, `writeResolvedVersion`) — the only semver arithmetic in the release path; reused by the preflight |
@@ -87,10 +88,11 @@ removed manually by deleting `.worklog/code-freeze.json`.
 | 12 | Final-validation gate failure — top-level or **uncovered child** `in_review` item(s) have missing/stale/failing audits or a producer-review flag after conservative auto-remediation (children covered by a passing `in_review` parent audit, or excluded because the parent is deleted/non-`in_review`, never block) |
 | 13 | Invalid argument — an unrecognised flag, a missing value, or an invalid/missing `--finish-release <version>`; wrapper usage printed and nothing executed |
 | 14 | No newly-created release tag — the released tag already existed before this run (or the pre-run tag snapshot could not be read); all post-release steps refused |
+| 15 | Documentation gate failure — a release item has `missing`/`partial` documentation reachable from `README.md` after the doc-review editing pass (or the editing pass failed / the author model was unreachable); no merge or post-release step runs |
 
 **Missing-script fail-fast (SA-0MUIVIJFT0009ZNV):** `run-release.js` resolves the canonical release script **before** the gating checks. When no script exists it exits 2 immediately and runs no git or live-`wl` gate commands — keeping the missing-script safety path cheap, deterministic, and free of worklog side effects.
 
-**Argument fail-fast (SA-0MV0PZYMI004SUFR):** `parseReleaseArgs(argv)` validates the wrapper's CLI arguments before the Code Freeze marker, project-root resolution and every gate. `--help`/`-h` print `WRAPPER_USAGE` and exit 0; an unknown flag, a missing value, or an invalid `--finish-release` version exits 13 with usage. Documented wrapper flags (`--dry-run`, `--force`, `--work-item-id`, `--bump`, `--skip-checks`, `--refresh-audits`, `--skip-audit-remediation`, `--finish-release`) keep working, and an unknown flag can never be forwarded to `merge-dev-to-main.sh`.
+**Argument fail-fast (SA-0MV0PZYMI004SUFR):** `parseReleaseArgs(argv)` validates the wrapper's CLI arguments before the Code Freeze marker, project-root resolution and every gate. `--help`/`-h` print `WRAPPER_USAGE` and exit 0; an unknown flag, a missing value, or an invalid `--finish-release` version exits 13 with usage. Documented wrapper flags (`--dry-run`, `--force`, `--work-item-id`, `--bump`, `--skip-checks`, `--skip-doc-review`, `--refresh-audits`, `--skip-audit-remediation`, `--finish-release`) keep working, and an unknown flag can never be forwarded to `merge-dev-to-main.sh`.
 
 **Abnormal-termination fail-closed (MS-0MX6N0WQ6003ZWVW):** a `spawnSync` result with `status: null` means the merge script never produced an exit status — it was killed by a signal (OOM killer, operator kill) or could not be started at all (`EAGAIN`/`ENOMEM` under host pressure). The wrapper used to coerce that into success (`child.status || 0`), so an unrun release printed its timing report, ran the post-release steps (`⚠ Unable to determine released version. Skipping close work items step.`) and exited 0 — leaving the checkout on the orphan `release/dev-to-main-*` branch with a partial bump and none of the timeout recovery. It now distinguishes the two abnormal cases: `ETIMEDOUT` keeps the timeout path (recovery + exit 10), and any other missing status runs the same recovery and exits 1 after naming the signal or spawn error. `tests/unit/test-run-release-timeout-recovery.mjs` pins this deterministically with a release script that kills itself (`kill -9 $$`); the timeout subtests of the same file retry **once** when a run ended through that abnormal path, because their 2 s `SHIP_RELEASE_TIMEOUT_MS` budget is real wall-clock behaviour and a saturated host can fail the spawn before the timeout fires.
 
@@ -242,6 +244,41 @@ immediately with no re-audit attempt. Command boundaries (`getItemsFn`,
 `runCloseCommand`, `dryRun`) are injectable for hermetic tests.
 `--skip-checks` bypasses the gate.
 
+### Documentation gate (exit 15)
+
+`release/doc-gate.js` (SA-0MXN5RUOQ001KYE1, Feature 1 of SA-0MXKAJC83003ZUAT)
+runs after the final-validation sweep and before the merge, inside the Code
+Freeze window. For the release item set (`getCandidateItems()`, reused
+unchanged) it validates each item's shipped capability has a documentation
+entry reachable from `README.md`, judged by the doc-review skill's completeness
+stage. The evidence is derived from the item's description/ACs/`## Impact` plus
+its code surface (`## Key Files`), never from the docs themselves. Each item
+gets a verdict — `documented`, `missing`, `partial` or `not-applicable` (with a
+reason) — plus the satisfying doc file/heading/anchor where present.
+
+`missing` and `partial` block the release with **exit 15**: the merge and the
+entire verified post-release tail never run, and the marker is cleared on both
+success and exit 15. Obviously exempt items (chore/dependency bumps, pure
+internal refactors) are explicitly classified `not-applicable` with a recorded
+reason and are never silently skipped; `not-applicable` without a reason is
+refused. Blocking gaps feed the doc-review editing pass (Feature 2), then the
+blocking items are re-validated — any surviving gap exits 15. A doc-review
+failure, including an unreachable author model (default `Local Proxy/author`,
+overridable via `--model`/`DOC_REVIEW_MODEL`), also exits 15 rather than
+passing. Worklog title/description/acceptance-criteria mutations are refused
+before reaching `wl` (`WorklogImmutabilityError`); only reads, one
+release-scoped work item (`--issue-type task`) and comments are allowed.
+
+`--skip-doc-review` is a wrapper-only, **emergency-only** flag: it skips only
+this gate (Features 1-2), logs a loud warning, is stripped from the merge script
+argv, and leaves every other gate, the merge and the tail running.
+`--skip-checks` continues to bypass every gate, this one included.
+
+Unit tests: `skill/ship/tests/test_doc_gate.mjs` (module boundaries, all
+injected — no live worklog/docs mutation) and
+`tests/unit/test-run-release-doc-gate.mjs` (placement, exit 15, tail
+suppression, bypass scope).
+
 #### Child override / escalation contract (SA-0MUJLWPB10038Z8Q)
 
 A child flagged `needsProducerReview=true` is resolved against its parent's
@@ -283,6 +320,7 @@ the shared `runVerifiedPostReleaseTail()` helper.
 2. **Pre-flight checks** — verifies `gh`, `wl`, clean worktree.
 3. **Critical-priority items check** — aborts with exit 7 if non-terminal critical items exist.
 3.5. **Final-validation sweep** — aborts with exit 12 if any top-level or **uncovered child** `in_review` item has a missing/stale/failing audit or a producer-review flag after conservative auto-remediation. Children covered by a passing `in_review` parent audit, or excluded (parent deleted / not `in_review`), are skipped and reported.
+3.8. **Documentation gate** — per-item documentation validation over `getCandidateItems()` feeds the doc-review editing pass; a surviving `missing`/`partial` verdict aborts with exit 15 before the merge and the post-release tail. `--skip-doc-review` skips only this gate with a loud emergency-only warning.
 4. **Merge commit** — fetch latest dev/main, create `--no-ff` merge commit.
 5. **PR creation** — push to `release/dev-to-main-<timestamp>`, create PR targeting `main`.
 6. **Status check wait & merge** — if the PR has status checks, waits for them to pass (default 10 min), then `gh pr merge --merge --delete-branch`. If the PR has **no** status checks (no CI configured), the merge proceeds immediately. `--force` skips the wait.

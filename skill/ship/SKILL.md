@@ -69,6 +69,9 @@ node $(skill_path ship)/scripts/run-release.js --finish-release <version>
 
 # Operator override: explicit bump, skipping the bump evaluation
 node $(skill_path ship)/scripts/run-release.js --bump minor
+
+# Emergency-only: bypass the documentation gate (loud warning, no other gate skipped)
+node $(skill_path ship)/scripts/run-release.js --skip-doc-review
 ```
 
 ### `--bump` and the version bump evaluation
@@ -110,6 +113,23 @@ audit still blocks. It does **not** bypass the unmerged-branches,
 critical-items, worklog-refs, producer-review or final-validation gates, and is
 not forwarded to the merge script. Typical use: `--refresh-audits` first, then
 `--skip-audit-remediation` so no gate spawns an audit.
+
+### Documentation gate (exit 15) and `--skip-doc-review`
+
+After the final-validation sweep and before the merge, the documentation gate
+(`release/doc-gate.js`) validates each release candidate item (`getCandidateItems()`) against the doc-review skill's completeness stage: its shipped
+capability must have a documentation entry reachable from `README.md`. A
+`missing` or `partial` verdict blocks with **exit 15** and suppresses the merge
+and the whole post-release tail; obviously exempt items (chore/dependency
+bumps, pure internal refactors) are recorded `not-applicable` with a reason,
+never silently skipped. Blocking gaps feed the doc-review editing pass, which
+commits docs to `dev` before the merge; re-validation must still find any
+remaining gap or the gate exits 15. The gate runs inside the Code Freeze window
+and the marker is cleared on both success and exit 15.
+
+`--skip-doc-review` is an **emergency-only** escape: it skips this gate only
+(and the editing pass), logs a loud warning, and is stripped before the merge
+script argv. Every other gate, the merge and the tail still run.
 
 ### Partial-release recovery (`--finish-release <version>`)
 
@@ -195,7 +215,7 @@ evaluation or its approval gate); `--refresh-audits` exits before any bump.
 
 ## Gating
 
-The `release` action runs six gating checks before merging `dev` to `main`.
+The `release` action runs seven gating checks before merging `dev` to `main`.
 Every gate audit is **strict** (`--strict`); a permissive pass never satisfies it.
 Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.md).
 
@@ -227,6 +247,10 @@ Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.m
    ancestor (which blocks), a covered one is a planned override cleared by the
    close step (step 11) — never authorised by status alone. `--dry-run` reports
    without mutating.
+7. **Documentation gate** — exit 15. Per-item documentation validation +
+   doc-review editing pass over the release candidate set; a surviving
+   `missing`/`partial` verdict blocks before the merge and the tail never runs.
+   `--skip-doc-review` is an emergency-only bypass of this gate alone.
 
 All gates bypass with `--skip-checks`. CI is optional: PR checks must pass if
 present; none → merge proceeds.
@@ -260,6 +284,7 @@ Delete the file to clear a stale marker. Schema:
 | 12 | Final-validation gate failure (top-level/uncovered-child audit or producer-review) |
 | 13 | Invalid argument — usage printed, nothing executed |
 | 14 | No newly-created release tag (pre-existed or snapshot unreadable); all post-release steps refused |
+| 15 | Documentation gate failure — a release item has missing/partial documentation reachable from `README.md` after the doc-review editing pass (also the doc-review failure/unreachable-author-model exit) |
 
 **Missing-script fail-fast:** `run-release.js` resolves the canonical release
 script **before** gating; when none exists it exits 2 immediately and runs no
@@ -295,6 +320,10 @@ overrides it. No git mutation happens before the choice is settled.
 2. **Pre-flight checks** — verify `gh`, `wl`, clean worktree.
 3. **Critical-priority items** — exit 7 if non-terminal critical items exist.
 4. **Final validation sweep** — exit 12 (see Gating check 6).
+4b. **Documentation gate** — exit 15: per-item documentation validation feeds
+   the doc-review editing pass; a surviving `missing`/`partial` verdict blocks
+   before the merge and the post-release tail never runs. `--skip-doc-review`
+   skips only this gate with a loud emergency-only warning.
 5. **Merge commit** — fetch dev/main, `--no-ff` merge, then regenerate derived
    files: when `scripts.build` exists, build the merged tree and commit the
    regenerated *tracked* files (`git add -u`; submodule pointers/pins restored).

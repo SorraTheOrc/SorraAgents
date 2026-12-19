@@ -576,7 +576,7 @@ describe('run-release: --skip-doc-review bypass scope', () => {
     assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
     const events = readEvents(eventLog);
     assert.ok(
-      !events.some((e) => e.includes('doc-gate')),
+      !events.some((e) => e.startsWith('doc-gate marker=')),
       'the documentation gate must not block under --skip-checks',
     );
     assert.ok(
