@@ -37,6 +37,9 @@ collect result**
      --timeout 3600 --interval 60 --message "audit SA-XXXX"
    ```
 
+   (If the exit alone is the completion signal, drop `--pattern` — `--pid`
+   completes the wait while `--log` still tails output.)
+
 4. **Collect** the result from the log / exit code and continue.
 
 ## The helper contract
@@ -50,6 +53,12 @@ collect result**
 | Checkpoint file | `--marker <path>` | the file appears |
 | Log pattern | `--log <path> --pattern <regex>` | a new log line matches |
 
+- **`--log` pairing:** `--log <path>` paired with `--pattern <regex>` is a
+  completion marker; `--log` without a `--pattern` **only tails output** and
+  needs `--pid` or `--marker` to supply completion, e.g.
+  `wait_for_job.py --pid "$PID" --log "$LOG" --timeout 3600`. A bare `--log`
+  with no other completion marker is a usage error (exit 2), and `--pattern`
+  requires `--log`.
 - **Heartbeat:** a timestamped progress line is emitted at least once per
   `--interval` (default 60 s), so an operator can `tail -f` the pane and watch
   progress without polling.

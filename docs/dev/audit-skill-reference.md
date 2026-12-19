@@ -85,7 +85,9 @@ launch → prepare other work → **one completion-aware wait with progress** vi
 1. **Wait completion-aware** — `python3 ../../skill/shared/wait_for_job.py
    --pid <pid> --log <log> --timeout 10800 --interval 60 --message
    "audit <work-item-id>"` returns the moment the run exits (and emits a
-   timestamped heartbeat once a minute so the pane shows progress).
+   timestamped heartbeat once a minute so the pane shows progress). Here
+   `--pid` supplies the completion marker and `--log` merely tails output;
+   add `--pattern <regex>` to also complete on a log match.
 2. **Alive check** (between heartbeats, on interest) — `kill -0 <pid>`
    (exit 0 = still running).
 3. **Tail the log** — `tail -50 <log>` and look for the runner's stderr

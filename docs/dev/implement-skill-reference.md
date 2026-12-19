@@ -4880,7 +4880,9 @@ release, batch job), follow this pattern:
    heartbeat at least once per poll interval (tailable in a herdr pane), and
    returns **as soon as** the job's completion marker appears (process exit /
    checkpoint ``--marker`` / ``--log``+``--pattern``), never after a fixed
-   sleep. With ``HERDR_SOCKET_PATH``/``HERDR_PANE_ID`` set it reports
+   sleep. ``--log`` without a paired ``--pattern`` only tails output and needs
+   ``--pid`` or ``--marker`` for completion; a bare ``--log`` is a usage error.
+   With ``HERDR_SOCKET_PATH``/``HERDR_PANE_ID`` set it reports
    ``working``/``blocked`` to the herdr sidebar (silently optional). A
    ``herdr_status`` startup line shows whether sidebar reporting is enabled
    (and for which pane), so an operator can see at a glance why a sidebar is

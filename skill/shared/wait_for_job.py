@@ -11,12 +11,16 @@ Usage::
 
     wait_for_job.py --timeout 3600 --pid 12345
     wait_for_job.py --timeout 3600 --marker /tmp/job.done
+    wait_for_job.py --timeout 3600 --pid 12345 --log /tmp/job.log
     wait_for_job.py --timeout 3600 --log /tmp/job.log --pattern "Audit complete"
     wait_for_job.py --timeout 3600 --pid 12345 --log /tmp/job.log \\
         --pattern "Audit complete" --interval 30 --message "audit SA-XXXX"
 
-At least one completion marker (``--pid`` / ``--marker`` / ``--log``+``--pattern``)
-is required; any marker completing ends the wait. Exit codes: 0 on completion,
+Completion markers are ``--pid``, ``--marker``, and ``--log`` paired with
+``--pattern``; at least one is required and any marker completing ends the
+wait. ``--log`` without a paired ``--pattern`` only tails the job's output and
+needs ``--pid`` or ``--marker`` to supply completion: a bare ``--log`` with no
+completion marker is a usage error (exit 2). Exit codes: 0 on completion,
 1 on timeout, 2 on usage error.
 
 Herdr sidebar: when ``HERDR_SOCKET_PATH`` and ``HERDR_PANE_ID`` are set, the
@@ -532,6 +536,10 @@ def build_parser() -> argparse.ArgumentParser:
                     "heartbeat (SA-0MVCX570P003VLBK).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Exit codes: 0 completed, 1 timeout, 2 usage error.\n"
+               "Completion markers: --pid, --marker, or --log paired with "
+               "--pattern. A --log without --pattern only tails output and needs "
+               "--pid or --marker; a bare --log with no completion marker is a "
+               "usage error.\n"
                "Output: the job's output is tailed by default (explicit --log, or the "
                "--pid process' redirected stdout); see only new lines, capped by "
                "--tail-lines (--no-tail disables).\n"
@@ -545,9 +553,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--marker", action="append", default=[],
                         help="wait until this checkpoint file appears (repeatable)")
     parser.add_argument("--log", action="append", default=[],
-                        help="tail this log file (repeatable)")
+                        help="tail this log file (repeatable); pair with --pattern "
+                             "to also use it as a completion marker — without "
+                             "--pattern it only tails output and needs --pid/--marker")
     parser.add_argument("--pattern", action="append", default=[],
-                        help="regex that marks completion in the matching --log")
+                        help="regex that marks completion in the matching --log "
+                             "(requires --log)")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,
                         help=f"poll interval / heartbeat cadence in seconds "
                              f"(default {DEFAULT_INTERVAL})")
@@ -568,15 +579,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
-    if not (args.pid or args.marker or args.log):
+    if not (args.pid or args.marker or args.log or args.pattern):
         print('error: at least one of --pid, --marker or --log is required',
               file=sys.stderr)
         return EXIT_USAGE
-    if args.log and len(args.log) != len(args.pattern):
-        print("error: --pattern must be provided once per --log", file=sys.stderr)
-        return EXIT_USAGE
     if args.pattern and not args.log:
         print("error: --pattern requires --log", file=sys.stderr)
+        return EXIT_USAGE
+    if args.pattern and len(args.pattern) != len(args.log):
+        print("error: --pattern must be provided once per --log", file=sys.stderr)
+        return EXIT_USAGE
+    if not (args.pid or args.marker or args.pattern):
+        print("error: no completion marker: provide --pid or --marker, or pair "
+              "--log with a completion regex", file=sys.stderr)
         return EXIT_USAGE
     if args.timeout <= 0:
         print("error: --timeout must be positive", file=sys.stderr)

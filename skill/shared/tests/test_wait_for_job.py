@@ -83,9 +83,56 @@ class TestCliContract:
         assert "required" in (result.stderr or "").lower()
 
     def test_log_pattern_requires_matching_log(self):
-        """A --pattern without a corresponding --log is a usage error."""
+        """A --pattern without a corresponding --log is a usage error naming both flags."""
         result = _run(["--pattern", "x", "--timeout", "10"])
         assert result.returncode == EXIT_USAGE
+        assert "--pattern" in result.stderr and "--log" in result.stderr, result.stderr
+
+    def test_pid_with_log_without_pattern_completes_on_pid_exit(self):
+        """--pid + --log (no --pattern) is accepted: tails the log, exits 0 on PID exit."""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "job.log"
+            log.write_text("job started\n")
+            job = _spawn_job("import time; time.sleep(1.5)")
+            try:
+                result = _run(
+                    ["--pid", str(job.pid), "--log", str(log),
+                     "--timeout", "30", "--interval", "1", "--message", "tail job"]
+                )
+                assert result.returncode == EXIT_COMPLETED, result.stderr
+                assert "output: tailing" in result.stdout, result.stdout
+                assert "job started" in result.stdout, result.stdout
+            finally:
+                job.wait(timeout=15)
+
+    def test_log_alone_is_usage_error_naming_missing_marker(self):
+        """--log with no other completion marker is a usage error, not a completion condition."""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "job.log"
+            log.write_text("Audit complete\n")
+            result = _run(["--log", str(log), "--timeout", "10"])
+            assert result.returncode == EXIT_USAGE, result.stdout
+            assert "completion marker" in result.stderr.lower(), result.stderr
+            assert "--pattern" not in result.stderr, result.stderr
+
+    def test_log_with_pattern_still_completes_on_match(self):
+        """--log paired with --pattern keeps completion-on-regex-match behaviour."""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "job.log"
+            log.write_text("starting\nAudit complete\n")
+            result = _run(
+                ["--log", str(log), "--pattern", "Audit complete",
+                 "--timeout", "10", "--interval", "1"]
+            )
+            assert result.returncode == EXIT_COMPLETED, result.stderr
+
+    def test_help_states_log_pattern_rule(self):
+        """--help epilog and --log help state that --log needs --pattern or another marker."""
+        result = _run(["--help"])
+        assert result.returncode == 0, result.stderr
+        out = result.stdout.lower()
+        assert "completion marker" in out, result.stdout
+        assert "--log without --pattern only tails output" in out, result.stdout
 
 
 # ---------------------------------------------------------------------------
