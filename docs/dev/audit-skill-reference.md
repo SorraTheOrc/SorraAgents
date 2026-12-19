@@ -475,6 +475,48 @@ verdict. A prose (un-migrated) report keeps its historical layout byte-for-byte
 — the table-status column and the modified-criteria section appear only when
 table statuses exist.
 
+## Verdict boundary: one shared constant at five guidance sites (WL-0MXMGGPZC009V7RS AC1)
+
+The audit verdict sits on the pass/fail boundary: `partial` blocks closure,
+`adjusted` does not. A criterion whose stated requirement is **not literally
+satisfied** while its underlying intent is met takes `partial`; `adjusted` is
+permitted only when the audit emits an explicit variance justification for the
+difference that goes beyond a restatement of the evidence.
+
+**Single source of truth.** The rule is defined once in
+`audit_runner._VERDICT_BOUNDARY_RULE`, built from its two directional clauses
+`_VERDICT_BOUNDARY_RULE_PARTIAL` and `_VERDICT_BOUNDARY_RULE_ADJUSTED`. Every
+verdict-eliciting prompt interpolates that constant verbatim — no site copies
+the prose — and the prompt-contract test
+`skill/audit/tests/test_audit_runner_verdict_boundary.py` asserts the fragment
+is present at each site, so rewording the rule needs no test edit and dropping
+a site fails.
+
+**The five guidance sites** in `skill/audit/scripts/audit_runner.py`:
+
+- `_phase1_review_children_batched` — Phase 1 batched child screen;
+- `_phase1_review_child_acs` — Phase 1 per-child screen;
+- `_phase1_parent_screening` — Phase 1 parent screen;
+- `_run_batch_phase2` — Phase 2 batched deep analysis;
+- `_run_phase2_deep_analysis` — Phase 2 parent deep analysis.
+
+The rule is also stated for readers in `skill/audit/SKILL.md` § Report format
+→ Verdict guidance.
+
+**Assembler enforcement.** Because guidance still depends on model sampling,
+`_downgrade_unjustified_adjusted` rewrites an `adjusted` verdict whose
+justification is missing or merely restates its evidence to `partial` before
+ready-to-close is computed — see
+[Verdict-boundary downgrade](#verdict-boundary-downgrade-wl-0mxmggpzc009v7rs-ac2ac5).
+
+**Advisory re-audit diff.** After a forced or stale re-audit, a criterion whose
+verdict moved against the stored audit prints
+`Verdict changed vs previous audit:` on stderr and is recorded under
+`## Verdict Changes vs Previous Audit` in the report. The diff is advisory only
+and never changes `readyToClose`; the freshness gate still short-circuits an
+unchanged-content re-audit to the stored report, so the diff appears on the
+forced/stale path only.
+
 ## Verdict-boundary downgrade (WL-0MXMGGPZC009V7RS AC2/AC5)
 
 The audit's pass/fail boundary is enforced by the assembler rather than left to

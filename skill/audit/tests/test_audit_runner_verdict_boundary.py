@@ -700,6 +700,36 @@ class TestDocsDescribeDowngradeReportRow:
         assert "downgraded to `partial`" in text or "downgraded to partial" in text
 
 
+class TestDocsRecordVerdictBoundaryRule:
+    """WL-0MXMRH5YY009UNVP (AC6): reference names the rule's source and sites."""
+
+    def test_reference_doc_names_single_boundary_constant_and_its_clauses(self):
+        text = SKILL_REF.read_text()
+        for constant in (
+            "_VERDICT_BOUNDARY_RULE",
+            "_VERDICT_BOUNDARY_RULE_PARTIAL",
+            "_VERDICT_BOUNDARY_RULE_ADJUSTED",
+        ):
+            assert constant in text, f"missing boundary constant {constant}"
+
+    def test_reference_doc_names_all_five_guidance_sites(self):
+        text = SKILL_REF.read_text()
+        for site in (
+            "_phase1_review_children_batched",
+            "_phase1_review_child_acs",
+            "_phase1_parent_screening",
+            "_run_batch_phase2",
+            "_run_phase2_deep_analysis",
+        ):
+            assert site in text, f"missing boundary guidance site {site}"
+
+    def test_reference_doc_points_to_downgrade_and_advisory_diff(self):
+        text = " ".join(SKILL_REF.read_text().split())
+        assert "_downgrade_unjustified_adjusted" in text
+        assert "Verdict changed vs previous audit:" in text
+        assert "never changes" in text and "readyToClose" in text
+
+
 # ===========================================================================
 # WL-0MXMRHZ2K007LFAL (AC3) — advisory previous-audit verdict diff
 # ===========================================================================
