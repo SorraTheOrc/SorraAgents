@@ -1650,6 +1650,15 @@ COVERED_BY_SKILL_TESTS: dict[str, dict[str, str]] = {
             "skill/audit/tests/test_audit_runner_abort_recovery.py"
         ),
     },
+    "doc-review/scripts/doc_review.py": {
+        "main": (
+            "doc-review CLI: claims via the shared StatusLifecycle context "
+            "manager (which releases any assignee on success, failure and "
+            "restore_on_exit) and never writes --assignee itself; the release "
+            "on both terminal outcomes is asserted by "
+            "skill/doc-review/tests/test_doc_review_cli.py"
+        ),
+    },
     "intake/scripts/intake.py": {
         "cmd_autoplan": (
             "intake closing autoplan pre-check: the skip path releases any "

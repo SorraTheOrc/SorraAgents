@@ -205,6 +205,14 @@ SA-0MT4DFE8Y004J8SP):
 > it is mandatory always-read content; the thresholds were regenerated to the
 > accepted surface. Conscious, recorded revision — the ratchet stays.
 
+> **doc-review skill description note (2026-12-19, SA-0MXKA2863000NP9S):**
+> the new `doc-review` skill adds its 90 B frontmatter description to the
+> startup surface (`skills_prose 2580` → `2670`; `total 25098` → `25188`;
+> `global_agents`, `project_agents` and `skill_implement_md` unchanged).
+> The addition is deliberate — the skill is required by the release
+> documentation gate — so the thresholds were regenerated to the new
+> measured surface. Conscious, recorded revision — the ratchet stays.
+
 ### Implement SKILL.md body gate (SA-0MVYDCUWA001Z8K0)
 
 The implement skill's `SKILL.md` is inlined verbatim into **every**
