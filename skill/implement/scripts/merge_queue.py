@@ -807,7 +807,7 @@ def main(argv: list[str] | None = None) -> int:
     p_drain.add_argument("--base-ref", default="origin/dev")
     p_drain.add_argument("--max-batch", type=int, default=None)
 
-    p_status = sub.add_parser("status", help="Show queue status and metrics")
+    sub.add_parser("status", help="Show queue status and metrics")
 
     args = parser.parse_args(argv)
     repo_root = Path(args.repo_root or os.getcwd())
