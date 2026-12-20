@@ -430,7 +430,6 @@ def test_in_repo_worktree_and_state_are_unchanged(checkouts, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=RED_CROSS_REPO_PATH)
 def test_cross_repo_worktree_is_created_under_the_declared_code_root(
     checkouts, monkeypatch
 ):
@@ -445,7 +444,6 @@ def test_cross_repo_worktree_is_created_under_the_declared_code_root(
     assert worktree.is_relative_to(checkouts.code.resolve()), report
 
 
-@pytest.mark.xfail(strict=True, reason=RED_CROSS_REPO_STATE)
 def test_cross_repo_state_records_the_delivering_root(checkouts, monkeypatch):
     """``.implement_state.json`` records the delivering checkout as
     ``repo_root`` so finish acts on the repository that holds the work."""
@@ -458,7 +456,6 @@ def test_cross_repo_state_records_the_delivering_root(checkouts, monkeypatch):
     assert Path(state["repo_root"]).resolve() == checkouts.code.resolve(), state
 
 
-@pytest.mark.xfail(strict=True, reason=RED_CROSS_REPO_POINT_OF_USE)
 def test_cross_repo_worktree_contains_the_point_of_use_file(
     checkouts, monkeypatch
 ):
@@ -475,7 +472,6 @@ def test_cross_repo_worktree_contains_the_point_of_use_file(
     )
 
 
-@pytest.mark.xfail(strict=True, reason=RED_CROSS_REPO_CONFINEMENT)
 def test_cross_repo_confinement_check_allows_the_delivering_worktree(
     checkouts, monkeypatch, capsys
 ):
@@ -500,7 +496,6 @@ def test_cross_repo_confinement_check_allows_the_delivering_worktree(
     assert Path(payload["worktree"]).resolve() == worktree
 
 
-@pytest.mark.xfail(strict=True, reason=RED_DRIVE_CODE_ROOT_ENV)
 def test_drive_exports_the_code_root_to_the_driven_child(
     checkouts, monkeypatch
 ):
@@ -568,7 +563,6 @@ def test_drive_exports_the_code_root_to_the_driven_child(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=RED_UNRESOLVABLE_REFUSAL)
 def test_unresolvable_code_root_is_refused_with_a_named_reason(
     checkouts, monkeypatch
 ):
@@ -594,7 +588,6 @@ def test_unresolvable_code_root_is_refused_with_a_named_reason(
     ), message
 
 
-@pytest.mark.xfail(strict=True, reason=RED_UNRESOLVABLE_REFUSAL)
 def test_unresolvable_code_root_refusal_leaves_no_side_effects(
     checkouts, monkeypatch
 ):
@@ -614,7 +607,6 @@ def test_unresolvable_code_root_refusal_leaves_no_side_effects(
     assert not statuses or statuses[-1] == "open", recorded.lifecycle.calls
 
 
-@pytest.mark.xfail(strict=True, reason=RED_UNDECLARED_REFUSAL)
 def test_undeclared_cross_repo_item_is_refused_naming_the_missing_key_files(
     checkouts, monkeypatch
 ):
@@ -641,7 +633,6 @@ def test_undeclared_cross_repo_item_is_refused_naming_the_missing_key_files(
     assert not statuses or statuses[-1] == "open", recorded.lifecycle.calls
 
 
-@pytest.mark.xfail(strict=True, reason=RED_DRIVE_REFUSAL)
 def test_drive_spawns_no_session_for_a_refused_child(checkouts, monkeypatch):
     """``phase_drive`` spawns zero session and reports the named refusal for
     an undeclared cross-repo child rather than treating it as a generic

@@ -68,8 +68,10 @@ TITLE = "Worktree base-ref characterisation"
 #: Description whose Key Files are unrelated to the fixture's dirty path, so
 #: the Key-Files-aware dirty-tree gate judges the checkout's changes
 #: irrelevant and lets the phase proceed — the *refresh* still has to skip.
+#: The file exists in the fixture checkout (otherwise the cross-repo gate
+#: would refuse the undeclared item whose Key Files are all absent).
 KEY_FILES_DESCRIPTION = (
-    "## Key Files\n\n- `skill/implement/tests/test_phase_start_base_ref.py`\n"
+    "## Key Files\n\n- `docs/placeholder.md`\n"
 )
 
 
@@ -211,6 +213,7 @@ def build_diverged_base(
 
     seed = gs.init_repo(tmp_path / "seed", default_branch=parent_branch)
     _write(seed, "seed.txt", "seed\n")
+    _write(seed, "docs/placeholder.md", "placeholder\n")
     base = gs.commit_all(seed, "seed commit")
     gs.add_remote(seed, "origin", str(origin))
     gs.run_git(seed, ["push", "-q", "-u", "origin", parent_branch], check=True)

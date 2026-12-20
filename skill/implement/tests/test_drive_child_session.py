@@ -1794,10 +1794,13 @@ class TestPaneSpawnerArgvModelPinning:
         ``WORKLOG_DIR_ENV`` joined the allow-list in SA-0MWROFAG800719G4 so a
         pane-spawned child can resolve its own (possibly foreign) store, the
         same way a headless child's inherited environment does.
+        ``CODE_ROOT_ENV`` joined it with the cross-repo worktree fix so a
+        pane-spawned child resolves the same delivery checkout.
         """
         assert impl_mod.PANE_CHILD_ENV_KEYS == (
             impl_mod.DRIVE_RECURSION_ENV,
             impl_mod.WORKTREE_ENV,
+            impl_mod.CODE_ROOT_ENV,
             impl_mod.WORKLOG_DIR_ENV,
             impl_mod.ENV_LOCK_TOKEN,
         )

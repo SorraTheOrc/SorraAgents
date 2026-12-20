@@ -516,6 +516,11 @@ def test_start_creates_clean_worktree_when_dirty_files_irrelevant(
     run(["git", "config", "user.email", "test@test.com"])
     run(["git", "config", "user.name", "Test"])
     (repo / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    # The declared Key File exists in the checkout (an in-repo item); the
+    # cross-repo gate would otherwise refuse the undeclared all-absent item.
+    key_file = repo / "skill" / "implement" / "scripts" / "implement.py"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text("# stub\n", encoding="utf-8")
     run(["git", "add", "-A"])
     run(["git", "commit", "-m", "init"])
     run(["git", "branch", "dev"])

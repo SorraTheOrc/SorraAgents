@@ -96,6 +96,12 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # imports is_code_freeze_active from it at module load.
     real_cf = (_REPO_ROOT / "skill" / "shared" / "code_freeze.py").read_text()
     (skill_pkg / "shared" / "code_freeze.py").write_text(real_cf)
+    # Provide the shared code-root declaration reader (WL-0MXN5KOS4003B0N6) —
+    # implement.py imports resolve_code_root from it at module load.
+    real_cr_root = (
+        _REPO_ROOT / "skill" / "shared" / "code_root.py"
+    ).read_text()
+    (skill_pkg / "shared" / "code_root.py").write_text(real_cr_root)
     # Provide the shared Key-Files parser (SA-0MX0G2M2J006XYQV) — implement.py
     # imports the dirty-tree classifier's parser/overlap helpers from it at
     # module load, and ``shared.concurrent_actor`` reuses it for path

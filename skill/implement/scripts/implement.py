@@ -42,6 +42,10 @@ Optional flags:
                             finalisation without it
   --parent-branch <branch>  Override parent branch (default: dev)
   --worktree-path <path>    Override worktree path
+  --code-root <path>        Explicit delivery-repository root for `start`,
+                            `parent` and `drive` (precedence: flag >
+                            IMPLEMENT_CODE_ROOT > ## Code Root declaration >
+                            worklog checkout)
   --allow-orphaned-stashes   Acknowledge orphaned-stash warning and proceed
   --max-child-sessions N    Max fresh sessions per child when driving (default: 1)
   --finish-attempt-limit N  Max failing finish executions per child when driving
@@ -65,6 +69,12 @@ Environment:
                             in `finish` (default 900 = 15 min; 0 = fail fast).
                             The wait reports the holder and proceeds as soon as
                             the holder releases.
+  IMPLEMENT_CODE_ROOT       Delivery-repository root for `start`/`parent`/
+                            `drive` when higher precedence rungs are absent
+                            (precedence: --code-root > IMPLEMENT_CODE_ROOT >
+                            ## Code Root declaration > worklog checkout).
+                            Exported to driven children alongside
+                            IMPLEMENT_WORKTREE_PATH.
   IMPLEMENT_DRIVE_PI_BIN    Pi executable used to spawn child sessions (default: pi)
   IMPLEMENT_DRIVE_PROVIDER  Explicit child-session provider for `drive`; must be
                             set together with IMPLEMENT_DRIVE_MODEL. Resolved
@@ -133,6 +143,14 @@ from import_guard import guard_shared_import
 
 try:
     from shared.code_freeze import is_code_freeze_active
+    from shared.code_root import (
+        ENV_VAR as CODE_ROOT_ENV,
+    )
+    from shared.code_root import (
+        SOURCE_WORKLOG_CHECKOUT,
+        extract_code_root_from_description,
+        resolve_code_root,
+    )
     from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
@@ -487,6 +505,11 @@ WORKTREE_ENV = "IMPLEMENT_WORKTREE_PATH"
 #: ``--worklog-dir`` fallback with precedence **flag > env > cwd**; it scopes
 #: store *resolution* only — ``wl sync`` semantics are unchanged.
 WORKLOG_DIR_ENV = "WL_WORKLOG_DIR"
+#: Named refusal reasons for the cross-repo worktree gate. The shared reader's
+#: own reasons (``not_a_git_root``, ``path_not_found``, ``relative_path``,
+#: ``multiple_paths``, ``empty_declaration``) pass through unchanged; the
+#: undeclared-key-files case has this implement-side reason.
+REASON_KEY_FILES_ABSENT = "key_files_absent_from_worklog_checkout"
 #: Explicit opt-in for the Herdr pane-driven transport (``--pane-sessions`` is
 #: the CLI equivalent). Same ``"1"``-style convention as
 #: :data:`DRIVE_RECURSION_ENV`. Absent/off keeps the headless ``pi -p`` path,
@@ -508,7 +531,11 @@ PANE_CLIENT_TIMEOUT_SLACK = 60.0
 #: environment is never forwarded through ``pane split --env`` (leaked
 #: secrets in argv, noise).
 PANE_CHILD_ENV_KEYS = (
-    DRIVE_RECURSION_ENV, WORKTREE_ENV, WORKLOG_DIR_ENV, ENV_LOCK_TOKEN,
+    DRIVE_RECURSION_ENV,
+    WORKTREE_ENV,
+    CODE_ROOT_ENV,
+    WORKLOG_DIR_ENV,
+    ENV_LOCK_TOKEN,
 )
 #: The driving session's identity, which must never reach a child pane: the
 #: child starts its own clean session (``_child_session_env`` removes them).
@@ -3843,6 +3870,7 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
     verdict: dict[str, Any] = {
         "allowed": False,
         "worktree": raw_declared,
+        "code_root": os.environ.get(CODE_ROOT_ENV),
         "cwd": resolved.as_posix(),
         "checkout_root": None,
         "repo_root": None,
@@ -5359,8 +5387,31 @@ def _prelock_full_suite_failure_message(
     )
 
 
+def _worktree_git_cwd(worktree_path: str, cwd: str | None = None) -> str | None:
+    """Return the git checkout *worktree_path* must be created in.
+
+    A cross-repo item's worktree lives under the delivering checkout, which is
+    not necessarily the process cwd. The path itself names the checkout: its
+    nearest existing ancestor resolves to a git working-tree root. When that
+    ancestor is not inside any repository (e.g. a synthetic temp path), return
+    ``None`` so ``run_cmd`` keeps the historical cwd behaviour.
+    """
+    if cwd:
+        return cwd
+    probe = _nearest_existing_dir(Path(worktree_path).expanduser())
+    if probe is None:
+        return None
+    root = _get_repo_root(str(probe))
+    if root and _is_working_tree_root(root):
+        return root
+    return None
+
+
 def git_worktree_add(
-    branch: str, worktree_path: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+    branch: str,
+    worktree_path: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+    cwd: str | None = None,
 ) -> bool:
     """Create a new git worktree from a parent branch.
 
@@ -5372,19 +5423,24 @@ def git_worktree_add(
             (``refs/remotes/origin/dev``). ``--track`` still records
             ``branch.<new>.merge = refs/heads/<parent>``, so ``finish``'s
             push-to-``dev`` path is unchanged.
+        cwd: Optional repository root to run git in (defaults to the checkout
+            containing *worktree_path*, else the process cwd).
 
     Returns:
         True if the worktree was created.
     """
     result = run_cmd(
         ["git", "worktree", "add", "--track", "-b", branch, worktree_path, parent_branch],
+        cwd=_worktree_git_cwd(worktree_path, cwd),
         check=False,
         timeout=120,
     )
     return result.returncode == 0
 
 
-def git_worktree_attach(branch: str, worktree_path: str) -> bool:
+def git_worktree_attach(
+    branch: str, worktree_path: str, cwd: str | None = None
+) -> bool:
     """Create a worktree by attaching an **existing** branch.
 
     Unlike :func:`git_worktree_add` this never passes ``-b``, so the branch
@@ -5396,12 +5452,15 @@ def git_worktree_attach(branch: str, worktree_path: str) -> bool:
     Args:
         branch: Name of the existing local branch.
         worktree_path: Path for the worktree directory.
+        cwd: Optional repository root to run git in (defaults to the checkout
+            containing *worktree_path*, else the process cwd).
 
     Returns:
         True if the worktree was created.
     """
     result = run_cmd(
         ["git", "worktree", "add", worktree_path, branch],
+        cwd=_worktree_git_cwd(worktree_path, cwd),
         check=False,
         timeout=120,
     )
@@ -15318,6 +15377,147 @@ def phase_plan(
     return report
 
 
+def _worklog_checkout_root() -> str:
+    """Return the worklog checkout root (the main checkout, never a worktree)."""
+    return _get_repo_root() or str(Path.cwd().resolve())
+
+
+def _resolve_code_root_for_item(
+    work_item: Mapping[str, Any] | None,
+    flag: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the delivery checkout for *work_item* via shared/code_root.py.
+
+    Precedence is the shared reader's exactly: explicit *flag* >
+    ``IMPLEMENT_CODE_ROOT`` > the item's ``## Code Root`` declaration > the
+    worklog checkout. The last rung is normalised to implement's worklog
+    checkout (the main checkout root), because the shared reader's fallback is
+    the git toplevel of the current directory and ``start`` may resume from
+    inside a linked worktree.
+
+    When the resolved source is the worklog-checkout fallback, the item's Key
+    Files are used **only** to detect an undeclared cross-repo item: if a
+    ``## Key Files`` section exists and none of its paths exist in the worklog
+    checkout, the result is a named rejection. An item with no Key Files
+    section, or one whose Key Files are present, is unaffected.
+
+    Args:
+        work_item: The fetched work-item dict (its description carries the
+            ``## Code Root`` / ``## Key Files`` declarations).
+        flag: Optional explicit ``--code-root`` value.
+
+    Returns:
+        The shared reader's structured dict, extended with
+        ``worklog_checkout`` and (for undeclared Key-File misses)
+        ``missing_key_files``.
+    """
+    description = str((work_item or {}).get("description") or "")
+    resolved = dict(resolve_code_root(flag=flag, description=description))
+    worklog_root = _worklog_checkout_root()
+    resolved["worklog_checkout"] = worklog_root
+    if resolved.get("source") == SOURCE_WORKLOG_CHECKOUT:
+        shared_fallback = resolved.get("code_root")
+        # The fallback rung is the worklog checkout: implement knows it as
+        # the main checkout root even when invoked from a linked worktree.
+        resolved["code_root"] = worklog_root
+        resolved["error"] = None
+        resolved["reason"] = None
+        key_files = extract_key_files_from_description(description)
+        if key_files:
+            probe_root = Path(shared_fallback or worklog_root)
+            present = [
+                path
+                for path in key_files
+                if (probe_root / path).exists()
+            ]
+            if not present:
+                resolved["code_root"] = None
+                resolved["reason"] = REASON_KEY_FILES_ABSENT
+                resolved["missing_key_files"] = key_files
+                resolved["error"] = (
+                    "no Code Root declared and the item's Key Files are "
+                    f"absent from the worklog checkout {probe_root}: "
+                    + ", ".join(key_files)
+                )
+    return resolved
+
+
+def _declared_code_root_text(description: str, flag: str | None = None) -> str:
+    """Describe the declared code-root input for a refusal message."""
+    if flag is not None and str(flag).strip():
+        return f"--code-root {flag}"
+    env_value = os.environ.get(CODE_ROOT_ENV)
+    if env_value is not None and str(env_value).strip():
+        return f"{CODE_ROOT_ENV}={env_value}"
+    declaration = extract_code_root_from_description(description)
+    if declaration is None:
+        return "absent (no ## Code Root declaration)"
+    if not declaration:
+        return "empty ## Code Root declaration"
+    return f"## Code Root {declaration}"
+
+
+def _cross_repo_refusal(
+    work_item_id: str,
+    resolved: Mapping[str, Any],
+    description: str,
+    flag: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build the named cross-repo refusal verdict and actionable message."""
+    reason = str(resolved.get("reason") or "unresolved_code_root")
+    declared = _declared_code_root_text(description, flag)
+    missing = list(resolved.get("missing_key_files") or [])
+    worklog_root = str(
+        resolved.get("worklog_checkout") or _worklog_checkout_root()
+    )
+    missing_text = ", ".join(missing) if missing else "(none)"
+    remedy = (
+        "declare the delivering checkout in the work item's `## Code Root` "
+        "section, or pass `--code-root <path>` (or set "
+        f"{CODE_ROOT_ENV}) to the absolute path of the git working-tree root "
+        "that holds the item's Key Files, then re-run"
+    )
+    message = (
+        f"Cross-repo refusal for {work_item_id}: cannot resolve the delivery "
+        f"repository (reason={reason}). Declared code root: {declared}. "
+        f"Key Files absent from the worklog checkout {worklog_root}: "
+        f"{missing_text}. Remedy: {remedy}."
+    )
+    verdict = {
+        "reason": reason,
+        "work_item_id": work_item_id,
+        "declared": declared,
+        "missing_key_files": missing,
+        "worklog_checkout": worklog_root,
+        "source": str(resolved.get("source") or ""),
+        "error": str(resolved.get("error") or ""),
+        "remedy": remedy,
+    }
+    return verdict, message
+
+
+def _refuse_cross_repo(
+    report: dict[str, Any],
+    work_item_id: str,
+    resolved: Mapping[str, Any],
+    description: str,
+    flag: str | None = None,
+) -> str:
+    """Record the cross-repo refusal on *report*; return the message."""
+    verdict, message = _cross_repo_refusal(
+        work_item_id, resolved, description, flag
+    )
+    report["success"] = False
+    report["message"] = message
+    report["cross_repo_refusal"] = verdict
+    report["code_root"] = None
+    report["code_root_source"] = verdict.get("source", "")
+    if flag:
+        report["code_root_flag"] = flag
+    LOG.error(message)
+    return message
+
+
 def phase_start(
     work_item_id: str,
     json_output: bool = False,
@@ -15328,6 +15528,7 @@ def phase_start(
     verbose: bool = False,
     force: bool = False,
     verification_only: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Phase 1: Setup the implementation environment.
 
@@ -15367,6 +15568,9 @@ def phase_start(
         verification_only: Record the verification-only finalisation opt-in in
             the state file so ``finish`` can finalise an item that produces no
             commit (SA-0MW74IJWI009NRZ1 AC3).
+        code_root: Explicit delivery-repository root (``--code-root``). The
+            worktree is created there and the resolved root is recorded as the
+            state ``repo_root``; resolution follows shared/code_root.py.
 
     Returns:
         Dict with result information.
@@ -15468,6 +15672,7 @@ def phase_start(
             verification_only=verification_only,
             no_refactor=no_refactor,
             verbose=verbose,
+            code_root=code_root,
         )
     except Exception as exc:  # noqa: BLE001 - release the claim, then report
         # The claim is written before this point, so an *unexpected* failure
@@ -15509,6 +15714,7 @@ def _phase_start_locked(
     verification_only: bool = False,
     no_refactor: bool = False,
     verbose: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Steps 3-9 of :func:`phase_start`, executed under the child lock.
 
@@ -15809,6 +16015,36 @@ def _phase_start_locked(
     title = work_item.get("title", work_item_id)
     slug = slug_from_title(title)
 
+    # ── Step 6.02: Resolve the delivery checkout (cross-repo gate) ──
+    # The worktree must be created in the checkout that holds the item's code,
+    # not blindly in the worklog's checkout. Resolution uses only the shared
+    # reader (flag > IMPLEMENT_CODE_ROOT > ## Code Root > worklog checkout);
+    # an unusable declaration or an undeclared cross-repo item is refused
+    # here, before any worktree/branch is created, and the claim is released.
+    resolved_code_root = _resolve_code_root_for_item(work_item, code_root)
+    if resolved_code_root.get("error"):
+        message = _refuse_cross_repo(
+            report,
+            work_item_id,
+            resolved_code_root,
+            str(work_item.get("description") or ""),
+            code_root,
+        )
+        try:
+            StatusLifecycle.update_status(work_item_id, "open", assignee="")
+        except RuntimeError:
+            LOG.error("Failed to reset work item %s status to open", work_item_id)
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {message}\n")
+        return report
+    repo_root = str(Path(resolved_code_root["code_root"]).resolve())
+    report["code_root"] = repo_root
+    report["code_root_source"] = resolved_code_root.get("source", "")
+    if code_root:
+        report["code_root_flag"] = code_root
+
     # ── Step 6.05: Safety gate (dirty working tree, Key-Files-aware) ──
     # Deferred until after the work item is fetched so a dirty main checkout
     # can be judged against the description's Key Files section
@@ -15955,7 +16191,9 @@ def _phase_start_locked(
     # same per-repository lock a concurrent ``finish`` holds
     # (SA-0MVPZG3IQ009IJMO) — bounded, fail-open: a held lock skips the
     # refresh rather than blocking or failing the start.
-    repo_root = _get_repo_root() or str(Path.cwd().resolve())
+    # ``repo_root`` is the delivery root resolved in Step 6.02; never
+    # recompute it from cwd here (a cross-repo item's worktree and state
+    # belong to it).
 
     # ── Step 6.6: Fail-open self-referential-upstream warning (AC2/AC3) ─
     # A long-lived branch tracking itself makes `git pull` a silent no-op
@@ -16228,7 +16466,7 @@ def _phase_start_locked(
     # failure is fail-open the worktree would silently keep an uninitialised
     # submodule that cannot build. Best-effort: a warning on failure, never
     # fatal (SA-0MSN52GGN002B0AZ).
-    submodules_initialised = _ensure_submodules(abs_wt_path, _get_repo_root())
+    submodules_initialised = _ensure_submodules(abs_wt_path, repo_root)
     # Then re-sync every submodule checkout to the gitlink this worktree's
     # ``HEAD`` records (RISE-0MX62RNN4006XX1M). ``start`` reuses a resumed
     # worktree as-is and initialisation is best-effort and silent: it repairs
@@ -16255,7 +16493,7 @@ def _phase_start_locked(
     # without manual setup, and report whether the shared workspace package
     # resolves inside the worktree. Never fatal: the link step stays
     # best-effort (SA-0MSGS763C006SM1B, SA-0MVPI400Y001FOM1).
-    node_modules_report = _prepare_node_modules(abs_wt_path, _get_repo_root())
+    node_modules_report = _prepare_node_modules(abs_wt_path, repo_root)
     report["steps"]["node_modules"] = node_modules_report
     report["shared_resolution_ok"] = node_modules_report["shared_resolution_ok"]
     report["shared_resolution"] = node_modules_report["shared_resolution"]
@@ -16277,7 +16515,7 @@ def _phase_start_locked(
     # worktree resolve dependencies. Best-effort: never fatal
     # (OSL-0MUFG3PJA00379CT). Runs after submodule init so a gitlink is never
     # handed a symlink it cannot clone over (SA-0MVTOR53E003IIEQ).
-    _ensure_nested_node_modules_symlinks(abs_wt_path, _get_repo_root())
+    _ensure_nested_node_modules_symlinks(abs_wt_path, repo_root)
 
     # Ensure the worktree's workspace shared package is built and fresh
     # (producer decision Q2=A: freshness-based, unconditional on the change
@@ -16287,7 +16525,7 @@ def _phase_start_locked(
     # failure is recorded as ONE actionable diagnostic, never a fatal start
     # error (SA-0MWHUVJFO009R9EC).
     shared_build_report = _ensure_shared_build(
-        abs_wt_path, _get_repo_root(), resolution_check
+        abs_wt_path, repo_root, resolution_check
     )
     report["steps"]["shared_build"] = shared_build_report
     report["shared_build"] = shared_build_report
@@ -19666,6 +19904,7 @@ def _invoke_implement(
     no_refactor: bool = False,
     verbose: bool = False,
     parse_on_failure: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any] | None:
     """Run an implement phase as a subprocess and parse JSON output.
 
@@ -19679,6 +19918,9 @@ def _invoke_implement(
             worktree-placement guard — is surfaced to the caller instead of a
             generic error). Callers that gate on the ``None`` sentinel (start,
             finish) must leave this ``False``.
+        code_root: Resolved delivery-repository root for the subprocess. When
+            provided it is passed as ``--code-root`` and exported as
+            ``IMPLEMENT_CODE_ROOT`` so the child resolves the same root.
 
     Returns:
         Parsed JSON result dict on success (exit code 0), or ``None``
@@ -19691,6 +19933,8 @@ def _invoke_implement(
         flags.append("--no-refactor")
     if verbose:
         flags.append("-v")
+    if code_root:
+        flags.extend(["--code-root", str(code_root)])
     cmd = _build_implement_cmd(action, work_item_id, extra_flags=flags)
     LOG.debug("Subprocess: %s", " ".join(cmd))
     repo_root = _get_repo_root() or str(Path.cwd())
@@ -19702,6 +19946,8 @@ def _invoke_implement(
     token = _child_lock_token(env)
     if token:
         env[ENV_LOCK_TOKEN] = token
+    if code_root:
+        env[CODE_ROOT_ENV] = str(code_root)
     try:
         result = subprocess.run(
             cmd,
@@ -19769,6 +20015,7 @@ def phase_parent(
     no_refactor: bool = False,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     verbose: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Phase: implement a parent work item by recursing into its children.
 
@@ -19829,6 +20076,8 @@ def phase_parent(
         no_refactor: If True, skip the refactor step for started children.
         parent_branch: Parent branch for child worktrees.
         verbose: Enable verbose logging.
+        code_root: Explicit delivery-repository root (``--code-root``)
+            applied to every child's resolution.
 
     Returns:
         Dict with the recursion plan: per-child classifications, the next
@@ -19845,6 +20094,10 @@ def phase_parent(
         "children": [],
         "message": "",
     }
+    if code_root:
+        report["code_root"] = code_root
+        report["code_root_source"] = "flag"
+        report["code_root_flag"] = code_root
 
     # ── Step 1: Validate work item ID ──────────────────────────────
     if not WORK_ITEM_ID_PATTERN.match(work_item_id):
@@ -20575,9 +20828,39 @@ def phase_parent(
             "Auto-implementing blocker %s for blocked child %s of %s...",
             bid, cid, work_item_id,
         )
+        blocker_item = wl_show(bid) or {}
+        blocker_resolution = _resolve_code_root_for_item(
+            blocker_item, code_root
+        )
+        if blocker_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                bid,
+                blocker_resolution,
+                str(blocker_item.get("description") or ""),
+                code_root,
+            )
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            report["next_child"] = bid
+            report["children_processed"] = child_results
+            wl_add_comment(
+                cid,
+                f"Auto-implement of blocker {bid} refused (cross-repo): "
+                f"{refusal_message}",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {refusal_message}\n")
+            return report
+        report["code_root"] = blocker_resolution["code_root"]
+        report["code_root_source"] = blocker_resolution.get("source", "")
+        report["auto_implemented_code_root"] = blocker_resolution["code_root"]
         start_result = _invoke_implement(
             "start", bid, no_refactor=no_refactor, verbose=verbose,
             parse_on_failure=True,
+            code_root=blocker_resolution["code_root"],
         )
         if start_result is None or not start_result.get("success", False):
             reason_text = ""
@@ -20894,11 +21177,33 @@ def phase_parent(
                 + _startable_again_note(cid, worktree_path),
             )
 
-        # No worktree — start the child in its own subprocess.
+        # No worktree — start the child in its own subprocess. Resolve the
+        # child's delivery checkout first with the same shared-reader rule
+        # `start`/`drive` use, so a refused child starts nothing and is
+        # reported as a named cross-repo verdict rather than a generic failure.
+        child_resolution = _resolve_code_root_for_item(child, code_root)
+        if child_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                cid,
+                child_resolution,
+                str(child.get("description") or ""),
+                code_root,
+            )
+            report["next_child"] = cid
+            report["children_processed"] = child_results
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {refusal_message}\n")
+            return report
+        report["code_root"] = child_resolution["code_root"]
+        report["code_root_source"] = child_resolution.get("source", "")
         LOG.info("Starting child %s of parent %s...", cid, work_item_id)
         start_result = _invoke_implement(
             "start", cid, no_refactor=no_refactor, verbose=verbose,
             parse_on_failure=True,
+            code_root=child_resolution["code_root"],
         )
         if start_result is None or not start_result.get("success", False):
             if (
@@ -21206,6 +21511,7 @@ def _child_session_env(
     base: dict[str, str] | None = None,
     worktree_path: str | None = None,
     work_item_id: str | None = None,
+    code_root: str | None = None,
 ) -> dict[str, str]:
     """Build the environment for a driven child session.
 
@@ -21213,8 +21519,10 @@ def _child_session_env(
     parent session's identity so the child starts its own clean session,
     propagates the per-child lock ownership token, (when *worktree_path* is
     given) injects ``IMPLEMENT_WORKTREE_PATH`` so the child can verify its
-    worktree root before its first edit, and (when *work_item_id* is given)
-    injects ``WL_WORKLOG_DIR`` with the store owning that work item
+    worktree root before its first edit, (when *code_root* is given) injects
+    ``IMPLEMENT_CODE_ROOT`` so descendant phases resolve the same delivery
+    checkout without re-parsing the declaration, and (when *work_item_id* is
+    given) injects ``WL_WORKLOG_DIR`` with the store owning that work item
     (SA-0MWROFAG800719G4).
 
     The store is resolved for *work_item_id* through the shared
@@ -21232,6 +21540,8 @@ def _child_session_env(
             exported as ``IMPLEMENT_WORKTREE_PATH``.
         work_item_id: The driven child's work item id. When provided, its
             owning store is resolved and exported as ``WL_WORKLOG_DIR``.
+        code_root: Resolved delivery-repository root. When provided, exported
+            as ``IMPLEMENT_CODE_ROOT``.
 
     Returns:
         A new environment mapping for the child process.
@@ -21249,6 +21559,8 @@ def _child_session_env(
         env[ENV_LOCK_TOKEN] = token
     if worktree_path:
         env[WORKTREE_ENV] = worktree_path
+    if code_root:
+        env[CODE_ROOT_ENV] = code_root
     if work_item_id:
         try:
             store = resolve_worklog_dir(work_item_id)
@@ -24439,6 +24751,7 @@ def _revalidate_child_startable(
     parent_id: str = "",
     auto_implement_owner: str = "",
     agent: str = "",
+    item_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Re-fetch a reported ``next_child`` and decide whether it may spawn.
 
@@ -24513,6 +24826,11 @@ def _revalidate_child_startable(
         "reason": "",
     }
     child = wl_show(child_id) or {}
+    if item_out is not None and child:
+        # Optional out-parameter so a caller (``phase_drive``) can reuse the
+        # item this single pre-spawn fetch already paid for instead of calling
+        # ``wl_show`` a second time.
+        item_out.update(child)
     if not child:
         verdict["reason"] = (
             "the child could not be re-fetched; failing open so a transient "
@@ -24808,6 +25126,7 @@ def phase_drive(
     finalise_stranded: bool = False,
     finalise_child: Callable[..., dict[str, Any]] | None = None,
     resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Phase: drive every child of a parent to a terminal state in one call.
 
@@ -24956,6 +25275,9 @@ def phase_drive(
             that owns its transport; a run whose transport is injected
             (``spawn_session``/``pane_client``) owns its own model and is not
             pre-validated (SA-0MWOVCA0Z006RPIP).
+        code_root: Explicit delivery-repository root (``--code-root``) applied
+            to every child's resolution and exported to the spawned session as
+            ``IMPLEMENT_CODE_ROOT``.
 
     Returns:
         Report dict with per-child results, sessions spawned, whether the
@@ -25045,6 +25367,10 @@ def phase_drive(
         "model_resolution": None,
         "message": "",
     }
+    if code_root:
+        report["code_root"] = code_root
+        report["code_root_source"] = "flag"
+        report["code_root_flag"] = code_root
 
     # ── Recursion guard: a driven child session must not drive again ──
     if os.environ.get(DRIVE_RECURSION_ENV) == "1":
@@ -25157,7 +25483,7 @@ def phase_drive(
             # generic "parent failed" message.
             return _invoke_implement(
                 action, wid, no_refactor=no_refactor, verbose=verbose,
-                parse_on_failure=True,
+                parse_on_failure=True, code_root=code_root,
             )
     else:
         runner = parent_runner
@@ -25456,6 +25782,25 @@ def phase_drive(
 
         if parent_report.get("success") is False:
             failed_cid = parent_report.get("next_child")
+            if parent_report.get("cross_repo_refusal"):
+                # The parent phase refused the child's delivery checkout; carry
+                # the named verdict through verbatim and spawn no session.
+                report["cross_repo_refusal"] = parent_report[
+                    "cross_repo_refusal"
+                ]
+                report["success"] = False
+                report["parent_advanced"] = False
+                report["message"] = parent_report.get(
+                    "message",
+                    f"Cross-repo refusal for child {failed_cid}.",
+                )
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                if failed_cid:
+                    report["next_child"] = failed_cid
+                LOG.error("%s", report["message"])
+                break
             if (
                 parent_report.get("stop_reason")
                 == STOP_REASON_OPERATOR_ACTION
@@ -25952,12 +26297,14 @@ def phase_drive(
         auto_owner = ""
         if current_auto_entry is not None:
             auto_owner = auto_resumed_item or work_item_id
+        revalidated_item: dict[str, Any] = {}
         revalidation = _revalidate_child_startable(
             child_id,
             children,
             parent_id=work_item_id,
             auto_implement_owner=auto_owner,
             agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
+            item_out=revalidated_item,
         )
         report["revalidated_children"].append(revalidation)
         if not revalidation["startable"]:
@@ -26058,6 +26405,44 @@ def phase_drive(
             report["failed_child"] = child_id
             break
 
+        # Resolve the child's delivery checkout with the same shared-reader
+        # rule `start`/`parent` use (flag > env > declaration > worklog
+        # checkout). An unresolvable or undeclared cross-repo child is refused
+        # here, before any lock or session is created, and the named verdict
+        # is carried in the drive report.
+        child_item = revalidated_item
+        if not child_item:
+            child_item = next(
+                (
+                    c for c in children
+                    if str(c.get("id", "")) == str(child_id)
+                ),
+                {},
+            )
+        child_resolution = _resolve_code_root_for_item(child_item, code_root)
+        if child_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                child_id,
+                child_resolution,
+                str(child_item.get("description") or ""),
+                code_root,
+            )
+            report["parent_advanced"] = False
+            report["children_processed"] = parent_report.get(
+                "children_processed", []
+            )
+            if current_auto_entry is not None:
+                current_auto_entry["outcome"] = "ineligible"
+                release = _release_auto_blocker_claim(child_id)
+                if release.get("released"):
+                    report["claim_release"] = release
+            LOG.error("%s", refusal_message)
+            break
+        resolved_code_root = str(child_resolution["code_root"])
+        report["code_root"] = resolved_code_root
+        report["code_root_source"] = child_resolution.get("source", "")
+
         attempts[child_id] = attempts.get(child_id, 0) + 1
         if attempts[child_id] > max_child_sessions:
             report["message"] = (
@@ -26132,6 +26517,7 @@ def phase_drive(
             env = _child_session_env(
                 worktree_path=worktree_path,
                 work_item_id=child_id,
+                code_root=resolved_code_root,
             )
             # Refresh the session baseline at the spawn boundary so every
             # write this session makes is attributable on the next parent
@@ -26167,6 +26553,7 @@ def phase_drive(
         entry = {
             "id": child_id,
             "worktree_path": worktree_path,
+            "code_root": resolved_code_root,
             "attempt": attempts[child_id],
             "result": "finished" if spawn_result.get("success") else "failed",
             "reason": spawn_result.get("reason", ""),
@@ -28122,6 +28509,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override worktree path",
     )
     parser.add_argument(
+        "--code-root",
+        default=None,
+        help=(
+            "Explicit delivery-repository root for start/parent/drive. "
+            f"Precedence: --code-root > {CODE_ROOT_ENV} > the work item's "
+            "## Code Root declaration > the worklog checkout. The worktree is "
+            "created under this root and it is recorded as the state "
+            "repo_root."
+        ),
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Enable verbose logging",
@@ -28309,6 +28707,7 @@ def _main(argv: list[str] | None = None) -> int:
                 verbose=args.verbose,
                 force=args.allow_orphaned_stashes,
                 verification_only=args.verification_only,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     elif args.action == "finish":
@@ -28349,6 +28748,7 @@ def _main(argv: list[str] | None = None) -> int:
                 no_refactor=args.no_refactor,
                 parent_branch=args.parent_branch,
                 verbose=args.verbose,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     elif args.action == "drive":
@@ -28366,6 +28766,7 @@ def _main(argv: list[str] | None = None) -> int:
                 finalise_stranded=args.finalise_stranded,
                 pane_sessions=args.pane_sessions,
                 focus=args.focus,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     else:
