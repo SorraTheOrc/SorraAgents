@@ -349,9 +349,7 @@ def compute_input_hash(worktree_path: str) -> dict[str, Any] | None:
     build_config = _hash_build_config(root, shared)
     if sources is None or lockfiles is None or build_config is None:
         return None
-    raw = "\0".join(
-        (KEY_NAMESPACE, sources, lockfiles, build_config, toolchain)
-    )
+    raw = f"{KEY_NAMESPACE}\0{sources}\0{lockfiles}\0{build_config}\0{toolchain}"
     key = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:KEY_LENGTH]
     return {
         "key": key,
