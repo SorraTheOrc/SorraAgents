@@ -34,9 +34,12 @@ import functools
 import json
 import logging
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
@@ -2116,3 +2119,330 @@ class TestPhaseDriveChildStoreResolution:
             "WL-FOREIGNCHILD": str(stores["WL-FOREIGNCHILD"]),
             "SA-SAMECHILD": str(stores["SA-SAMECHILD"]),
         }
+
+
+# ---------------------------------------------------------------------------
+# Driven-child store resolution — end to end with the real ``wl`` CLI
+# (SA-0MWROFAG800719G4 AC1/AC2/AC3/AC5/AC6)
+# ---------------------------------------------------------------------------
+# The unit tests above pin ``_child_session_env`` with the resolver patched.
+# These tests exercise the *real* seam: a real host git repo with a managed
+# git worktree (carrying the repo-tracked ``.worklog/config.yaml``) plus a
+# real sibling foreign repo with its own initialised store.
+# ``_child_session_env`` is built from the real prefix-to-sibling resolver,
+# then the real ``wl`` CLI is run from the host worktree with that env:
+#
+#   * the foreign-prefix child reads/claims/comments on its own item (AC1);
+#   * a same-prefix child keeps resolving the host repository's store (AC2);
+#   * flag > env > cwd precedence holds against the real CLI (AC3);
+#   * ``wl sync`` from the foreign worktree is still refused and no throwaway
+#     ``worktree/.worklog/worklog.db`` appears (AC5);
+#   * the precedence + cross-project driven-child path is automated (AC6).
+
+_REAL_GIT = shutil.which("git")
+_REAL_WL = shutil.which("wl")
+
+#: Fixture prefixes deliberately outside the real sibling stores (``SA``,
+#: ``WL``, ``OSL``) so a stray real-store match can never satisfy assertions.
+_HOST_PREFIX = "HX"
+_FOREIGN_PREFIX = "WX"
+
+
+def _wl_honours_worklog_dir_env() -> bool:
+    """Whether the installed ``wl`` honours the ``WL_WORKLOG_DIR`` fallback.
+
+    The fallback landed in wl 1.5.1 (ContextHub WL-0MXNREW6F0059ZB0). An
+    older CLI on PATH would make the E2E assertions fail for a reason outside
+    this repository, so those tests skip instead.
+    """
+    if _REAL_WL is None:
+        return False
+    proc = subprocess.run(
+        [_REAL_WL, "--version"], capture_output=True, text=True, check=False,
+    )
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout or proc.stderr or "")
+    if match is None:
+        return False
+    return tuple(int(part) for part in match.groups()) >= (1, 5, 1)
+
+
+@dataclass(frozen=True)
+class _RealStoreFixture:
+    """A host repo + managed worktree and a sibling foreign repo's store."""
+
+    host_root: Path
+    host_store: Path
+    host_worktree: Path
+    foreign_root: Path
+    foreign_store: Path
+    foreign_item_id: str
+    host_item_id: str
+    base_env: dict[str, str]
+
+
+def _fixture_env() -> dict[str, str]:
+    """Hermetic environment for fixture git/wl subprocesses."""
+    from shared.git_sandbox import fixture_git_env
+    from shared.store_pointer_env import scrub_store_pointers
+
+    return scrub_store_pointers(fixture_git_env(os.environ))
+
+
+def _run_fixture(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
+    proc = subprocess.run(
+        cmd, cwd=str(cwd), env=env, input="\n",
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, (
+        f"command failed: {cmd}\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
+    return proc.stdout
+
+
+def _wl_json(
+    args: list[str], *, cwd: Path, env: dict[str, str],
+) -> tuple[subprocess.CompletedProcess, dict]:
+    """Run the real ``wl`` with *args* and parse its JSON payload.
+
+    ``wl`` writes the JSON payload to stdout on success and to stderr for
+    some failure paths (e.g. ``--worklog-dir`` pointing at a store that
+    does not hold the item), so either stream is accepted.
+    """
+    proc = subprocess.run(
+        [_REAL_WL, *args], cwd=str(cwd), env=env, input="\n",
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    text = proc.stdout.strip() or proc.stderr.strip()
+    return proc, json.loads(text)
+
+
+def _build_real_store_fixture(
+    tmp_path: Path, monkeypatch,
+) -> _RealStoreFixture:
+    """Create two sibling repos with real ``wl`` stores and a host worktree."""
+    from shared import status_lifecycle
+
+    env = _fixture_env()
+    host_root = tmp_path / "HostProject"
+    foreign_root = tmp_path / "ForeignProject"
+    for root in (host_root, foreign_root):
+        root.mkdir()
+        _run_fixture([_REAL_GIT, "init", "-q", "-b", "dev"], cwd=root, env=env)
+        _run_fixture(
+            [_REAL_GIT, "config", "user.email", "fixture@example.com"],
+            cwd=root, env=env,
+        )
+        _run_fixture(
+            [_REAL_GIT, "config", "user.name", "store resolution fixture"],
+            cwd=root, env=env,
+        )
+
+    def _init_store(root: Path, prefix: str, project: str) -> None:
+        _run_fixture(
+            [
+                _REAL_WL, "init",
+                "--worklog-dir", str(root / ".worklog"),
+                "--project-name", project,
+                "--prefix", prefix,
+                "--auto-export", "no",
+                "--auto-sync", "no",
+                "--agents-template", "skip",
+                "--json",
+            ],
+            cwd=root, env=env,
+        )
+        # Track only ``.worklog/config.yaml`` (as the framework repository
+        # does) so the host worktree carries the repo-tracked store config
+        # that triggered the wrong-store resolution (SA-0MWROFAG800719G4).
+        (root / ".gitignore").write_text(
+            ".worklog/*\n!.worklog/config.yaml\n", encoding="utf-8",
+        )
+
+    _init_store(host_root, _HOST_PREFIX, "HostProject")
+    _init_store(foreign_root, _FOREIGN_PREFIX, "ForeignProject")
+
+    _run_fixture([_REAL_GIT, "add", "-A"], cwd=host_root, env=env)
+    _run_fixture(
+        [_REAL_GIT, "commit", "-qm", "fixture initial store config"],
+        cwd=host_root, env=env,
+    )
+    host_worktree = host_root / ".worklog" / "worktrees" / "wl-fixture-child"
+    _run_fixture(
+        [_REAL_GIT, "worktree", "add", "-q", "--detach", str(host_worktree), "HEAD"],
+        cwd=host_root, env=env,
+    )
+
+    def _create(root: Path, title: str) -> str:
+        proc = subprocess.run(
+            [
+                _REAL_WL, "create", "-t", title,
+                "--worklog-dir", str(root / ".worklog"), "--json",
+            ],
+            cwd=str(root), env=env, input="\n",
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        assert proc.returncode == 0, f"wl create failed: {proc.stdout} {proc.stderr}"
+        return json.loads(proc.stdout)["workItem"]["id"]
+
+    foreign_item = _create(foreign_root, "foreign-prefix driven child fixture")
+    host_item = _create(host_root, "same-prefix driven child fixture")
+
+    # The real prefix-to-sibling scan runs against the fixture root.
+    monkeypatch.setattr(status_lifecycle, "SIBLING_SCAN_ROOT", tmp_path)
+
+    return _RealStoreFixture(
+        host_root=host_root,
+        host_store=host_root / ".worklog",
+        host_worktree=host_worktree,
+        foreign_root=foreign_root,
+        foreign_store=foreign_root / ".worklog",
+        foreign_item_id=foreign_item,
+        host_item_id=host_item,
+        base_env=env,
+    )
+
+
+@pytest.fixture
+def real_store_fixture(tmp_path, monkeypatch):
+    if _REAL_GIT is None or _REAL_WL is None:
+        pytest.skip("requires git and wl on PATH for store-resolution E2E")
+    if not _wl_honours_worklog_dir_env():
+        pytest.skip("wl on PATH lacks the WL_WORKLOG_DIR fallback (needs >= 1.5.1)")
+    return _build_real_store_fixture(tmp_path, monkeypatch)
+
+
+class TestDrivenChildStoreResolutionEndToEnd:
+    """Real-``wl`` evidence for the driven child's store pointer."""
+
+    def test_foreign_child_resolves_claims_reads_and_comments_on_own_store(
+        self, real_store_fixture,
+    ):
+        fx = real_store_fixture
+        child_env = impl_mod._child_session_env(
+            fx.base_env,
+            worktree_path=str(fx.host_worktree),
+            work_item_id=fx.foreign_item_id,
+        )
+
+        # The child env carries the store resolved for this specific id.
+        assert child_env[impl_mod.WORKLOG_DIR_ENV] == str(fx.foreign_store)
+
+        # Read from the host worktree: the foreign item is found via env.
+        _proc, payload = _wl_json(
+            ["show", fx.foreign_item_id, "--json"],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+        assert payload["workItem"]["id"] == fx.foreign_item_id
+
+        # Claim and comment land in the foreign store, not the host one.
+        _proc, payload = _wl_json(
+            [
+                "update", fx.foreign_item_id,
+                "--status", "in_progress", "--assignee", "e2e-child", "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+
+        _proc, payload = _wl_json(
+            [
+                "comment", "add", fx.foreign_item_id,
+                "--comment", "foreign driven-child probe",
+                "--author", "e2e-child", "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+
+        # Persisted in the foreign store (explicit flag, neutral cwd).
+        _proc, payload = _wl_json(
+            [
+                "comment", "list", fx.foreign_item_id,
+                "--worklog-dir", str(fx.foreign_store), "--json",
+            ],
+            cwd=fx.foreign_root, env=fx.base_env,
+        )
+        comments = [c.get("comment") for c in payload["comments"]]
+        assert "foreign driven-child probe" in comments
+
+        # No throwaway store/database was created in the host worktree.
+        assert not (fx.host_worktree / ".worklog" / "worklog.db").exists()
+
+    def test_same_prefix_child_keeps_repository_store(self, real_store_fixture):
+        fx = real_store_fixture
+        child_env = impl_mod._child_session_env(
+            fx.base_env,
+            worktree_path=str(fx.host_worktree),
+            work_item_id=fx.host_item_id,
+        )
+
+        assert child_env[impl_mod.WORKLOG_DIR_ENV] == str(fx.host_store)
+
+        _proc, payload = _wl_json(
+            ["show", fx.host_item_id, "--json"],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+        assert payload["workItem"]["id"] == fx.host_item_id
+
+    def test_flag_beats_env_and_env_beats_cwd_on_real_cli(
+        self, real_store_fixture,
+    ):
+        fx = real_store_fixture
+        child_env = impl_mod._child_session_env(
+            fx.base_env,
+            worktree_path=str(fx.host_worktree),
+            work_item_id=fx.foreign_item_id,
+        )
+
+        # flag > env: --worklog-dir <host store> wins over the env pointer,
+        # so the foreign id is not found.
+        _proc, payload = _wl_json(
+            [
+                "--worklog-dir", str(fx.host_store),
+                "show", fx.foreign_item_id, "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is False, payload
+        assert "not found" in payload["error"].lower()
+
+        # env > cwd: the same show without the flag finds the foreign item,
+        # even though the worktree carries the host repo's config.yaml.
+        _proc, payload = _wl_json(
+            ["show", fx.foreign_item_id, "--json"],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+
+        # cwd alone (no env pointer) does not resolve the foreign store.
+        env_without_pointer = dict(child_env)
+        env_without_pointer.pop(impl_mod.WORKLOG_DIR_ENV, None)
+        _proc, payload = _wl_json(
+            ["show", fx.foreign_item_id, "--json"],
+            cwd=fx.host_worktree, env=env_without_pointer,
+        )
+        assert payload["success"] is False, payload
+
+    def test_sync_from_foreign_worktree_is_refused_no_throwaway_db(
+        self, real_store_fixture,
+    ):
+        fx = real_store_fixture
+        child_env = impl_mod._child_session_env(
+            fx.base_env,
+            worktree_path=str(fx.host_worktree),
+            work_item_id=fx.foreign_item_id,
+        )
+
+        # ``wl sync`` keeps its refusal: the pointer targets a foreign store
+        # from inside the host worktree's git repository.
+        proc, payload = _wl_json(
+            ["sync", "--json"], cwd=fx.host_worktree, env=child_env,
+        )
+        assert proc.returncode != 0
+        assert payload["success"] is False, payload
+        assert "Cross-project sync blocked" in payload["error"]
+
+        # No throwaway store/database was created in the host worktree.
+        assert not (fx.host_worktree / ".worklog" / "worklog.db").exists()
