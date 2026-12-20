@@ -2282,7 +2282,19 @@ def _build_real_store_fixture(
             capture_output=True, text=True, timeout=120, check=False,
         )
         assert proc.returncode == 0, f"wl create failed: {proc.stdout} {proc.stderr}"
-        return json.loads(proc.stdout)["workItem"]["id"]
+        item_id = json.loads(proc.stdout)["workItem"]["id"]
+        # Every real work item carries acceptance criteria; completing one
+        # without them is refused by wl, so the fixture needs one too for
+        # the finish-path assertions.
+        _run_fixture(
+            [
+                _REAL_WL, "ac", "add", item_id,
+                "--text", "fixture criterion",
+                "--worklog-dir", str(root / ".worklog"), "--json",
+            ],
+            cwd=root, env=env,
+        )
+        return item_id
 
     foreign_item = _create(foreign_root, "foreign-prefix driven child fixture")
     host_item = _create(host_root, "same-prefix driven child fixture")
@@ -2365,6 +2377,80 @@ class TestDrivenChildStoreResolutionEndToEnd:
         )
         comments = [c.get("comment") for c in payload["comments"]]
         assert "foreign driven-child probe" in comments
+
+        # No throwaway store/database was created in the host worktree.
+        assert not (fx.host_worktree / ".worklog" / "worklog.db").exists()
+
+    def test_foreign_child_can_finish_item_in_own_store(self, real_store_fixture):
+        fx = real_store_fixture
+        child_env = impl_mod._child_session_env(
+            fx.base_env,
+            worktree_path=str(fx.host_worktree),
+            work_item_id=fx.foreign_item_id,
+        )
+
+        # Claim the foreign child, then perform the terminal lifecycle write
+        # that ``implement.py finish`` makes — both resolve through the env.
+        _proc, payload = _wl_json(
+            [
+                "update", fx.foreign_item_id,
+                "--status", "in_progress", "--assignee", "e2e-child", "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+
+        _proc, payload = _wl_json(
+            [
+                "update", fx.foreign_item_id,
+                "--status", "completed", "--stage", "in_review",
+                "--assignee", "", "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+        assert payload["workItem"]["status"] == "completed"
+        assert payload["workItem"]["stage"] == "in_review"
+        assert payload["workItem"]["assignee"] == ""
+
+        _proc, payload = _wl_json(
+            [
+                "comment", "add", fx.foreign_item_id,
+                "--comment", "foreign driven-child finish probe",
+                "--author", "e2e-child", "--json",
+            ],
+            cwd=fx.host_worktree, env=child_env,
+        )
+        assert payload["success"] is True, payload
+
+        # The terminal state and comment landed in the owning (foreign) store.
+        _proc, payload = _wl_json(
+            [
+                "show", fx.foreign_item_id,
+                "--worklog-dir", str(fx.foreign_store), "--json",
+            ],
+            cwd=fx.foreign_root, env=fx.base_env,
+        )
+        assert payload["success"] is True, payload
+        assert payload["workItem"]["status"] == "completed"
+        assert payload["workItem"]["stage"] == "in_review"
+
+        _proc, payload = _wl_json(
+            [
+                "comment", "list", fx.foreign_item_id,
+                "--worklog-dir", str(fx.foreign_store), "--json",
+            ],
+            cwd=fx.foreign_root, env=fx.base_env,
+        )
+        comments = [c.get("comment") for c in payload["comments"]]
+        assert "foreign driven-child finish probe" in comments
+
+        # The host repository's store never saw the foreign item.
+        _proc, payload = _wl_json(
+            ["show", fx.foreign_item_id, "--json"],
+            cwd=fx.host_root, env=fx.base_env,
+        )
+        assert payload["success"] is False, payload
 
         # No throwaway store/database was created in the host worktree.
         assert not (fx.host_worktree / ".worklog" / "worklog.db").exists()

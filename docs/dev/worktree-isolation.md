@@ -249,6 +249,18 @@ resolution. The variable scopes store *resolution* only — `wl sync` keeps its
 main-checkout-only refusal (a foreign worktree cannot sync) and no second
 store is created inside a managed worktree.
 
+The `wl` side of that contract lives in the **ContextHub** repository
+(`src/worklog-paths.ts` and `src/cli-main.ts`), shipped in `wl` 1.5.1 and
+tracked as WL-0MXNREW6F0059ZB0; there are no `wl` sources in this checkout.
+The SorraAgents side (pointer export plus the end-to-end evidence in
+`skill/implement/tests/test_drive_child_session.py::TestDrivenChildStoreResolutionEndToEnd`)
+exercises the installed CLI with a real sibling store: the foreign child
+claims, reads, comments and finishes in its own store (AC1), the same-prefix
+child keeps the repository store (AC2), flag > env > cwd holds (AC3), and
+`wl sync` from the foreign worktree stays refused with no throwaway database
+(AC5). Those tests skip when the installed `wl` predates 1.5.1 (the
+`WL_WORKLOG_DIR` fallback), so an older CLI cannot yield a false pass.
+
 The pointer is **session-scoped**: the child session keeps `WL_WORKLOG_DIR` so
 its `wl` calls resolve the owning store, but the test subprocesses the child's
 dev-push full-suite gate spawns do **not** inherit it. `wl` honours the pointer
