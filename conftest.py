@@ -51,6 +51,18 @@ resolves the SorraAgents store and fails with ``Work item not found``. The
 autouse fixture below drops the variable for every test (and every subprocess
 those tests spawn); a test that exercises worklog-dir resolution sets it
 itself inside the test body.
+
+Inherited-``IMPLEMENT_CODE_ROOT`` guard (WL-0MXWFE4IP003WF8X): ``implement.py``
+exports ``IMPLEMENT_CODE_ROOT`` into a driven child session (WL-0MXN5KOS4003B0N6)
+so descendant phases resolve the same delivery repository. Code-root resolution
+gives the environment variable precedence over the item's ``## Code Root``
+declaration and the checkout, so a ``phase_start`` test that builds a throwaway
+fixture repository otherwise resolves the real SorraAgents repository and fails
+with ``Cross-repo refusal ... cannot resolve the delivery repository
+(reason=not_a_git_root)`` (or adds its worktree against the real repository).
+The autouse fixture below drops the variable for every test (and every
+subprocess those tests spawn); a test that exercises code-root resolution sets
+it itself inside the test body.
 """
 
 from __future__ import annotations
@@ -269,3 +281,22 @@ def _no_ambient_worklog_dir(monkeypatch):
     resolution set the variable themselves inside the test body.
     """
     monkeypatch.delenv("WL_WORKLOG_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_code_root(monkeypatch):
+    """Drop an ambient ``IMPLEMENT_CODE_ROOT`` for every test.
+
+    ``implement.py`` exports ``IMPLEMENT_CODE_ROOT`` into a driven child
+    session (WL-0MXN5KOS4003B0N6) so descendant phases resolve the same
+    delivery repository. Code-root resolution gives the environment variable
+    precedence over the item's ``## Code Root`` declaration and the checkout,
+    so a ``phase_start`` test that builds a throwaway fixture repository
+    otherwise resolves the real SorraAgents repository and fails with
+    ``Cross-repo refusal ... cannot resolve the delivery repository
+    (reason=not_a_git_root)`` (WL-0MXWFE4IP003WF8X). Deleting the variable here
+    (monkeypatched ``os.environ`` is inherited by the subprocesses a test
+    spawns) keeps the suite deterministic; tests that exercise code-root
+    resolution set the variable themselves inside the test body.
+    """
+    monkeypatch.delenv("IMPLEMENT_CODE_ROOT", raising=False)
