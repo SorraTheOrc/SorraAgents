@@ -27,10 +27,8 @@ must satisfy:
     are ``multiple_paths``, ``relative_path``, ``path_not_found``,
     ``not_a_git_root`` and ``empty_declaration``.
 
-``pytestmark`` below applies ``xfail(strict=True)`` as a live red-first net:
-the tests are expected to fail until the reader lands, and ``strict`` turns an
-unexpectedly passing test into a failure, so the reader child must remove the
-marker together with the ``code_root`` implementation.
+The reader has landed (WL-0MXN5KKOO0022WZR); the red-first ``xfail`` marker was
+removed with the implementation so these tests now gate the contract.
 
 Every fixture is a real git repository under ``tmp_path`` built with the shared
 ``git_sandbox`` helpers: no network, no ``pi`` process and no worklog store.
@@ -66,17 +64,6 @@ REASON_RELATIVE_PATH = "relative_path"
 REASON_PATH_NOT_FOUND = "path_not_found"
 REASON_NOT_A_GIT_ROOT = "not_a_git_root"
 REASON_EMPTY_DECLARATION = "empty_declaration"
-
-RED_FIRST_REASON = (
-    "red-first: skill/shared/code_root.py is not implemented until "
-    "WL-0MXN5KKOO0022WZR lands; remove this marker with the implementation"
-)
-
-# Live red-first net: every case is expected to fail until the reader lands.
-# ``strict`` turns an unexpectedly passing case into a failure, so the reader
-# child must delete this marker when it implements ``shared/code_root.py``.
-pytestmark = pytest.mark.xfail(strict=True, reason=RED_FIRST_REASON)
-
 
 def _reader():
     """Import the reader lazily so its absence is a clean per-test ImportError."""
