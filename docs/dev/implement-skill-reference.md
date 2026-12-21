@@ -2500,7 +2500,18 @@ sweep runs on every exit path:
 - in `phase_finish()`'s `finally`, covering success, classified aborts and
   unexpected exceptions;
 - in `_handle_signal_cleanup()` (SIGINT/SIGTERM), before any worktree
-  teardown.
+  teardown;
+- at interpreter exit (`atexit`).
+
+Python-level sweeps cannot run when `finish` is killed with SIGKILL, so the
+push child is additionally bound to its parent at the kernel level: its
+`preexec_fn` arms `PR_SET_PDEATHSIG(SIGKILL)` (Linux; a parent-death signal is
+cleared across `fork`) and forks a small guardian into the push child's
+session. When `git push` dies — including via that parent-death signal — the
+guardian kills the push's process group, so the pre-push hook's `run_tests.py`
+tree cannot keep running the full suite against a `finish` that is gone. A
+`finish` that dies before the signal is armed is caught by an explicit
+`getppid()` check, and the guardian polls `getppid()` as a portable fallback.
 
 Everything else about the push is unchanged: the pre-push full-suite gate,
 the push timeout, post-push verification and the lost-race

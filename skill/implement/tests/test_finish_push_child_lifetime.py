@@ -39,6 +39,11 @@ Coverage map:
   :class:`TestSignalSweep`).
 * AC2 — nothing stays registered as in-flight after a ``finish`` exits, so no
   orphan ``…:refs/heads/dev`` push can be reparented to PID 1.
+* AC2 (SIGKILL) — the push child is tied to its parent at the kernel level
+  (``PR_SET_PDEATHSIG`` plus a group-killing guardian) and swept at
+  interpreter exit (``atexit``), so even a ``finish`` killed with SIGKILL
+  leaves no orphaned push or pre-push hook tree
+  (:class:`TestParentDeathAndAtexit`).
 * AC3 — the incident shape itself: an interrupt lands while the push is still
   running, and no orphaned push remains
   (:class:`TestIncidentShape`).
@@ -445,4 +450,179 @@ class TestIncidentShape:
             "an interrupted finish orphaned its dev-push child, which would "
             "reparent to PID 1 and keep running the full suite"
         )
+
+
+# ---------------------------------------------------------------------------
+# AC2 — a SIGKILLed finish (no finally, no signal handler) cannot orphan it
+# ---------------------------------------------------------------------------
+
+
+class TestParentDeathAndAtexit:
+    def test_push_spawn_passes_a_parent_death_preexec(
+        self, tmp_path, monkeypatch, no_live_push_children
+    ) -> None:
+        """``git_push_to_dev`` arms the child's lifetime tie at spawn time."""
+        recorded: dict = {}
+        factory = _SleeperPush(exit_after=0.05)
+
+        def recording_popen(argv, **kwargs):
+            if list(argv[:2]) == ["git", "push"]:
+                recorded.update(kwargs)
+            return factory(argv, **kwargs)
+
+        monkeypatch.setattr(implement.subprocess, "Popen", recording_popen)
+
+        assert (
+            implement.git_push_to_dev(
+                str(tmp_path), "wl-test", "abc123", timeout=30
+            )
+            is True
+        )
+        assert recorded.get("start_new_session") is True, (
+            "the timeout process-group kill still needs its own session"
+        )
+        assert callable(recorded.get("preexec_fn")), (
+            "the push child spawned by finish must carry a parent-death tie "
+            "(SA-0MX4SKIZG003082B AC2)"
+        )
+
+    @pytest.mark.skipif(
+        not sys.platform.startswith("linux"),
+        reason="PR_SET_PDEATHSIG is Linux-only",
+    )
+    def test_push_child_is_armed_with_a_parent_death_signal(self) -> None:
+        """The real preexec hook sets ``PR_SET_PDEATHSIG = SIGKILL``."""
+        probe = (
+            "import ctypes\n"
+            "value = ctypes.c_int(0)\n"
+            "ctypes.CDLL(None).prctl(2, ctypes.byref(value), 0, 0, 0)\n"
+            "print(value.value)\n"
+        )
+        proc = _REAL_POPEN(
+            [sys.executable, "-c", probe],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=implement._push_child_preexec(os.getpid()),
+        )
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        assert int(out.strip()) == int(signal.SIGKILL), (
+            "the push child's parent-death signal is not armed; a SIGKILLed "
+            "finish would orphan it to PID 1"
+        )
+
+    @pytest.mark.skipif(
+        os.name != "posix", reason="requires fork/preexec_fn"
+    )
+    def test_sigkilled_finish_leaves_no_orphaned_push_tree(self) -> None:
+        """Incident shape under SIGKILL: finish dies, the push tree dies too.
+
+        The helper stands in for ``finish``: it spawns a push-shaped child
+        (``start_new_session`` + the production preexec hook) which in turn
+        spawns a long sleeper standing in for the pre-push hook's
+        ``run_tests.py``. SIGKILLing the helper runs no Python cleanup at all,
+        so only the kernel parent-death tie and the push guardian can remove
+        the tree.
+        """
+        helper = f'''
+import os, subprocess, sys, time
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from skill.implement.scripts import implement
+push = subprocess.Popen(
+    [sys.executable, "-c",
+     "import subprocess, sys, time\\n"
+     "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\\n"
+     "print(g.pid, flush=True)\\n"
+     "time.sleep(120)\\n"],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    preexec_fn=implement._push_child_preexec(os.getpid()),
+)
+grandchild = int(push.stdout.readline())
+print(push.pid, grandchild, flush=True)
+time.sleep(120)
+'''
+        proc = _REAL_POPEN(
+            [sys.executable, "-c", helper],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        push_pid = grandchild_pid = 0
+        try:
+            line = proc.stdout.readline()
+            assert line, (
+                f"helper never reported pids: {proc.stderr.read()!r}"
+            )
+            push_pid, grandchild_pid = map(int, line.split())
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+            assert _await_gone(push_pid, timeout=10.0), (
+                "a SIGKILLed finish left its dev-push child orphaned to PID 1"
+            )
+            assert _await_gone(grandchild_pid, timeout=10.0), (
+                "the pre-push hook tree outlived the push child and the "
+                "SIGKILLed finish"
+            )
+        finally:
+            for pid in (push_pid, grandchild_pid):
+                if pid and _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            if _pid_alive(proc.pid):
+                proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+                pass
+
+    def test_atexit_sweeps_a_registered_push_child(self) -> None:
+        """A normal interpreter exit reaps whatever the registry still holds."""
+        script = (
+            "import subprocess, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from skill.implement.scripts import implement\n"
+            "child = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+            "    start_new_session=True,\n"
+            ")\n"
+            "implement._register_live_push_child(child)\n"
+            "print(child.pid, flush=True)\n"
+        )
+        proc = _REAL_POPEN(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0, err
+        child_pid = int(out.strip())
+        assert _await_gone(child_pid), (
+            "interpreter exit left a registered dev-push child orphaned to "
+            "PID 1"
+        )
+
+    def test_live_sweep_terminates_every_registered_child(
+        self, no_live_push_children
+    ) -> None:
+        """The exit sweep must not skip children as it unregisters them."""
+        children = [_spawn_sleeper() for _ in range(2)]
+        try:
+            for child in children:
+                implement._register_live_push_child(child)
+            terminated = implement._terminate_live_push_children("test sweep")
+            assert terminated == 2
+            assert implement._live_push_children == []
+            for child in children:
+                assert _await_gone(child.pid), (
+                    f"registered push child pid={child.pid} survived the sweep"
+                )
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
         assert implement._live_push_child_count() == 0

@@ -96,6 +96,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import errno
 import fnmatch
@@ -7427,8 +7428,9 @@ def _kill_process_group(pid: int) -> None:
 #: whose finish already exited (the 2026-11-20 incident). Each child is
 #: registered for exactly the window it is in flight, and every exit path —
 #: ``git_push_to_dev`` returning/raising, ``phase_finish`` returning/raising,
-#: and the SIGINT/SIGTERM cleanup — terminates and reaps whatever is still
-#: registered.
+#: the SIGINT/SIGTERM cleanup, interpreter exit (``atexit``) and a SIGKILLed
+#: finish (``PR_SET_PDEATHSIG`` plus the push child's group-killing guardian) —
+#: terminates and reaps whatever is still registered.
 _live_push_children: list[Any] = []
 
 #: Seconds to wait for a terminated dev-push child to be reaped before
@@ -7529,7 +7531,9 @@ def _terminate_live_push_children(reason: str) -> int:
         The number of children that were still alive and signalled.
     """
     terminated = 0
-    for proc in _live_push_children:
+    # Snapshot: ``_terminate_push_child`` unregisters each handle in its
+    # ``finally``, so iterating the live list would skip every other child.
+    for proc in tuple(_live_push_children):
         if _terminate_push_child(proc, reason):
             terminated += 1
     if terminated:
@@ -7539,6 +7543,136 @@ def _terminate_live_push_children(reason: str) -> int:
             reason,
         )
     return terminated
+
+
+#: ``prctl`` from libc, resolved once at import so the fork-safe preexec hook
+#: below never loads a shared library after ``fork``. ``None`` where the
+#: parent-death signal is unavailable (non-Linux).
+_PRCTL: Any = None
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+
+        _LIBC = ctypes.CDLL(None)
+        _prctl = _LIBC.prctl
+        _prctl.argtypes = [  # type: ignore[attr-defined]
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        _prctl.restype = ctypes.c_int  # type: ignore[attr-defined]
+        _PRCTL = _prctl
+    except Exception:  # noqa: BLE001 - fail-open: the registry sweep still covers
+        _PRCTL = None
+
+#: ``PR_SET_PDEATHSIG`` — arm the kernel to signal this process when its
+#: parent dies (Linux).
+_PR_SET_PDEATHSIG = 1
+
+#: Guardian program forked into the push child's session. It watches its
+#: parent (the ``git push`` child) and kills the whole process group when that
+#: parent dies, so the pre-push hook's ``run_tests.py`` tree dies with it too —
+#: a parent-death signal is cleared across ``fork``, so signalling ``git push``
+#: alone would still leave its hook orphaned to PID 1.
+_PUSH_GUARDIAN_SCRIPT = """
+import ctypes, os, signal, sys, time
+parent_pid, pgid = int(sys.argv[1]), int(sys.argv[2])
+def _kill_group():
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+def _on_parent_death(_signum, _frame):
+    _kill_group()
+    os._exit(0)
+signal.signal(signal.SIGTERM, _on_parent_death)
+try:
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
+except Exception:
+    pass
+if os.getppid() != parent_pid:
+    _on_parent_death(0, None)
+while True:
+    if os.getppid() != parent_pid:
+        _on_parent_death(0, None)
+    time.sleep(0.25)
+"""
+
+
+def _spawn_push_guardian(parent_pid: int, pgid: int) -> None:
+    """Fork a group-killing guardian into the push child (POSIX only).
+
+    Called from the fork-safe preexec hook of the push child: the guardian is
+    a child of the push process inside the same process group, and kills that
+    group when the push process dies — including when *finish* is SIGKILLed
+    (the kernel turns that into the push child's parent-death signal).
+    """
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid != 0:
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            try:
+                os.dup2(devnull, fd)
+            except OSError:
+                pass
+        if devnull > 2:
+            os.close(devnull)
+        os.execv(
+            sys.executable,
+            [
+                sys.executable,
+                "-c",
+                _PUSH_GUARDIAN_SCRIPT,
+                str(parent_pid),
+                str(pgid),
+            ],
+        )
+    except Exception:  # noqa: BLE001, S110 - a guardian failure must not break exec
+        pass
+    os._exit(0)
+
+
+def _push_child_preexec(parent_pid: int) -> Callable[[], None]:
+    """Build the fork-safe preexec hook for a dev-push child.
+
+    Arms ``PR_SET_PDEATHSIG`` on the child so a ``finish`` killed with SIGKILL
+    — which no ``finally`` or signal handler runs for — still takes its push
+    child with it, then forks a guardian that kills the child's process group
+    (the whole pre-push ``run_tests.py`` tree) once the push child is gone
+    (SA-0MX4SKIZG003082B AC2).
+    """
+
+    def _preexec() -> None:
+        prctl = _PRCTL
+        if prctl is not None:
+            try:
+                prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+            except Exception:  # noqa: BLE001, S110 - the guardian poll still covers
+                pass
+        # Race guard: the parent may have died before the signal was armed.
+        if os.getppid() != parent_pid:
+            os._exit(1)
+        _spawn_push_guardian(os.getpid(), os.getpgrp())
+
+    return _preexec
+
+
+def _atexit_terminate_push_children() -> None:
+    """Interpreter-exit sweep for any registered dev-push child."""
+    try:
+        _terminate_live_push_children("interpreter exit")
+    except Exception:  # noqa: BLE001, S110 - atexit handlers must never raise
+        pass
+
+
+atexit.register(_atexit_terminate_push_children)
 
 
 #: The remote every framework push resolves through (SA-0MVX35ABT000I1PD AC1).
@@ -8911,13 +9045,22 @@ def git_push_to_dev(
             child_env["GIT_SSH_COMMAND"] = _ssh_keepalive_command(
                 os.environ.get("GIT_SSH_COMMAND")
             )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "start_new_session": True,  # new process group
+                "env": child_env,
+            }
+            if os.name == "posix":
+                # The detached session stays tied to this finish's lifetime: a
+                # parent-death signal on the child (kernel-delivered even when
+                # finish is SIGKILLed) plus a group-killing guardian for the
+                # pre-push hook tree (SA-0MX4SKIZG003082B AC2).
+                popen_kwargs["preexec_fn"] = _push_child_preexec(os.getpid())
             proc = subprocess.Popen(
                 ["git", "push", PUSH_REMOTE_NAME, f"{branch}:refs/heads/dev"],
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,  # new process group
-                env=child_env,
+                **popen_kwargs,
             )
             # Registered for the in-flight window only: every exit from this
             # block terminates (or has already awaited) the child, so a
