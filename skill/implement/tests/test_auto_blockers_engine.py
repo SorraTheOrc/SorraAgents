@@ -345,6 +345,35 @@ class TestRecursionEngineOrder:
 # ===========================================================================
 
 
+class TestDeletedBlocker:
+    def test_deleted_blocker_stops_the_walk_with_blocked_auto_implement(self):
+        """A soft-deleted blocker is ineligible and stops the walk with a
+        machine-readable ``blocked_auto_implement`` (reason ``deleted``) —
+        never a silent skip (V2 AC3, parent AC4)."""
+        items = {
+            OWNER: _item(OWNER),
+            "SA-DEL001": _item("SA-DEL001", deleted_by="Map"),
+        }
+        result = _plan(items, {OWNER: ["SA-DEL001"]})
+        assert result["success"] is False
+        assert result["auto_implemented"] == []
+        blocked = result["blocked_auto_implement"]
+        assert blocked["id"] == "SA-DEL001"
+        assert blocked["reason"] == "deleted"
+
+    def test_status_deleted_blocker_also_stops_the_walk(self):
+        """A blocker whose status is ``deleted`` follows the same path."""
+        items = {
+            OWNER: _item(OWNER),
+            "SA-DEL002": _item("SA-DEL002", status="deleted"),
+        }
+        result = _plan(items, {OWNER: ["SA-DEL002"]})
+        assert result["success"] is False
+        blocked = result["blocked_auto_implement"]
+        assert blocked["id"] == "SA-DEL002"
+        assert blocked["reason"] == "deleted"
+
+
 class TestPlanGate:
     def test_non_plan_complete_blocker_requires_plan_step(self):
         items = {

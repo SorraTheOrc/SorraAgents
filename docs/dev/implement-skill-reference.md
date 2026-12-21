@@ -5987,6 +5987,14 @@ eligibility gate) plus `build_auto_implement_plan()` (the recursion driver).
   bound is `blocked_auto_implement` (`max-depth` / `max-visits`), never a loop.
 - **Cycle-safe.** A dependency cycle stops the walk with `cycle_detected` (the
   cycle path) and `blocked_auto_implement` reason `dependency-cycle`.
+- **Ineligible blockers stop the walk.** A blocker that fails the eligibility
+  gate — a scheduling hold, a producer-review flag, a soft-deleted item
+  (`status: deleted` or `deletedBy` set), a cross-repo `Blocked by …` prose
+  blocker, a Code Freeze, an unresolvable id — is never silently skipped: the
+  walk stops with `blocked_auto_implement` (`id` + `reason`). Only a genuinely
+  finished blocker (`completed`/`done`/`in_review`) is skipped, because it is
+  no longer work to do. Cross-project **dependency edges** stay coordination
+  notes (reported, never auto-implemented and never gating).
 - **Plan gate.** A blocker whose `stage` is not `plan_complete` runs the plan
   skill first; a planning failure stops the recursion with a machine-readable
   `blocked_auto_implement` (`plan-failed`) rather than guessing.

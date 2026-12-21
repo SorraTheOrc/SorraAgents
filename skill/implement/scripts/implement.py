@@ -2521,7 +2521,10 @@ def auto_implement_eligible(
         return _eligibility_verdict(
             blocker_id, False, REASON_UNRESOLVED, "blocker id is empty"
         )
-    if str(blocker.get("deletedBy", "") or "").strip():
+    deleted_status = (
+        str(blocker.get("status", "") or "").strip().lower() == "deleted"
+    )
+    if str(blocker.get("deletedBy", "") or "").strip() or deleted_status:
         return _eligibility_verdict(
             blocker_id, False, REASON_DELETED, "blocker is soft-deleted"
         )
@@ -2722,7 +2725,18 @@ def build_auto_implement_plan(
         declared: list[tuple[str, dict[str, Any]]] = []
         for blocker_id in _auto_blocker_ids_for(node_item, node_id, resolve_dep):
             child_item = resolve_show(blocker_id) or {}
-            if child_item and _is_terminal_child(child_item):
+            status = str(child_item.get("status", "") or "")
+            # A genuinely finished blocker (completed/done/in_review) is no
+            # longer work to do and is skipped. A soft-deleted blocker
+            # (``status: deleted`` or ``deletedBy`` set) is NOT skipped: it is
+            # ineligible, so it must stop the walk with
+            # ``blocked_auto_implement`` (reason ``deleted``) rather than
+            # being dropped silently (V2 AC3 / parent AC4).
+            if (
+                child_item
+                and status != "deleted"
+                and _is_terminal_status(status)
+            ):
                 continue
             declared.append((blocker_id, child_item))
         indexed = list(enumerate(declared))
