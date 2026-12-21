@@ -74,6 +74,7 @@ only that section's line range, only when its trigger fires:
 | drive failure, child reset or reconciliation | `## Drive failure recovery: bounded finish attempts, reconciliation and reset` |
 | dirty main checkout or orphaned stashes | `## Dirty main-checkout recovery playbook` |
 | worktree cleanup or removal ownership | `## Worktree removal ownership (SA-0MVTE8XAJ002IUDR)` |
+| cross-repo item / `## Code Root` | `## Cross-repo delivery checkout and code-root resolution` |
 | `start` base ref or unpushed dev commits | `## Worktree base-ref resolution (\`start\`)` |
 
 ## Steps
@@ -164,6 +165,11 @@ hint, not the completion test.
 > worktree is equally forbidden), and run `wl` worktree-safely with
 > `wl --worklog-dir <main-checkout>/.worklog …`
 > ([docs/dev/worktree-isolation.md](../../docs/dev/worktree-isolation.md)).
+>
+> **Cross-repo item (`## Code Root`)?** The worktree is created in the declared
+> delivering checkout, not the worklog checkout — see
+> [worktree isolation](../../docs/dev/worktree-isolation.md#cross-repo-items-the-code-root-declaration)
+> and the [reference](../../docs/dev/implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
 >
 > **`IMPLEMENT_WORKTREE_PATH` is enforced, not advisory.** Every
 > `implement.py` subcommand passes one chokepoint in `_main` **before any

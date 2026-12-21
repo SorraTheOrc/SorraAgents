@@ -6527,15 +6527,121 @@ a critical `test-failure` work item with
 "parent_work_item_id":"<this-work-item-id>"}'`; (2) fix the failures in the
 worktree; (3) re-run `implement.py finish` until the push succeeds.
 
+## Cross-repo delivery checkout and code-root resolution
+
+`implement.py start`, `parent` and `drive` resolve the item's delivery
+repository **before** creating a worktree or branch or spawning a session
+(`phase_start` Step 6.02, after fetching the work item and before the dirty-tree
+gate; `_resolve_code_root_for_item` in `phase_parent`/`phase_drive` for every
+child). Resolution lives in the shared reader `skill/shared/code_root.py`;
+there is no second parser.
+
+**Option and environment.** `--code-root <path>` is accepted by `start`,
+`parent` and `drive` (and accepted by `confinement-check` consumers through the
+exported environment). `IMPLEMENT_CODE_ROOT` is the environment form; both are
+documented in the module help. Driven children receive `--code-root <path>` in
+their argv and `IMPLEMENT_CODE_ROOT` in their environment, alongside
+`IMPLEMENT_WORKTREE_PATH` (the worktree under the code root), so descendant
+phases and `confinement-check` resolve the same checkout without re-parsing the
+declaration.
+
+**Resolution steps (shared reader).**
+
+1. Explicit `--code-root <path>` (non-empty) — validated.
+2. Else non-empty `IMPLEMENT_CODE_ROOT` — validated.
+3. Else the item description's `## Code Root` declaration (or `**Code Root:**`
+   form; exactly one path) — validated.
+4. Else the **worklog checkout** — normalised by implement to its main checkout
+   root even when `start` is resumed from inside a linked worktree.
+
+Empty values fall through to the next rung; a non-empty unusable value is
+**rejected** with a named reason and never downgraded to a fallback. The
+reader returns `{code_root, source, error, reason}` where `source` is `flag`,
+`environment`, `declaration` or `worklog-checkout`. Validation requires an
+absolute path that exists, is a directory and is a git working-tree root
+(`git -C <path> rev-parse --show-toplevel` resolves to the path itself).
+
+**Undeclared cross-repo detection.** Only when resolution falls through to
+`worklog-checkout`: if the description has a `## Key Files` section and none of
+its paths exist in the worklog checkout, resolution fails with reason
+`key_files_absent_from_worklog_checkout` and records `missing_key_files`. An
+item with no `## Key Files` section, or whose Key Files exist in the worklog
+checkout, is unchanged. The code root is never auto-derived (no sibling scan,
+no Key-Files guessing); derivation is tracked by `WL-0MXWTXN3P0021E6S`.
+
+**Successful start report keys.** `report["code_root"]` is the resolved
+absolute root, `report["code_root_source"]` is the source vocabulary above,
+and `report["code_root_flag"]` is present when the flag was supplied. The
+worktree is created at `<code-root>/.worklog/worktrees/wl-<id>-<slug>` and
+`.implement_state.json` records that root as `repo_root` — the *delivering*
+repository's main checkout, which `finish`'s dev fast-forward, push,
+parent-branch sync and worktree removal all act on. No confinement, placement
+or removal gate is relaxed.
+
+**Refusal verdict and report shape.** On an unresolvable delivery root
+`_refuse_cross_repo` sets:
+
+```json
+{
+  "success": false,
+  "message": "Cross-repo refusal for <id>: cannot resolve the delivery repository (reason=<reason>). Declared code root: <declared>. Key Files absent from the worklog checkout <worklog checkout>: <missing>. Remedy: declare the delivering checkout in the work item's `## Code Root` section, or pass `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of the git working-tree root that holds the item's Key Files, then re-run.",
+  "cross_repo_refusal": {
+    "reason": "<named reason>",
+    "work_item_id": "<id>",
+    "declared": "<--code-root <value> | IMPLEMENT_CODE_ROOT=<value> | ## Code Root <declare> | absent (no ## Code Root declaration) | empty ## Code Root declaration>",
+    "missing_key_files": [],
+    "worklog_checkout": "<main checkout>",
+    "source": "<source>",
+    "error": "<reader error>",
+    "remedy": "declare the delivering checkout in the work item's `## Code Root` section, or pass `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of the git working-tree root that holds the item's Key Files, then re-run"
+  },
+  "code_root": null,
+  "code_root_source": "<source>",
+  "code_root_flag": "<flag>"
+}
+```
+
+(`code_root_flag` is present only when `--code-root` was passed.)
+`cross_repo_refusal.reason` is one of:
+
+| Reason | Meaning |
+|---|---|
+| `empty_declaration` | the `## Code Root` section is empty |
+| `multiple_paths` | the section names several paths |
+| `relative_path` | the declared path is not absolute |
+| `path_not_found` | the declared path does not exist |
+| `not_a_git_root` | the path is not a git working-tree root |
+| `key_files_absent_from_worklog_checkout` | no declaration and the Key Files are absent from the worklog checkout |
+| `unresolved_code_root` | fallback when the reader supplies no specific reason |
+
+**No-side-effect guarantee.** The refusal happens before any worktree, branch
+or child session is created: `phase_start` refuses at Step 6.02 and the claim is
+released back to `open` with the assignee cleared; `phase_parent` and
+`phase_drive` resolve each child before `_invoke_implement start`, lock
+acquisition or `spawn_session`, report the same `cross_repo_refusal` verdict and
+spawn zero sessions. No worktree, branch, lingering claim or session is left
+behind. Recovery is the exact remedy in the message: add the `## Code Root`
+declaration, pass `--code-root <path>`, or set `IMPLEMENT_CODE_ROOT`, then
+re-run. The isolation-page walkthrough (declaration form, placement, worked
+`WL-`/SorraAgents example and bootstrap note) is in
+[docs/dev/worktree-isolation.md](worktree-isolation.md#cross-repo-items-the-code-root-declaration).
+
+Regression coverage: `skill/implement/tests/test_cross_repo_worktree.py`
+(behaviour) and `skill/implement/tests/test_cross_repo_docs.py` (these docs
+against the shipped constants and report shape).
+
 ### Relocated: Implement state file — `repo_root` is always the main checkout
 
 ## Implement state file: `repo_root` is always the main checkout
 
 `<worktree>/.implement_state.json` carries `repo_root`, and it always means the
-**main checkout root** — never the worktree, never a path inside it. Every
-consumer acts on the main checkout: the `dev` fast-forward in `finish`, the
-parent-branch sync, the signal handler's `_restore_repo_state`,
-and `_remove_worktree(..., repo_root=…)`, whose safety gate refuses a path that
+**delivering repository's main checkout root** — never the worktree, never a
+path inside it. For an in-repo item the delivering repository is the worklog
+checkout; for a cross-repo item it is the resolved code root declared by
+`## Code Root`, never the worklog checkout. Every consumer acts on that
+delivering checkout: the `dev` fast-forward in `finish`, the parent-branch
+sync, the signal handler's `_restore_repo_state`, and
+`_remove_worktree(..., repo_root=…)`, whose safety gate refuses a path that
 resolves to `repo_root`. A worktree recorded as `repo_root` therefore makes
 `finish` raise `REFUSE to remove the repository root` *after* a successful push
 and leaves the item `open` (MS-0MVM7NJF70037YU4).

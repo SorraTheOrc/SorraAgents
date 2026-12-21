@@ -141,7 +141,10 @@ Rules:
 path) into each driven child session's environment, alongside the
 `IMPLEMENT_DRIVE_ACTIVE=1` recursion guard. It is the machine-checkable
 counterpart to the human instruction above — and it is **enforced**, not
-advisory (SA-0MX0G26S4001V4VR).
+advisory (SA-0MX0G26S4001V4VR). For a cross-repo item the declared worktree
+lives under the delivering checkout named by its `## Code Root` declaration,
+never under the worklog checkout — see
+[Cross-repo items: the code root declaration](#cross-repo-items-the-code-root-declaration).
 
 ### The chokepoint
 
@@ -273,13 +276,151 @@ gate (SA-0MXPLVKQA000GLNA). The runner's single suite-command env builder
 `shared.store_pointer_env.scrub_store_pointers()` — the scrub applies only to
 the test subprocess environment, never to the driven child session itself.
 
+## Cross-repo items: the code root declaration
+
+An item can be **tracked** in one repository's worklog and **delivered** in
+another checkout — the `WL-` item tracked in ContextHub whose Key Files live
+in the SorraAgents checkout is the worked example. `implement.py start`,
+`parent` and `drive` resolve the item's delivery repository **before**
+creating a worktree or branch or spawning a session, so the tree is created
+under the checkout that holds the item's Key Files rather than under the
+worklog checkout.
+
+### Declaring the code root
+
+The delivery checkout is declared in the work item description as one
+absolute path in a `## Code Root` section (the bold `**Code Root:**` form is
+also accepted), following the `## Key Files` precedent:
+
+```markdown
+## Code Root
+
+/home/rgardler/projects/SorraAgents
+```
+
+The section holds **one absolute path**. It is parsed by the single shared
+reader `skill/shared/code_root.py`; the intake/plan writer and validator are
+documented in the
+[interview skill reference](interview-skill-reference.md#code-root-declaration-cross-repo-items).
+A declared value that is empty, names multiple paths, is relative, does not
+exist, or is not a git working-tree root is rejected with a named reason —
+never silently ignored and never downgraded to the worklog checkout.
+
+### Resolution precedence
+
+The precedence is exactly `--code-root <path>` flag > `IMPLEMENT_CODE_ROOT` >
+the item's `## Code Root` declaration > the worklog checkout. An empty value
+falls through to the next rung; a non-empty unusable value is rejected. The
+code root is **never auto-derived** (no sibling-checkout scan and no
+Key-Files guessing to pick a repository); automatic derivation is tracked by
+`WL-0MXWTXN3P0021E6S`.
+
+### What is created where
+
+- **Worktree:** `<code-root>/.worklog/worktrees/wl-<id>-<slug>` — created in
+the delivering checkout, on a fresh branch cut from that checkout's `dev`.
+- **State file:** `<worktree>/.implement_state.json` records the delivering
+repository's main checkout as `repo_root` (for an in-repo item that is the
+worklog checkout; see [the state-file contract](#the-state-file-repo_root-is-the-main-checkout)).
+- **Driven child propagation:** `IMPLEMENT_WORKTREE_PATH` points at the
+tree under the code root, and `IMPLEMENT_CODE_ROOT` carries the resolved root
+alongside `--code-root` in the child's argv, so descendant phases and
+`confinement-check` resolve the same checkout without re-parsing the
+declaration. `WL_WORKLOG_DIR` still carries the child's own worklog store.
+
+### Worked example: `WL-` item tracked in ContextHub, delivered in SorraAgents
+
+Work item `WL-0MXN4WVSB008M42R` is tracked in ContextHub but its Key Files
+live in `/home/rgardler/projects/SorraAgents` and it declares:
+
+```markdown
+## Code Root
+
+/home/rgardler/projects/SorraAgents
+```
+
+Start it with the declaration (the fixed runtime resolves it from any cwd;
+until installed, start from the delivering checkout), or with the explicit
+`--code-root` override:
+
+```bash
+cd /home/rgardler/projects/SorraAgents
+python3 skill/implement/scripts/implement.py start WL-0MXN4WVSB008M42R
+
+# Explicit override for this run only:
+python3 skill/implement/scripts/implement.py start WL-0MXN4WVSB008M42R \
+  --code-root /home/rgardler/projects/SorraAgents
+```
+
+The same `--code-root` option is accepted by `parent` and `drive` and applies
+to every child they resolve (each child's own `## Code Root` declaration wins
+over the fallback when no flag or env override is given).
+
+### Refusal verdict and remedy
+
+When the delivery repository cannot be resolved, the run is refused **before
+any worktree, branch or child session is created**; the claim is released and
+the item is left `open`. The report carries `success: false` and a
+machine-readable `cross_repo_refusal` verdict whose `reason` is one of:
+
+| `cross_repo_refusal.reason` | Meaning |
+|---|---|
+| `empty_declaration` | the `## Code Root` section is empty |
+| `multiple_paths` | the section names more than one path |
+| `relative_path` | the declared path is not absolute |
+| `path_not_found` | the declared path does not exist |
+| `not_a_git_root` | the path is not a git working-tree root |
+| `key_files_absent_from_worklog_checkout` | no declaration and none of the item's `## Key Files` exist in the worklog checkout |
+| `unresolved_code_root` | fallback when the reader supplies no specific reason |
+
+The message names the item id, the declared (or absent) value, the missing Key
+Files and the exact remedy:
+
+> Cross-repo refusal for `<id>`: cannot resolve the delivery repository
+> (reason=`<reason>`). Declared code root: `<declared>`. Key Files absent from
+> the worklog checkout `<worklog checkout>`: `<missing>`. Remedy: declare the
+> delivering checkout in the work item's `## Code Root` section, or pass
+> `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of
+> the git working-tree root that holds the item's Key Files, then re-run.
+
+Apply the remedy:
+
+```bash
+# add the declaration to the item description, then re-run:
+python3 skill/implement/scripts/implement.py start <id>
+
+# or override without editing the description:
+python3 skill/implement/scripts/implement.py start <id> \
+  --code-root /abs/path/to/delivering/checkout
+
+# or via the environment (same effect):
+IMPLEMENT_CODE_ROOT=/abs/path/to/delivering/checkout \
+  python3 skill/implement/scripts/implement.py start <id>
+```
+
+The full resolution steps, report shape and propagation details are in the
+[implement skill reference](implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
+
+### Bootstrap note
+
+Until the code-root fix is released and installed (re-run
+`scripts/install_pi.sh` to refresh the runtime skill copy), an older runtime
+derives the worktree from the checkout it is launched in. Start a cross-repo
+item **from the delivering checkout** (for example
+`cd /home/rgardler/projects/SorraAgents` before running `implement.py start`)
+so the worktree lands in the repository that holds its Key Files.
+
 ## The state file: `repo_root` is the main checkout
 
 `<worktree>/.implement_state.json` records the run's metadata. Its
-`repo_root` field has exactly one meaning: **the main checkout root** — never
-the worktree, never a path inside it.
+`repo_root` field has exactly one meaning: **the delivering repository's main
+checkout root** — never the worktree, never a path inside it. For an in-repo
+item the delivering repository is the worklog checkout; for a cross-repo item
+it is the resolved code root named by `## Code Root`, never the worklog
+checkout.
 
-This matters because every consumer of that field acts on the main checkout:
+This matters because every consumer of that field acts on the delivering
+repository's main checkout:
 
 - `finish` fast-forwards `dev` in the main checkout (hygiene only) and posts
   the parent-branch sync there;

@@ -295,6 +295,15 @@ pre-push hook enforces it alongside the startup thresholds.
 > [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#agent-round-trips-and-skill-read-overhead-sa-0mxp8k3o80070yan).
 > Conscious, recorded revision — the ratchet stays.
 
+> **Cross-repo code-root pointer brief note (2026-12-21,
+> WL-0MXN5KWQG001V7YB):** the implement brief now carries a short pointer for
+> cross-repo items (`## Code Root`) to the worktree-isolation page and the
+> reference; the declaration, precedence, refusal verdict and remedy live in
+> those documents. That added 441 B (`skill_implement_md` `20449` → `20890`, a
+> component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
+> Conscious, recorded revision — the ratchet stays.
+
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):
 
