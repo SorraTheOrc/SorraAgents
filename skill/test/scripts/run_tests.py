@@ -437,8 +437,20 @@ def detect_project_root() -> Path:
 # left error-only runs — which exit non-zero with no FAILED line — recorded
 # as a bare ``<suite exited N>: pytest ...`` entry with no named test, which
 # triage cannot act on (SA-0MSRN0Q64005YR5A).
-_RED_SUMMARY_RE = re.compile(
-    r"^(?P<kind>FAILED|ERROR)\s+(?P<name>.+?)(?:\s+-\s+(?P<message>.*))?$",
+#
+# Genuine summary lines carry exactly one space after ``FAILED``/``ERROR``
+# and a node id (a ``.py`` path, optionally ``::test…``). Requiring that
+# shape and scanning only the ``short test summary info`` section keeps
+# captured application log records (pytest's DEFAULT_LOG_FORMAT renders
+# them as ``ERROR    logger.name:file.py:lineno message`` — the level
+# padded to 8) and other ``ERROR``-prefixed lines from minting phantom
+# failures (SA-0MXW8V7FR0046L8A).
+_SUMMARY_HEADER_RE = re.compile(
+    r"^=+\s+short test summary info\s+=+\s*$", re.MULTILINE
+)
+_SUMMARY_LINE_RE = re.compile(
+    r"^(?P<kind>FAILED|ERROR) (?P<name>\S+\.py(?:::.*?)?)"
+    r"(?:\s+-\s+(?P<message>.*))?$",
     re.MULTILINE,
 )
 _SECTION_RE = re.compile(r"^_{5,}\s+(.+?)\s+_{5,}$", re.MULTILINE)
@@ -2555,6 +2567,20 @@ def filter_commands_for_suite(name: str, commands: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _summary_scan_text(output: str) -> str:
+    """Return the text to scan for genuine ``FAILED``/``ERROR`` summary lines.
+
+    Genuine summary lines exist only in pytest's ``short test summary info``
+    section. When its header is present, only the text after it is scanned;
+    otherwise the whole output is returned so a truncated run still gets
+    attributed via the node-id shape guard in :data:`_SUMMARY_LINE_RE`.
+    """
+    header = _SUMMARY_HEADER_RE.search(output)
+    if header is None:
+        return output
+    return output[header.end() :]
+
+
 def parse_pytest_failures(output: str) -> list[dict[str, str]]:
     """Parse pytest ``-r a`` output into per-failure structured records.
 
@@ -2564,11 +2590,19 @@ def parse_pytest_failures(output: str) -> list[dict[str, str]]:
     suite-level failure hid the responsible test from triage
     (SA-0MSRN0Q64005YR5A).
 
+    Genuine summary lines live only in pytest's ``short test summary info``
+    section: when the header is present, only that section is scanned.
+    Without the header (truncated or pre-summary output) the whole output is
+    scanned but only node-id-shaped lines are accepted, so captured
+    application log records — rendered by pytest as ``ERROR    logger:file.py:lineno
+    message`` (the level padded by DEFAULT_LOG_FORMAT) — never mint phantom
+    failures (SA-0MXW8V7FR0046L8A).
+
     Each record contains ``test_name``, ``stdout_excerpt`` and ``stack_trace``
     in the shape expected by triage check_or_create.py.
     """
     records: list[dict[str, str]] = []
-    for match in _RED_SUMMARY_RE.finditer(output):
+    for match in _SUMMARY_LINE_RE.finditer(_summary_scan_text(output)):
         test_name = match.group("name").strip()
         message = (match.group("message") or "").strip()
         # Extract the traceback section for this test from the FAILURES or
