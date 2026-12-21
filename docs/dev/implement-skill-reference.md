@@ -5963,11 +5963,16 @@ eligibility gate) plus `build_auto_implement_plan()` (the recursion driver).
 
 ### Recursion rule
 
-- **Depth-first.** The target's live, non-terminal blockers are walked
-  depth-first along dependency edges (blockers before dependants); the
-  innermost eligible blocker is started first. A leaf run starts only the
-  innermost blocker — the ordered plan resumes on a later `start <target>`
-  once the blocking edge re-validates.
+- **Depth-first, then inline resume (V5, parent AC1).** The target's live,
+  non-terminal blockers are walked depth-first along dependency edges
+  (blockers before dependants); the innermost eligible blocker is implemented
+  **to a terminal stage** in the same invocation — plan gate when needed,
+  `start` subprocess, then its own implementer session
+  (`_complete_auto_blocker` → `_run_auto_blocker_session`, the drive transport)
+  — and the walked item then resumes with **no separate operator command**.
+  A leaf `start <target>` re-validates the outbound gate and claims/sets up the
+  target in the same call; `implement.py parent` re-runs its pass so the held
+  child starts (or the parent advances) in the same call.
 - **Deterministic order.** Siblings are ordered by **dependency-edge order
   first** (the order the blockers are declared — `wl dep list` order, then the
   prose `Blocked by` ids), then **priority** (critical → high → medium → low),
@@ -6025,27 +6030,39 @@ The `--json` reports of every entry point share the same result vocabulary:
 Entry-point specifics:
 
 - **Leaf (`phase_start`).** A blocked leaf whose same-repo blocker is eligible
-  auto-starts the innermost blocker through the standard per-item workflow
+  implements the innermost blocker through the standard per-item workflow
   (plan subprocess for a non-`plan_complete` blocker, then the `start`
-  subprocess leaf semantics — claim, per-child lock, worktree) and reports
-  `next_item` (the blocker) beside `resumed_item`; a failed blocker start
-  aborts with `blocked_auto_implement` (`start-failed`) and releases any
-  orphaned claim.
+  subprocess — claim, per-child lock, worktree — then its implementer session
+  to a terminal stage), re-validates the outbound gate against the live store
+  and resumes the target in the **same invocation**: the target is claimed and
+  its worktree created, and the report carries `auto_implemented` (the
+  completed blocker entries) beside `resumed_item` (the target). The loop
+  repeats for the next eligible blocker, bounded by `max_visits`. A failed
+  blocker start aborts with `blocked_auto_implement` (`start-failed`), and a
+  failed or non-terminal blocker session with `session-failed` /
+  `blocker-not-terminal`; both release any claim.
 - **Parent (`phase_parent`).** A child held by an eligible blocker **outside**
-  the parent's child set has that blocker auto-implemented depth-first before
-  the child; a hard stop (cycle, bound, `plan-failed`, `start-failed`) aborts
-  the parent effort with the blocker id and reason, while an ineligible
-  blocker keeps the existing `skip-blocked` / `blocked` vocabulary and lets
-  other startable siblings proceed. In-chain blockers keep the normal parent
-  dependency ordering untouched.
-- **Drive (`phase_drive`).** The parent's `resumed_item` names the
-  auto-implemented blocker as `next_child`; the pre-spawn re-validation
-  (`_revalidate_child_startable`, with `auto_implement_owner` set) skips the
-  direct-children gate and re-confirms the eligibility ruling at the last
-  possible moment — a hold or claim conflict that appeared after planning
-  stops the spawn with action `blocked-auto-implement` and the machine-readable
-  reason (`eligibility`), so a stale parent report can never burn a session
-  slot on an ineligible blocker.
+  the parent's child set has that blocker implemented to a terminal stage
+  depth-first and then re-runs the parent pass against the live store in the
+  same invocation, so the held child is started (or the parent advances) with
+  no second `implement.py parent` call; the report carries the completed
+  blocker in `auto_implemented`, `resumed_item` / `resumed_child` naming the
+  child, and the recursion is bounded by `max_visits` (`_auto_resume_depth`).
+  A hard stop (cycle, bound, `plan-failed`, `start-failed`, `session-failed`,
+  `blocker-not-terminal`) aborts the parent effort with the blocker id and
+  reason, while an ineligible blocker keeps the existing `skip-blocked` /
+  `blocked` vocabulary and lets other startable siblings proceed. In-chain
+  blockers keep the normal parent dependency ordering untouched.
+- **Drive (`phase_drive`).** The parent pass run by drive completes the
+  eligible blocker inline (above), so drive spawns the resumed child as
+  `next_child`; the parent report's `auto_implemented` / `blocked_auto_implement`
+  / `resumed_item` fields are forwarded into the drive report. The pre-spawn
+  re-validation (`_revalidate_child_startable`, with `auto_implement_owner`
+  set) still re-confirms the eligibility ruling at the last possible moment for
+  an auto-implemented blocker handed to it — a hold or claim conflict stops the
+  spawn with action `blocked-auto-implement` and the machine-readable reason
+  (`eligibility`), so a stale parent report can never burn a session slot on an
+  ineligible blocker.
 
 ### `blocked_auto_implement` reasons
 
@@ -6064,6 +6081,8 @@ Entry-point specifics:
 | `max-visits` | The walk exceeded the `max_visits` bound. |
 | `plan-failed` | The plan gate failed for the blocker — planning is reported, never guessed. |
 | `start-failed` | The blocker's `start` subprocess failed — the effort aborts and the claim is released. |
+| `session-failed` | The blocker's implementer session failed (or reported `blocked`) and the blocker never reached a terminal stage — the effort aborts and the claim is released. |
+| `blocker-not-terminal` | The blocker's session returned but the blocker is still not terminal — fail closed, the effort aborts and the claim is released. |
 
 ### Provenance and claim safety
 

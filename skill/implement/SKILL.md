@@ -220,22 +220,23 @@ hint, not the completion test.
   records the per-repo cache the audit reads. Update docs (not `CHANGELOG.md`).
 
 **Auto-implementing blockers — opt out with `IMPLEMENT_NO_AUTO_BLOCKERS=1`.**
-A blocked item whose blocker B is in the **same repository** is handled by
-implementing B first (recursing depth-first into B's own blockers) and then
-resuming the item — at every entry point (leaf `start`, `parent`, `drive`).
-The walk is **deterministic** (edge order, then priority, then creation
-time, then id), **bounded** (`max_depth` 8 / `max_visits` 32) and **cycle-safe**
-(`cycle_detected`, reason `dependency-cycle`); a non-`plan_complete` blocker
-runs the plan skill first (failure → `blocked_auto_implement`, `plan-failed`).
-A blocker is eligible only when non-terminal, not soft-deleted, not
-`needsProducerReview`, not held by another agent's assignee, in the same
-repository as the target and Code Freeze permissive; an ineligible blocker
-stops recursion with `blocked_auto_implement` (id + reason) — never a silent
-skip. The `--json` reports carry `auto_implemented` (ordered blocker ids with
-outcomes), `blocked_auto_implement`, `cycle_detected` and `resumed_item` (the
-attempted item). Set `IMPLEMENT_NO_AUTO_BLOCKERS` (truthy `1`/`true`/`yes`/`on`)
-for manual sequencing everywhere; `skip-blocked` / `blocked_children` remain
-for ineligible blockers. Contract:
+A blocked item's blocker B in the **same repository** is implemented to a
+terminal stage (depth-first into B's own blockers), then the item resumes **in
+the same invocation** — leaf `start`, `parent`, `drive`; no re-run. The walk
+is **deterministic** (edge order, priority, creation time, id), **bounded**
+(`max_depth` 8 / `max_visits` 32) and **cycle-safe** (`cycle_detected`, reason
+`dependency-cycle`); a non-`plan_complete` blocker is planned first (failure →
+`plan-failed`, `blocked_auto_implement`). Eligible only when non-terminal, not
+soft-deleted, not `needsProducerReview`, not another agent's assignee, Code
+Freeze permissive; an ineligible blocker stops recursion with
+`blocked_auto_implement` (id + reason) — never a silent skip, and a failed
+blocker session (`session-failed` / `blocker-not-terminal`) aborts the run.
+The `--json` reports carry `auto_implemented` (ordered blocker ids with
+outcomes), `blocked_auto_implement`, `cycle_detected`, `resumed_item`
+(attempted item). Set `IMPLEMENT_NO_AUTO_BLOCKERS` (truthy
+`1`/`true`/`yes`/`on`) for manual sequencing; `skip-blocked` /
+`blocked_children` remain for ineligible blockers.
+Contract:
 [reference](../../docs/dev/implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
 
 6.1. Parent recursion (epic/parent items only)

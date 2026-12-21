@@ -62,6 +62,8 @@ REASON_TOKENS: tuple[str, ...] = (
     implement.REASON_MAX_DEPTH,
     implement.REASON_MAX_VISITS,
     implement.REASON_PLAN_FAILED,
+    implement.REASON_SESSION_FAILED,
+    implement.REASON_BLOCKER_NOT_TERMINAL,
     "start-failed",
 )
 

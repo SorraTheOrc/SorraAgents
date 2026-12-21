@@ -243,6 +243,8 @@ class AutoBlockerSim:
         self.started: list[str] = []
         self.start_attempts: list[str] = []
         self.finished: list[str] = []
+        self.completed_inline: list[str] = []
+        self.fail_complete: dict[str, tuple[str, str]] = {}
         self.planned: list[str] = []
         self.update_calls: list[tuple] = []
         self.comments: list[tuple[str, str]] = []
@@ -352,6 +354,36 @@ class AutoBlockerSim:
         self._complete(work_item_id)
         return {"success": True, "work_item_id": work_item_id}
 
+    def complete_auto_blocker(
+        self, blocker_id: str, worktree_path: str, *, verbose: bool = False
+    ) -> dict:
+        """Simulate the V5 inline blocker session (``_complete_auto_blocker``).
+
+        The blocker is carried to a terminal stage in the same invocation
+        (marking the work item ``completed``/``in_review`` and releasing the
+        claim), unless the test scripts a session failure.
+        """
+        self.completed_inline.append(blocker_id)
+        failure = self.fail_complete.get(blocker_id)
+        if failure is not None:
+            reason, detail = failure
+            self._update_status(blocker_id, "open", assignee="")
+            return {
+                "success": False,
+                "reason": reason,
+                "detail": detail,
+                "session": {"success": False, "reason": detail},
+                "claim_release": {"released": True, "reason": detail},
+            }
+        self._complete(blocker_id)
+        return {
+            "success": True,
+            "reason": "",
+            "detail": "",
+            "session": {"success": True, "reason": ""},
+            "worktree_cleanup": {"removed": True},
+        }
+
     def _invoke(self, action, work_item_id, **kwargs):
         if action == "start":
             return self._handle_start(work_item_id)
@@ -397,6 +429,13 @@ class AutoBlockerSim:
             stack.enter_context(
                 mock.patch.object(
                     self.mod, "_invoke_implement", side_effect=self._invoke
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    self.mod,
+                    "_complete_auto_blocker",
+                    side_effect=self.complete_auto_blocker,
                 )
             )
             stack.enter_context(
@@ -856,16 +895,98 @@ class TestBlockerFailure:
 
 
 # ===========================================================================
-# AC6: drive no-longer-``skip-blocked`` path
+# AC6: drive no-longer-``skip-blocked`` path + V5 inline resume in parent
 # ===========================================================================
+
+
+class TestParentInlineResume:
+    def test_parent_implements_blocker_and_resumes_child_in_one_call(
+        self, implement_mod
+    ):
+        """V5 (parent AC1): one ``phase_parent`` call implements the eligible
+        blocker to a terminal stage and then starts the blocked child — no
+        second ``implement.py parent`` invocation."""
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-BLK001"]},
+            blocker_items=[_item("SA-BLK001", priority="high")],
+        )
+
+        with sim.patched():
+            report = sim.parent_round()
+
+        assert sim.started == ["SA-BLK001", TARGET]
+        assert sim.completed_inline == ["SA-BLK001"]
+        assert report.get("success") is True, report
+        assert report.get("blocked_auto_implement") is None
+        assert report.get("next_child") == TARGET
+        assert report.get("resumed_item") == TARGET
+        entries = report.get("auto_implemented") or []
+        assert [e["id"] for e in entries] == ["SA-BLK001"]
+        assert entries[0]["outcome"] == "completed"
+        assert sim.items["SA-BLK001"]["assignee"] == ""
+
+    def test_parent_nested_blockers_resume_the_child_in_one_call(
+        self, implement_mod
+    ):
+        """Depth-first inline completion: B2 then B1 are carried to a terminal
+        stage and the child starts, all inside one ``phase_parent`` call."""
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-B1"], "SA-B1": ["SA-B2"]},
+            blocker_items=[
+                _item("SA-B2", priority="high"),
+                _item("SA-B1", priority="high"),
+            ],
+        )
+
+        with sim.patched():
+            report = sim.parent_round()
+
+        assert sim.started == ["SA-B2", "SA-B1", TARGET]
+        assert sim.completed_inline == ["SA-B2", "SA-B1"]
+        assert [e["id"] for e in report.get("auto_implemented") or []] == [
+            "SA-B2",
+            "SA-B1",
+        ]
+        assert report.get("next_child") == TARGET
+
+    def test_parent_blocker_session_failure_aborts_and_releases_claim(
+        self, implement_mod
+    ):
+        """A failed inline blocker session aborts the parent effort with the
+        blocker id and reason, releases the claim and never starts the child."""
+        sim = _basic_blocked_setup(
+            implement_mod,
+            blockers={TARGET: ["SA-BLK001"]},
+            blocker_items=[_item("SA-BLK001", priority="high")],
+        )
+        sim.fail_complete["SA-BLK001"] = (
+            "session-failed",
+            "implementer session exited 1",
+        )
+
+        with sim.patched():
+            report = sim.parent_round()
+
+        assert report.get("success") is False
+        assert TARGET not in sim.started
+        blocked = report.get("blocked_auto_implement") or {}
+        assert blocked.get("id") == "SA-BLK001"
+        assert blocked.get("reason") == "session-failed"
+        assert "exited 1" in str(blocked.get("detail", ""))
+        entries = report.get("auto_implemented") or []
+        assert entries and entries[0]["outcome"] == "failed"
+        assert sim.items["SA-BLK001"]["assignee"] == ""
 
 
 class TestDriveRecursion:
     def test_drive_recurses_into_eligible_blocker_instead_of_skip_blocked(
         self, implement_mod
     ):
-        """An auto-implementable blocked child's blocker is spawned first, then
-        the child resumes; ``drive`` no longer stops at ``skip-blocked``."""
+        """An auto-implementable blocked child's blocker is implemented first
+        and the child then driven; ``drive`` no longer stops at
+        ``skip-blocked``."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLK001"]},
@@ -874,9 +995,12 @@ class TestDriveRecursion:
 
         report = sim.run_drive(sim.spawn_success)
 
+        # The blocker was auto-implemented inline (terminal before the child
+        # was driven); drive spawned the resumed child.
+        assert sim.completed_inline == ["SA-BLK001"]
         spawned_ids = [entry["id"] for entry in sim.spawned]
-        assert spawned_ids[:2] == ["SA-BLK001", TARGET], (
-            f"drive must spawn the blocker before the blocked child, got "
+        assert spawned_ids == [TARGET], (
+            f"drive must spawn the resumed child after the inline blocker, got "
             f"{spawned_ids}"
         )
         assert report.get("parent_advanced") is True
@@ -891,10 +1015,7 @@ class TestDriveRecursion:
             and detail.get("action") == "skip-blocked"
             for detail in report.get("blocked_child_details") or []
         )
-        assert "SA-BLK001" in _collect_auto_ids([report]) or any(
-            entry.get("id") == "SA-BLK001"
-            for entry in report.get("children_driven", [])
-        )
+        assert "SA-BLK001" in _collect_auto_ids([report])
 
 
 # ===========================================================================
@@ -915,55 +1036,66 @@ class TestAssigneeRelease:
         report = sim.run_drive(sim.spawn_success)
 
         assert report.get("success") is True
-        first_spawn = sim.spawned[0]
-        assert first_spawn["id"] == "SA-BLK001"
-        # It was claimed while running, then released on the terminal outcome.
+        # The blocker was claimed when started and released on its terminal
+        # outcome (inline completion), and so was the resumed child.
+        assert sim.completed_inline == ["SA-BLK001"]
         assert sim.items["SA-BLK001"]["assignee"] == ""
         assert sim.items[TARGET]["assignee"] == ""
 
     def test_auto_started_blocker_assignee_released_after_failure(
         self, implement_mod
     ):
-        """A failed driven blocker session stops the effort with the blocker id
-        and reason, and releases the blocker's claim."""
+        """A failed auto-implemented blocker session stops the effort with the
+        blocker id and reason, and releases the blocker's claim."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLK001"]},
             blocker_items=[_item("SA-BLK001", priority="high")],
         )
-        spawner = sim.spawn_failure("simulated blocker failure")
+        sim.fail_complete["SA-BLK001"] = (
+            "session-failed",
+            "simulated blocker failure",
+        )
 
-        report = sim.run_drive(spawner)
+        report = sim.run_drive(sim.spawn_success)
 
-        assert [entry["id"] for entry in sim.spawned] == ["SA-BLK001"]
-        assert report.get("failed_child") == "SA-BLK001"
+        assert sim.spawned == []
+        assert report.get("success") is False
+        assert "SA-BLK001" in _j(report)
         assert "simulated blocker failure" in _j(report)
         assert not report.get("parent_advanced")
-        assert TARGET not in [entry["id"] for entry in sim.spawned]
         assert sim.items["SA-BLK001"]["assignee"] == ""
 
     def test_auto_started_blocker_assignee_released_after_abort(
         self, implement_mod
     ):
-        """An auto-implemented blocker whose driven session reports ``blocked``
-        aborts the effort and still releases its assignee claim."""
+        """An auto-implemented blocker whose session stops ``blocked`` aborts
+        the effort and still releases its assignee claim."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLK001"]},
             blocker_items=[_item("SA-BLK001", priority="high")],
         )
+        sim.fail_complete["SA-BLK001"] = (
+            "session-failed",
+            (
+                "the blocker's implementer session reported `blocked` "
+                "(a human decision is needed)"
+            ),
+        )
 
-        report = sim.run_drive(sim.spawn_agent_blocked())
+        report = sim.run_drive(sim.spawn_success)
 
-        assert [entry["id"] for entry in sim.spawned] == ["SA-BLK001"]
-        assert report.get("blocked_child") == "SA-BLK001"
+        assert sim.spawned == []
+        assert report.get("success") is False
         assert not report.get("parent_advanced")
-        assert TARGET not in [entry["id"] for entry in sim.spawned]
         assert sim.items["SA-BLK001"]["assignee"] == ""
+        blocked = _blocked_auto_records([report])
+        assert any(rec.get("id") == "SA-BLK001" for rec in blocked)
 
 
 # ===========================================================================
-# V4 drive wiring: report shape, pre-spawn eligibility, provenance
+# V4/V5 drive wiring: report shape, provenance, nested blockers
 # ===========================================================================
 
 
@@ -995,26 +1127,47 @@ class TestDriveAutoBlockerWiring:
     def test_drive_pre_spawn_revalidation_stops_on_claim_conflict(
         self, implement_mod
     ):
-        """A blocker that became ineligible between the parent plan and the
-        spawn (another agent's claim) stops recursion with
-        ``blocked_auto_implement`` (id + reason), spawns nothing and never
-        clears the other agent's hold (V4 AC4, parent AC4)."""
+        """The drive pre-spawn re-validation still refuses an auto-implemented
+        blocker that became ineligible between the parent report and the spawn
+        (a claim conflict), reporting ``blocked_auto_implement`` (id + reason)
+        and spawning nothing — never clearing another agent's hold
+        (V4 AC4, parent AC4).
+
+        The parent now completes blockers inline (V5), so the drive-side
+        entry shape is exercised with a scripted parent report.
+        """
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLK001"]},
             blocker_items=[_item("SA-BLK001", priority="high")],
         )
-        original_start = sim._handle_start
+        scripted = [
+            {
+                "phase": "parent",
+                "success": True,
+                "next_child": "SA-BLK001",
+                "auto_implemented": [
+                    {"id": "SA-BLK001", "outcome": "started"}
+                ],
+                "resumed_item": TARGET,
+                "children_processed": [],
+            }
+        ]
 
-        def _start_then_claim(wid, **kwargs):
-            result = original_start(wid, **kwargs)
-            if wid == "SA-BLK001":
-                sim.items[wid]["assignee"] = "other-agent"
-            return result
+        def _parent_runner(action, wid, **kw):
+            return scripted.pop(0) if scripted else {"phase": "parent", "success": True, "parent_advanced": True}
 
-        sim._handle_start = _start_then_claim
-
-        report = sim.run_drive(sim.spawn_success)
+        with sim.patched():
+            sim.items["SA-BLK001"]["status"] = "in-progress"
+            sim.items["SA-BLK001"]["assignee"] = "other-agent"
+            sim.worktrees["SA-BLK001"] = "/wt/SA-BLK001"
+            report = implement_mod.phase_drive(
+                sim.parent_id,
+                json_output=True,
+                no_refactor=True,
+                spawn_session=sim.spawn_success,
+                parent_runner=_parent_runner,
+            )
 
         assert sim.spawned == []
         assert report.get("success") is False
@@ -1025,32 +1178,47 @@ class TestDriveAutoBlockerWiring:
         assert conflict, f"expected blocked_auto_implement: {report}"
         assert "assign" in str(conflict[0].get("reason", "")).lower()
         assert report.get("resumed_item") == TARGET
-        # TARGET was never spawned behind its still-held blocker.
-        assert TARGET not in [entry["id"] for entry in sim.spawned]
 
     def test_drive_pre_spawn_ineligibility_releases_our_claim(
         self, implement_mod
     ):
-        """When the blocker becomes ineligible at the pre-spawn re-validation
-        (a producer-review hold appeared), recursion stops and our own claim on
-        the auto-started blocker is released — never an orphaned claim."""
+        """When the blocker becomes ineligible at the drive pre-spawn
+        re-validation (a producer-review hold appeared), recursion stops and
+        our own claim on the auto-started blocker is released — never an
+        orphaned claim (V4 AC4)."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLK001"]},
             blocker_items=[_item("SA-BLK001", priority="high")],
         )
-        original_start = sim._handle_start
+        scripted = [
+            {
+                "phase": "parent",
+                "success": True,
+                "next_child": "SA-BLK001",
+                "auto_implemented": [
+                    {"id": "SA-BLK001", "outcome": "started"}
+                ],
+                "resumed_item": TARGET,
+                "children_processed": [],
+            }
+        ]
 
-        def _start_then_hold(wid, **kwargs):
-            result = original_start(wid, **kwargs)
-            if wid == "SA-BLK001":
-                sim.items[wid]["assignee"] = "implement"
-                sim.items[wid]["needsProducerReview"] = True
-            return result
+        def _parent_runner(action, wid, **kw):
+            return scripted.pop(0) if scripted else {"phase": "parent", "success": True, "parent_advanced": True}
 
-        sim._handle_start = _start_then_hold
-
-        report = sim.run_drive(sim.spawn_success)
+        with sim.patched():
+            sim.items["SA-BLK001"]["status"] = "in-progress"
+            sim.items["SA-BLK001"]["assignee"] = "implement"
+            sim.items["SA-BLK001"]["needsProducerReview"] = True
+            sim.worktrees["SA-BLK001"] = "/wt/SA-BLK001"
+            report = implement_mod.phase_drive(
+                sim.parent_id,
+                json_output=True,
+                no_refactor=True,
+                spawn_session=sim.spawn_success,
+                parent_runner=_parent_runner,
+            )
 
         assert sim.spawned == []
         assert report.get("success") is False
@@ -1066,8 +1234,8 @@ class TestDriveAutoBlockerWiring:
         self, implement_mod
     ):
         """A driven child's blocker that is itself blocked by an eligible
-        blocker recurses depth-first: the innermost blocker is spawned first,
-        then its dependant, then the child (V4 AC1/AC2)."""
+        blocker recurses depth-first: the innermost blocker is completed first,
+        then its dependant, then the child is driven (V4 AC1/AC2, V5)."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={
@@ -1082,11 +1250,8 @@ class TestDriveAutoBlockerWiring:
 
         report = sim.run_drive(sim.spawn_success)
 
-        assert [entry["id"] for entry in sim.spawned][:3] == [
-            "SA-B2",
-            "SA-B1",
-            TARGET,
-        ]
+        assert sim.completed_inline == ["SA-B2", "SA-B1"]
+        assert [entry["id"] for entry in sim.spawned] == [TARGET]
         assert _collect_auto_ids([report]) == ["SA-B2", "SA-B1"]
         assert report.get("parent_advanced") is True
 
@@ -1094,8 +1259,9 @@ class TestDriveAutoBlockerWiring:
         self, implement_mod
     ):
         """An eligible blocker belonging to another parent (not a direct
-        child of the driven parent) is still spawned before the blocked
-        child; the auto-implement path owns that ruling (V4 AC1/AC2)."""
+        child of the driven parent) is still auto-implemented before the
+        blocked child; the auto-implement path owns that ruling
+        (V4 AC1/AC2, V5)."""
         external = _item("SA-BLK001", priority="high")
         external["parentId"] = "SA-OTHERPARENT"
         sim = _basic_blocked_setup(
@@ -1106,10 +1272,8 @@ class TestDriveAutoBlockerWiring:
 
         report = sim.run_drive(sim.spawn_success)
 
-        assert [entry["id"] for entry in sim.spawned][:2] == [
-            "SA-BLK001",
-            TARGET,
-        ]
+        assert sim.completed_inline == ["SA-BLK001"]
+        assert [entry["id"] for entry in sim.spawned] == [TARGET]
         assert report.get("parent_advanced") is True
 
     def test_drive_ineligible_blocker_retains_skip_blocked_vocabulary(

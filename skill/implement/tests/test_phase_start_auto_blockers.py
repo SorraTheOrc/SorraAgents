@@ -131,6 +131,9 @@ class _Harness:
         self.worktree_adds: list[str] = []
         self.fail_start: dict[str, str] = {}
         self.fail_plan: dict[str, tuple[str, str]] = {}
+        self.fail_complete: dict[str, tuple[str, str]] = {}
+        self.completed: list[str] = []
+        self.sessions: list[tuple[str, str]] = []
         self.released_claims: list[str] = []
         self.lifecycle = MagicMock()
         self.worktrees: dict[str, str] = {}
@@ -205,6 +208,38 @@ class _Harness:
     def _release(self, work_item_id: str) -> dict:
         self.released_claims.append(work_item_id)
         return {"released": False, "reason": "no claim"}
+
+    # -- blocker session boundary (V5) --------------------------------------
+
+    def complete_auto_blocker(
+        self, blocker_id: str, worktree_path: str, *, verbose: bool = False
+    ) -> dict:
+        """Simulate the blocker's implementer session running to completion."""
+        self.completed.append(blocker_id)
+        self.sessions.append((blocker_id, worktree_path))
+        item = self.items.setdefault(blocker_id, _item(blocker_id))
+        failure = self.fail_complete.get(blocker_id)
+        if failure is not None:
+            reason, detail = failure
+            item["status"] = "open"
+            item["assignee"] = ""
+            return {
+                "success": False,
+                "reason": reason,
+                "detail": detail,
+                "session": {"success": False, "reason": detail},
+                "claim_release": {"released": True, "reason": detail},
+            }
+        item["status"] = "completed"
+        item["stage"] = "in_review"
+        item["assignee"] = ""
+        return {
+            "success": True,
+            "reason": "",
+            "detail": "",
+            "session": {"success": True, "reason": ""},
+            "worktree_cleanup": {"removed": True},
+        }
 
     # -- patch context ------------------------------------------------------
 
@@ -296,6 +331,13 @@ class _Harness:
             stack.enter_context(
                 patch.object(
                     implement,
+                    "_complete_auto_blocker",
+                    side_effect=self.complete_auto_blocker,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    implement,
                     "_release_orphaned_child_claim",
                     side_effect=self._release,
                 )
@@ -317,7 +359,10 @@ class _Harness:
 
 
 class TestEligibleBlockerRecursion:
-    def test_eligible_blocker_is_auto_implemented_before_target(self):
+    def test_eligible_blocker_is_auto_implemented_and_target_resumed(self):
+        """V5 (parent AC1): one ``start`` on a blocked target implements the
+        eligible blocker to a terminal stage and then claims and sets up the
+        target in the same invocation — no separate operator command."""
         harness = _Harness()
         harness.items[TARGET] = _item(TARGET)
         harness.items[B1] = _item(B1)
@@ -328,23 +373,32 @@ class TestEligibleBlockerRecursion:
 
         assert report["success"] is True, report
         assert report["resumed_item"] == TARGET
-        assert report["next_item"] == B1
         assert report.get("blocked_auto_implement") is None
+        assert report.get("blocked") is not True
 
-        # The blocker is started through the standard subprocess boundary.
+        # The blocker was started, carried to a terminal stage by its own
+        # implementer session, and the target resumed afterwards.
         assert harness.starts == [B1]
         assert harness.plans == []
+        assert harness.completed == [B1]
+        assert harness.sessions == [(B1, f"/tmp/wt/{B1}")]
         entries = report["auto_implemented"]
         assert [entry["id"] for entry in entries] == [B1]
-        assert entries[0]["outcome"] == "started"
+        assert entries[0]["outcome"] == "completed"
         assert entries[0]["worktree_path"] == f"/tmp/wt/{B1}"
         assert entries[0]["branch"] == f"wl-{B1}"
+        assert entries[0]["worktree_cleanup"] == {"removed": True}
 
-        # The target itself is neither claimed nor given a worktree.
-        harness.lifecycle.update_status.assert_not_called()
-        assert harness.worktree_adds == []
+        # The target resumes in this same invocation: claimed + worktree.
+        harness.lifecycle.update_status.assert_called_once_with(
+            TARGET, "in_progress"
+        )
+        assert harness.worktree_adds == [f"/tmp/wt/{TARGET}"]
+        assert report["worktree_path"] == f"/tmp/wt/{TARGET}"
 
     def test_nested_blockers_start_the_innermost_first(self):
+        """The recursion is depth-first: the innermost blocker is implemented
+        first, then its dependant, then the target resumes."""
         harness = _Harness()
         harness.items[TARGET] = _item(TARGET)
         harness.items[B1] = _item(B1)
@@ -356,12 +410,16 @@ class TestEligibleBlockerRecursion:
             report = harness.start_target()
 
         assert report["success"] is True, report
-        # Depth-first, blockers before dependents: B2 then B1.
-        assert harness.starts == [B2]
+        # Depth-first, blockers before dependents: B2 then B1, then the target.
+        assert harness.starts == [B2, B1]
+        assert harness.completed == [B2, B1]
         assert [entry["id"] for entry in report["auto_implemented"]] == [B2, B1]
         outcomes = {e["id"]: e["outcome"] for e in report["auto_implemented"]}
-        assert outcomes == {B2: "started", B1: "pending"}
+        assert outcomes == {B2: "completed", B1: "completed"}
         assert report["resumed_item"] == TARGET
+        harness.lifecycle.update_status.assert_called_once_with(
+            TARGET, "in_progress"
+        )
 
     def test_non_plan_complete_blocker_is_planned_before_start(self):
         harness = _Harness()
@@ -373,13 +431,18 @@ class TestEligibleBlockerRecursion:
             report = harness.start_target()
 
         assert report["success"] is True, report
-        # Plan subprocess runs before the blocker is started.
+        # Plan subprocess runs before the blocker is started, then the
+        # blocker's session completes it before the target resumes.
         assert harness.invocations == [("plan", B1), ("start", B1)]
+        assert harness.completed == [B1]
         entry = report["auto_implemented"][0]
         assert entry["id"] == B1
-        assert entry["outcome"] == "started"
+        assert entry["outcome"] == "completed"
         assert entry["planned"] is True
         assert entry["action"] == "implement"
+        harness.lifecycle.update_status.assert_called_once_with(
+            TARGET, "in_progress"
+        )
 
     def test_start_failure_releases_claim_and_reports_blocked_auto_implement(self):
         harness = _Harness()
@@ -399,6 +462,7 @@ class TestEligibleBlockerRecursion:
         assert report["resumed_item"] == TARGET
         assert report["auto_implemented"][0]["outcome"] == "failed"
         assert harness.released_claims == [B1]
+        assert harness.completed == []
         harness.lifecycle.update_status.assert_not_called()
         assert harness.worktree_adds == []
 
@@ -428,6 +492,7 @@ class TestPlanGate:
         assert report["resumed_item"] == TARGET
         # Never started, never claimed.
         assert harness.starts == []
+        assert harness.completed == []
         harness.lifecycle.update_status.assert_not_called()
         assert harness.worktree_adds == []
         # Provenance comment names the blocker and the stop reason.
@@ -457,6 +522,7 @@ class TestIneligibleBlockerAndBoundaries:
         assert blocked["reason"] == "assignee-hold"
         assert report["resumed_item"] == TARGET
         assert harness.invocations == []
+        assert harness.completed == []
         harness.lifecycle.update_status.assert_not_called()
         assert harness.worktree_adds == []
 
@@ -492,7 +558,79 @@ class TestIneligibleBlockerAndBoundaries:
         assert report.get("blocked_auto_implement") is None
         assert [entry["id"] for entry in report["auto_implemented"]] == [B1]
         assert harness.starts == [B1]
+        assert harness.completed == [B1]
+        harness.lifecycle.update_status.assert_called_once_with(
+            TARGET, "in_progress"
+        )
         assert [b["id"] for b in report["coordination_blockers"]] == [EXT]
+
+
+# ===========================================================================
+# V5 (parent AC1): inline resume — blocker completion and fail-closed aborts
+# ===========================================================================
+
+
+class TestBlockerSessionFailure:
+    def test_failed_blocker_session_aborts_and_releases_the_claim(self):
+        """A blocker whose implementer session fails stops the effort with
+        ``blocked_auto_implement`` (id + reason ``session-failed``), releases
+        the claim and never claims the target."""
+        harness = _Harness()
+        harness.items[TARGET] = _item(TARGET)
+        harness.items[B1] = _item(B1)
+        harness.edges[TARGET] = [_edge(B1)]
+        harness.fail_complete[B1] = (
+            "session-failed", "implementer session exited 1"
+        )
+
+        with harness.patched():
+            report = harness.start_target()
+
+        assert report["success"] is False
+        assert report["blocked"] is True
+        blocked = report["blocked_auto_implement"]
+        assert blocked["id"] == B1
+        assert blocked["reason"] == "session-failed"
+        assert "exited 1" in blocked["detail"]
+        assert report["resumed_item"] == TARGET
+        entry = report["auto_implemented"][0]
+        assert entry["id"] == B1
+        assert entry["outcome"] == "failed"
+        assert report["orphaned_claim_release"]["released"] is True
+        harness.lifecycle.update_status.assert_not_called()
+        assert harness.worktree_adds == []
+
+    def test_blocker_still_non_terminal_after_session_reports_not_terminal(self):
+        """A session that returns success but leaves the blocker non-terminal
+        is a fail-closed ``blocker-not-terminal`` stop, never a silent skip."""
+        harness = _Harness()
+        harness.items[TARGET] = _item(TARGET)
+        harness.items[B1] = _item(B1)
+        harness.edges[TARGET] = [_edge(B1)]
+
+        def _noop_complete(blocker_id, worktree_path, *, verbose=False):
+            harness.completed.append(blocker_id)
+            harness.items[blocker_id]["status"] = "in-progress"
+            return {
+                "success": False,
+                "reason": "blocker-not-terminal",
+                "detail": f"blocker {blocker_id} is still in-progress/plan_complete",
+                "session": {"success": True, "reason": ""},
+                "claim_release": {"released": True, "reason": "no work"},
+            }
+
+        harness.complete_auto_blocker = _noop_complete
+
+        with harness.patched():
+            report = harness.start_target()
+
+        assert report["success"] is False
+        blocked = report["blocked_auto_implement"]
+        assert blocked["id"] == B1
+        assert blocked["reason"] == "blocker-not-terminal"
+        assert report["auto_implemented"][0]["outcome"] == "failed"
+        harness.lifecycle.update_status.assert_not_called()
+        assert harness.worktree_adds == []
 
 
 # ===========================================================================
@@ -511,36 +649,28 @@ class TestProvenanceAndResume:
             harness.start_target()
 
         bodies = harness.comments_on(TARGET)
-        assert any(B1 in body and "started" in body for body in bodies)
+        assert any(B1 in body and "outcome completed" in body for body in bodies)
         assert any("re-validated" in body for body in bodies)
 
-    def test_resume_starts_target_once_blocker_is_terminal(self):
+    def test_target_starts_directly_when_blocker_already_terminal(self):
+        """Once the blocker is terminal the outbound gate passes and no
+        auto-implementation runs (the original blocking edge re-validated)."""
         harness = _Harness()
         harness.items[TARGET] = _item(TARGET)
-        harness.items[B1] = _item(B1)
-        harness.edges[TARGET] = [_edge(B1)]
+        harness.items[B1] = _item(B1, status="completed", stage="in_review")
+        harness.edges[TARGET] = [_edge(B1, status="completed")]
 
         with harness.patched():
-            first = harness.start_target()
-            assert first["success"] is True
-            assert harness.starts == [B1]
+            report = harness.start_target()
 
-            # The blocker reaches a terminal stage (implemented + finished).
-            harness.items[B1]["status"] = "completed"
-            harness.items[B1]["stage"] = "in_review"
-
-            second = harness.start_target()
-
-        assert second["success"] is True, second
-        assert "auto_implemented" not in second
-        harness.lifecycle.update_status.assert_called_with(TARGET, "in_progress")
-        assert len(harness.worktree_adds) == 1
-        assert harness.starts == [B1]
-
-
-# ===========================================================================
-# AC7: opt-out
-# ===========================================================================
+        assert report["success"] is True, report
+        assert "auto_implemented" not in report
+        assert harness.starts == []
+        assert harness.completed == []
+        harness.lifecycle.update_status.assert_called_once_with(
+            TARGET, "in_progress"
+        )
+        assert harness.worktree_adds == [f"/tmp/wt/{TARGET}"]
 
 
 class TestOptOut:
