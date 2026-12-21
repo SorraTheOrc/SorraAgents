@@ -616,11 +616,12 @@ def _basic_blocked_setup(
 
 
 class TestRecursionOrder:
-    def test_recursion_order_is_depth_first_dependency_then_priority(
+    def test_recursion_order_follows_the_declared_dependency_edge_order(
         self, implement_mod
     ):
-        """A blocker's own blocker is implemented before it (depth-first), and
-        among independent blockers priority ranks higher than creation order."""
+        """Siblings are walked in the declared dependency-edge order (parent
+        AC2 / V1 AC2: dependency-edge order first), and a blocker's own
+        blocker is always implemented before it (depth-first)."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={
@@ -628,8 +629,8 @@ class TestRecursionOrder:
                 "SA-BHIGH01": ["SA-BNEST01"],
             },
             blocker_items=[
-                # Listed first as an edge with lower priority but earlier
-                # creation; priority must pick SA-BHIGH01 first.
+                # Declared first as an edge: walked first even though it is
+                # low priority and SA-BHIGH01 outranks it.
                 _item(
                     "SA-BLOW001",
                     priority="low",
@@ -651,36 +652,37 @@ class TestRecursionOrder:
         reports = sim.run_parent_recursion()
 
         assert sim.started[:3] == [
+            "SA-BLOW001",
             "SA-BNEST01",
             "SA-BHIGH01",
-            "SA-BLOW001",
         ], f"unexpected recursion order: {sim.started}"
         assert _collect_auto_ids(reports)[:3] == [
+            "SA-BLOW001",
             "SA-BNEST01",
             "SA-BHIGH01",
-            "SA-BLOW001",
         ]
         # The resumed target is preceded by every blocker.
         if TARGET in sim.started:
-            assert sim.started.index(TARGET) > sim.started.index("SA-BLOW001")
+            assert sim.started.index(TARGET) > sim.started.index("SA-BHIGH01")
 
-    def test_recursion_order_equal_priority_uses_creation_order(
+    def test_declared_edge_order_wins_over_priority_and_creation_time(
         self, implement_mod
     ):
-        """Equal-priority blockers are ordered by creation time (earliest
-        first), deterministically, regardless of edge listing order."""
+        """A blocker declared first is implemented first regardless of a lower
+        priority and a later creation time (the declared edge order is the
+        primary ordering key)."""
         sim = _basic_blocked_setup(
             implement_mod,
             blockers={TARGET: ["SA-BLATE01", "SA-BEARLY1"]},
             blocker_items=[
                 _item(
                     "SA-BLATE01",
-                    priority="medium",
+                    priority="low",
                     created_at="2026-01-20T00:00:00.000Z",
                 ),
                 _item(
                     "SA-BEARLY1",
-                    priority="medium",
+                    priority="critical",
                     created_at="2026-01-02T00:00:00.000Z",
                 ),
             ],
@@ -688,8 +690,8 @@ class TestRecursionOrder:
 
         reports = sim.run_parent_recursion()
 
-        assert sim.started[:2] == ["SA-BEARLY1", "SA-BLATE01"]
-        assert _collect_auto_ids(reports)[:2] == ["SA-BEARLY1", "SA-BLATE01"]
+        assert sim.started[:2] == ["SA-BLATE01", "SA-BEARLY1"]
+        assert _collect_auto_ids(reports)[:2] == ["SA-BLATE01", "SA-BEARLY1"]
 
 
 # ===========================================================================

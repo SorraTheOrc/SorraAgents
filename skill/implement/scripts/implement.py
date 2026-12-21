@@ -2412,6 +2412,37 @@ def _priority_rank(priority: Any) -> int:
     return _PRIORITY_RANK.get(str(priority or "").strip().lower(), 4)
 
 
+def _auto_blocker_order_key(
+    index: int,
+    blocker_id: str,
+    blocker: Mapping[str, Any],
+) -> tuple[int, int, str, str]:
+    """Sort key for a node's sibling blockers (V1 AC2 / parent AC2).
+
+    The AC fixes the precedence: **dependency-edge order first** (``index`` —
+    the blocker's position in the node's declared blocker list: dependency
+    edges in ``wl dep list`` order, then the prose ``Blocked by`` ids), then
+    **priority** (critical → high → medium → low), then **creation time**, then
+    **id**. The declared edge order therefore wins whenever two siblings are
+    listed; the remaining keys keep the order total (``id`` is unique) so the
+    same effort replays identically.
+
+    Args:
+        index: Position of the blocker in the node's declared blocker list.
+        blocker_id: The blocker's work-item id.
+        blocker: The blocker's work-item dict (``priority``, ``createdAt``).
+
+    Returns:
+        The comparable sort key ``(index, priority_rank, createdAt, id)``.
+    """
+    return (
+        index,
+        _priority_rank(blocker.get("priority")),
+        str(blocker.get("createdAt", "") or ""),
+        str(blocker_id or ""),
+    )
+
+
 def auto_implement_opt_out(env: dict[str, str] | None = None) -> bool:
     """Whether the ``IMPLEMENT_NO_AUTO_BLOCKERS`` opt-out is active.
 
@@ -2679,21 +2710,26 @@ def build_auto_implement_plan(
     def _ordered_blockers(
         node_item: dict[str, Any], node_id: str
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Resolve and order a node's live, non-terminal direct blockers."""
-        pairs: list[tuple[str, dict[str, Any]]] = []
+        """Resolve and order a node's live, non-terminal direct blockers.
+
+        The declaration order returned by :func:`_auto_blocker_ids_for`
+        (dependency edges in listing order, then the prose ``Blocked by`` ids)
+        is the primary ordering key; priority, creation time and id are the
+        documented tie-breaks (see :func:`_auto_blocker_order_key`).
+        """
+        declared: list[tuple[str, dict[str, Any]]] = []
         for blocker_id in _auto_blocker_ids_for(node_item, node_id, resolve_dep):
             child_item = resolve_show(blocker_id) or {}
             if child_item and _is_terminal_child(child_item):
                 continue
-            pairs.append((blocker_id, child_item))
-        pairs.sort(
-            key=lambda pair: (
-                _priority_rank(pair[1].get("priority")),
-                str(pair[1].get("createdAt", "") or ""),
-                pair[0],
+            declared.append((blocker_id, child_item))
+        indexed = list(enumerate(declared))
+        indexed.sort(
+            key=lambda entry: _auto_blocker_order_key(
+                entry[0], entry[1][0], entry[1][1]
             )
         )
-        return pairs
+        return [pair for _, pair in indexed]
 
     def _walk(node_id: str, depth: int) -> bool:
         nonlocal visits

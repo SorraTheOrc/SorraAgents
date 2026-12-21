@@ -223,8 +223,8 @@ hint, not the completion test.
 A blocked item whose blocker B is in the **same repository** is handled by
 implementing B first (recursing depth-first into B's own blockers) and then
 resuming the item — at every entry point (leaf `start`, `parent`, `drive`).
-The walk is **deterministic** (dependency edges → priority → creation time →
-id), **bounded** (`max_depth` 8 / `max_visits` 32) and **cycle-safe**
+The walk is **deterministic** (edge order, then priority, then creation
+time, then id), **bounded** (`max_depth` 8 / `max_visits` 32) and **cycle-safe**
 (`cycle_detected`, reason `dependency-cycle`); a non-`plan_complete` blocker
 runs the plan skill first (failure → `blocked_auto_implement`, `plan-failed`).
 A blocker is eligible only when non-terminal, not soft-deleted, not

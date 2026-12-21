@@ -205,7 +205,10 @@ class TestEligibilityPredicate:
 
 
 class TestRecursionEngineOrder:
-    def test_depth_first_blockers_before_dependents_and_priority_order(self):
+    def test_depth_first_order_follows_the_declared_dependency_edge_order(self):
+        """Siblings are walked in the declared dependency-edge order (V1 AC2:
+        dependency-edge order first), and a blocker's own blocker is always
+        implemented before it (depth-first)."""
         items = {
             OWNER: _item(OWNER),
             "SA-BLOW001": _item("SA-BLOW001", priority="low", created_at="2026-01-01T00:00:00.000Z"),
@@ -213,45 +216,73 @@ class TestRecursionEngineOrder:
             "SA-BNEST01": _item("SA-BNEST01", priority="low", created_at="2026-01-05T00:00:00.000Z"),
         }
         edges = {
+            # SA-BLOW001 is declared first, so it is implemented first even
+            # though SA-BHIGH01 outranks it on priority and creation time.
             OWNER: ["SA-BLOW001", "SA-BHIGH01"],
             "SA-BHIGH01": ["SA-BNEST01"],
         }
         result = _plan(items, edges)
         assert result["success"] is True
         assert [s["id"] for s in result["auto_implemented"]] == [
+            "SA-BLOW001",
             "SA-BNEST01",
             "SA-BHIGH01",
-            "SA-BLOW001",
         ]
         assert result["resumed_item"] == OWNER
         assert result["blocked_auto_implement"] is None
 
-    def test_equal_priority_uses_creation_order_regardless_of_edge_listing(self):
+    def test_declared_edge_order_wins_over_priority_and_creation_time(self):
+        """An earlier-declared blocker is walked first regardless of a lower
+        priority and a later creation time (V1 AC2: edge order is primary)."""
         items = {
             OWNER: _item(OWNER),
-            "SA-LATE001": _item("SA-LATE001", created_at="2026-01-20T00:00:00.000Z"),
-            "SA-EARLY01": _item("SA-EARLY01", created_at="2026-01-02T00:00:00.000Z"),
+            "SA-LATE001": _item(
+                "SA-LATE001",
+                priority="low",
+                created_at="2026-01-20T00:00:00.000Z",
+            ),
+            "SA-EARLY01": _item(
+                "SA-EARLY01",
+                priority="critical",
+                created_at="2026-01-02T00:00:00.000Z",
+            ),
         }
         edges = {OWNER: ["SA-LATE001", "SA-EARLY01"]}
         result = _plan(items, edges)
         assert [s["id"] for s in result["auto_implemented"]] == [
-            "SA-EARLY01",
             "SA-LATE001",
+            "SA-EARLY01",
         ]
 
-    def test_equal_priority_and_creation_uses_id_as_final_tiebreak(self):
-        shared = "2026-01-01T00:00:00.000Z"
-        items = {
-            OWNER: _item(OWNER),
-            "SA-BBB0001": _item("SA-BBB0001", created_at=shared),
-            "SA-AAA0001": _item("SA-AAA0001", created_at=shared),
-        }
-        edges = {OWNER: ["SA-BBB0001", "SA-AAA0001"]}
-        result = _plan(items, edges)
-        assert [s["id"] for s in result["auto_implemented"]] == [
-            "SA-AAA0001",
-            "SA-BBB0001",
-        ]
+    def test_order_key_tiebreaks_are_priority_then_creation_then_id(self):
+        """The documented tie-breaks after the edge order are priority
+        (critical first), then creation time, then id."""
+        order_key = implement._auto_blocker_order_key
+        shared_creation = "2026-01-01T00:00:00.000Z"
+        # Same declaration slot -> priority decides.
+        assert order_key(
+            0, "SA-B", {"priority": "critical", "createdAt": "2026-02-01"}
+        ) < order_key(
+            0, "SA-A", {"priority": "low", "createdAt": shared_creation}
+        )
+        # Same priority and slot -> creation time decides.
+        assert order_key(
+            0, "SA-LATE", {"priority": "medium", "createdAt": "2026-01-20"}
+        ) > order_key(
+            0, "SA-EARLY", {"priority": "medium", "createdAt": shared_creation}
+        )
+        # Same priority and creation -> id decides.
+        assert order_key(
+            0, "SA-AAA0001", {"priority": "high", "createdAt": shared_creation}
+        ) < order_key(
+            0, "SA-BBB0001", {"priority": "high", "createdAt": shared_creation}
+        )
+        # A later declaration slot always sorts after an earlier one.
+        assert order_key(
+            1, "SA-AAA0001", {"priority": "critical", "createdAt": shared_creation}
+        ) > order_key(
+            0, "SA-ZZZ0001", {"priority": "low", "createdAt": "2027-01-01"}
+        )
 
     def test_transitive_chain_is_innermost_first(self):
         items = {

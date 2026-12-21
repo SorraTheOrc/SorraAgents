@@ -5968,9 +5968,13 @@ eligibility gate) plus `build_auto_implement_plan()` (the recursion driver).
   innermost eligible blocker is started first. A leaf run starts only the
   innermost blocker — the ordered plan resumes on a later `start <target>`
   once the blocking edge re-validates.
-- **Deterministic order.** Siblings are ordered by dependency-edge order, then
-  **priority** (critical → high → medium → low), then creation time, then id —
-  the same effort replays identically.
+- **Deterministic order.** Siblings are ordered by **dependency-edge order
+  first** (the order the blockers are declared — `wl dep list` order, then the
+  prose `Blocked by` ids), then **priority** (critical → high → medium → low),
+  then creation time, then id (`_auto_blocker_order_key`). The declaration
+  order is the primary key: a sibling declared first is walked first even when
+  a later sibling has a higher priority; the remaining keys break ties and keep
+  the order total, so the same effort replays identically.
 - **Bounded.** The walk stops with a machine-readable limit error beyond
   `DEFAULT_MAX_AUTO_BLOCKER_DEPTH` (`max_depth`, default 8) and
   `DEFAULT_MAX_AUTO_BLOCKER_VISITS` (`max_visits`, default 32) — exceeding a
