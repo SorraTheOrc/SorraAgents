@@ -239,6 +239,20 @@ on `false`, proceed to steps 5-6. Semantics:
 7. Update work items (agent)
 
    - **Guard:** assert `StatusLifecycle.require_claimed(<work-item-id>)` before any mutation; on resume, `ensure_claimed` first.
+   - **Code Root declaration carried forward and validated:** a rewrite must not
+     drop the item's `## Code Root` declaration, and the declared checkout must
+     still exist and be a git working-tree root before the item is marked
+     `plan_complete`. An unusable declaration is an Open Question, never a silent
+     drop; a rewrite declaring a *different* checkout is a `conflict` to raise,
+     not to merge. The convention (form, when it is asked, the reasons, the
+     single reader) is stated once in the
+     [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items)
+     — referenced, not restated:
+
+     ```bash
+     python3 ./plan_helpers.py carry-code-root <work-item-id> --description-file <rewritten-description>
+     python3 ./plan_helpers.py code-root <work-item-id>
+     ```
    - **Test-first creation**: create test/verification items before implementation items.
    - **Declare parent-AC coverage in every child of a parent with acceptance
      criteria:** the child's description must carry the bold marker line
@@ -350,6 +364,10 @@ on `false`, proceed to steps 5-6. Semantics:
 All planning work is complete and step 8.1 has passed. The stage advance is the
 **last** work-item mutation of the session, so record the plan comment first:
 
+- Run the Code Root gate — `python3 ./plan_helpers.py code-root <work-item-id>`;
+  an `open_question` verdict blocks the advance (record it as an Open Question
+  and stop). See the
+  [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items).
 - `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`
 - then advance: `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
 - `wl sync` (not a work-item mutation).
@@ -359,7 +377,7 @@ All planning work is complete and step 8.1 has passed. The stage advance is the
 ## Bundled Resources
 
 - [Tool output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
-- `plan_helpers.py` — shared autoplan module; CLI `plan-if-needed`, `check-effort-risk`, `plan-approval-gate`; importable. Full import list: [reference](../../docs/dev/plan-skill-reference.md#plan_helperspy--full-import-list).
+- `plan_helpers.py` — shared autoplan module; CLI `plan-if-needed`, `check-effort-risk`, `plan-approval-gate`, `code-root`, `carry-code-root`; importable. Full import list: [reference](../../docs/dev/plan-skill-reference.md#plan_helperspy--full-import-list).
 
 ## Appendix: Clarifying questions & answers (must include)
 

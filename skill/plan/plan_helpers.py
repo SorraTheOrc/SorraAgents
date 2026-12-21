@@ -20,6 +20,8 @@ The module provides:
   - ``validate_key_files_format()`` for syntactic validation of ``**Key Files:**``
   - ``validate_key_files_in_description()`` for validating key files within
     a full work item description
+  - ``check_code_root_declaration()`` for the ``## Code Root`` gate that runs
+    before an item is marked ``plan_complete`` (WL-0MXN5KT25005APPB)
   - CLI entry points ``plan-if-needed``, ``check-effort-risk`` and
     ``plan-approval-gate``
 """  # noqa: EXE001
@@ -45,6 +47,10 @@ if _SKILLS_ROOT_STR in sys.path:
     sys.path.remove(_SKILLS_ROOT_STR)
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
+from shared.code_root_declaration import (
+    carry_forward_code_root_declaration,
+    validate_code_root_declaration,
+)
 from shared.status_lifecycle import resolve_worklog_flags
 
 logger = logging.getLogger("plan_helpers")
@@ -977,6 +983,81 @@ def plan_if_needed(
     }
 
 
+def check_code_root_declaration(
+    target_id: str,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a work item's ``## Code Root`` declaration (the plan gate).
+
+    Runs before the item is marked ``plan_complete``: the delivery repository
+    intake declared must still exist and be a git working-tree root. An unusable
+    declaration is reported as ``open_question`` — a named rejection the planner
+    turns into an Open Question, never a silent drop. An item that declares no
+    checkout (the in-repo case) proceeds with nothing to validate.
+
+    Extraction and validation are delegated to the shared modules; this module
+    holds no parser of its own (WL-0MXN5KT25005APPB AC3).
+
+    Returns a JSON-serializable dict with keys ``success``, ``target_id`` and
+    the validation verdict (``declared``, ``valid``, ``action``, ``code_root``,
+    ``reason``, ``error``). ``success`` is False only when the item could not be
+    read — an unreadable item is never reported as a passing gate.
+    """
+    item = _wl_show(target_id, runner=runner)
+    if not item:
+        return {
+            "success": False,
+            "target_id": target_id,
+            "action": "error",
+            "error": f"could not read work item {target_id}",
+        }
+    verdict = validate_code_root_declaration(str(item.get("description") or ""))
+    return {"success": True, "target_id": target_id, **verdict}
+
+
+def carry_code_root_declaration(
+    target_id: str,
+    rewritten: str,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Carry the ``## Code Root`` declaration into a rewritten description.
+
+    A plan rewrite that drops the section would leave a cross-repo item
+    undispatchable, so the declaration is restored (``carried_forward``) and the
+    result written back. A rewrite that declares a *different* checkout is a
+    decision, not a merge: it is reported as ``conflict`` and the stored
+    description is left untouched for the planner to raise as an Open Question.
+
+    Returns a JSON-serializable dict with ``success``, ``target_id`` and the
+    carry-forward result (``changed``, ``action``, ``declared``,
+    ``other_declared``, ``description``).
+    """
+    item = _wl_show(target_id, runner=runner)
+    if not item:
+        return {
+            "success": False,
+            "target_id": target_id,
+            "action": "error",
+            "error": f"could not read work item {target_id}",
+        }
+    result = carry_forward_code_root_declaration(
+        str(item.get("description") or ""), rewritten
+    )
+    if result["changed"]:
+        cmd = ["wl", "update", target_id, "-d", result["description"], "--json"]
+        cmd[1:1] = resolve_worklog_flags(cmd)
+        proc = _execute_subprocess(cmd, runner=runner)
+        if proc.returncode != 0:
+            return {
+                **result,
+                "success": False,
+                "target_id": target_id,
+                "action": "error",
+                "error": f"wl update failed: {(proc.stderr or '').strip()}",
+            }
+    return {"success": True, "target_id": target_id, **result}
+
+
 def _wl_reclaim(
     work_item_id: str,
     runner: Callable[..., Any] | None = None,
@@ -1093,6 +1174,33 @@ def main() -> None:
         help="Idempotently re-claim in_progress before evaluating (SA-0MTFTFUIH000UWM9)",
     )
 
+    # code-root subcommand — the pre-plan_complete declaration gate
+    # (WL-0MXN5KT25005APPB)
+    code_root_parser = subparsers.add_parser(
+        "code-root",
+        help=(
+            "Validate the work item's ## Code Root declaration before marking "
+            "it plan_complete"
+        ),
+    )
+    code_root_parser.add_argument("target_id", help="Work item ID to check")
+
+    # carry-code-root subcommand — keep the declaration across a rewrite
+    carry_parser = subparsers.add_parser(
+        "carry-code-root",
+        help=(
+            "Carry the work item's ## Code Root declaration into a rewritten "
+            "description"
+        ),
+    )
+    carry_parser.add_argument("target_id", help="Work item ID to update")
+    carry_parser.add_argument(
+        "--description-file",
+        "-d",
+        required=True,
+        help="Path to the rewritten description",
+    )
+
     args = parser.parse_args()
 
     if args.command == "plan-if-needed":
@@ -1103,6 +1211,13 @@ def main() -> None:
         print(json.dumps(result, indent=2))
     elif args.command == "plan-approval-gate":
         result = plan_approval_gate(args.target_id, reclaim_if_open=args.reclaim_if_open)
+        print(json.dumps(result, indent=2))
+    elif args.command == "code-root":
+        result = check_code_root_declaration(args.target_id)
+        print(json.dumps(result, indent=2))
+    elif args.command == "carry-code-root":
+        rewritten = Path(args.description_file).read_text(encoding="utf-8")
+        result = carry_code_root_declaration(args.target_id, rewritten)
         print(json.dumps(result, indent=2))
 
 

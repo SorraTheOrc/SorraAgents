@@ -191,6 +191,22 @@ rule — a routine question is recorded in the Appendix and intake continues;
 only a genuine producer decision calls `wl reviewed <work-item-id> true` and
 stops (`false` releases the hold once answered).
 
+**Cross-repo delivery checkout (conditional, one question).** When the item's
+Key Files cannot exist in the worklog checkout, ask which repository delivers
+the work and record the answer as the `## Code Root` section. An in-repo item is
+asked nothing and gains no section. The convention (when it is asked, the form,
+the plan-side carry-forward and validation, the single reader) is stated once in
+the [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items)
+— referenced, not restated. The verdict and the write are one command:
+
+```bash
+# Verdict only — never writes; reports whether the question is needed
+python3 $(skill_path intake)/scripts/intake.py code-root <work-item-id> --worklog-checkout <worklog-checkout>
+
+# Record the answer
+python3 $(skill_path intake)/scripts/intake.py code-root <work-item-id> --path <absolute-delivery-checkout>
+```
+
 **Intake-specific interview inputs:** Skip the interview when the seed context
 suffices. Otherwise gather enough to draft user stories, ACs and related work
 (not a complete spec) — do not ask questions answerable by repo search. Per

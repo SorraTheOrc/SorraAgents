@@ -70,6 +70,17 @@ try:
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 
+# The delivery-checkout declaration (WL-0MXN5KT25005APPB): the interview asks
+# one question when the item's Key Files cannot exist in the worklog checkout
+# and records the answer as the `## Code Root` section. Extraction, validation
+# and the markdown form all live in the shared modules — intake holds no
+# parser of its own.
+from shared.code_root_declaration import (
+    CODE_ROOT_QUESTION,
+    render_code_root_section,
+    should_ask_for_code_root,
+)
+
 # Canonical autoplan decision logic, single-sourced with the plan skill
 # (SA-0MWXJWZ3T0062HBI): the thresholds
 # (DEFAULT_AUTOPLAN_EFFORT_SKIP / DEFAULT_AUTOPLAN_RISK_SKIP), the
@@ -361,6 +372,102 @@ def cmd_autoplan(item_id: str) -> dict:
     }
 
 
+def _fetch_description(item_id: str, runner=None) -> str:
+    """Read the work item's description through the shared ``wl`` helper.
+
+    Args:
+        item_id: The work item ID.
+        runner: Optional injectable runner (tests); defaults to ``run_wl``.
+
+    Returns:
+        The description text (empty when the item carries none).
+
+    Raises:
+        RuntimeError: If the item cannot be read — a missing description must
+            never be mistaken for "no declaration" and written back.
+    """
+    payload = run_wl(["wl", "show", item_id, "--json"], runner=runner)
+    item = payload.get("workItem") if isinstance(payload, dict) else None
+    if item is None:
+        raise RuntimeError(f"could not read work item {item_id}")
+    return str(item.get("description") or "")
+
+
+def cmd_code_root(
+    item_id: str,
+    code_root: str | None = None,
+    worklog_checkout: str | None = None,
+    runner=None,
+) -> dict:
+    """Answer (or ask) the delivery-checkout question for a work item.
+
+    Without ``code_root`` the command is a **verdict**: it reports whether the
+    interview must ask the delivery-checkout question (the item's Key Files
+    cannot exist in ``worklog_checkout``) and never writes. With ``code_root``
+    the answer is recorded as the ``## Code Root`` section — appended when the
+    item declares nothing, rewritten in place when it declares another checkout
+    and left untouched when the same checkout is declared again (no duplicate
+    section on a re-run).
+
+    Args:
+        item_id: The work item ID.
+        code_root: The answered delivery checkout (absolute path).
+        worklog_checkout: The worklog's checkout, for the cross-repo verdict.
+        runner: Optional injectable ``wl`` runner (tests).
+
+    Returns:
+        A JSON-serialisable dict (``success`` plus the verdict or write report).
+    """
+    description = _fetch_description(item_id, runner=runner)
+
+    if code_root is None:
+        verdict = should_ask_for_code_root(description, worklog_checkout)
+        return {
+            "success": True,
+            "item_id": item_id,
+            "action": "verdict",
+            "ask": verdict["ask"],
+            "reason": verdict["reason"],
+            "key_files": verdict["key_files"],
+            "outside": verdict["outside"],
+            "question": (
+                CODE_ROOT_QUESTION.format(
+                    checkout=worklog_checkout or "<worklog checkout>"
+                )
+                if verdict["ask"]
+                else None
+            ),
+        }
+
+    try:
+        rendered = render_code_root_section(description, code_root)
+    except ValueError as exc:
+        return {"success": False, "item_id": item_id, "action": "invalid", "error": str(exc)}
+
+    if not rendered["changed"]:
+        LOG.info("Code Root already declared for %s: %s", item_id, rendered["declared"])
+        return {
+            "success": True,
+            "item_id": item_id,
+            "action": rendered["action"],
+            "changed": False,
+            "declared": rendered["declared"],
+        }
+
+    run_wl(
+        ["wl", "update", item_id, "-d", rendered["description"], "--json"],
+        runner=runner,
+    )
+    LOG.info("Code Root %s for %s: %s", rendered["action"], item_id, rendered["declared"])
+    return {
+        "success": True,
+        "item_id": item_id,
+        "action": rendered["action"],
+        "changed": True,
+        "declared": rendered["declared"],
+    }
+
+
 def cmd_abort(item_id: str) -> dict:
     """Reset work item status to open on abort/interrupt.
 
@@ -600,6 +707,30 @@ def build_parser() -> argparse.ArgumentParser:
     abort_parser = subparsers.add_parser("abort", help="Abort intake")
     abort_parser.add_argument("item_id", help="Work item ID")
 
+    # code-root (delivery-checkout declaration for cross-repo items)
+    code_root_parser = subparsers.add_parser(
+        "code-root",
+        help=(
+            "Report whether the delivery-checkout question is needed, or "
+            "record the answer as the ## Code Root section"
+        ),
+    )
+    code_root_parser.add_argument("item_id", help="Work item ID")
+    code_root_parser.add_argument(
+        "--path",
+        dest="code_root",
+        default=None,
+        help=(
+            "The answered delivery checkout (absolute path); omit it to only "
+            "report the verdict"
+        ),
+    )
+    code_root_parser.add_argument(
+        "--worklog-checkout",
+        default=None,
+        help="The worklog's checkout, used to judge whether the item is cross-repo",
+    )
+
     return parser
 
 
@@ -628,6 +759,12 @@ def main(argv: list[str] | None = None) -> int:
                     result = cmd_autoplan(args.item_id)
                 elif args.command == "abort":
                     result = cmd_abort(args.item_id)
+                elif args.command == "code-root":
+                    result = cmd_code_root(
+                        args.item_id,
+                        code_root=args.code_root,
+                        worklog_checkout=args.worklog_checkout,
+                    )
                 else:
                     print(json.dumps({"success": False, "error": f"Unknown command: {args.command}"}))
                     return 1
