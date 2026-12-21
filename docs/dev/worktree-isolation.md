@@ -170,9 +170,9 @@ guard removes.
 
 ```bash
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
-# {"allowed": true|false, "worktree": "<declared root>", "cwd": "<classified path>",
-#  "checkout_root": "<git root containing it>", "repo_root": "<main checkout>",
-#  "reason": "<why>"}
+# {"allowed": true|false, "worktree": "<declared root>", "code_root": "<IMPLEMENT_CODE_ROOT or null>",
+#  "cwd": "<classified path>", "checkout_root": "<git root containing it>",
+#  "repo_root": "<main checkout>", "reason": "<why>"}
 ```
 
 It always prints JSON and exits non-zero when the resolved path is outside the

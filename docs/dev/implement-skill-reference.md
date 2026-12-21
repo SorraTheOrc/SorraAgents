@@ -3338,8 +3338,9 @@ with an actionable message instead of silently disabling the guard:
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
 ```
 
-Always prints JSON `{allowed, worktree, cwd, checkout_root, repo_root, reason}`
-and exits `1` when the resolved path is outside the declared worktree. It is
+Always prints JSON `{allowed, worktree, code_root, cwd, checkout_root, repo_root, reason}`
+(`code_root` echoes `IMPLEMENT_CODE_ROOT`, or `null` when unset) and exits `1`
+when the resolved path is outside the declared worktree. It is
 exempt from the chokepoint (it *is* the policy query, so it must be able to
 report a refusal) and is the entry point a follow-on pre-edit extension calls
 to judge a write target **before** the write: a not-yet-created path resolves
