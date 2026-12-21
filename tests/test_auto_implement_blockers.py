@@ -732,6 +732,57 @@ class TestRecursionOrder:
         assert sim.started[:2] == ["SA-BLATE01", "SA-BEARLY1"]
         assert _collect_auto_ids(reports)[:2] == ["SA-BLATE01", "SA-BEARLY1"]
 
+    def test_order_key_applies_priority_then_creation_then_id_tiebreaks(
+        self, implement_mod
+    ):
+        """The full precedence of the order key (parent AC2 / T1 AC1):
+        dependency-edge order first, then priority (critical → low), then
+        creation time, then id. A later declaration slot always sorts after
+        an earlier one; within one slot the three tie-break keys decide."""
+        order_key = implement_mod._auto_blocker_order_key
+        shared_creation = "2026-01-01T00:00:00.000Z"
+
+        # Dependency-edge (declaration) order is the primary key.
+        assert order_key(
+            1,
+            "SA-EARLY1",
+            {"priority": "critical", "createdAt": shared_creation},
+        ) > order_key(
+            0,
+            "SA-LATE01",
+            {"priority": "low", "createdAt": "2027-01-01T00:00:00.000Z"},
+        )
+        # Same slot -> priority decides (critical outranks low).
+        assert order_key(
+            0,
+            "SA-BHIGH01",
+            {"priority": "critical", "createdAt": "2026-02-01T00:00:00.000Z"},
+        ) < order_key(
+            0,
+            "SA-ALOW001",
+            {"priority": "low", "createdAt": shared_creation},
+        )
+        # Same slot and priority -> creation time decides (earliest first).
+        assert order_key(
+            0,
+            "SA-BLATE01",
+            {"priority": "medium", "createdAt": "2026-01-20T00:00:00.000Z"},
+        ) > order_key(
+            0,
+            "SA-BEARLY1",
+            {"priority": "medium", "createdAt": "2026-01-02T00:00:00.000Z"},
+        )
+        # Same slot, priority and creation -> id decides.
+        assert order_key(
+            0,
+            "SA-AAA0001",
+            {"priority": "high", "createdAt": shared_creation},
+        ) < order_key(
+            0,
+            "SA-BBB0001",
+            {"priority": "high", "createdAt": shared_creation},
+        )
+
 
 # ===========================================================================
 # AC2: nested blockers (depth > 1)
