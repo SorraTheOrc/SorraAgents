@@ -473,9 +473,7 @@ def _publish(
             try:
                 os.rename(entry, trash)
             except OSError:
-                if _entry_complete(entry, key) is not None:
-                    return True
-                return False
+                return _entry_complete(entry, key) is not None
             shutil.rmtree(trash, ignore_errors=True)
     return False
 
