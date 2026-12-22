@@ -264,8 +264,7 @@ def _hash_build_config(root: Path, shared: Path) -> str | None:
     configs: list[Path] = []
     try:
         configs.extend(sorted(root.glob("tsconfig*.json")))
-        for path in sorted(shared.rglob("tsconfig*.json")):
-            configs.append(path)
+        configs.extend(sorted(shared.rglob("tsconfig*.json")))
     except OSError:
         return None
     for path in sorted(set(configs), key=lambda p: p.relative_to(root).as_posix()):
