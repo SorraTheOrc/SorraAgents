@@ -340,7 +340,7 @@ def test_partial_or_corrupt_entry_falls_back_to_a_build(tmp_path, damage):
 
 
 def test_missing_entry_on_second_worktree_builds(tmp_path):
-    _main, wt_a, wt_b = _git_fixture(tmp_path)
+    _main, _wt_a, wt_b = _git_fixture(tmp_path)
     run_cmd, calls = _fake_build()
     with patch.object(implement, "run_cmd", side_effect=run_cmd):
         result = implement.run_build(str(wt_b))
