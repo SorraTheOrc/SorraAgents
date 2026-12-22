@@ -1726,9 +1726,7 @@ def _is_non_trivial_justification(
     if not normalised:
         return False
     other = _normalise_justification_text(evidence)
-    if other and normalised == other:
-        return False
-    return True
+    return not (other and normalised == other)
 
 
 def _downgrade_unjustified_adjusted(ac_results: list[dict]) -> list[dict]:
