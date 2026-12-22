@@ -1763,11 +1763,15 @@ def _downgrade_unjustified_adjusted(ac_results: list[dict]) -> list[dict]:
             comparison = ""
         candidate_norm = _normalise_justification_text(candidate)
         stands = _is_non_trivial_justification(candidate, comparison)
-        if stands and criterion and candidate_norm:
-            # A justification that is an echo of the criterion wording adds
-            # no variance reason and must not stand.
-            if candidate_norm == criterion or candidate_norm in criterion:
-                stands = False
+        # A justification that is an echo of the criterion wording adds no
+        # variance reason and must not stand.
+        if (
+            stands
+            and criterion
+            and candidate_norm
+            and (candidate_norm == criterion or candidate_norm in criterion)
+        ):
+            stands = False
         if stands:
             downgraded.append(result)
         else:

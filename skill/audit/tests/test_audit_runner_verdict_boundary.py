@@ -569,6 +569,30 @@ class TestDowngradeHelperContract:
 
         assert audit_runner._downgrade_unjustified_adjusted(rows) == rows
 
+    def test_justification_echoing_criterion_is_downgraded(self):
+        """An echo (exact or substring) of the criterion is no variance reason."""
+        rows = [
+            {
+                "text": _CRITERION,
+                "verdict": "adjusted",
+                "evidence": _LITERAL_UNMET_EVIDENCE,
+                "justification": _CRITERION,
+            },
+            {
+                "text": _CRITERION,
+                "verdict": "adjusted",
+                "evidence": _LITERAL_UNMET_EVIDENCE,
+                "justification": "four release channels",
+            },
+        ]
+
+        result = audit_runner._downgrade_unjustified_adjusted(rows)
+
+        assert [row["verdict"] for row in result] == ["partial", "partial"]
+        assert [row["downgraded_from"] for row in result] == [
+            "adjusted", "adjusted",
+        ]
+
 
 # ===========================================================================
 # WL-0MXMRHM66007C18G (AC2, AC5) — downgrade wired into both assemblers
