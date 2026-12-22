@@ -2909,3 +2909,458 @@ class TestDriveModelResolutionWiring:
         assert report["children_driven"][0]["resolved_model"] == (
             "Local Proxy/code"
         )
+
+
+# ---------------------------------------------------------------------------
+# Headless-safe extension allow-list (SA-0MXXZNOOZ008QT6A — red-first)
+# ---------------------------------------------------------------------------
+#
+# Parent epic SA-0MXXYFQ2A005MPIS: the driven-child runners must load a
+# curated, headless-safe extension allow-list via explicit ``-e`` flags under
+# ``--no-extensions`` — ContextHub's ``local-preference`` extension
+# (``X-Local-Preference`` header injection + admission deferral; registers no
+# ``turn_end`` hook) — alongside the already-loaded worktree confinement
+# extension. These tests were authored BEFORE the implementation and are
+# expected-red until it lands.
+#
+# Contract pinned here (the implementing child, SA-0MXXZO5Y200553MX, must
+# satisfy all of it and then REMOVE the ``xfail(strict=True)`` markers — a
+# strict XPASS is the reminder, per the house red-first convention):
+#
+# 1. Resolution: the ``HERDR_CONTEXTHUB_ROOT`` environment variable names the
+#    ContextHub checkout (the ``HERDR_BIN_PATH`` precedent — an env override
+#    that wins over auto-resolution). The allow-list extension is
+#    ``<root>/packages/tui/extensions/local-preference/index.ts``.
+# 2. Every driven-child spawner — ``_default_session_spawner`` (headless),
+#    ``_pane_session_spawner`` (pane) and ``phase_plan`` (plan phase) —
+#    launches Pi with ``--no-extensions`` plus EXACTLY two explicit ``-e``
+#    flags: the worktree confinement extension first, then the local-
+#    preference extension. No other extension path is ever passed.
+# 3. Fail-open: when the declared checkout does not contain the extension
+#    file, the local-preference ``-e`` is skipped (logged) and the remaining
+#    contract is preserved.
+# 4. No ``turn_end``-registering module (ContextHub ``Worklog``
+#    recovery/leaked-tool-call, ``proxy-sse-signals``) ever appears in any
+#    child command.
+# 5. ``HERDR_LOCAL_PREFERENCE`` propagates on every child env path — the
+#    headless ``_child_session_env`` copy and the pane allow-list
+#    (``PANE_CHILD_ENV_KEYS`` / ``_pane_child_env``) — while the
+#    ``PI_SESSION_ID``/``PI_SESSION_FILE`` removal and the secret scrubbing
+#    are preserved; an unset variable stays absent (no header, fail-open).
+#
+# The sibling-checkout fallback resolution (env unset) is deliberately NOT
+# pinned: it is host-dependent and would break hermeticity. The env override
+# and the fail-open skip are the pinned contract.
+
+
+#: The checkout override variable the allow-list resolution must honour.
+CONTEXTHUB_ROOT_ENV = "HERDR_CONTEXTHUB_ROOT"
+#: The local-preference extension's path relative to the checkout root.
+LOCAL_PREFERENCE_RELATIVE = Path(
+    "packages/tui/extensions/local-preference/index.ts"
+)
+#: The local-preference knob forwarded to children (parent epic AC3).
+LOCAL_PREFERENCE_ENV = "HERDR_LOCAL_PREFERENCE"
+#: Modules that register a ``turn_end`` handler and trigger the Pi headless
+#: boundary crash — they must never ride a headless child's ``-e`` flags
+#: (parent epic "Known hazard"; SA-0MUY9PYBD009Y7J5 incident context).
+FORBIDDEN_EXTENSION_MARKERS = (
+    "Worklog",
+    "proxy-sse-signals",
+    "leaked-tool-call",
+)
+ARGV_PI_BIN = "/usr/local/bin/pi"
+ARGV_CHILD = "SA-0MXXZNOOZ008QT6B"
+
+
+def _fake_contexthub_checkout(tmp_path: Path) -> Path:
+    """A fake ContextHub checkout containing the local-preference extension.
+
+    Only the extension file's presence matters — resolution checks existence,
+    and nothing here ever executes the extension (hermetic: no live Pi, no
+    live proxy).
+    """
+    root = tmp_path / "ContextHub"
+    extension = root / LOCAL_PREFERENCE_RELATIVE
+    extension.parent.mkdir(parents=True)
+    extension.write_text(
+        "// fake local-preference extension (test fixture)\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _local_preference_path(root: Path) -> Path:
+    """The allow-list extension path resolved under checkout *root*."""
+    return root / LOCAL_PREFERENCE_RELATIVE
+
+
+def _assert_no_forbidden_extensions(args) -> None:
+    """No ``turn_end``-registering module may appear anywhere in *args*."""
+    for arg in args:
+        for marker in FORBIDDEN_EXTENSION_MARKERS:
+            assert marker not in str(arg), (
+                f"turn_end-registering module marker {marker!r} must never "
+                f"ride a headless child command, found in {arg!r}"
+            )
+
+
+def _extension_flag_values(cmd: list[str]) -> list[str]:
+    """The values of every explicit ``-e <path>`` flag pair in *cmd*."""
+    return [
+        cmd[index + 1]
+        for index, token in enumerate(cmd)
+        if token == "-e" and index + 1 < len(cmd)
+    ]
+
+
+def _capture_headless_argv(m, child_id: str = ARGV_CHILD) -> list[str]:
+    """Capture the exact argv ``_default_session_spawner`` launches.
+
+    The Pi binary and ``subprocess.run`` are both faked: nothing is spawned,
+    the command is recorded and a zero-exit result returned.
+    """
+    captured: dict = {}
+
+    def _fake_run(cmd, **_kwargs):
+        captured["cmd"] = list(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        mock.patch.object(
+            m, "_resolve_pi_bin", return_value=ARGV_PI_BIN,
+        ),
+        mock.patch.object(m.subprocess, "run", side_effect=_fake_run),
+    ):
+        result = m._default_session_spawner(
+            child_id,
+            worktree_path="/wt/argv-child",
+            timeout=60,
+            env={"PATH": "/usr/local/bin"},
+        )
+    assert result["success"] is True, result
+    return captured["cmd"]
+
+
+def _pane_argv_and_result(
+    m, child_env: dict, *, child_id: str = ARGV_CHILD,
+):
+    """Drive ``_pane_session_spawner`` against a fake herdr CLI.
+
+    Returns ``(runner, result)``; ``runner.arguments()`` holds the herdr argv
+    lists (split, rename, agent start, agent prompt) for exact assertions.
+    """
+    from shared.tests import fake_herdr_cli as fake
+
+    agent_name = m.agent_name_for_child(child_id)
+    script = [
+        {"stdout": fake.pane_info_response("w1:p9")},
+        {"stdout": fake.pane_info_response("w1:p9")},
+        {"stdout": fake.agent_started_response(agent_name, "w1:p9")},
+        {
+            "stdout": fake.agent_prompted_response(
+                agent_name, "w1:p9", status="done",
+            ),
+        },
+    ]
+    runner = fake.FakeHerdrRunner(script)
+    client = m.HerdrSessionClient(
+        herdr_bin="/fake/bin/herdr", env=child_env, runner=runner,
+    )
+    result = m._pane_session_spawner(
+        child_id,
+        "/wt/pane-argv-child",
+        60,
+        child_env,
+        client=client,
+        child_title="Allow-list argv pin",
+    )
+    return runner, result
+
+
+def _agent_start_args(runner) -> list[str]:
+    """The post-``--`` agent arguments of the recorded ``agent start`` call."""
+    starts = [argv for argv in runner.arguments() if argv[:2] == ["agent", "start"]]
+    assert len(starts) == 1, f"expected one agent start call, got {starts!r}"
+    argv = starts[0]
+    assert "--" in argv
+    return argv[argv.index("--") + 1:]
+
+
+def _capture_plan_argv(m, tmp_path: Path) -> list[str]:
+    """Capture the exact argv ``phase_plan`` launches for its plan child."""
+    captured: dict = {}
+
+    def _fake_run(cmd, **_kwargs):
+        captured["cmd"] = list(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        mock.patch.object(
+            m, "_resolve_pi_bin", return_value=ARGV_PI_BIN,
+        ),
+        mock.patch.object(m.subprocess, "run", side_effect=_fake_run),
+        mock.patch.object(
+            m, "wl_show",
+            return_value={"id": ARGV_CHILD, "stage": "plan_complete"},
+        ),
+        mock.patch.object(m, "is_code_freeze_active", return_value=False),
+        mock.patch.object(m, "_get_repo_root", return_value=str(tmp_path)),
+        mock.patch.object(m, "_resolve_test_timeout", return_value=60),
+    ):
+        report = m.phase_plan(ARGV_CHILD, json_output=False)
+    assert report["success"] is True, report
+    return captured["cmd"]
+
+
+def _expected_child_argv(m, prompt: str, local_preference: Path) -> list[str]:
+    """The canonical allow-list child command shared by all three spawners.
+
+    ``--no-extensions`` disables discovery only; the explicit ``-e`` pairs
+    carry the allow-list — the confinement extension first (its position
+    today), then the local-preference extension.
+    """
+    return [
+        ARGV_PI_BIN,
+        "-p",
+        prompt,
+        "--approve",
+        "--no-extensions",
+        "-e",
+        str(m._confinement_extension_path()),
+        "-e",
+        str(local_preference),
+    ]
+
+
+#: The expected-red marker for every allow-list-dependent assertion below.
+#: ``strict=True`` makes a later XPASS a visible failure — the reminder that
+#: the implementing child (SA-0MXXZO5Y200553MX) must REMOVE the marker once
+#: the runners load the allow-list (house red-first convention).
+_ALLOW_LIST_XFAIL = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "SA-0MXXZO5Y200553MX (Load headless-safe extension allow-list in "
+        "runners) has not landed: the runners must load the local-preference "
+        "extension via explicit -e flags under --no-extensions and forward "
+        "HERDR_LOCAL_PREFERENCE on every child env path"
+    ),
+)
+
+
+class TestHeadlessSafeExtensionAllowlist:
+    """Every driven-child spawner loads the exact allow-list (parent AC1)."""
+
+    @_ALLOW_LIST_XFAIL
+    def test_headless_spawner_loads_the_allow_list(
+        self, implement_mod, tmp_path, monkeypatch,
+    ):
+        """The headless spawner's argv is pinned exactly: ``--no-extensions``
+        plus the two allow-list ``-e`` flags, nothing else."""
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        cmd = _capture_headless_argv(implement_mod)
+
+        assert cmd == _expected_child_argv(
+            implement_mod,
+            f"/skill:implement {ARGV_CHILD}",
+            _local_preference_path(root),
+        )
+
+    @_ALLOW_LIST_XFAIL
+    def test_plan_spawner_loads_the_allow_list(
+        self, implement_mod, tmp_path, monkeypatch,
+    ):
+        """The plan-phase spawner carries the same two ``-e`` flags under
+        ``--no-extensions`` — the plan child is a headless child too."""
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        cmd = _capture_plan_argv(implement_mod, tmp_path)
+
+        assert cmd == _expected_child_argv(
+            implement_mod,
+            f"/skill:plan {ARGV_CHILD}",
+            _local_preference_path(root),
+        )
+
+    @_ALLOW_LIST_XFAIL
+    def test_pane_spawner_loads_the_allow_list(
+        self, implement_mod, tmp_path, monkeypatch,
+    ):
+        """The pane transport's ``agent start`` arguments carry the same
+        two ``-e`` flags as the headless transport."""
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        child_env = implement_mod._child_session_env(
+            {"PATH": "/usr/local/bin", "HERDR_ENV": "1"},
+            worktree_path="/wt/pane-argv-child",
+        )
+        runner, result = _pane_argv_and_result(implement_mod, child_env)
+
+        assert result["success"] is True, result
+        assert _agent_start_args(runner) == [
+            "--approve",
+            "--no-extensions",
+            "-e",
+            str(implement_mod._confinement_extension_path()),
+            "-e",
+            str(_local_preference_path(root)),
+        ]
+
+    def test_fail_open_when_checkout_lacks_the_extension(
+        self, implement_mod, tmp_path, monkeypatch,
+    ):
+        """A declared checkout without the extension file skips the
+        local-preference ``-e`` (logged, fail-open) — never a hard failure,
+        and the confinement flag plus ``--no-extensions`` are preserved.
+
+        Live (green today and after the implementation): this pins the
+        fail-open behaviour the allow-list must retain.
+        """
+        empty_root = tmp_path / "no-such-checkout"
+        empty_root.mkdir()
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(empty_root))
+
+        cmd = _capture_headless_argv(implement_mod)
+
+        assert "--no-extensions" in cmd
+        assert _extension_flag_values(cmd) == [
+            str(implement_mod._confinement_extension_path()),
+        ]
+        _assert_no_forbidden_extensions(cmd)
+
+    def test_no_turn_end_registering_module_in_any_child_command(
+        self, implement_mod, tmp_path, monkeypatch,
+    ):
+        """Regression guard (parent AC2): no ``turn_end``-registering module
+        — ContextHub ``Worklog`` recovery/leaked-tool-call,
+        ``proxy-sse-signals`` — appears in any child command, on any
+        transport.
+
+        Live (green today and after the implementation): the hazard exists
+        today via discovery and must stay absent once the allow-list lands.
+        """
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        commands = [
+            _capture_headless_argv(implement_mod),
+            _capture_plan_argv(implement_mod, tmp_path),
+        ]
+        child_env = implement_mod._child_session_env(
+            {"PATH": "/usr/local/bin", "HERDR_ENV": "1"},
+            worktree_path="/wt/pane-argv-child",
+        )
+        runner, result = _pane_argv_and_result(implement_mod, child_env)
+        assert result["success"] is True, result
+        commands.extend(runner.arguments())
+
+        for cmd in commands:
+            _assert_no_forbidden_extensions(cmd)
+
+
+class TestLocalPreferenceEnvPropagation:
+    """``HERDR_LOCAL_PREFERENCE`` rides every child env path (parent AC3)."""
+
+    @_ALLOW_LIST_XFAIL
+    def test_herdr_local_preference_is_in_the_pane_allow_list(self, implement_mod):
+        """The pane allow-list names the knob — without it ``pane split
+        --env`` can never forward it to a pane child."""
+        assert "HERDR_LOCAL_PREFERENCE" in implement_mod.PANE_CHILD_ENV_KEYS
+
+    @_ALLOW_LIST_XFAIL
+    def test_pane_child_env_forwards_local_preference_and_scrubs_secrets(
+        self, implement_mod,
+    ):
+        """The pane env pairs carry the knob, never the driving identity and
+        never a secret (the allow-list is exact, not a prefix match)."""
+        child_env = implement_mod._child_session_env(
+            {
+                "PATH": "/usr/local/bin",
+                "HERDR_LOCAL_PREFERENCE": "local-preferred",
+                "PI_SESSION_ID": "parent-id",
+                "PI_SESSION_FILE": "/sessions/parent.jsonl",
+                "DEEPSEEK_API_KEY": "secret",
+            },
+            worktree_path="/wt/pane-argv-child",
+        )
+
+        pairs = implement_mod._pane_child_env(child_env)
+
+        assert pairs == {
+            "IMPLEMENT_DRIVE_ACTIVE": "1",
+            "IMPLEMENT_WORKTREE_PATH": "/wt/pane-argv-child",
+            "HERDR_LOCAL_PREFERENCE": "local-preferred",
+        }
+        assert "PI_SESSION_ID" not in pairs
+        assert "PI_SESSION_FILE" not in pairs
+        assert "DEEPSEEK_API_KEY" not in pairs
+
+    @_ALLOW_LIST_XFAIL
+    def test_pane_split_argv_carries_local_preference(
+        self, implement_mod, monkeypatch,
+    ):
+        """End-to-end: a pane child's ``pane split --env`` pairs include the
+        knob's value when the driving environment sets it."""
+        monkeypatch.delenv("HERDR_LOCAL_PREFERENCE", raising=False)
+        base_env = {
+            "PATH": "/usr/local/bin",
+            "HERDR_ENV": "1",
+            "HERDR_LOCAL_PREFERENCE": "local-preferred",
+        }
+        child_env = implement_mod._child_session_env(
+            base_env, worktree_path="/wt/pane-argv-child",
+        )
+
+        runner, result = _pane_argv_and_result(implement_mod, child_env)
+
+        assert result["success"] is True, result
+        split_argv = runner.arguments()[0]
+        env_pairs = [
+            split_argv[index + 1]
+            for index, token in enumerate(split_argv)
+            if token == "--env"
+        ]
+        assert "HERDR_LOCAL_PREFERENCE=local-preferred" in env_pairs
+
+    def test_headless_child_env_propagates_local_preference(self, implement_mod):
+        """The headless path copies the base environment, so the knob
+        survives — while the driving identity is still removed.
+
+        Live (green today): pins that the implementation preserves the
+        headless propagation while adding the pane allow-list entry.
+        """
+        child_env = implement_mod._child_session_env(
+            {
+                "PATH": "/usr/local/bin",
+                "HERDR_LOCAL_PREFERENCE": "local-preferred",
+                "PI_SESSION_ID": "parent-id",
+                "PI_SESSION_FILE": "/sessions/parent.jsonl",
+            },
+        )
+
+        assert child_env["HERDR_LOCAL_PREFERENCE"] == "local-preferred"
+        assert "PI_SESSION_ID" not in child_env
+        assert "PI_SESSION_FILE" not in child_env
+
+    def test_unset_local_preference_stays_absent_everywhere(
+        self, implement_mod, monkeypatch,
+    ):
+        """Fail-open (parent AC3): an unset knob is never exported as an
+        empty value — the child env simply lacks it, so the extension sends
+        no header and the proxy treats the session as ``remote-ok``.
+
+        Live (green today): pins that the allow-list work does not start
+        injecting an empty value.
+        """
+        monkeypatch.delenv("HERDR_LOCAL_PREFERENCE", raising=False)
+
+        child_env = implement_mod._child_session_env({"PATH": "/usr/local/bin"})
+
+        assert "HERDR_LOCAL_PREFERENCE" not in child_env
+        assert "HERDR_LOCAL_PREFERENCE" not in implement_mod._pane_child_env(
+            child_env,
+        )
