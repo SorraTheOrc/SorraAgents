@@ -269,6 +269,104 @@ The harness is deterministic: an injected spawner fails ``k`` times with
 genuine defect in the same harness costs exactly one spawn and never touches
 the infra budget.
 
+## Headless-safe extension allow-list and local preference (SA-0MXXZO5Y200553MX; docs SA-0MXXZOL01007K5BL)
+
+``--no-extensions`` disables extension *discovery* only — a repeatable
+``-e <path>`` still loads a named extension explicitly. The headless runners
+therefore carry a small, curated **allow-list** of headless-safe extensions
+instead of running bare, so a driven child or audit call can transmit its
+local preference without re-enabling discovery (and without reintroducing
+the ``turn_end`` boundary crash documented above). The single shared
+definition lives in ``skill/shared/headless_extensions.py``; the
+ContextHub-side contract and the rollout notes are in
+[docs/dev/local-preference-rollout.md](local-preference-rollout.md).
+
+### What loads where
+
+| Runner | Explicit ``-e`` flags |
+|---|---|
+| Driven child (``_default_session_spawner``, ``_pane_session_spawner``, the plan child) | the bundled worktree-confinement extension (driven children only) **plus** the resolved ContextHub ``local-preference`` extension |
+| Audit calls (``audit_runner.py::_call_pi``) | the resolved ContextHub ``local-preference`` extension only |
+
+The allow-list entry resolves through ``HERDR_CONTEXTHUB_ROOT`` — the
+environment variable naming the ContextHub checkout that carries
+``packages/tui/extensions/local-preference/index.ts`` (the ``HERDR_BIN_PATH``
+precedent: an env override, never a host-dependent sibling-checkout guess).
+Everything is **fail-open**: when the variable is unset, or the declared
+checkout lacks the extension file, the ``-e`` pair is skipped (logged) and
+the caller's ``--no-extensions`` isolation flags are preserved either way —
+a missing checkout is never a hard failure.
+
+**Forbidden modules:** a module that registers a ``turn_end`` handler (the
+ContextHub ``Worklog`` recovery/leaked-tool-call extensions,
+``proxy-sse-signals``) must never ride a headless child's ``-e`` flags;
+``FORBIDDEN_HEADLESS_EXTENSION_MARKERS`` names them for regression guards.
+
+### HERDR_LOCAL_PREFERENCE propagation
+
+The ContextHub ``local-preference`` extension reads
+``HERDR_LOCAL_PREFERENCE`` (``local-preferred`` | ``remote-ok``) on every
+provider request and injects ``X-Local-Preference`` accordingly. The knob
+reaches children through the deliberate paths only:
+
+- **Pane children:** ``HERDR_LOCAL_PREFERENCE`` is one of
+  ``PANE_CHILD_ENV_KEYS`` — without it ``pane split --env`` could never
+  forward the preference and the allow-list extension would send no header.
+- **Headless children:** ``_child_session_env`` inherits the driving
+  environment (only ``PI_SESSION_ID``/``PI_SESSION_FILE`` are scrubbed), so
+  the knob rides through unchanged.
+- **Audit calls:** ``_call_pi`` inherits the runner's environment.
+
+An unset knob stays unset (fail-open: no header, proxy default
+``remote-ok``); an empty value is never injected; the retired
+``local-only`` value is treated exactly like an absent knob (ContextHub
+contract — no header, no route-log line).
+
+### Expected behaviour: local-preferred versus remote-ok runs
+
+- **``HERDR_LOCAL_PREFERENCE=local-preferred``** — every proxied request
+  carries ``X-Local-Preference: local-preferred``; the proxy logs
+  ``local_preference_resolved preference=local-preferred ... session=<pi
+  session id>`` per request, and the extension appends the route line
+  (``{ at, sessionId, preference, route, ... }``) to
+  ``<cwd>/.worklog/local-route.log``. On local slot contention the bounded
+  admission wait (below) defers the request instead of letting the turn fail
+  with a 429.
+- **Unset (or ``remote-ok``)** — no header (or ``remote-ok``), the proxy
+  treats the session as ``remote-ok``/default, no admission wait occurs and
+  the request path is byte-identical to a headerless session.
+
+### Admission-wait budget accounting
+
+The extension's per-request ``before_provider_request`` admission wait is
+bounded by ``HERDR_LOCAL_ADMISSION_MAX_WAIT_S`` (default **300 s**;
+``resolve_admission_max_wait_seconds`` mirrors the ContextHub knob and
+falls back to the default, with a warning, on an unset/invalid/
+non-positive value). Runners keep their stall/timeout budgets above that
+bound so an admission wait is never misdiagnosed as a stall:
+
+- **Driven children:** the default child budget
+  (``DEFAULT_CHILD_SESSION_TIMEOUT``, 3,600 s) subsumes the bound many times
+  over, so no extra slack is added. A custom ``IMPLEMENT_DRIVE_CHILD_TIMEOUT``
+  **below** the admission bound logs a warning (never clamped) — such a child
+  may be killed while deferring a local refusal.
+- **Audit calls:** when the allow-list extension is actually loaded, the
+  stall-abort threshold is floored to the admission bound; the per-call
+  budgets (1,080 s parent/child screens, 2,400 s deep calls) already subsume
+  it. With no extension loaded the operator's stall threshold is honoured
+  untouched. The wait also removes the 429 provider error the retry budget
+  would otherwise consume attempts on.
+
+### Tests
+
+``tests/test_headless_extensions.py`` (resolution, fail-open on every miss,
+the ``-e`` argv pair, the admission bound), ``tests/test_implement_drive.py``
+(the knob in the pane allow-list, headless propagation, every child env
+path) and ``tests/test_audit_runner_core.py`` (the audit ``-e`` pair, the
+stall floor) pin the contract hermetically;
+``skill/implement/tests/test_drive_child_session.py`` covers the spawner
+argv including the allow-list pair. No live Herdr or proxy is needed.
+
 ## Drive model resolution and fast fail (SA-0MWOVCA0Z006RPIP)
 
 A driven child used to resolve its own model from the ambient Pi
@@ -4665,7 +4763,11 @@ The pane child receives the environment built by `_child_session_env`:
 `IMPLEMENT_DRIVE_ACTIVE=1`, `IMPLEMENT_WORKTREE_PATH`, `WL_WORKLOG_DIR` (the
 child's resolved owning store — see
 [worktree-isolation](worktree-isolation.md#store-resolution-for-a-driven-child))
-and — when present — the per-child lock token. Only those markers are
+and — when present — the per-child lock token. `HERDR_LOCAL_PREFERENCE` is
+also on the allow-list (`PANE_CHILD_ENV_KEYS`), so a local-preferred driving
+pane forwards its preference to the pane child and the allow-list extension
+sends the header (see *Headless-safe extension allow-list and local
+preference*). Only those markers are
 forwarded through `pane split
 --env` (an allow-list: the whole inherited environment never enters the
 recorded argv, so secrets cannot leak there). `PI_SESSION_ID` and
