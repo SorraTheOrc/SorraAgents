@@ -493,7 +493,7 @@ def test_concurrent_writers_never_corrupt_the_entry(tmp_path):
         try:
             barrier.wait()
             build_cache.store(str(wt), key)
-        except BaseException as exc:  # pragma: no cover - inspected below
+        except BaseException as exc:  # noqa: BLE001 - worker fault captured for main-thread re-assertion  # pragma: no cover - inspected below
             errors.append(exc)
 
     observed_partial = []
