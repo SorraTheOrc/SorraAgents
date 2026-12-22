@@ -86,8 +86,12 @@ export function checkUnmergedBranches() {
 `;
 
 const AUDIT_GATE_STUB = `${STUB_HEADER}
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
 export async function checkAuditReadyToClose() {
-  record('gate audit-readiness');
+  const marker = existsSync(join(process.cwd(), '.worklog', 'code-freeze.json'));
+  record('gate audit-readiness marker=' + marker);
   if (process.env.GATE_FAIL === 'audit') {
     return { hasBlockingItems: true, message: 'fixture audit-readiness failure' };
   }
@@ -500,6 +504,60 @@ describe('run-release: documentation gate placement and tail suppression', () =>
       'dev sync must not run on exit 15',
     );
     assert.equal(existsSync(markerPath), false, 'Code Freeze marker must be cleared on exit 15');
+  });
+});
+
+// ── Code Freeze marker lifecycle on every exit path ──────────────────────────
+
+describe('run-release: Code Freeze marker lifecycle on every exit path', () => {
+  test('the marker exists while the gates run (set before gating)', () => {
+    const { res, eventLog } = runReleaseWithDocGate({ docGateMode: 'pass' });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const events = readEvents(eventLog);
+    assert.ok(
+      events.some((e) => e.includes('gate audit-readiness marker=true')),
+      `the Code Freeze marker must exist while the audit-readiness gate runs, got:\n${events.join('\n')}`,
+    );
+  });
+
+  test('a pre-doc-gate failure (audit-readiness, exit 6) still clears the Code Freeze marker', () => {
+    const { res, eventLog, markerPath } = runReleaseWithDocGate({
+      docGateMode: 'pass',
+      gateFail: 'audit',
+    });
+
+    assert.equal(res.status, 6, `expected audit-gate exit 6, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const events = readEvents(eventLog);
+    assert.ok(
+      !events.some((e) => e.startsWith('doc-gate ')),
+      'the documentation gate must not run after an audit-readiness failure',
+    );
+    assert.equal(existsSync(markerPath), false, 'Code Freeze marker must be cleared on exit 6');
+  });
+
+  test('--skip-checks success path still clears the Code Freeze marker', () => {
+    const { res, markerPath } = runReleaseWithDocGate({
+      cliArgs: ['--skip-checks'],
+      docGateMode: 'fail',
+    });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.equal(
+      existsSync(markerPath),
+      false,
+      'Code Freeze marker must be cleared on the --skip-checks path',
+    );
+  });
+
+  test('--dry-run still clears the Code Freeze marker', () => {
+    const { res, markerPath } = runReleaseWithDocGate({
+      cliArgs: ['--dry-run'],
+      docGateMode: 'pass',
+    });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.equal(existsSync(markerPath), false, 'Code Freeze marker must be cleared on --dry-run');
   });
 });
 
