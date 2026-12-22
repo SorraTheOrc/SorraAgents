@@ -152,15 +152,15 @@ try:
         extract_code_root_from_description,
         resolve_code_root,
     )
-    from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
-    from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
-    from shared.herdr_pane import update_pane_title as _update_pane_title
-    from shared.herdr_session import HerdrSessionClient, agent_name_for_child
     from shared.headless_extensions import (
         LOCAL_PREFERENCE_ENV,
         local_preference_extension_argv,
         resolve_admission_max_wait_seconds,
     )
+    from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
+    from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
+    from shared.herdr_pane import update_pane_title as _update_pane_title
+    from shared.herdr_session import HerdrSessionClient, agent_name_for_child
     from shared.key_files import (
         dirty_file_matches_key_files,
         extract_key_files_from_description,
