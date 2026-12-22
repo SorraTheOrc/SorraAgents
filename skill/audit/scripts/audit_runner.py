@@ -134,6 +134,10 @@ from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 try:
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
+    from shared.headless_extensions import (
+        resolve_admission_max_wait_seconds,
+        resolve_local_preference_extension,
+    )
     from shared.main_checkout_guard import (
         main_checkout_dev_commit_refusal,
     )
@@ -8419,6 +8423,19 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     # compatible with --mode json and --tools; prompts must never rely on
     # AGENTS.md, skill descriptions, or extensions.
     cmd.extend(["--no-context-files", "--no-skills", "--no-extensions"])
+    # Headless-safe extension allow-list (SA-0MXXZO5Y200553MX, parent epic
+    # SA-0MXXYFQ2A005MPIS): the audit allow-list carries exactly one explicit
+    # ``-e`` — the ContextHub ``local-preference`` extension (header
+    # injection + bounded admission deferral; no ``turn_end`` hook). The
+    # worktree confinement extension is driven-children-only. Fail-open: when
+    # ``HERDR_CONTEXTHUB_ROOT`` is unset or the declared checkout lacks the
+    # file the pair is skipped (logged) and the isolation flags above are
+    # preserved either way. No ``turn_end``-registering module (Worklog
+    # recovery/leaked-tool-call, ``proxy-sse-signals``) may ever join this
+    # command.
+    local_preference_extension = resolve_local_preference_extension()
+    if local_preference_extension is not None:
+        cmd.extend(["-e", str(local_preference_extension)])
     # Session-id: attach a descriptive session identifier so audit sessions
     # can be traced back to the work item being audited (SA-0MSNYMKV7005P0H9).
     if issue_id:
@@ -8427,7 +8444,23 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     effective_timeout = _resolve_call_timeout(
         timeout, child_screen=child_screen, parent_screen=parent_screen,
     )
+    # Admission-wait accounting (SA-0MXXZO5Y200553MX, parent epic
+    # SA-0MXXYFQ2A005MPIS AC3): when the allow-list ``local-preference``
+    # extension is loaded it defers a ``local-preferred`` call's provider
+    # requests by at most HERDR_LOCAL_ADMISSION_MAX_WAIT_S (default 300 s)
+    # per request, during which the pi process produces no output. The
+    # stall-abort threshold is therefore floored to that bound *only when
+    # the extension is actually loaded* (no extension, no admission wait, so
+    # the operator's stall threshold is honoured untouched), so a legitimate
+    # wait is never misdiagnosed as a stall. The per-call budgets
+    # (1,080/2,400 s) already subsume the bound. The wait also removes the
+    # 429 provider error the retry budget below would otherwise consume
+    # attempts on.
     stall_timeout = _resolve_stall_timeout()
+    if local_preference_extension is not None:
+        stall_timeout = max(
+            stall_timeout, resolve_admission_max_wait_seconds(),
+        )
     effective_max_retries = _PI_MAX_RETRIES if max_retries is None else max_retries
     attempt = 0
     provider_error: str | None = None

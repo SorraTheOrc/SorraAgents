@@ -176,6 +176,14 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
             _REPO_ROOT / "skill" / "shared" / herdr_module
         ).read_text()
         (skill_pkg / "shared" / herdr_module).write_text(real_herdr)
+    # Provide the headless-safe extension allow-list
+    # (SA-0MXXZO5Y200553MX) — implement.py imports the local-preference
+    # resolver and the admission-wait bound at module load for the
+    # driven-child spawners and the child-session timeout accounting.
+    real_he = (
+        _REPO_ROOT / "skill" / "shared" / "headless_extensions.py"
+    ).read_text()
+    (skill_pkg / "shared" / "headless_extensions.py").write_text(real_he)
     (skill_pkg / "__init__.py").touch()
     (skill_pkg / "shared" / "__init__.py").touch()
 

@@ -325,6 +325,20 @@ def _neutralise_ambient_pane_transport(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _neutralise_ambient_contexthub_root(monkeypatch):
+    """Keep the allow-list extension unambiguous for this module's hermetic tests.
+
+    The spawners resolve the ContextHub ``local-preference`` extension from
+    the *ambient* ``HERDR_CONTEXTHUB_ROOT`` (``resolve_local_preference_extension``
+    reads ``os.environ``), and when it names a checkout carrying the extension
+    they add a second explicit ``-e`` flag. The exact-argv tests here pin the
+    fail-open shape (confinement ``-e`` only), so the variable must be unset
+    regardless of the host environment (SA-0MXXZO5Y200553MX).
+    """
+    monkeypatch.delenv("HERDR_CONTEXTHUB_ROOT", raising=False)
+
+
 class TestPaneSessionSpawner:
     """``_pane_session_spawner`` builds split → start → prompt, fail-open."""
 
@@ -1774,7 +1788,10 @@ class TestPaneSpawnerArgvModelPinning:
             for index, token in enumerate(split_argv)
             if token == "--env"
         ]
-        # Unchanged allow-list: recursion guard + worktree marker only.
+        # The allow-list forwards only the keys that are actually set; this
+        # child env sets just the recursion guard and the worktree marker, so
+        # those are the only pairs (HERDR_LOCAL_PREFERENCE is unset here and is
+        # never exported as an empty value — fail-open).
         assert env_pairs == [
             "IMPLEMENT_DRIVE_ACTIVE=1",
             f"IMPLEMENT_WORKTREE_PATH={PANE_WORKTREE}",
@@ -1796,6 +1813,12 @@ class TestPaneSpawnerArgvModelPinning:
         same way a headless child's inherited environment does.
         ``CODE_ROOT_ENV`` joined it with the cross-repo worktree fix so a
         pane-spawned child resolves the same delivery checkout.
+        ``LOCAL_PREFERENCE_ENV`` joined it in SA-0MXXZO5Y200553MX (parent epic
+        SA-0MXXYFQ2A005MPIS AC3) so ``pane split --env`` can forward the
+        local-preference knob to a pane child — without it the allow-list
+        ``local-preference`` extension would send no header from a pane. The
+        knob is still exact-match (never a prefix), so no secret material rides
+        the pane env.
         """
         assert impl_mod.PANE_CHILD_ENV_KEYS == (
             impl_mod.DRIVE_RECURSION_ENV,
@@ -1803,6 +1826,7 @@ class TestPaneSpawnerArgvModelPinning:
             impl_mod.CODE_ROOT_ENV,
             impl_mod.WORKLOG_DIR_ENV,
             impl_mod.ENV_LOCK_TOKEN,
+            impl_mod.LOCAL_PREFERENCE_ENV,
         )
 
 

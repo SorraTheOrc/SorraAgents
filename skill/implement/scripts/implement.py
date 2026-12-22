@@ -156,6 +156,11 @@ try:
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
     from shared.herdr_session import HerdrSessionClient, agent_name_for_child
+    from shared.headless_extensions import (
+        LOCAL_PREFERENCE_ENV,
+        local_preference_extension_argv,
+        resolve_admission_max_wait_seconds,
+    )
     from shared.key_files import (
         dirty_file_matches_key_files,
         extract_key_files_from_description,
@@ -537,6 +542,10 @@ PANE_CHILD_ENV_KEYS = (
     CODE_ROOT_ENV,
     WORKLOG_DIR_ENV,
     ENV_LOCK_TOKEN,
+    # The local-preference knob: without it ``pane split --env`` could never
+    # forward the preference to a pane child and the allow-list extension
+    # would send no header (parent epic SA-0MXXYFQ2A005MPIS AC3).
+    LOCAL_PREFERENCE_ENV,
 )
 #: The driving session's identity, which must never reach a child pane: the
 #: child starts its own clean session (``_child_session_env`` removes them).
@@ -15810,6 +15819,15 @@ def phase_plan(
         f"/skill:plan {work_item_id}",
         "--approve",
         "--no-extensions",
+        "-e",
+        str(_confinement_extension_path()),
+        # Headless-safe allow-list (SA-0MXXZO5Y200553MX): the plan child is a
+        # headless child too, so it carries the same explicit ``-e`` set as
+        # the drive spawners — confinement first, then the resolved
+        # local-preference extension (fail-open: the pair is skipped, and
+        # ``--no-extensions`` plus the remaining flags are preserved, when
+        # the declared ContextHub checkout lacks it).
+        *local_preference_extension_argv(),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -22170,6 +22188,16 @@ def _resolve_child_session_timeout() -> int:
     implement workflow (changed-scope tests, the dev-push full-suite gate,
     and the pre-push hook) — several test runs, not one.
 
+    Admission-wait accounting (SA-0MXXZO5Y200553MX, parent epic
+    SA-0MXXYFQ2A005MPIS AC3): the allow-list ``local-preference`` extension
+    defers a ``local-preferred`` child's provider requests by at most
+    :func:`~shared.headless_extensions.resolve_admission_max_wait_seconds`
+    (default 300 s) per request, inside the child session. The default child
+    budget (:data:`DEFAULT_CHILD_SESSION_TIMEOUT`, 3,600 s) subsumes the
+    bounded wait many times over, so no extra slack is added here; a
+    custom ``IMPLEMENT_DRIVE_CHILD_TIMEOUT`` below the admission bound would
+    leave the child no room to wait out a local refusal.
+
     Returns:
         Timeout in seconds.
     """
@@ -22178,6 +22206,19 @@ def _resolve_child_session_timeout() -> int:
         try:
             value = int(raw)
             if value > 0:
+                # Admission-wait accounting (SA-0MXXZO5Y200553MX): a child
+                # budget below the extension's per-request admission bound
+                # leaves a local-preferred child no room to wait out a local
+                # refusal before the drive kills it — warn, never clamp.
+                admission_bound = resolve_admission_max_wait_seconds()
+                if value < admission_bound:
+                    LOG.warning(
+                        "IMPLEMENT_DRIVE_CHILD_TIMEOUT=%d s is below the "
+                        "local-preference admission-wait bound (%d s); a "
+                        "local-preferred child may be killed while deferring "
+                        "a local refusal.",
+                        value, admission_bound,
+                    )
                 return value
         except ValueError:
             LOG.warning(
@@ -22782,10 +22823,11 @@ def _default_session_spawner(
     """Spawn a fresh Pi session to implement *child_id*.
 
     Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
-    <model>] --approve --no-extensions -e <confinement extension>`` as a
-    separate process with a clean context window, waits for it to exit, and
-    reports success. The child session runs the standard implement skill; its
-    ``start`` phase is idempotent so the pre-created worktree is resumed.
+    <model>] --approve --no-extensions -e <confinement extension> -e
+    <local-preference extension>`` as a separate process with a clean
+    context window, waits for it to exit, and reports success. The child
+    session runs the standard implement skill; its ``start`` phase is
+    idempotent so the pre-created worktree is resumed.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
     the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
@@ -22806,7 +22848,15 @@ def _default_session_spawner(
     the child's worktree is refused at the tool call, before it can dirty the
     main checkout (SA-0MX0G2AL0007WKPX). The path is resolved relative to this
     module (:func:`_confinement_extension_path`) and reported as
-    ``confinement_extension`` for diagnosis.
+    ``confinement_extension`` for diagnosis. A second explicit ``-e`` loads
+    the ContextHub ``local-preference`` extension — the headless-safe
+    allow-list entry resolved through
+    :func:`shared.headless_extensions.local_preference_extension_argv`
+    (SA-0MXXZO5Y200553MX): it injects the ``X-Local-Preference`` header and
+    defers admission for ``local-preferred`` children, registers no
+    ``turn_end`` hook, and is fail-open — when ``HERDR_CONTEXTHUB_ROOT`` is
+    unset or the declared checkout lacks the file the pair is skipped
+    (logged) and the remaining contract is preserved.
 
     A ``timeout`` (or non-zero exit) result is **not** a verdict: the caller
     (``phase_drive``) reconciles it against the child's actual work-item state
@@ -22886,6 +22936,13 @@ def _default_session_spawner(
         "--no-extensions",
         "-e",
         str(extension_path),
+        # Headless-safe allow-list (SA-0MXXZO5Y200553MX): the local-
+        # preference extension rides the explicit ``-e`` after the
+        # confinement flag — ``--no-extensions`` disables discovery only.
+        # Fail-open: when the declared ContextHub checkout (HERDR_CONTEXTHUB_ROOT)
+        # lacks the file the pair is skipped (logged) and the remaining
+        # contract is preserved.
+        *local_preference_extension_argv(),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -23137,13 +23194,16 @@ def _pane_session_spawner(
        chain continues; naming is never allowed to fail a drive.
     3. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
        <provider> --model <model>] --approve --no-extensions -e <confinement
-       extension>`` — the same extensions-disabled child session shape as the
-       headless path, naming the same resolved model in the same argv position.
-       The explicit ``-e`` loads the bundled pre-edit confinement extension
-       (``--no-extensions`` disables discovery only), so a pane-driven child is
-       held to the same pre-edit rule as a headless one
+       extension> -e <local-preference extension>`` — the same
+       extensions-disabled child session shape as the headless path, naming
+       the same resolved model in the same argv position. The explicit ``-e``
+       flags load the headless-safe allow-list (``--no-extensions`` disables
+       discovery only): the bundled pre-edit confinement extension first, so
+       a pane-driven child is held to the same pre-edit rule as a headless one
        (SA-0MX0G2AL0007WKPX); the path is reported as
-       ``confinement_extension``.
+       ``confinement_extension``. Then the resolved ContextHub local-
+       preference extension (SA-0MXXZO5Y200553MX — fail-open skip when the
+       declared checkout lacks it), matching the headless transport exactly.
     4. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
 
@@ -23263,6 +23323,11 @@ def _pane_session_spawner(
             "--no-extensions",
             "-e",
             str(extension_path),
+            # Headless-safe allow-list (SA-0MXXZO5Y200553MX): same explicit
+            # ``-e`` set as the headless transport — confinement first, then
+            # the resolved local-preference extension (fail-open skip when
+            # the declared ContextHub checkout lacks it).
+            *local_preference_extension_argv(),
         ],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),

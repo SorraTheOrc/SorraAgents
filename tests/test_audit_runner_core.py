@@ -3025,10 +3025,9 @@ class TestPhase2BudgetAndDiagnostic:
 # worktree confinement extension is driven-children-only (parent "Desired
 # change" 1), so the audit ``-e`` set is exactly one pair.
 #
-# These tests were authored BEFORE the implementation and are expected-red
-# until it lands (SA-0MXXZO5Y200553MX — the implementing child REMOVES the
-# ``xfail(strict=True)`` marker; a strict XPASS is the reminder, per the
-# house red-first convention).
+# These tests were authored BEFORE the implementation (expected-red) and are
+# now live: the ``xfail(strict=True)`` marker was removed when
+# SA-0MXXZO5Y200553MX landed the allow-list (house red-first convention).
 #
 # Resolution contract (mirrors tests/test_implement_drive.py): the
 # ``HERDR_CONTEXTHUB_ROOT`` environment variable names the ContextHub
@@ -3112,15 +3111,6 @@ def _extension_flag_values(cmd: list[str]) -> list[str]:
 class TestHeadlessSafeExtensionAllowlist:
     """The audit ``pi`` argv carries the allow-list (parent AC1/AC4)."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "SA-0MXXZO5Y200553MX (Load headless-safe extension allow-list "
-            "in runners) has not landed: the audit _call_pi must load the "
-            "local-preference extension via an explicit -e flag under "
-            "--no-extensions"
-        ),
-    )
     def test_call_pi_loads_the_local_preference_extension(
         self, tmp_path, monkeypatch,
     ):

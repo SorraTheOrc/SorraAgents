@@ -2912,20 +2912,20 @@ class TestDriveModelResolutionWiring:
 
 
 # ---------------------------------------------------------------------------
-# Headless-safe extension allow-list (SA-0MXXZNOOZ008QT6A — red-first)
+# Headless-safe extension allow-list (SA-0MXXZNOOZ008QT6A — red-first;
+# implementation landed in SA-0MXXZO5Y200553MX)
 # ---------------------------------------------------------------------------
 #
-# Parent epic SA-0MXXYFQ2A005MPIS: the driven-child runners must load a
-# curated, headless-safe extension allow-list via explicit ``-e`` flags under
+# Parent epic SA-0MXXYFQ2A005MPIS: the driven-child runners load a curated,
+# headless-safe extension allow-list via explicit ``-e`` flags under
 # ``--no-extensions`` — ContextHub's ``local-preference`` extension
 # (``X-Local-Preference`` header injection + admission deferral; registers no
 # ``turn_end`` hook) — alongside the already-loaded worktree confinement
-# extension. These tests were authored BEFORE the implementation and are
-# expected-red until it lands.
+# extension. These tests were authored BEFORE the implementation (expected-
+# red) and are now live: the ``xfail(strict=True)`` markers were removed when
+# SA-0MXXZO5Y200553MX landed the allow-list (house red-first convention).
 #
-# Contract pinned here (the implementing child, SA-0MXXZO5Y200553MX, must
-# satisfy all of it and then REMOVE the ``xfail(strict=True)`` markers — a
-# strict XPASS is the reminder, per the house red-first convention):
+# Contract pinned here:
 #
 # 1. Resolution: the ``HERDR_CONTEXTHUB_ROOT`` environment variable names the
 #    ContextHub checkout (the ``HERDR_BIN_PATH`` precedent — an env override
@@ -3133,25 +3133,9 @@ def _expected_child_argv(m, prompt: str, local_preference: Path) -> list[str]:
     ]
 
 
-#: The expected-red marker for every allow-list-dependent assertion below.
-#: ``strict=True`` makes a later XPASS a visible failure — the reminder that
-#: the implementing child (SA-0MXXZO5Y200553MX) must REMOVE the marker once
-#: the runners load the allow-list (house red-first convention).
-_ALLOW_LIST_XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SA-0MXXZO5Y200553MX (Load headless-safe extension allow-list in "
-        "runners) has not landed: the runners must load the local-preference "
-        "extension via explicit -e flags under --no-extensions and forward "
-        "HERDR_LOCAL_PREFERENCE on every child env path"
-    ),
-)
-
-
 class TestHeadlessSafeExtensionAllowlist:
     """Every driven-child spawner loads the exact allow-list (parent AC1)."""
 
-    @_ALLOW_LIST_XFAIL
     def test_headless_spawner_loads_the_allow_list(
         self, implement_mod, tmp_path, monkeypatch,
     ):
@@ -3168,7 +3152,6 @@ class TestHeadlessSafeExtensionAllowlist:
             _local_preference_path(root),
         )
 
-    @_ALLOW_LIST_XFAIL
     def test_plan_spawner_loads_the_allow_list(
         self, implement_mod, tmp_path, monkeypatch,
     ):
@@ -3185,7 +3168,6 @@ class TestHeadlessSafeExtensionAllowlist:
             _local_preference_path(root),
         )
 
-    @_ALLOW_LIST_XFAIL
     def test_pane_spawner_loads_the_allow_list(
         self, implement_mod, tmp_path, monkeypatch,
     ):
@@ -3265,13 +3247,11 @@ class TestHeadlessSafeExtensionAllowlist:
 class TestLocalPreferenceEnvPropagation:
     """``HERDR_LOCAL_PREFERENCE`` rides every child env path (parent AC3)."""
 
-    @_ALLOW_LIST_XFAIL
     def test_herdr_local_preference_is_in_the_pane_allow_list(self, implement_mod):
         """The pane allow-list names the knob — without it ``pane split
         --env`` can never forward it to a pane child."""
         assert "HERDR_LOCAL_PREFERENCE" in implement_mod.PANE_CHILD_ENV_KEYS
 
-    @_ALLOW_LIST_XFAIL
     def test_pane_child_env_forwards_local_preference_and_scrubs_secrets(
         self, implement_mod,
     ):
@@ -3299,7 +3279,6 @@ class TestLocalPreferenceEnvPropagation:
         assert "PI_SESSION_FILE" not in pairs
         assert "DEEPSEEK_API_KEY" not in pairs
 
-    @_ALLOW_LIST_XFAIL
     def test_pane_split_argv_carries_local_preference(
         self, implement_mod, monkeypatch,
     ):
