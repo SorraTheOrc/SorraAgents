@@ -334,6 +334,7 @@ import build_cache
 from test_cache import (
     FINGERPRINT_KIND_CHANGE_SET,
     FINGERPRINT_KIND_TREE,
+    _entry_is_direct_green_verdict,
     change_set_reuse_refusal,
     compute_change_set_state,
     query_cached,
@@ -12652,6 +12653,115 @@ def _concurrent_finish_convergence(
     return {"commit": commit, "already_pushed": landed}
 
 
+def _pushed_tree_green_verdict_present(
+    repo_root: str, commit: str
+) -> bool:
+    """Whether *commit*'s tree has a recorded green tree-keyed full-suite verdict.
+
+    Fail-closed read-only evidence check: the pushed commit's tree
+    (``git rev-parse <commit>^{tree}``) is queried in the test cache under
+    exactly the tree key (``fingerprint_kind="tree"``) and must be a direct
+    green full-scope verdict (:func:`test_cache._entry_is_direct_green_verdict`)
+    — a red entry, a change-set mirror for a different measured tree, or a
+    missing entry never counts. Fail-soft: an unresolvable tree, no resolvable
+    full-suite command or a cache query error is a miss, never a crash.
+    """
+    tree = _resolve_commit_tree(repo_root, commit)
+    if not tree:
+        return False
+    try:
+        commands = _resolve_full_suite_commands(repo_root) or []
+    except Exception:  # noqa: BLE001 - evidence plumbing never decides a run
+        return False
+    for command in commands:
+        try:
+            entry = query_cached(
+                command,
+                cwd=repo_root,
+                fingerprint=tree,
+                fingerprint_kind=FINGERPRINT_KIND_TREE,
+            )
+        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
+            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
+            continue
+        if _entry_is_direct_green_verdict(entry, tree):
+            return True
+    return False
+
+
+def _already_pushed_commit_convergence(
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Converge a finish whose attributable commit is already on origin/<parent>.
+
+    Post-rebase recovery (WL-0MXWTSNRC000TWB6 AC1): when a dev-push is rejected
+    as non-fast-forward, ``finish`` rebases and retries; the post-push
+    verification is keyed on the pushed commit's tree, so the rebased tree has
+    no cached verdict and the run refuses ``push_landed_but_unverified`` while
+    the commit stays on ``origin/dev``. Once the operator populates the
+    tree-keyed cache (``run_tests.py --scope full --type full --gate-commit
+    <sha>``) and re-runs ``finish``, the commit is **no longer ahead** of
+    ``origin/<parent_branch>`` so the ordinary :func:`_commit_attribution`
+    reports nothing and the no-commit refusal strands the item at ``open``.
+
+    Returns ``{"commit": <sha>, "already_pushed": <verdict>, "tree": <sha>}``
+    only when the worktree's history holds a commit whose message references
+    *work_item_id*, that commit is remote-verified as an ancestor of
+    ``origin/<parent_branch>`` and its tree carries a green tree-keyed
+    full-suite verdict. ``None`` otherwise, so a genuinely work-less worktree
+    — or a pushed tree with no green verdict — still refuses
+    ``no_commit_no_signal`` (AC2).
+    """
+    wt = Path(worktree_path)
+    log = run_cmd(
+        [
+            "git",
+            "-C",
+            str(wt),
+            "log",
+            "HEAD",
+            "--grep",
+            work_item_id,
+            "-n",
+            "1",
+            "--format=%H",
+        ],
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    commit = log.stdout.strip() if log.returncode == 0 else ""
+    if not commit:
+        return None
+    landed = _commit_is_on_origin_dev(repo_root, commit, parent_branch)
+    if not landed.get("verified"):
+        return None
+    tree = _resolve_commit_tree(repo_root, commit)
+    if not tree or not _pushed_tree_green_verdict_present(repo_root, commit):
+        LOG.info(
+            "Commit %s attributable to %s is already on origin/%s but its "
+            "tree has no green tree-keyed full-suite verdict — the no-commit "
+            "refusal still applies.",
+            commit,
+            work_item_id,
+            parent_branch,
+        )
+        return None
+    LOG.info(
+        "Already-pushed commit %s attributable to %s is on origin/%s with a "
+        "green tree-keyed full-suite verdict (tree %s) — converging as "
+        "already_pushed_rebase_recovery.",
+        commit,
+        work_item_id,
+        parent_branch,
+        tree,
+    )
+    return {"commit": commit, "already_pushed": landed, "tree": tree}
+
+
 def _assert_commit_on_origin_dev(
     repo_root: str,
     commit_hash: str,
@@ -18567,6 +18677,28 @@ def _phase_finish_locked(
                     parent_branch,
                 )
 
+            # Post-rebase recovery convergence (WL-0MXWTSNRC000TWB6 AC1): a
+            # prior run's commit already landed on ``origin/<parent>`` after a
+            # forced rebase, and the pushed tree now carries a green
+            # tree-keyed full-suite verdict. The commit is not *ahead* of
+            # origin/<parent>, so neither attribution path above can see it;
+            # converge as ``already_pushed_rebase_recovery`` instead of
+            # refusing ``no_commit_no_signal`` for a commit that is already
+            # published and verified.
+            pushed_convergence: dict[str, Any] | None = None
+            if (
+                not commit_created
+                and not attributed_prior_hash
+                and concurrent_convergence is None
+                and not verification_only
+            ):
+                pushed_convergence = _already_pushed_commit_convergence(
+                    repo_root,
+                    worktree_path,
+                    work_item_id,
+                    parent_branch,
+                )
+
             if commit_created:
                 commit_hash = created_hash or git_get_commit_hash(worktree_path)
                 report["steps"]["commit"] = {
@@ -18614,6 +18746,30 @@ def _phase_finish_locked(
                     "No new commit; the parallel finish's commit %s is "
                     "already published — converging as already_pushed.",
                     commit_hash,
+                )
+            elif pushed_convergence:
+                # The item's own commit landed on origin/<parent> after a
+                # forced rebase and its pushed tree is gated green: reuse it
+                # for the report and the terminal path exactly as the ordinary
+                # commit path does (WL-0MXWTSNRC000TWB6 AC1).
+                commit_hash = pushed_convergence["commit"]
+                report["steps"]["commit"] = {
+                    "success": True,
+                    "committed": True,
+                    "created": False,
+                    "hash": commit_hash,
+                    "message": commit_msg,
+                    "attributed": "already_pushed_rebase_recovery",
+                    "already_pushed": pushed_convergence["already_pushed"],
+                    "green_tree_verdict": True,
+                }
+                LOG.info(
+                    "No new commit; the item's commit %s is already on "
+                    "origin/%s with a green tree-keyed full-suite verdict "
+                    "(tree %s) — converging as already_pushed_rebase_recovery.",
+                    commit_hash,
+                    parent_branch,
+                    pushed_convergence.get("tree") or "",
                 )
             else:
                 # No commit attributable to this item. Never surface the
@@ -18696,6 +18852,7 @@ def _phase_finish_locked(
                 commit_created
                 or bool(attributed_prior_hash)
                 or concurrent_convergence is not None
+                or pushed_convergence is not None
             )
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
