@@ -4026,6 +4026,26 @@ template) still copies any entries the fresh worktree cache holds that the
 main checkout's cache lacks; with the unified namespace that copy is a no-op
 for linked worktrees but remains harmless for other layouts.
 
+## Batched dev-push gate: opt-in merge queue (SA-0MXP8JZKW001CBSW)
+
+The default dev-push gate runs one full-suite verification per pushed item. An
+opt-in serialised merge queue
+([`docs/dev/merge-queue.md`](merge-queue.md)) batches the gate instead: with
+`IMPLEMENT_MERGE_QUEUE=1`, `finish` commits the item and enqueues its branch in
+`.worklog/merge-queue.json` instead of pushing to `dev`, and the lander
+(`skill/implement/scripts/merge_queue.py drain`) merges the queued commits onto
+`origin/dev` in deterministic order (arrival time, then item id), runs the full
+suite **once** against the merged result, asserts the gated tree hash equals
+the landed tree hash, pushes the merged commit, and then marks every landed
+item `in_review` with a comment recording the batch id, gated/landed tree and
+gate-run count. On a red batch the failing item is identified by deterministic
+prefix replay/bisect and only that item is reset to `open`; the remaining items
+are re-merged, re-gated and landed. A tree mismatch fails closed: nothing is
+marked `in_review` and the entries stay queued. The same full-suite commands,
+assertions and gate verdict apply — only the number of gate runs per landing
+batch changes. Regression pins: `skill/implement/tests/test_merge_queue.py`;
+design and operator decision: `docs/dev/merge-queue.md`.
+
 ## A lost push race does not re-run the full suite (SA-0MWFJS9OL001ZTTC)
 
 `dev` is a shared ref, so concurrent finishes lose the non-fast-forward race

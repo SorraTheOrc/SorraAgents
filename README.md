@@ -74,6 +74,20 @@ cache entry. See [`skill/test/SKILL.md`](skill/test/SKILL.md),
 [`skill/test_cache.py`](skill/test_cache.py) and
 [`docs/dev/release-tests.md`](docs/dev/release-tests.md).
 
+The full-scope suite runs its resolved commands **concurrently** under the
+existing bounded test-slot semaphore, and the gate cache is keyed **per
+command** by that command's input closure (fail-closed to the whole-tree key
+when a closure cannot be resolved); changes outside a command's closure leave
+its cached verdict reusable while every changed input still re-runs the tests
+that select it. The release gate runs a `--no-cache` true-full-suite backstop
+per release, and identical `packages/shared/dist` builds are reused across
+worktrees through a content-addressed build cache. The dev-push gate can also
+be batched into an opt-in serialised merge queue (`IMPLEMENT_MERGE_QUEUE=1`) so
+one full-suite run lands a whole batch of finished branches; see
+[`docs/dev/merge-queue.md`](docs/dev/merge-queue.md),
+[`docs/dev/test-skill-reference.md`](docs/dev/test-skill-reference.md) and
+[`docs/dev/implement-skill-reference.md`](docs/dev/implement-skill-reference.md).
+
 Suite and build subprocesses run on a **disk-backed `TMPDIR`** (resolved in
 the precedence order documented in
 [`docs/dev/test-skill-reference.md` §3](docs/dev/test-skill-reference.md#3-disk-backed-test-temporary-storage-and-the-inode-exhaustion-signature-sa-0mw2qed9m005fwok)),
