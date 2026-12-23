@@ -40,6 +40,7 @@ from audit.tests.test_audit_runner_launch_context import (
     _make_minimal_runner,
     _make_same_repo_fixture,
 )
+from shared.git_sandbox import run_git
 
 #: The contract is green since the ``## Audit Scope`` report line landed
 #: (LP-0MWDDRWX6006YE0Z) and the cross-repo code-root pump passed
@@ -458,3 +459,234 @@ class TestUnresolvedScopeStatement:
         assert audit_runner._unresolved_scope_statement(
             resolved_ctx, worklog_root_known=True,
         ) is None, "a fully-evidenced run must emit no unresolved statement"
+
+
+# ---------------------------------------------------------------------------
+# Scope-evidence false positive on prose hex tokens (SA-0MXYX5J1B000YE9E)
+#
+# ``_COMMIT_SHA_RE`` matches any 7-40 char hex token, so a comment carrying
+# herdr session-ID digits (``herdr-1797806003-1060279-15052``) or an intake
+# autoplan decision-hash marker
+# (``intake-autoplan-decision:f80f95773a1fdf29``) used to populate
+# ``ctx.integration_absent_shas`` and abort the audit with a bogus
+# "wrong repository" scope error. Those tokens are not commit references;
+# the scope guard must ignore them while genuine cross-repo evidence keeps
+# failing closed.
+# ---------------------------------------------------------------------------
+
+#: Non-commit prose tokens that match ``_COMMIT_SHA_RE``: decimal segments of
+#: a herdr session ID and an intake autoplan decision-hash marker.
+_PROSE_HEX_COMMENT = (
+    "Session ID: herdr-1797806003-1060279-15052 - "
+    "/home/x/sessions/log.jsonl\n"
+    "intake-autoplan-decision:f80f95773a1fdf29"
+)
+
+#: A docs/admin item whose Key File exists in the owning repo (the negative
+#: control: no positive out-of-scope evidence besides the comment hex).
+_IN_REPO_KEY_FILE_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the registry is documented.\n"
+    "\n"
+    "## Key Files\n"
+    "- `admin/registry.txt`\n"
+)
+
+#: Key File reachable from the owning repo only through a symlink into the
+#: sibling code repo (path resolves outside the audited root).
+_SYMLINKED_KEY_FILE_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the shared helper behaves as specified.\n"
+    "\n"
+    "## Key Files\n"
+    "- `skill/shared/helper.py`\n"
+)
+
+#: One Key File exists in the owning repo (so the older cross-repo detector
+#: does not fire) while another is held only by the sibling project.
+_SIBLING_HELD_KEY_FILE_DESCRIPTION = (
+    "## Acceptance Criteria\n"
+    "- AC1: the feature and registry are documented.\n"
+    "\n"
+    "## Key Files\n"
+    "- `admin/registry.txt`\n"
+    "- `src/codeb/feature.py`\n"
+)
+
+
+def _run_scope_probe_on_pair(
+    worklog_a: Path, repo_a: Path, repo_b: Path, *,
+    description: str, comments: list[dict], link_skill: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Drive ``cmd_issue(persist=True)`` with comment-bearing wl payload.
+
+    Returns ``(rc, pi_calls, persisted_reports)``. *comments* are injected at
+    the TOP level of the ``wl show --children --json`` payload, as ``wl``
+    returns them. With *link_skill* the item's ``skill/shared/helper.py`` Key
+    File is reachable from ``repo_a`` only through a symlink into ``repo_b``.
+    """
+    if link_skill:
+        target = repo_b / "skill" / "shared"
+        target.mkdir(parents=True)
+        (target / "helper.py").write_text("HELPER = 1\n", encoding="utf-8")
+        (repo_a / "skill").mkdir()
+        (repo_a / "skill" / "shared").symlink_to(target)
+
+    base = _make_minimal_runner(description=description, git_cwd=repo_a)
+
+    def runner(cmd):
+        cmd_str = " ".join(cmd)
+        if "--children" in cmd_str:
+            proc = base(cmd)
+            payload = json.loads(proc.stdout)
+            payload["comments"] = comments
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr="",
+            )
+        if "audit-show" in cmd_str:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "success": True,
+                    "audit": {
+                        "rawOutput": "Ready to close: Yes\n- OSL-1 --\n",
+                        "auditedAt": "2026-01-01T00:00:00.000Z",
+                    },
+                }),
+                stderr="",
+            )
+        return base(cmd)
+
+    pi_mock = mock.MagicMock(side_effect=_fake_pi_met)
+    persisted: list[str] = []
+
+    def fake_persist(issue_id, report, **kwargs):
+        persisted.append(report)
+        return 0
+
+    with (
+        mock.patch(
+            "shared.status_lifecycle.SIBLING_SCAN_ROOT", repo_a.parent,
+        ),
+        mock.patch.object(audit_runner, "TARGET_PROJECT_ROOT", repo_a),
+        mock.patch.object(audit_runner, "_call_pi_and_maybe_log", pi_mock),
+        mock.patch.object(
+            audit_runner, "persist_audit", side_effect=fake_persist,
+        ),
+        mock.patch(
+            "code_review.scripts.code_quality.run_code_quality",
+            return_value={"success": True, "findings": [], "fixes_applied": 0},
+        ),
+    ):
+        rc = audit_runner.cmd_issue(
+            "OSL-1", persist=True, force=True, runner=runner,
+            worklog_dir=str(worklog_a),
+        )
+    return rc, pi_mock.call_count, persisted
+
+
+def _run_scope_probe(
+    tmp_path: Path, *, description: str, comments: list[dict],
+    link_skill: bool = False,
+) -> tuple[int, int, list[str], Path, Path]:
+    """Create the cross-repo fixture pair and run the scope probe on it."""
+    worklog_a, repo_a, repo_b = _make_cross_repo_pair(tmp_path)
+    rc, pi_calls, persisted = _run_scope_probe_on_pair(
+        worklog_a, repo_a, repo_b,
+        description=description, comments=comments, link_skill=link_skill,
+    )
+    return rc, pi_calls, persisted, repo_a, repo_b
+
+
+class TestProseHexTokensDoNotAbortScope:
+    """AC1 (SA-0MXYX5J1B000YE9E): non-commit hex tokens in item prose are
+    never inferred as wrong-repository scope evidence."""
+
+    def test_session_id_digits_and_decision_hash_do_not_abort(
+        self, tmp_path, capsys,
+    ):
+        """A comment carrying a herdr session ID and an intake autoplan
+        decision hash must not trip the scope-evidence abort."""
+        rc, pi_calls, persisted, _repo_a, _repo_b = _run_scope_probe(
+            tmp_path,
+            description=_IN_REPO_KEY_FILE_DESCRIPTION,
+            comments=[{"comment": _PROSE_HEX_COMMENT}],
+        )
+        err = capsys.readouterr().err
+
+        assert rc == 0, (
+            "session-ID digits and an intake decision hash must not abort "
+            f"the audit as a wrong repository: {err}"
+        )
+        assert "Audit scope error" not in err, err
+        assert pi_calls > 0, "the audit must proceed to Phase 1"
+        assert persisted, "the audit must persist a report"
+
+
+class TestGenuineCrossRepoScopeEvidenceStillAborts:
+    """AC2 (SA-0MXYX5J1B000YE9E): narrowing the absent-sha signal must not
+    weaken the scope-evidence guard for genuine cross-repo evidence."""
+
+    def test_touched_path_resolving_outside_root_still_aborts(
+        self, tmp_path, capsys,
+    ):
+        """A touched path that resolves outside the audited root (symlink
+        into the sibling repo) still fails closed before Phase 1."""
+        rc, pi_calls, persisted, _repo_a, _repo_b = _run_scope_probe(
+            tmp_path,
+            description=_SYMLINKED_KEY_FILE_DESCRIPTION,
+            comments=[],
+            link_skill=True,
+        )
+        err = capsys.readouterr().err
+
+        assert rc == 1, err
+        assert "Audit scope error" in err, err
+        assert pi_calls == 0, "the guard must abort before any pi call"
+        assert persisted == []
+
+    def test_touched_path_held_by_sibling_project_still_aborts(
+        self, tmp_path, capsys,
+    ):
+        """A touched path held by a sibling project still fails closed even
+        when another touched file exists in the audited root."""
+        worklog_a, repo_a, repo_b = _make_cross_repo_pair(tmp_path)
+        # Register repo_b as a sibling project candidate in the scan root.
+        (repo_b / ".worklog").mkdir()
+        (repo_b / ".worklog" / "config.yaml").write_text(
+            "projectName: Code\nprefix: OSL\n", encoding="utf-8",
+        )
+        rc, pi_calls, persisted = _run_scope_probe_on_pair(
+            worklog_a, repo_a, repo_b,
+            description=_SIBLING_HELD_KEY_FILE_DESCRIPTION,
+            comments=[],
+        )
+        err = capsys.readouterr().err
+
+        assert rc == 1, err
+        assert "Audit scope error" in err, err
+        assert "held by a sibling project" in err, err
+        assert pi_calls == 0, "the guard must abort before any pi call"
+        assert persisted == []
+
+    def test_named_commit_from_other_repository_still_aborts(
+        self, tmp_path, capsys,
+    ):
+        """A standalone commit sha that belongs to another repository (the
+        sibling repo's real HEAD commit) still aborts the audit."""
+        worklog_a, repo_a, repo_b = _make_cross_repo_pair(tmp_path)
+        other_repo_sha = run_git(
+            repo_b, ["rev-parse", "HEAD"], check=True,
+        ).stdout.strip()
+        rc, pi_calls, persisted = _run_scope_probe_on_pair(
+            worklog_a, repo_a, repo_b,
+            description=_IN_REPO_KEY_FILE_DESCRIPTION,
+            comments=[{"comment": f"Delivered in commit {other_repo_sha}."}],
+        )
+        err = capsys.readouterr().err
+
+        assert rc == 1, err
+        assert "Audit scope error" in err, err
+        assert other_repo_sha in err, err
+        assert pi_calls == 0, "the guard must abort before any pi call"
+        assert persisted == []

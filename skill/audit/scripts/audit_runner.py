@@ -1640,6 +1640,45 @@ _TOUCHED_FILES_COMMIT_MARKER = "__WL_COMMIT__"
 #: while still matching a sha that merely ends a sentence (``commit <sha>.``).
 _COMMIT_SHA_RE = re.compile(r"(?<!\.)\b[0-9a-f]{7,40}\b(?!\.\d)", re.IGNORECASE)
 
+_HEX_LETTER_RE = re.compile(r"[a-f]", re.IGNORECASE)
+
+
+def _is_commit_sha_reference(token: str, text: str,
+                            start: int, end: int) -> bool:
+    """True when *token* is a plausible standalone commit-sha citation.
+
+    ``_COMMIT_SHA_RE`` matches any 7-40 char hex token, so ordinary prose
+    tokens match too: decimal runs inside a herdr session ID
+    (``herdr-1797806003-1060279-15052``) and hashes glued to a label marker
+    (``intake-autoplan-decision:f80f95773a1fdf29``). Neither is a commit
+    reference, so treating them as absent-from-the-repository scope evidence
+    aborted audits with a bogus wrong-repository error
+    (SA-0MXYX5J1B000YE9E).
+
+    The classification is token-shape + immediate context only:
+
+    * a token with no hex letter is a decimal number, not a commit sha;
+    * a token joined to a neighbour by a hyphen is a segment of a composite
+      identifier (session ID, slugged path);
+    * a token glued to a ``label:`` prefix or ``:suffix`` is a marker value
+      rather than a free-standing citation.
+
+    Candidates that exist as git objects are unaffected: this only narrows
+    what an *absent* candidate may signal to the scope-evidence guard.
+    """
+    if not _HEX_LETTER_RE.search(token):
+        return False
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    if before == "-" or after == "-":
+        return False
+    if before == ":" and start >= 2 and not text[start - 2].isspace():
+        return False
+    return not (
+        after == ":" and end + 1 < len(text)
+        and not text[end + 1].isspace()
+    )
+
 AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS = 30
 """Tolerance (seconds) for treating an audit as fresh despite a stale check.
 
@@ -14586,10 +14625,13 @@ class _AuditContext:
     """Commit shas named by the item that the audited repository cannot
     resolve to a commit object (WL-0MXMR5E3Q002UXD0).
 
-    The named-but-absent scope-evidence shape: a sha recorded in the item's
-    description/comments that ``_commit_object_exists`` drops. Populated by
+    The named-but-absent scope-evidence shape: a plausible commit-sha
+    reference recorded in the item's description/comments that
+    ``_commit_object_exists`` drops. Populated by
     :func:`_resolve_item_integration_evidence`; empty when every named sha
-    exists (or none were named).
+    exists, none were named, or the matched hex tokens are prose noise
+    (session-ID digit runs, ``label:hash`` markers) rather than commit
+    references (SA-0MXYX5J1B000YE9E).
     """
     def record_script_failure(self, script_name: str, exc: Exception) -> None:
         """Record a script execution failure (first failure wins)."""
@@ -14729,9 +14771,20 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     #    work item is already fetched (``_phase_fetch_and_cq`` runs the
     #    merge gate after the fetch, before any Phase 1 screening), so no
     #    extra ``wl show`` is issued here.
+    #    ``plausible_refs`` records which candidates appeared as standalone
+    #    commit-sha citations (not decimal runs or glued label hashes) so the
+    #    absent scope signal below only carries real commit references
+    #    (SA-0MXYX5J1B000YE9E).
+    plausible_refs: set[str] = set()
+
+    def _scan_text(text: str) -> None:
+        for m in _COMMIT_SHA_RE.finditer(text):
+            _add_sha(m.group(0))
+            if _is_commit_sha_reference(m.group(0), text, m.start(), m.end()):
+                plausible_refs.add(m.group(0).strip().lower())
+
     desc = ctx.description or ""
-    for m in _COMMIT_SHA_RE.finditer(desc):
-        _add_sha(m.group(0))
+    _scan_text(desc)
     # ``wl show --json`` returns comments at the TOP level of the payload, not
     # under ``workItem``; prefer the explicitly-bound ``ctx.comments``,
     # falling back to a work-item-nested list for callers that pass one
@@ -14739,8 +14792,7 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     comment_list = ctx.comments or (ctx.work_item.get("comments", []) or [])
     for comment in comment_list:
         text = comment.get("comment", "") or ""
-        for m in _COMMIT_SHA_RE.finditer(text):
-            _add_sha(m.group(0))
+        _scan_text(text)
 
     # Drop hex tokens that are not commit objects in the owning repo
     # (upstream pins, URL fragments, decimal fractions): cherry-picking them
@@ -14757,8 +14809,14 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
                 absent.append(candidate)
         # Retain the dropped candidates as the named-but-absent scope signal
         # (WL-0MXMR5E3Q002UXD0): the scope-evidence guard reads a structured
-        # field, never the human-readable merge-gate evidence string.
-        ctx.integration_absent_shas = absent
+        # field, never the human-readable merge-gate evidence string. Only
+        # plausible commit-sha references count — prose hex noise (session-ID
+        # digit runs, ``label:hash`` markers) must not signal a wrong
+        # repository and abort the audit (SA-0MXYX5J1B000YE9E).
+        ctx.integration_absent_shas = [
+            candidate for candidate in absent
+            if candidate in plausible_refs
+        ]
         commits = verified
 
     return commits, branch
