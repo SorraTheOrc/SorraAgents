@@ -161,7 +161,7 @@ def test_green_batch_lands_every_item_with_batch_verdict(tmp_path: Path):
 
 
 def test_red_batch_resets_only_failing_item_and_rest_land(tmp_path: Path):
-    repo, remote = _make_repo(tmp_path)
+    repo, _remote = _make_repo(tmp_path)
     items = []
     for index in range(4):
         branch = f"wl-item-{index}"
