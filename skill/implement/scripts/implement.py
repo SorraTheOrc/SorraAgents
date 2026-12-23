@@ -634,6 +634,18 @@ STATE_FILE_NAME = ".implement_state.json"
 #: (SA-0MWGZ8NWP009QD8G / AH-0MWFHLDAS008YG0P).
 SPAWN_FAILURE_FILE = ".worklog/spawn-failure.json"
 
+#: Worktree-local record of a driven child session that **died mid-work**: the
+#: session exited non-zero after producing its own work (uncommitted WIP in
+#: the worktree) on a retryable infrastructure reason such as a model
+#: output-token truncation (RISE-0MXZYBWG00002MAO). Unlike
+#: :data:`SPAWN_FAILURE_FILE` it never excuses foreign dirt — the session did
+#: write — it only tells ``phase_parent`` that a fresh session must resume in
+#: this worktree instead of routing the partial WIP to ``finish`` (red on
+#: incomplete work) and then ``reset-for-retry`` (which would discard it).
+#: Lives under ``.worklog/`` so it never counts as work, and is cleared when
+#: the next session starts.
+SESSION_DIED_FILE = ".worklog/session-died.json"
+
 #: Durable **session baseline**: the foreign change surfaces (the main
 #: checkout and each registered sibling worktree) captured *before* a child's
 #: session can write, so pre-existing ambient dirt is never attributed to that
@@ -12035,6 +12047,19 @@ SPAWN_FAILURE_KINDS: tuple[str, ...] = (
 #: provider name. Deliberately narrow: it matches neither bare ``error`` nor
 #: the other ``finish_reason`` values (``content_filter``, ``length``,
 #: ``network_error``), so a genuine defect still hard-stops.
+#:
+#: The fourth fragment is the **output-token truncation** signature: Pi
+#: aborts a reply that runs past the resolved model's ``maxTokens`` budget
+#: (16384 tokens when the model config declares none) with ``Response was
+#: truncated: the model reached its output token limit``. A large multi-file
+#: slice can hit that budget mid-response, so the child exits non-zero with
+#: the message in its stderr tail and its uncommitted WIP left in its own
+#: worktree. Re-spawning the same child in the same worktree preserves that
+#: WIP on the shared infra budget, whereas the fail-safe ``unknown`` path
+#: would eventually discard it through reset-for-retry (RISE-0MXZYBWG00002MAO).
+#: Deliberately the full clause ``the model reached its output token limit``
+#: — never the bare words ``truncated``/``token`` — so an unrelated message
+#: still classifies ``unknown``.
 SPAWN_INFRA_REASONS: tuple[tuple[str, str], ...] = (
     (
         "No models match pattern",
@@ -12063,6 +12088,23 @@ SPAWN_INFRA_REASONS: tuple[tuple[str, str], ...] = (
             "re-spawns the same child in the same worktree. If it persists, "
             "check the Local Proxy (http://192.168.0.199:8000/v1) and the "
             "model it serves — retrying cannot fix an unservable model."
+        ),
+    ),
+    (
+        "the model reached its output token limit",
+        (
+            "The child's model hit its output token budget mid-response "
+            "(Pi's default is 16384 output tokens when the model config "
+            "declares no `maxTokens`), so Pi truncated the reply and the "
+            "session exited. Raise `maxTokens` for the resolved "
+            "child-session model in `~/.pi/agent/models.json` (or the "
+            "repo-tracked `.pi-config/agent/models.json`): a large "
+            "multi-file slice needs a larger output budget than the "
+            "default. The bounded `--infra-retry-limit` budget re-spawns "
+            "the same child in the same worktree and preserves the WIP "
+            "the truncated attempt left behind, so re-running "
+            "`implement.py drive` retries in place — raise `maxTokens` "
+            "before the budget is exhausted."
         ),
     ),
 )
@@ -12130,9 +12172,11 @@ def classify_spawn_failure(reason: Any) -> dict[str, Any]:
     The spawn-side counterpart of :func:`classify_finish_failure`
     (SA-0MWLDZ8ZN0030T15). A driven child session can die at startup because
     the configured model cannot be served (``No models match pattern
-    "MunitoAI/*"``, ``No API key found for …``), or mid-stream because the
+    "MunitoAI/*"``, ``No API key found for …``), mid-stream because the
     provider answered with a fatal ``finish_reason: "error"``
-    (``Provider finish_reason: error``); both are transient provider
+    (``Provider finish_reason: error``), or because a large slice ran past
+    the resolved model's output-token budget (``Response was truncated: the
+    model reached its output token limit``); all are transient provider
     failures the drive loop may retry on its infrastructure budget, whereas
     any other spawn failure is a genuine defect that must hard-stop the
     chain. Driven children run with ``--no-extensions``, so the interactive
@@ -12149,7 +12193,9 @@ def classify_spawn_failure(reason: Any) -> dict[str, Any]:
     * ``kind == "infrastructure"`` only for an explicit
       :data:`SPAWN_INFRA_REASONS` fragment hit (case-insensitive substring);
       the provider-stream fragment is the exact ``finish_reason: error``
-      signature, never the bare word ``error``;
+      signature, never the bare word ``error``, and the truncation fragment
+      is the full ``the model reached its output token limit`` clause, never
+      the bare word ``truncated`` or ``token``;
     * anything else — including ``None``, ``""``, a traceback tail and any
       arbitrary message — is ``kind == "unknown"`` (fail-safe: ``unknown`` is
       never ``infrastructure``, so drive can never retry a real defect).
@@ -15186,6 +15232,122 @@ def clear_spawn_failure(worktree_path: str) -> bool:
     return True
 
 
+def record_session_died(
+    worktree_path: str,
+    child_id: str,
+    reason: str,
+) -> dict[str, Any] | None:
+    """Record that a driven child's session died **mid-work**.
+
+    Written by ``phase_drive`` when a spawn-time infrastructure failure is
+    retried (or its budget is exhausted) and the child's worktree already
+    holds its own work: the session died part-way through a slice, so the
+    next ``parent`` pass must resume it in a fresh session in the same
+    worktree rather than routing the partial WIP to ``finish``.
+
+    ``phase_parent`` reads it (:func:`read_session_died`) to keep the child
+    on the implement-next path; the fresh session's ``phase_start`` clears it
+    (:func:`clear_session_died`). The record lives under ``.worklog/`` so it
+    never counts as the child's work.
+
+    Args:
+        worktree_path: The child's worktree root.
+        child_id: The child work item ID the record belongs to.
+        reason: Human-readable failure evidence (the spawner's reason).
+
+    Returns:
+        The recorded evidence dict, or ``None`` when the worktree is gone or
+        the write failed (fail-open: diagnostic evidence, never a gate).
+    """
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        LOG.warning(
+            "Not recording the mid-work session death for %s: worktree %s "
+            "is gone.",
+            child_id,
+            wt,
+        )
+        return None
+    evidence = {
+        "child_id": child_id,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reason": reason,
+    }
+    path = wt / SESSION_DIED_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    except OSError as exc:
+        LOG.warning(
+            "Could not record the mid-work session death for %s in %s: %s",
+            child_id,
+            wt,
+            exc,
+        )
+        return None
+    LOG.info("Recorded the mid-work session death for %s in %s", child_id, path)
+    return evidence
+
+
+def read_session_died(
+    worktree_path: str, child_id: str | None = None
+) -> dict[str, Any] | None:
+    """Read a recorded mid-work session death from a child's worktree.
+
+    Args:
+        worktree_path: The child's worktree root.
+        child_id: When given, a record belonging to a *different* child is
+            ignored.
+
+    Returns:
+        The evidence dict, or ``None`` when there is no record, it is
+        unreadable, or it belongs to another child.
+    """
+    path = Path(worktree_path) / SESSION_DIED_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        LOG.warning("Ignoring unreadable session-died record %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        LOG.warning("Ignoring malformed session-died record %s: %r", path, data)
+        return None
+    recorded_child = str(data.get("child_id") or "")
+    if child_id and recorded_child and recorded_child != child_id:
+        LOG.debug(
+            "Ignoring session-died record %s: it belongs to %s, not %s.",
+            path,
+            recorded_child,
+            child_id,
+        )
+        return None
+    return data
+
+
+def clear_session_died(worktree_path: str) -> bool:
+    """Clear a recorded mid-work session death (a fresh session starts).
+
+    Args:
+        worktree_path: The child's worktree root.
+
+    Returns:
+        True when a record was removed, False when there was none (or the
+        removal failed — fail-open, the record is diagnostic only).
+    """
+    path = Path(worktree_path) / SESSION_DIED_FILE
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        LOG.warning("Could not clear the session-died record %s: %s", path, exc)
+        return False
+    LOG.debug("Cleared session-died record %s", path)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Stash hygiene helpers
 # ---------------------------------------------------------------------------
@@ -17302,8 +17464,10 @@ def _phase_start_locked(
     write_state(state, abs_wt_path)
     # A fresh session attempt starts from a clean slate: any recorded
     # spawn-failure evidence describes the *previous* session, which is why
-    # this child is startable again (SA-0MWGZ8NWP009QD8G).
+    # this child is startable again (SA-0MWGZ8NWP009QD8G). The mid-work
+    # session-death record is cleared too: this session resumes the work.
     clear_spawn_failure(abs_wt_path)
+    clear_session_died(abs_wt_path)
     # Capture where the repository stood before any session can write, so
     # pre-existing ambient dirt is never attributed to this child
     # (SA-0MWL0XX88000E38K). ``phase_drive`` refreshes it at each spawn
@@ -21274,6 +21438,36 @@ def phase_parent(
             f"startable again."
         )
 
+    def _resumable_after_session_death(
+        cid: str, worktree_path: str,
+    ) -> dict[str, Any] | None:
+        """Report a mid-work session death as a resume, never a ``finish``.
+
+        A child whose previous driven session died mid-work (a retryable
+        infrastructure failure such as a model output-token truncation,
+        RISE-0MXZYBWG00002MAO) still holds that session's uncommitted WIP in
+        its worktree. ``finish`` would run the gate on the incomplete work
+        and, when red, route the child to ``reset-for-retry`` — discarding
+        exactly the WIP the infra retry exists to preserve. Returning the
+        implement-next report makes the drive spawn a fresh session in the
+        same worktree; that session's ``phase_start`` clears the record.
+
+        Returns ``None`` when no mid-work session-death record is present.
+        """
+        evidence = read_session_died(worktree_path, cid)
+        if not evidence:
+            return None
+        reason = str(evidence.get("reason") or "session died mid-work")
+        return _report_implement_next(
+            cid,
+            worktree_path,
+            "",
+            f"Child {cid} is resumable: its previous session died mid-work "
+            f"({reason}) leaving its uncommitted WIP in {worktree_path}; a "
+            "fresh session resumes there (the partial work is never sent to "
+            "`finish` or reset).",
+        )
+
     def _report_implement_next(
         cid: str, worktree_path: str, branch: str, message: str,
         start_result: dict[str, Any] | None = None,
@@ -21953,6 +22147,9 @@ def phase_parent(
                 )
                 if violation:
                     return _fail_placement(cid, violation)
+                resumed = _resumable_after_session_death(cid, worktree_path)
+                if resumed is not None:
+                    return resumed
                 if _run_finish(cid, title) is None:
                     return report
             elif worktree_path:
@@ -22033,6 +22230,9 @@ def phase_parent(
             )
             if violation:
                 return _fail_placement(cid, violation)
+            resumed = _resumable_after_session_death(cid, worktree_path)
+            if resumed is not None:
+                return resumed
             if _run_finish(cid, title) is None:
                 return report
             continue
@@ -24128,24 +24328,28 @@ def _release_orphaned_child_claim(child_id: str) -> dict[str, Any]:
 
 
 def _release_provider_failed_child(
-    child_id: str, spawn_classification: dict[str, Any],
+    child_id: str,
+    spawn_classification: dict[str, Any],
+    *,
+    session_ran: bool = False,
 ) -> dict[str, Any]:
-    """Release a child whose session never started because the model could
-    not be resolved.
+    """Release a child whose session failed on an infrastructure reason.
 
     When the infra-retry budget is exhausted for a
     :func:`classify_spawn_failure`-classified ``infrastructure`` failure, the
-    child has never produced work — it was never able to start. This is
-    different from the timeout/signal path where the session ran and may have
-    produced work: here there is nothing to finish or finalise, so the child
-    is written ``status: open`` with an empty assignee so the next sweep or
-    ``drive`` can reclaim it without manual cleanup (AC1).
+    child is written ``status: open`` with an empty assignee so the next sweep
+    or ``drive`` can reclaim it without manual cleanup (AC1). ``session_ran``
+    distinguishes the two shapes the classifier now covers: a
+    provider/model-resolution failure where the session never started, and a
+    **mid-work** death (a model output-token truncation) where the session ran
+    and left its uncommitted WIP in the worktree (RISE-0MXZYBWG00002MAO). The
+    release never touches that WIP.
 
-    A comment names the provider and model, states that the session never
-    started, and gives the actionable remedy (AC3). The write uses
-    :class:`StatusLifecycle` for durability (AC5) and is idempotent: running
-    it on an already-``open`` child is a no-op that emits no duplicate comment
-    (AC5).
+    A comment names the provider and model, states whether the session never
+    started or died mid-work, and gives the actionable remedy (AC3). The
+    write uses :class:`StatusLifecycle` for durability (AC5) and is
+    idempotent: running it on an already-``open`` child is a no-op that emits
+    no duplicate comment (AC5).
 
     ``needsProducerReview`` is never set by this helper; the only persistent
     hold remains that flag (per the assignee-release invariant).
@@ -24154,6 +24358,8 @@ def _release_provider_failed_child(
         child_id: The child work item whose claim to release.
         spawn_classification: The :func:`classify_spawn_failure` payload
             (must have ``kind == "infrastructure"``).
+        session_ran: True when the failed session had produced its own work
+            in the worktree (so the child is resumed, not restarted).
 
     Returns:
         ``{"released": bool, "status": str, "previous_status": str,
@@ -24201,21 +24407,38 @@ def _release_provider_failed_child(
         return result
 
     result["released"] = True
-    result["reason"] = (
-        "child released to open: the session never started because the "
-        "configured model could not be resolved; the item is reclaimable "
-        "on the next drive or sweep"
-    )
+    if session_ran:
+        result["reason"] = (
+            "child released to open: its session died mid-work on a "
+            "retryable infrastructure reason; its uncommitted WIP stays in "
+            "the worktree and the next drive resumes it in a fresh session"
+        )
+    else:
+        result["reason"] = (
+            "child released to open: the session never started because the "
+            "configured model could not be resolved; the item is reclaimable "
+            "on the next drive or sweep"
+        )
 
     # Post a diagnostic comment naming the provider/model and the remedy.
     remedy = spawn_classification.get("remedy", "")
     description = _describe_spawn_failure(spawn_classification)
-    wl_add_comment(
-        child_id,
-        f"Drive released this child to ``open``: the session never started "
-        f"({description}) and the infra-retry budget is exhausted. "
-        f"Remedy: {remedy}",
-    )
+    if session_ran:
+        wl_add_comment(
+            child_id,
+            f"Drive released this child to ``open``: its session died "
+            f"mid-work ({description}) and the infra-retry budget is "
+            "exhausted. Its uncommitted WIP is left in its worktree, and "
+            f"the next drive resumes it in a fresh session there. Remedy: "
+            f"{remedy}",
+        )
+    else:
+        wl_add_comment(
+            child_id,
+            f"Drive released this child to ``open``: the session never started "
+            f"({description}) and the infra-retry budget is exhausted. "
+            f"Remedy: {remedy}",
+        )
     LOG.info(
         "Released provider-failed child %s to open "
         "(was status=%s, assignee=%r)",
@@ -27707,21 +27930,27 @@ def phase_drive(
                 # sibling worktree — a false ``_child_main_checkout_violation``
                 # that stops the drive. Mirror the budget-exhausted path
                 # below, recording only a child with no work of its own.
+                #
+                # A child that DOES hold its own WIP died mid-work (a
+                # truncated large slice): record the mid-work death so the
+                # re-run ``parent`` phase resumes it in a fresh session in
+                # the same worktree instead of routing the partial WIP to
+                # ``finish`` → ``reset-for-retry``, which would discard it
+                # (RISE-0MXZYBWG00002MAO AC2).
                 spawn_failure = None
-                if (
-                    _classify_child_worktree(
-                        child_id, worktree_path, parent_branch
-                    )
-                    in (CHILD_CLEAN, CHILD_NO_WORK)
-                ):
+                worktree_verdict = _classify_child_worktree(
+                    child_id, worktree_path, parent_branch
+                )
+                failure_reason = reconciliation["reason"] or str(
+                    spawn_result.get("reason", "") or "session failed"
+                )
+                if worktree_verdict in (CHILD_CLEAN, CHILD_NO_WORK):
                     spawn_failure = record_spawn_failure(
-                        worktree_path,
-                        child_id,
-                        reconciliation["reason"]
-                        or str(
-                            spawn_result.get("reason", "")
-                            or "session failed"
-                        ),
+                        worktree_path, child_id, failure_reason,
+                    )
+                elif worktree_verdict == CHILD_WORK:
+                    record_session_died(
+                        worktree_path, child_id, failure_reason,
                     )
                 entry["spawn_failure_recorded"] = spawn_failure is not None
                 sleeper(backoff)
@@ -27743,6 +27972,14 @@ def phase_drive(
                     f"; the infra-retry budget of {infra_retry_limit} is "
                     f"exhausted. Remedy: {spawn_classification['remedy']}"
                 )
+                # Name the model this run resolved for the child: a reason
+                # that carries no extractable provider (the output-token
+                # truncation signature) still tells the operator which
+                # model's `maxTokens` to raise (RISE-0MXZYBWG00002MAO AC3).
+                if resolved_model:
+                    spawn_failure_note += (
+                        f" Resolved child-session model: {resolved_model}."
+                    )
 
             if current_auto_entry is not None:
                 # V4 AC5: a failed auto-implemented blocker aborts the drive
@@ -27763,17 +28000,24 @@ def phase_drive(
             # attributes unrelated dirt to the child and fails the chain
             # closed. Only a child with no attributable work of its own is
             # recorded, so a session that did produce work never excuses a
-            # later stray.
+            # later stray. A child that DOES hold its own WIP died mid-work:
+            # record that instead, so the next drive resumes it in a fresh
+            # session in the same worktree rather than routing the partial
+            # WIP to ``finish`` → ``reset-for-retry`` (AC2).
             spawn_failure = None
-            if (
-                _classify_child_worktree(child_id, worktree_path, parent_branch)
-                in (CHILD_CLEAN, CHILD_NO_WORK)
-            ):
+            worktree_verdict = _classify_child_worktree(
+                child_id, worktree_path, parent_branch
+            )
+            failure_reason = reconciliation["reason"] or str(
+                spawn_result.get("reason", "") or "session failed"
+            )
+            if worktree_verdict in (CHILD_CLEAN, CHILD_NO_WORK):
                 spawn_failure = record_spawn_failure(
-                    worktree_path,
-                    child_id,
-                    reconciliation["reason"]
-                    or str(spawn_result.get("reason", "") or "session failed"),
+                    worktree_path, child_id, failure_reason,
+                )
+            elif worktree_verdict == CHILD_WORK:
+                record_session_died(
+                    worktree_path, child_id, failure_reason,
                 )
             entry["spawn_failure_recorded"] = spawn_failure is not None
 
@@ -27816,7 +28060,9 @@ def phase_drive(
             # recovery still applies (SA-0MVVF75ZA007XNKB).
             if spawn_classification["kind"] == "infrastructure":
                 release = _release_provider_failed_child(
-                    child_id, spawn_classification,
+                    child_id,
+                    spawn_classification,
+                    session_ran=(worktree_verdict == CHILD_WORK),
                 )
                 entry["child_release"] = release
                 report["child_release"] = release

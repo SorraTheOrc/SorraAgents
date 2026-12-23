@@ -743,6 +743,25 @@ when the next session begins, because the evidence describes the *previous*
 session; recording and clearing are both fail-open — the record is diagnostic
 evidence, never a gate.
 
+### Mid-work session deaths (`session-died.json`) (RISE-0MXZYBWG00002MAO)
+
+A session that died **after** producing its own uncommitted WIP — a model
+output-token truncation mid-slice — must never earn the no-work exemption
+above, because it did write. Instead the drive's spawn-time infrastructure
+retry records the mid-work death in the child's worktree as
+`<worktree>/.worklog/session-died.json` (`record_session_died`, written
+instead of the no-work record, never for a `CHILD_CLEAN`/`CHILD_NO_WORK`
+child) and the next `phase_start` clears it
+(`clear_session_died`). `phase_parent` reads that record
+(`read_session_died`) in both the `skip-in-progress` and `implement` branches
+and reports the child on the **implement-next** path instead of routing its
+partial WIP to `finish` — whose red gate would reach `reset-for-retry` and
+discard exactly the work the retry exists to preserve. The record also
+keeps a budget-exhausted child resumable on the next `drive` (its release to
+`open` leaves the WIP in the worktree). Like `spawn-failure.json` it lives
+under `.worklog/`, so it never counts as work, and it is fail-open: a
+missing/unreadable record simply leaves the normal routing unchanged.
+
 ### How the guard reads it
 
 `_child_main_checkout_violation` returns **no violation** for a child carrying
@@ -1578,10 +1597,16 @@ and fast fail*.)
    `_reconcile_spawn_failure` proves the child non-terminal and
    `classify_spawn_failure` classifies the spawn reason `infrastructure`
    (`SPAWN_INFRA_REASONS` matches the spawner reason, case-insensitively,
-   against exactly three signatures — `No models match pattern` (an
+   against exactly four signatures — `No models match pattern` (an
    unservable `enabledModels` pattern), `No API key found for` (a missing
-   provider credential) and `finish_reason: error` (a transient
-   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ); a reason
+   provider credential), `finish_reason: error` (a transient
+   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ) and
+   `the model reached its output token limit` (a model output-token
+   truncation — Pi's reply was cut off mid-stream because the resolved
+   model's `maxTokens` budget ran out, which a large multi-file slice can
+   hit: raise `maxTokens` for the resolved child-session model in
+   `~/.pi/agent/models.json` or the repo-tracked
+   `.pi-config/agent/models.json` — RISE-0MXZYBWG00002MAO); a reason
    containing `timed out` is deliberately never reclassified, and every
    other reason is the fail-safe `unknown`), the driver
    re-spawns the **same** child in its **same** worktree after the same
@@ -1589,15 +1614,35 @@ and fast fail*.)
    does not re-run `drive` to obtain the retry. That retry records
    `result: "infra-retry"` with `step: "spawn"`,
    the spawner `reason`, the `attempt` number, the extracted `provider`
-   (absent for the provider-stream signature, which names no provider) and
-   a `message` naming the provider and model; it never creates a second
-   worktree, never re-records spawn-failure evidence for an attempt that
-   produced no work, and is charged to the infra budget rather than the
-   `--max-child-sessions` bound. A child reconciled `completed-late` is
-   never retried, and an unclassified spawn failure still hard-stops with
-   `failed_child`. When the budget is spent the stopping message names the
-   provider/model and spells out the remedy (`classify_spawn_failure`
-   carries it).
+   (absent for the provider-stream and truncation signatures, which name no
+   provider) and a `message` naming the provider and model; it never
+   creates a second worktree, never re-records spawn-failure evidence for an
+   attempt that produced no work, and is charged to the infra budget rather
+   than the `--max-child-sessions` bound. A truncation retry re-spawns in
+   place, so the WIP the truncated attempt left in the worktree is preserved
+   (the WIP-discarding reset-for-retry tier below is only reached from a
+   `finishing_failed` path, never from a spawn retry). For a child whose
+   worktree already holds its own WIP the retry records the **mid-work session
+   death** in the worktree (`.worklog/session-died.json`, cleared by the next
+   session's `phase_start`) and the re-run `parent` phase resumes the child on
+   the implement-next path instead of routing the partial WIP to `finish`;
+   without that, `finish` would run its gate on incomplete work and
+   reset-for-retry would discard exactly the WIP the retry preserves. The same
+   record keeps a budget-exhausted child resumable on the next drive. A child
+   reconciled `completed-late` is never retried, and an unclassified spawn
+   failure still hard-stops with `failed_child`. When the budget is spent the
+   stopping message names the resolved child-session model and spells out
+   the remedy (`classify_spawn_failure` carries it).
+
+   **Large slices need a larger output budget.** The truncation signature
+   above is retryable infrastructure, but retrying cannot enlarge a model's
+   budget: if the resolved child-session model declares no `maxTokens`, Pi
+   applies its 16384-token output default and a large multi-file slice can
+   truncate on every attempt until the `--infra-retry-limit` budget is spent.
+   Give the model a larger `maxTokens` in `~/.pi/agent/models.json` (or the
+   repo-tracked `.pi-config/agent/models.json`) before driving a large
+   slice; the budget-exhausted stopping message and the child's retry
+   comment both name the `maxTokens` remedy and the resolved model.
 2. **Bounded retry — `--finish-attempt-limit N`** (default: the
    `--max-child-sessions` value, so the default is one attempt and behaviour
    is unchanged from before this feature). Genuine failing finish executions

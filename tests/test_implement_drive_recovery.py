@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY0PYNUG002ZRYI
+# smell: unused_import
+# severity: critical
+# description: Redefinition of unused `implement_mod` from line 76: `implement_mod` redefined here
+# -->
+
 # <!-- REFACTOR-SA-0MVYYNOK4008GKAL
 # smell: ruff_specific
 # severity: medium
@@ -3738,3 +3744,292 @@ class TestProviderFailedChildRelease:
         # No write touched the already-open child and no comment was posted.
         assert self._status_updates_for(harness) == []
         assert self._release_comments(harness) == []
+
+
+# ---------------------------------------------------------------------------
+# Truncated driven-child session: retry in place, preserve WIP
+# (RISE-0MXZYBWG00002MAO)
+# ---------------------------------------------------------------------------
+
+#: The exact Pi reason a driven child exits with when a large slice runs past
+#: the resolved model's output-token budget (16 384 tokens by default).
+TRUNCATION_SPAWN_REASON = (
+    "Child session for SA-C1 exited with code 1: Response was truncated: "
+    "the model reached its output token limit"
+)
+
+
+def _truncation_failure(child_id: str = "SA-C1") -> dict:
+    """Spawner result for a child session cut off by output-token truncation."""
+    return {
+        "success": False,
+        "returncode": 1,
+        "reason": (
+            f"Child session for {child_id} exited with code 1: Response was "
+            "truncated: the model reached its output token limit"
+        ),
+    }
+
+
+class TestTruncationSpawnInfraRetry:
+    """A truncated child session is retried in place, never reset away.
+
+    The truncation reason classifies ``infrastructure``, so the existing
+    bounded ``--infra-retry-limit`` budget re-spawns the same child in its
+    own worktree inside the same drive invocation. A work-carrying child
+    records the mid-work death so the re-run parent phase resumes it instead
+    of routing the partial WIP to ``finish`` and discarding it.
+    """
+
+    def _harness(
+        self, drive_harness, *, reports, spawn_results, child_states=None,
+        worktree_path="/wt/SA-C1",
+    ):
+        harness = drive_harness(
+            children=[_child("SA-C1")],
+            runner=RecordingParent(reports),
+            spawn_results=spawn_results,
+            child_states=child_states or {"SA-C1": _child("SA-C1")},
+            worktree_path=worktree_path,
+        )
+        recorded: list[tuple] = []
+        harness.patch(
+            "record_spawn_failure",
+            side_effect=lambda *args, **kwargs: recorded.append(
+                (args, kwargs)
+            ) or None,
+        )
+        locks: list[_FakeChildLock] = []
+        harness.patch(
+            "_new_child_lock",
+            side_effect=lambda cid: locks.append(_FakeChildLock(cid))
+            or locks[-1],
+        )
+        return harness, recorded
+
+    def test_truncation_is_retried_in_place_then_succeeds(
+        self, drive_harness,
+    ):
+        """AC1: the truncation reason is charged to the infra budget and the
+        same child is re-spawned in the same worktree."""
+        delays: list[int] = []
+        harness, recorded = self._harness(
+            drive_harness,
+            reports=[
+                _spawn_report("SA-C1"),
+                _spawn_report("SA-C1"),
+                _spawn_report("SA-C1"),
+                {"success": True, "parent_advanced": True,
+                 "message": "advanced"},
+            ],
+            spawn_results=[
+                _truncation_failure(),
+                _truncation_failure(),
+                {"success": True, "returncode": 0, "reason": ""},
+            ],
+        )
+
+        report = harness.run(infra_retry_limit=5, delay=delays.append)
+
+        assert report["success"] is True
+        assert report["parent_advanced"] is True
+        assert [c["id"] for c in harness.spawner.calls] == ["SA-C1"] * 3
+        assert {
+            c["worktree_path"] for c in harness.spawner.calls
+        } == {"/wt/SA-C1"}
+        assert [e["result"] for e in report["children_driven"]] == [
+            "failed", "infra-retry", "failed", "infra-retry", "finished",
+        ]
+        retries = [
+            e for e in report["children_driven"]
+            if e["result"] == "infra-retry"
+        ]
+        assert [e["step"] for e in retries] == ["spawn", "spawn"]
+        assert [e["attempt"] for e in retries] == [1, 2]
+        for entry in retries:
+            # The truncation signature names no provider; the driver never
+            # invents one.
+            assert entry["provider"] is None
+            assert (
+                "the model reached its output token limit" in entry["reason"]
+            )
+        assert report["infra_retries"] == {"SA-C1": 2}
+        assert report["infra_retry_limit"] == 5
+        assert delays == [
+            harness.mod._drive_infra_backoff_delay(1),
+            harness.mod._drive_infra_backoff_delay(2),
+        ]
+        # The fake worktree path does not exist, so the no-work evidence path
+        # still applies here (unchanged).
+        assert len(recorded) == 2
+        # The retry verdict names the maxTokens remedy on the child.
+        retry_comments = [
+            text for cid, text in harness.comments if cid == "SA-C1"
+        ]
+        assert any("maxTokens" in text for text in retry_comments)
+
+    def test_exhausted_budget_names_the_resolved_model_and_max_tokens(
+        self, drive_harness,
+    ):
+        """AC3: the stopping message names the resolved model and the
+        maxTokens remedy — never the bare truncation text."""
+        harness, _recorded = self._harness(
+            drive_harness,
+            reports=[_spawn_report("SA-C1") for _ in range(6)],
+            spawn_results=[_truncation_failure() for _ in range(6)],
+        )
+
+        report = harness.run(
+            infra_retry_limit=5,
+            delay=lambda _s: None,
+            resolve_drive_model=lambda *_a: {
+                "resolved": "Local Proxy/code", "source": "test",
+            },
+        )
+
+        assert report["success"] is False
+        assert report["failed_child"] == "SA-C1"
+        assert report["infra_retries"] == {"SA-C1": 5}
+        assert len(harness.spawner.calls) == 6
+        message = report["message"]
+        assert "Local Proxy/code" in message
+        assert "infra-retry budget of 5" in message
+        assert "maxTokens" in message
+        assert "models.json" in message
+
+    def test_wip_is_preserved_on_the_retry(
+        self, drive_harness, implement_mod, child_worktree,  # noqa: F811
+    ):
+        """AC2: the retry does not reset the child's worktree.
+
+        A real git worktree holds the truncated attempt's uncommitted WIP:
+        after the retry the files are still present, no ``git reset --hard``
+        ran and nothing is recorded in ``discarded_paths``. The mid-work
+        death is recorded so the re-run parent phase resumes the child.
+        """
+        worktree = child_worktree["worktree"]
+        harness = drive_harness(
+            children=[_child("SA-C1")],
+            runner=RecordingParent([
+                _spawn_report("SA-C1", str(worktree)),
+                # The re-run parent phase (in production: the session-died
+                # resume path) offers the same child again in its worktree.
+                _spawn_report("SA-C1", str(worktree)),
+                {"success": True, "parent_advanced": True},
+            ]),
+            spawn_results=[
+                _truncation_failure(),
+                {"success": True, "returncode": 0, "reason": ""},
+            ],
+            child_states={
+                "SA-C1": _child("SA-C1", status="in-progress", assignee=""),
+            },
+            worktree_path=str(worktree),
+        )
+        resets = harness.record_reset_helper()
+        recorded: list[tuple] = []
+        harness.patch(
+            "record_spawn_failure",
+            side_effect=lambda *a, **k: recorded.append((a, k)) or None,
+        )
+        locks: list[_FakeChildLock] = []
+        harness.patch(
+            "_new_child_lock",
+            side_effect=lambda cid: locks.append(_FakeChildLock(cid))
+            or locks[-1],
+        )
+
+        report = harness.run(infra_retry_limit=5, delay=lambda _s: None)
+
+        assert report["success"] is True
+        assert report["infra_retries"] == {"SA-C1": 1}
+        assert len(harness.spawner.calls) == 2
+        # No reset ran and the discarded-paths evidence is absent.
+        assert resets == []
+        assert report.get("reset_for_retry", 0) == 0
+        assert not any(
+            "discarded_paths" in entry for entry in report["children_driven"]
+        )
+        # The WIP the truncated attempt left is intact.
+        assert (worktree / "wip.txt").read_text() == "half-finished work\n"
+        assert (worktree / "tests" / "test_wip.py").is_file()
+        assert (worktree / "README.md").read_text() == "# Abandoned WIP\n"
+        # A work-carrying child never earns the no-work spawn-failure
+        # exemption; instead the mid-work death is recorded for the re-run
+        # parent phase so it resumes the child rather than finishing it.
+        assert recorded == []
+        evidence = implement_mod.read_session_died(str(worktree), "SA-C1")
+        assert evidence is not None, (
+            "the retry must record the mid-work session death so the re-run "
+            "parent phase resumes the child instead of finishing partial WIP"
+        )
+        assert "the model reached its output token limit" in evidence["reason"]
+
+
+class TestParentResumesMidWorkSessionDeath:
+    """``phase_parent`` resumes a dead session's WIP instead of finishing it.
+
+    A truncated child holds partial uncommitted work: routing it to ``finish``
+    runs the gate on incomplete work and, when red, ``reset-for-retry`` discards
+    it. The recorded mid-work death keeps the child on the implement-next path
+    so the drive spawns a fresh session in the same worktree.
+    """
+
+    @staticmethod
+    def _sim(implement_mod, *, status="in_progress"):
+        from tests.test_implement_parent_single_pass import Simulation
+
+        sim = Simulation(
+            implement_mod,
+            [("SA-C1", [])],
+            worktrees={"SA-C1": "/wt/SA-C1"},
+            changes={"SA-C1": True},
+        )
+        sim.status["SA-C1"] = status
+        return sim
+
+    def test_recorded_session_death_is_resumed_not_finished(
+        self, implement_mod,
+    ):
+        sim = self._sim(implement_mod)
+        evidence = {
+            "child_id": "SA-C1",
+            "reason": (
+                "Response was truncated: the model reached its output token "
+                "limit"
+            ),
+        }
+        with mock.patch.object(
+            implement_mod, "read_session_died", return_value=evidence,
+        ):
+            result = sim.run()
+
+        assert ("finish", "SA-C1") not in sim.calls
+        assert result.get("success") is True
+        assert result.get("next_child") == "SA-C1"
+        assert result.get("worktree_path") == "/wt/SA-C1"
+
+    def test_open_child_with_recorded_session_death_is_resumed(
+        self, implement_mod,
+    ):
+        """The open-child (``implement``) branch resumes too after an
+        exhausted-budget release."""
+        sim = self._sim(implement_mod, status="open")
+        evidence = {"child_id": "SA-C1", "reason": "truncated"}
+        with mock.patch.object(
+            implement_mod, "read_session_died", return_value=evidence,
+        ):
+            result = sim.run()
+
+        assert ("finish", "SA-C1") not in sim.calls
+        assert result.get("success") is True
+        assert result.get("next_child") == "SA-C1"
+
+    def test_dirty_child_without_a_record_still_finishes(self, implement_mod):
+        """Regression: a changed child with no recorded session death still
+        goes to ``finish`` as before."""
+        sim = self._sim(implement_mod)
+
+        sim.run()
+
+        assert sim.calls == [("finish", "SA-C1")]
