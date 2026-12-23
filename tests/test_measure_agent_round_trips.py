@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY01ELMR009EKNE
+# smell: unused_import
+# severity: critical
+# description: Consider f-string instead of string join
+# -->
 """Behavioural tests for the agent round-trip measurement harness.
 
 Covers **SA-0MXP8K3O80070YAN** AC4: ``scripts/measure_agent_round_trips.py``
@@ -211,6 +217,59 @@ def test_cli_json_output(harness, tmp_path, capsys):
 def test_cli_rejects_an_invalid_since(harness, tmp_path):
     with pytest.raises(SystemExit):
         harness.main(["--sessions-root", str(tmp_path), "--since", "not-a-time", "--json"])
+
+
+def _sample_report() -> dict:
+    return {
+        "selection": {"sessions": 3},
+        "evaluable": True,
+        "metrics": {
+            "median_bash_calls": 12.0,
+            "median_read_search_calls": 4.5,
+            "median_non_bash_minutes": 7.25,
+            "median_session_minutes": 33.0,
+        },
+    }
+
+
+def test_render_report_text_without_comparison(harness):
+    # Pins the exact rendered text so the ISC004 remediation (parenthesising
+    # the implicit f-string concatenation in the first ``lines`` element) is
+    # provably output-neutral: the expected bytes are hard-coded here, not
+    # derived from the production code.
+    rendered = harness._render(_sample_report(), None)
+    assert rendered == "\n".join([
+        "Agent round trips — 3 implement sessions (evaluable: True)",
+        "  median bash calls          : 12.0",
+        "  median read/search calls   : 4.5",
+        "  median non-bash minutes    : 7.25",
+        "  median session minutes     : 33.0",
+    ])
+
+
+def test_render_report_text_with_comparison(harness):
+    # A falsy delta entry (None) is skipped; a populated one appends the
+    # before -> after line. Same byte-pinning rationale as above.
+    comparison = {
+        "change": {
+            "median_read_search_calls": {
+                "before": 6.0,
+                "after": 4.5,
+                "change": -1.5,
+                "percent_change": -25.0,
+            },
+            "median_bash_calls": None,
+        }
+    }
+    rendered = harness._render(_sample_report(), comparison)
+    assert rendered == "\n".join([
+        "Agent round trips — 3 implement sessions (evaluable: True)",
+        "  median bash calls          : 12.0",
+        "  median read/search calls   : 4.5",
+        "  median non-bash minutes    : 7.25",
+        "  median session minutes     : 33.0",
+        "  median_read_search_calls: 6.0 -> 4.5 (-1.5, -25.0%)",
+    ])
 
 
 def test_cli_is_read_only(harness, tmp_path, capsys):

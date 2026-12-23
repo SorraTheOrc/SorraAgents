@@ -268,8 +268,10 @@ def _build_parser() -> argparse.ArgumentParser:
 def _render(report: dict[str, Any], comparison: dict[str, Any] | None) -> str:
     metrics = report["metrics"]
     lines = [
-        f"Agent round trips — {report['selection']['sessions']} implement sessions "
-        f"(evaluable: {report['evaluable']})",
+        (
+            f"Agent round trips — {report['selection']['sessions']} implement sessions "
+            f"(evaluable: {report['evaluable']})"
+        ),
         f"  median bash calls          : {metrics['median_bash_calls']}",
         f"  median read/search calls   : {metrics['median_read_search_calls']}",
         f"  median non-bash minutes    : {metrics['median_non_bash_minutes']}",
