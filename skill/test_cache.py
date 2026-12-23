@@ -1961,28 +1961,29 @@ def run_cached(
                         refusal,
                     )
                     change_hit = None
-            if change_hit is not None and change_hit.get("scope", "full") == scope:
-                if closure_active:
-                    # Per-command closure guard: the change-set key proves the
-                    # patch is identical, but an upstream change to a file in
-                    # this command's closure must still invalidate it.
-                    measured_tree = str(
-                        change_hit.get("change_set_target_tree") or ""
-                    )
-                    measured_closure: str | None = None
-                    if measured_tree:
-                        try:
-                            from command_closure import (
-                                compute_command_closure_digest,
-                            )
+            if (
+                change_hit is not None
+                and change_hit.get("scope", "full") == scope
+                and closure_active
+            ):
+                # Per-command closure guard: the change-set key proves the
+                # patch is identical, but an upstream change to a file in
+                # this command's closure must still invalidate it.
+                measured_tree = str(change_hit.get("change_set_target_tree") or "")
+                measured_closure: str | None = None
+                if measured_tree:
+                    try:
+                        from command_closure import (
+                            compute_command_closure_digest,
+                        )
 
-                            measured_closure = compute_command_closure_digest(
-                                cwd_str, command, target_tree=measured_tree
-                            )
-                        except Exception:  # noqa: BLE001 - fail closed
-                            measured_closure = None
-                    if measured_closure != command_closure:
-                        change_hit = None
+                        measured_closure = compute_command_closure_digest(
+                            cwd_str, command, target_tree=measured_tree
+                        )
+                    except Exception:  # noqa: BLE001 - fail closed
+                        measured_closure = None
+                if measured_closure != command_closure:
+                    change_hit = None
             if change_hit is not None and change_hit.get("scope", "full") == scope:
                 # Mirror the inherited verdict under the pushed tree's key so
                 # consumers that look for tree-kind evidence (post-push
