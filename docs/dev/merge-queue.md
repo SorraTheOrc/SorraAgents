@@ -56,6 +56,6 @@ versus ~1 per item before).
 IMPLEMENT_MERGE_QUEUE=1 python3 skill/implement/scripts/implement.py finish <id>
 
 # Drain the queue (serialised lander):
-python3 skill/implement/scripts/merge_queue.py drain --json
-python3 skill/implement/scripts/merge_queue.py status --json
+python3 skill/implement/scripts/merge_queue.py --json drain
+python3 skill/implement/scripts/merge_queue.py --json status
 ```
