@@ -1098,6 +1098,7 @@ def associate_work_item(
     argv = [
         "wl",
         "create",
+        "--title",
         "Release documentation review" if release else "Documentation review",
         "--issue-type",
         "task",

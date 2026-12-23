@@ -304,7 +304,7 @@ def test_worklog_immutability_refuses_fingerprinted_field_mutations() -> None:
         ["wl", "update", "SA-1", "--status", "in_progress"],
         ["wl", "show", "SA-1", "--json"],
         ["wl", "ac", "show", "SA-1", "--json"],
-        ["wl", "create", "New task", "--issue-type", "task", "--json"],
+        ["wl", "create", "--title", "New task", "--issue-type", "task", "--json"],
     ]
     for argv in forbidden:
         assert doc_review.is_worklog_mutation_forbidden(argv), argv

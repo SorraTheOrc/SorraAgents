@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY0R6O34007XK5N
+# smell: unknown
+# severity: medium
+# description: Import block is un-sorted or un-formatted
+# -->
+
 # <!-- REFACTOR-SA-0MXUB9ZNJ009K02S
 # smell: ruff_specific
 # severity: medium
@@ -124,7 +130,14 @@ def test_release_cli_commits_without_worktree_and_tracks_item(
     )
     # No implement.py start / worktree call happened in release mode.
     assert git_calls[0][:2] == ["git", "add"]
-    assert all("--title" not in c and "--description" not in c for c in wl_calls)
+    # Release mode never mutates a fingerprinted field on an existing item; the
+    # release-scoped work item is created via the real CLI's --title form.
+    assert all(
+        c[:3] == ["wl", "create", "--title"]
+        or ("--title" not in c and "--description" not in c)
+        for c in wl_calls
+    )
+    assert any(c[:3] == ["wl", "create", "--title"] for c in wl_calls)
     assert any(c[:3] == ["wl", "comment", "add"] for c in wl_calls)
     assert DummyLifecycle.instances and DummyLifecycle.instances[0].exited
 

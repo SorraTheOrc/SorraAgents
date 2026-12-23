@@ -221,6 +221,23 @@ function parseStdoutJson(output) {
  *
  * @returns {object} Worklog boundary.
  */
+/**
+ * Build the `wl create` argv for a release-scoped documentation work item.
+ * The title is passed via `--title`; `wl create` takes no positional title.
+ *
+ * @param {object} [payload] - Item fields (title, priority, description, issueType).
+ * @returns {string[]} Argv for `wl` (without the leading `wl`).
+ */
+export function buildWorklogCreateArgv(payload = {}) {
+  const args = ['create', '--title', payload.title || 'Release documentation review'];
+  const issueType = payload.issueType ?? payload.issue_type ?? 'task';
+  if (issueType) args.push('--issue-type', issueType);
+  if (payload.priority) args.push('--priority', payload.priority);
+  if (payload.description) args.push('--description', payload.description);
+  args.push('--json');
+  return args;
+}
+
 function defaultWorklogBoundary() {
   return {
     get(id) {
@@ -233,12 +250,7 @@ function defaultWorklogBoundary() {
       return { ...workItem, acceptanceCriteria };
     },
     createItem(payload = {}) {
-      const args = ['create', payload.title || 'Release documentation review'];
-      const issueType = payload.issueType ?? payload.issue_type ?? 'task';
-      if (issueType) args.push('--issue-type', issueType);
-      if (payload.priority) args.push('--priority', payload.priority);
-      if (payload.description) args.push('--description', payload.description);
-      args.push('--json');
+      const args = buildWorklogCreateArgv(payload);
       const data = parseStdoutJson(runWl(args));
       return data.workItem || data.item || data;
     },

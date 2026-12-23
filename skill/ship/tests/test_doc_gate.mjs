@@ -239,6 +239,39 @@ describe('resolveAuthorModel', () => {
   });
 });
 
+// ── Worklog create argv (SA-0MY0PA10G0066IQZ) ────────────────────────────────
+
+// The release doc gate used to build `wl create <title>` with a positional
+// title; the real CLI takes only `-t/--title`, so creation failed and the gate
+// exited 15. Pin the flag form.
+describe('buildWorklogCreateArgv', () => {
+  it('passes the title via --title and never positionally', () => {
+    const argv = api().buildWorklogCreateArgv({ title: 'Release documentation review' });
+    assert.deepEqual(argv, [
+      'create', '--title', 'Release documentation review',
+      '--issue-type', 'task', '--json',
+    ]);
+    const afterCreate = argv.slice(argv.indexOf('create') + 1);
+    assert.equal(
+      afterCreate[0],
+      '--title',
+      `--title must immediately follow create (no positional title): ${argv.join(' ')}`,
+    );
+  });
+
+  it('defaults the title and carries issue type, priority and description', () => {
+    const argv = api().buildWorklogCreateArgv({
+      priority: 'high',
+      description: 'Gap summary',
+    });
+    assert.deepEqual(argv, [
+      'create', '--title', 'Release documentation review',
+      '--issue-type', 'task', '--priority', 'high',
+      '--description', 'Gap summary', '--json',
+    ]);
+  });
+});
+
 // ── Worklog immutability guard ───────────────────────────────────────────────
 
 /** Spy worklog boundary: records every call so refusal is proven by count. */
