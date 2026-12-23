@@ -238,13 +238,13 @@ def test_render_report_text_without_comparison(harness):
     # provably output-neutral: the expected bytes are hard-coded here, not
     # derived from the production code.
     rendered = harness._render(_sample_report(), None)
-    assert rendered == "\n".join([
-        "Agent round trips — 3 implement sessions (evaluable: True)",
-        "  median bash calls          : 12.0",
-        "  median read/search calls   : 4.5",
-        "  median non-bash minutes    : 7.25",
-        "  median session minutes     : 33.0",
-    ])
+    assert rendered == (
+        "Agent round trips — 3 implement sessions (evaluable: True)\n"
+        "  median bash calls          : 12.0\n"
+        "  median read/search calls   : 4.5\n"
+        "  median non-bash minutes    : 7.25\n"
+        "  median session minutes     : 33.0"
+    )
 
 
 def test_render_report_text_with_comparison(harness):
@@ -262,14 +262,14 @@ def test_render_report_text_with_comparison(harness):
         }
     }
     rendered = harness._render(_sample_report(), comparison)
-    assert rendered == "\n".join([
-        "Agent round trips — 3 implement sessions (evaluable: True)",
-        "  median bash calls          : 12.0",
-        "  median read/search calls   : 4.5",
-        "  median non-bash minutes    : 7.25",
-        "  median session minutes     : 33.0",
-        "  median_read_search_calls: 6.0 -> 4.5 (-1.5, -25.0%)",
-    ])
+    assert rendered == (
+        "Agent round trips — 3 implement sessions (evaluable: True)\n"
+        "  median bash calls          : 12.0\n"
+        "  median read/search calls   : 4.5\n"
+        "  median non-bash minutes    : 7.25\n"
+        "  median session minutes     : 33.0\n"
+        "  median_read_search_calls: 6.0 -> 4.5 (-1.5, -25.0%)"
+    )
 
 
 def test_cli_is_read_only(harness, tmp_path, capsys):
