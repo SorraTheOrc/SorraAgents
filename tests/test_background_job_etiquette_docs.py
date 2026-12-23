@@ -204,9 +204,10 @@ def _contract_violations(invocation: str) -> list[str]:
     problems: list[str] = []
     if "--pattern" in flags and "--log" not in flags:
         problems.append("--pattern without --log")
-    if "--log" in flags and "--pattern" not in flags:
-        if not ("--pid" in flags or "--marker" in flags):
-            problems.append("bare --log without --pattern or --pid/--marker")
+    if "--log" in flags and "--pattern" not in flags and not (
+        "--pid" in flags or "--marker" in flags
+    ):
+        problems.append("bare --log without --pattern or --pid/--marker")
     if not (
         "--pid" in flags
         or "--marker" in flags
