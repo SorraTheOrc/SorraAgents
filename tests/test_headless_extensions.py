@@ -15,7 +15,6 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-
 from shared.headless_extensions import (
     ADMISSION_MAX_WAIT_ENV,
     CONTEXTHUB_ROOT_ENV,
