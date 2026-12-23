@@ -3419,12 +3419,29 @@ covered by one guard, not six. A refusal is JSON when `--json` is passed
 error otherwise, and it returns non-zero without claiming an assignee, writing
 a worktree or commenting on the item.
 
-One path-classification rule (`_confinement_verdict`): a path is allowed **iff**
-the git working-tree root containing it (`git rev-parse --show-toplevel`
-through `_checkout_root_for`) is exactly the declared worktree. That single
-comparison covers the main checkout, a sibling item's linked worktree and an
-unrelated repository — there is no second classification scheme, and it reuses
-`_get_repo_root` / `_is_worktree` / the linked-worktree helpers.
+One path-classification rule (`_confinement_verdict`): a path is allowed when
+**either**
+
+1. the git working-tree root containing it (`git rev-parse --show-toplevel`
+   through `_checkout_root_for`) is exactly the declared worktree — that single
+   comparison covers the main checkout, a sibling item's linked worktree and an
+   unrelated repository — **or**
+2. the path lies under `<declared>/<submodule-path>` for a submodule declared
+   in the **declared worktree's** `.gitmodules`
+   (`iter_declared_submodule_paths` + `enclosing_submodule_path` from
+   `shared.worktree_deps`) **and** that inner root is a real submodule checkout:
+   its git dir resolves inside the worktree's git dir
+   (`_is_worktree_submodule_checkout`). The worktree's own `.gitmodules` is
+   read (a worktree carries its own checked-out copy), so a branch that
+   introduces a submodule is honoured; the allowance fails closed — an
+   undeclared nested checkout, a missing/unreadable `.gitmodules` and an inner
+   git dir outside the worktree's git dir all refuse.
+
+There is no second classification scheme: the submodule allowance extends the
+same verdict, and it is the only place a nested checkout is accepted. A refusal
+classifies `is_main_checkout` by comparing against the **true main checkout
+root** (`_get_repo_root(declared)` via `--git-common-dir`), never the nearest
+toplevel, so a nested submodule is never mislabelled "the main checkout".
 
 ### The declaration (`_declared_worktree`)
 
@@ -3447,9 +3464,11 @@ with an actionable message instead of silently disabling the guard:
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
 ```
 
-Always prints JSON `{allowed, worktree, code_root, cwd, checkout_root, repo_root, reason}`
-(`code_root` echoes `IMPLEMENT_CODE_ROOT`, or `null` when unset) and exits `1`
-when the resolved path is outside the declared worktree. It is
+Always prints JSON `{allowed, worktree, code_root, cwd, checkout_root, repo_root, submodule_path, reason}`
+(`code_root` echoes `IMPLEMENT_CODE_ROOT`, or `null` when unset; `repo_root` is
+the true main checkout root derived from the declared worktree; `submodule_path`
+is the enclosing declared submodule path, or `null` when none matched) and
+exits `1` when the resolved path is outside the declared worktree. It is
 exempt from the chokepoint (it *is* the policy query, so it must be able to
 report a refusal) and is the entry point a follow-on pre-edit extension calls
 to judge a write target **before** the write: a not-yet-created path resolves

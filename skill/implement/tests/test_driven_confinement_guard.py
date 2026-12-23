@@ -10,9 +10,12 @@ shared checkout was already dirty for every other session.
 This module pins the enforcement (SA-0MX0G26S4001V4VR):
 
 - ``confinement-check [--path PATH]`` is the machine-readable policy query:
-  JSON ``{allowed, worktree, cwd, checkout_root, repo_root, reason}`` plus a
-  non-zero exit when the resolved path is outside the declared worktree
-  (including the main checkout and any sibling worktree of the repository).
+  JSON ``{allowed, worktree, cwd, checkout_root, repo_root, submodule_path,
+  reason}`` plus a non-zero exit when the resolved path is outside the
+  declared worktree (including the main checkout and any sibling worktree of
+  the repository). A path inside a declared, populated submodule of the
+  declared worktree is allowed when the submodule is declared in the worktree's
+  ``.gitmodules`` and its git dir resolves inside the worktree's git dir.
 - A single chokepoint in ``_main`` refuses **before any phase runs** — hence
   before the first mutation — every subcommand invoked by a driven child whose
   effective repository root is not its declared worktree.
@@ -106,6 +109,54 @@ def declared(child_worktree: Path) -> str:
     return str(child_worktree.resolve())
 
 
+SUBMODULE_REL = "core"
+
+
+def _init_submodule_origin(path: Path) -> Path:
+    """A throwaway local repository used as the ``core`` submodule origin."""
+    gs.init_repo(path, default_branch=PARENT_BRANCH)
+    scripts = path / "scripts"
+    scripts.mkdir()
+    (scripts / "runner.ts").write_text("export {};\n", encoding="utf-8")
+    gs.commit_all(path, "core base")
+    return path
+
+
+@pytest.fixture()
+def submodule_superproject(tmp_path: Path) -> Path:
+    """A superproject on ``dev`` declaring ``core`` as a real submodule.
+
+    ``.gitmodules`` records ``core`` and the gitlink is committed, so a linked
+    worktree checked out from it carries its own ``.gitmodules``.
+    """
+    origin = _init_submodule_origin(tmp_path / "core-origin")
+    root = tmp_path / "super"
+    _init_repo(root)
+    gs.run_git(root, ["submodule", "add", str(origin), SUBMODULE_REL], check=True)
+    gs.commit_all(root, "declare core submodule")
+    return root
+
+
+@pytest.fixture()
+def submodule_worktree(submodule_superproject: Path) -> Path:
+    """A linked worktree of the superproject with ``core`` populated."""
+    wt = submodule_superproject / ".worklog" / "worktrees" / f"wl-{CHILD_ID}"
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    tree = gs.add_worktree(
+        submodule_superproject, wt, f"wl-{CHILD_ID}", base=PARENT_BRANCH
+    )
+    gs.run_git(tree, ["submodule", "update", "--init"], check=True)
+    return tree
+
+
+def _init_nested_checkout(path: Path) -> None:
+    """A git checkout created in place, independent of any superproject."""
+    path.mkdir(parents=True, exist_ok=True)
+    gs.run_git(path, ["init", "-q", "-b", PARENT_BRANCH], check=True)
+    (path / "file.txt").write_text("nested\n", encoding="utf-8")
+    gs.commit_all(path, "nested base")
+
+
 def _run_cli(argv: list[str], capsys) -> tuple[int, dict]:
     """Run ``implement.main`` and return ``(exit_code, parsed stdout)``."""
     code = implement.main(argv)
@@ -156,6 +207,155 @@ def test_confinement_check_allows_a_not_yet_created_path_in_the_worktree(
 
     assert code == 0, payload
     assert payload["allowed"] is True
+
+
+def test_confinement_check_allows_a_declared_submodule_path(
+    submodule_superproject: Path,
+    submodule_worktree: Path,
+    monkeypatch,
+    capsys,
+):
+    """A deliverable inside a declared, populated submodule of the declared
+    worktree is allowed — the nearest toplevel is the submodule, not the
+    worktree, and the verdict names the enclosing declared submodule path."""
+    declared = str(submodule_worktree.resolve())
+    monkeypatch.setenv(implement.WORKTREE_ENV, declared)
+    path = submodule_worktree / SUBMODULE_REL / "scripts" / "runner.ts"
+
+    code, payload = _run_cli(
+        ["confinement-check", "--path", str(path), "--json"], capsys
+    )
+
+    assert code == 0, payload
+    assert payload["allowed"] is True
+    assert Path(payload["worktree"]) == submodule_worktree.resolve()
+    assert Path(payload["checkout_root"]) == (submodule_worktree / SUBMODULE_REL).resolve()
+    assert Path(payload["repo_root"]) == submodule_superproject.resolve()
+    assert payload["submodule_path"] == SUBMODULE_REL
+    assert SUBMODULE_REL in payload["reason"]
+    assert "declared submodule" in payload["reason"]
+
+
+def test_confinement_check_allows_a_not_yet_created_submodule_path(
+    submodule_worktree: Path, monkeypatch, capsys
+):
+    """A pre-edit check for a new file inside the declared submodule resolves
+    through the populated submodule checkout and is allowed."""
+    declared = str(submodule_worktree.resolve())
+    monkeypatch.setenv(implement.WORKTREE_ENV, declared)
+    path = submodule_worktree / SUBMODULE_REL / "scripts" / "brand_new.ts"
+
+    code, payload = _run_cli(
+        ["confinement-check", "--path", str(path), "--json"], capsys
+    )
+
+    assert code == 0, payload
+    assert payload["allowed"] is True
+    assert payload["submodule_path"] == SUBMODULE_REL
+    assert "declared submodule" in payload["reason"]
+
+
+def test_confinement_check_refuses_an_undeclared_nested_checkout(
+    child_worktree: Path, declared: str, monkeypatch, capsys
+):
+    """A nested checkout that merely lives inside the worktree and is not
+    declared in ``.gitmodules`` is not silently allowed."""
+    nested = child_worktree / "nested"
+    _init_nested_checkout(nested)
+    monkeypatch.setenv(implement.WORKTREE_ENV, declared)
+
+    code, payload = _run_cli(
+        ["confinement-check", "--path", str(nested / "file.txt"), "--json"],
+        capsys,
+    )
+
+    assert code == 1, payload
+    assert payload["allowed"] is False
+    assert Path(payload["checkout_root"]) == nested.resolve()
+    assert payload["submodule_path"] is None
+    assert "outside the declared worktree" in payload["reason"]
+
+
+def test_confinement_check_refuses_a_declared_submodule_missing_from_gitmodules(
+    submodule_worktree: Path, monkeypatch, capsys
+):
+    """The allowance is anchored on ``.gitmodules``: a populated submodule
+    checkout whose declaration is gone is refused (fail closed)."""
+    declared = str(submodule_worktree.resolve())
+    (submodule_worktree / ".gitmodules").unlink()
+    monkeypatch.setenv(implement.WORKTREE_ENV, declared)
+    path = submodule_worktree / SUBMODULE_REL / "scripts" / "runner.ts"
+
+    code, payload = _run_cli(
+        ["confinement-check", "--path", str(path), "--json"], capsys
+    )
+
+    assert code == 1, payload
+    assert payload["allowed"] is False
+    assert payload["submodule_path"] is None
+    assert "outside the declared worktree" in payload["reason"]
+
+
+def test_confinement_check_refuses_a_declared_path_that_is_not_a_submodule_checkout(
+    submodule_superproject: Path, tmp_path: Path, monkeypatch, capsys
+):
+    """A directory at a declared submodule path holding an independent git
+    checkout (not the worktree's submodule git dir) refuses (fail closed)."""
+    wt = tmp_path / "independent-worktree"
+    gs.add_worktree(
+        submodule_superproject, wt, "wl-independent", base=PARENT_BRANCH
+    )
+    core = wt / SUBMODULE_REL
+    _init_nested_checkout(core)
+    scripts = core / "scripts"
+    scripts.mkdir()
+    (scripts / "runner.ts").write_text("export {};\n", encoding="utf-8")
+    gs.commit_all(core, "fake core")
+    monkeypatch.setenv(implement.WORKTREE_ENV, str(wt.resolve()))
+
+    code, payload = _run_cli(
+        [
+            "confinement-check",
+            "--path",
+            str(core / "scripts" / "runner.ts"),
+            "--json",
+        ],
+        capsys,
+    )
+
+    assert code == 1, payload
+    assert payload["allowed"] is False
+    assert payload["submodule_path"] == SUBMODULE_REL
+    assert "outside the declared worktree" in payload["reason"]
+
+
+def test_confinement_check_refuses_a_submodule_in_the_main_checkout_without_mislabelling(
+    submodule_superproject: Path,
+    submodule_worktree: Path,
+    monkeypatch,
+    capsys,
+):
+    """The main checkout's own submodule is refused, and the refusal must not
+    call the nested submodule 'the main checkout'."""
+    gs.run_git(
+        submodule_superproject,
+        ["submodule", "update", "--init"],
+        check=True,
+    )
+    monkeypatch.setenv(implement.WORKTREE_ENV, str(submodule_worktree.resolve()))
+    path = submodule_superproject / SUBMODULE_REL / "scripts" / "runner.ts"
+
+    code, payload = _run_cli(
+        ["confinement-check", "--path", str(path), "--json"], capsys
+    )
+
+    assert code == 1, payload
+    assert payload["allowed"] is False
+    assert Path(payload["checkout_root"]) == (
+        submodule_superproject / SUBMODULE_REL
+    ).resolve()
+    assert "main checkout" not in payload["reason"]
+    assert "outside the declared worktree" in payload["reason"]
 
 
 def test_confinement_check_refuses_the_main_checkout(

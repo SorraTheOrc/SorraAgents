@@ -160,6 +160,21 @@ message names the declared worktree, the offending root and the recovery rule:
   and racing it is forbidden;
 - an **unrelated repository**, or a path outside any git work tree.
 
+**Declared submodules of the declared worktree are allowed.** A deliverable
+that lives inside a submodule checked out *inside* the declared worktree (for
+example `<worktree>/core/scripts/vitest-run-with-retry.ts`) has the submodule
+root as its nearest git toplevel, not the worktree root. The single rule
+therefore allows a path when **either** its nearest toplevel is the declared
+worktree, **or** it lies under `<worktree>/<declared-submodule-path>` for a
+submodule declared in the **worktree's own** `.gitmodules`
+(`shared.worktree_deps.iter_declared_submodule_paths`) and that inner root is a
+real submodule checkout — its git dir resolves inside the worktree's git dir
+(`<main>/.git/worktrees/<wt>/modules/<path>`). The allowance fails closed: an
+undeclared nested checkout that merely happens to live inside the worktree, a
+missing or unreadable `.gitmodules`, and an inner git dir outside the
+worktree's git dir are all refused. The verdict records the enclosing declared
+submodule path in `submodule_path` (null when none matched).
+
 A non-driven session (`IMPLEMENT_WORKTREE_PATH` unset) is a pass-through: the
 policy applies to driven children only. An **unusable** declaration — empty,
 relative, missing, or not a linked worktree — fails **closed** with an
@@ -172,8 +187,17 @@ guard removes.
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
 # {"allowed": true|false, "worktree": "<declared root>", "code_root": "<IMPLEMENT_CODE_ROOT or null>",
 #  "cwd": "<classified path>", "checkout_root": "<git root containing it>",
-#  "repo_root": "<main checkout>", "reason": "<why>"}
+#  "repo_root": "<true main checkout root, derived from the declared worktree>",
+#  "submodule_path": "<enclosing declared submodule path or null>", "reason": "<why>"}
 ```
+
+`repo_root` is the main checkout root derived from the declared worktree
+(`_get_repo_root(declared)`), never from the path's nearest toplevel — so a
+refusal of a main-checkout submodule is not mislabelled as "the main
+checkout". `submodule_path` names the enclosing declared submodule
+(repository-relative, e.g. `core`) when the path lies under one, whether the
+submodule rule accepted it or a fail-closed check refused it; it is `null`
+otherwise.
 
 It always prints JSON and exits non-zero when the resolved path is outside the
 declared worktree. `--path` defaults to the current directory; a
@@ -209,7 +233,7 @@ and tested once, in Python. Fail modes are deliberate:
 |---|---|
 | `IMPLEMENT_WORKTREE_PATH` unset | no-op; the checker is never spawned |
 | allowed target | no block |
-| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree) | block, naming the declared worktree **and** the refused path |
+| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree, undeclared nested checkout) | block, naming the declared worktree **and** the refused path |
 | set but unusable, or the checker cannot run | **block** (fail closed) |
 | `bash` tool call | not inspected — a shell redirect cannot be classified; the placement scan and finish gate are the backstop |
 

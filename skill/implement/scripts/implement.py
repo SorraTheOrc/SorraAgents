@@ -188,6 +188,9 @@ try:
         lock_file_path,
     )
     from shared.worktree_deps import (
+        enclosing_submodule_path as _enclosing_submodule_path,
+    )
+    from shared.worktree_deps import (
         ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
     )
     from shared.worktree_deps import (
@@ -3902,25 +3905,106 @@ def _declared_worktree() -> tuple[str | None, str | None]:
     return resolved.as_posix(), None
 
 
+def _relative_under(root: str, target: str) -> str | None:
+    """Return *target* relative to *root* (POSIX) when it lies inside it.
+
+    Both arguments are absolute paths. Returns the POSIX relative path
+    (``""`` for *root* itself), or ``None`` when *target* is not *root* or a
+    descendant of it.
+    """
+    root_path = Path(root).resolve().as_posix()
+    target_path = Path(target).resolve().as_posix()
+    if target_path == root_path:
+        return ""
+    prefix = root_path.rstrip("/") + "/"
+    if not target_path.startswith(prefix):
+        return None
+    return target_path[len(prefix) :]
+
+
+def _is_worktree_submodule_checkout(
+    declared: str, submodule_root: str
+) -> bool:
+    """True when *submodule_root* is a real submodule checkout of *declared*.
+
+    A declared submodule path only earns the confinement allowance when the
+    directory is an actual git checkout whose git dir resolves **inside** the
+    declared worktree's own git dir (for a linked worktree that is
+    ``<main>/.git/worktrees/<wt>/modules/<path>``). A standalone checkout
+    merely placed at the declared path, a symlink escaping the worktree, and
+    an unreadable or unparsable git dir all refuse (fail closed).
+
+    Args:
+        declared: The resolved declared worktree root.
+        submodule_root: The resolved checkout root of the candidate submodule.
+
+    Returns:
+        True only when the inner git dir is contained by the worktree's git
+        dir and is not the same directory (never the worktree itself).
+    """
+    submodule_dir = Path(submodule_root)
+    if not (submodule_dir / ".git").exists():
+        return False
+    declared_git = run_cmd(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=declared,
+        check=False,
+        timeout=30,
+    )
+    if declared_git.returncode != 0 or not declared_git.stdout.strip():
+        return False
+    inner_git = run_cmd(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=str(submodule_dir),
+        check=False,
+        timeout=30,
+    )
+    if inner_git.returncode != 0 or not inner_git.stdout.strip():
+        return False
+    try:
+        declared_git_path = Path(declared_git.stdout.strip()).resolve().as_posix()
+        inner_git_path = Path(inner_git.stdout.strip()).resolve().as_posix()
+    except OSError:  # pragma: no cover - exotic filesystem failure
+        return False
+    if inner_git_path == declared_git_path:
+        return False
+    return inner_git_path.startswith(declared_git_path.rstrip("/") + "/")
+
+
 def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
     """Classify *path* against the driven child's declared worktree.
 
-    Single path-classification rule: the path is allowed **iff** the git
-    working-tree root that contains it is exactly the declared worktree. That
-    covers the main checkout, a sibling item's linked worktree and an
-    unrelated repository in one comparison, and reuses ``git rev-parse
-    --show-toplevel`` through :func:`_checkout_root_for` and
-    ``git rev-parse --git-common-dir`` through :func:`_get_repo_root` — no
-    second classification scheme.
+    Single path-classification rule: the path is allowed when **either**
+
+    1. the git working-tree root that contains it is exactly the declared
+       worktree, or
+    2. the path lies under ``<declared>/<declared-submodule-path>`` for a
+       submodule declared in the **declared worktree's** ``.gitmodules``
+       (read through :func:`_iter_declared_submodule_paths`, matched with
+       :func:`_enclosing_submodule_path`) **and** that inner root is a real
+       submodule checkout — its git dir resolves under the declared worktree's
+       own git dir (:func:`_is_worktree_submodule_checkout`).
+
+    Case 1 covers the main checkout, a sibling item's linked worktree and an
+    unrelated repository in one comparison, reusing ``git rev-parse
+    --show-toplevel`` through :func:`_checkout_root_for`. Case 2 exists because
+    *inside* a declared worktree a populated submodule's nearest toplevel is the
+    submodule root, not the worktree root. The allowance is anchored on the
+    declared submodule paths and fails closed: an undeclared nested checkout, a
+    missing or unreadable ``.gitmodules`` and a git dir outside the worktree's
+    git dir all refuse.
 
     Args:
         path: Optional path to classify (defaults to the current directory).
 
     Returns:
         A JSON-ready dict with ``allowed``, ``worktree`` (the declared root,
-        or the raw unusable value), ``cwd`` (the classified path),
+        or the raw unusable value), ``code_root`` (echoes
+        ``IMPLEMENT_CODE_ROOT`` or null), ``cwd`` (the classified path),
         ``checkout_root`` (the git root containing it, if any), ``repo_root``
-        (the main checkout root, if any) and ``reason``.
+        (the true main checkout root derived from the declared worktree, if
+        any), ``submodule_path`` (the enclosing declared submodule path, or
+        null) and ``reason``.
     """
     raw_declared = os.environ.get(WORKTREE_ENV)
     probe = Path(path).expanduser() if path else Path.cwd()
@@ -3936,6 +4020,7 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
         "cwd": resolved.as_posix(),
         "checkout_root": None,
         "repo_root": None,
+        "submodule_path": None,
         "reason": "",
     }
     if raw_declared is None:
@@ -3952,9 +4037,11 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
         verdict["reason"] = malformed or f"unusable {WORKTREE_ENV}"
         return verdict
     verdict["worktree"] = declared
-    probe_dir = _nearest_existing_dir(resolved)
-    if probe_dir is not None:
-        verdict["repo_root"] = _get_repo_root(str(probe_dir))
+    # The true main checkout root comes from the *declared worktree*, never
+    # from the nearest toplevel: inside a submodule `--git-common-dir` is the
+    # submodule's git dir and `_get_repo_root` would misreport the submodule as
+    # the main checkout.
+    verdict["repo_root"] = _get_repo_root(declared)
     actual = _checkout_root_for(resolved)
     verdict["checkout_root"] = actual
     if actual is None:
@@ -3967,17 +4054,52 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
         verdict["allowed"] = True
         verdict["reason"] = f"inside the declared worktree {declared}"
         return verdict
-    repo_root = verdict["repo_root"]
+
+    # Case 2: a declared submodule of the declared worktree. Anchor on the
+    # worktree's own checked-out `.gitmodules` (a branch may introduce a
+    # submodule the main checkout does not have yet).
+    resolved_rel = _relative_under(declared, resolved.as_posix())
+    declared_submodules = _iter_declared_submodule_paths(declared)
+    enclosing = (
+        _enclosing_submodule_path(resolved_rel, declared_submodules)
+        if resolved_rel is not None
+        else None
+    )
+    if enclosing is not None:
+        verdict["submodule_path"] = enclosing
+    actual_rel = _relative_under(declared, actual)
+    if (
+        enclosing is not None
+        and actual_rel is not None
+        and actual_rel in declared_submodules
+        and _relative_under(actual, resolved.as_posix()) is not None
+        and _is_worktree_submodule_checkout(declared, actual)
+    ):
+        verdict["allowed"] = True
+        verdict["reason"] = (
+            f"inside the declared worktree {declared}: {verdict['cwd']} is "
+            f"under declared submodule {enclosing} ({actual}), a submodule "
+            "checkout whose git dir resolves inside the worktree's git dir"
+        )
+        return verdict
+
+    main_root = verdict["repo_root"]
     is_main_checkout = (
-        repo_root is not None
-        and Path(repo_root).resolve().as_posix() == actual
+        main_root is not None
+        and Path(main_root).resolve().as_posix() == actual
     )
-    surface = (
-        "the main checkout"
-        if is_main_checkout
-        else "a checkout other than this worktree (a sibling item's worktree "
-        "or an unrelated repository)"
-    )
+    if is_main_checkout:
+        surface = "the main checkout"
+    elif actual_rel is not None:
+        surface = (
+            "a nested checkout inside the declared worktree that is not an "
+            "accepted declared submodule"
+        )
+    else:
+        surface = (
+            "a checkout other than this worktree (a sibling item's worktree "
+            "or an unrelated repository)"
+        )
     verdict["reason"] = (
         f"outside the declared worktree: {actual} is {surface}; the declared "
         f"worktree is {declared}"
