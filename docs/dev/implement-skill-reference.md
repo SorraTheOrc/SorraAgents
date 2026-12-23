@@ -2947,9 +2947,17 @@ longer *ahead* of `origin/<parent_branch>`, so
 `_already_pushed_commit_convergence` finds the newest commit reachable from
 `HEAD` whose message references the item, remote-verifies it as an ancestor of
 `origin/<parent_branch>` and requires a **green tree-keyed** full-suite verdict
-for its tree (`_pushed_tree_green_verdict_present`). It is evidence-gated: a
-published commit with no green tree-keyed entry still refuses, and a worktree
-with no attributable commit anywhere is still refused.
+for its tree (`_pushed_tree_green_verdict_present`). The lookup is over the
+worktree's branch history, so the attributable commit may be the tip of
+`origin/<parent_branch>` **or an ancestor behind a tip that has since
+advanced** — both converge as `already_pushed` naming the commit hash. It is
+evidence-gated: a published commit with no green tree-keyed entry still
+refuses, and a worktree with no attributable commit anywhere is still refused.
+
+Regression pin: `skill/implement/tests/test_finish_already_pushed_convergence.py`
+covers the tip-of-origin case and the behind-the-tip case (dev advanced past
+the item's published commit), the missing-verdict refusal and the work-less
+refusal.
 
 `start <id> --verification-only` records the flag in
 `.implement_state.json` (the single source of truth `drive` also reads);

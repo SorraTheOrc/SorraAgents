@@ -440,6 +440,71 @@ def test_already_pushed_item_commit_converges_when_tree_green(
 
 
 # ---------------------------------------------------------------------------
+# AC1 — the attributable commit is behind a newer origin/dev tip
+# ---------------------------------------------------------------------------
+
+
+def test_already_pushed_commit_behind_dev_tip_converges(tmp_path, monkeypatch):
+    """AC1: the attributable commit is an *ancestor* of origin/dev, not its tip.
+
+    After the item's commit landed on ``dev``, another commit advanced the
+    branch, so the retained clean worktree (``HEAD`` still at the item's
+    commit) is now behind ``origin/dev``. ``finish`` must still resolve the
+    attributable commit from the branch history, remote-verify it as an
+    ancestor of ``origin/dev``, converge as ``already_pushed`` (reporting the
+    commit hash) and write the terminal transition instead of refusing
+    ``no_commit_no_signal``.
+    """
+    main, worktree, full = _sandbox(tmp_path, item_commit=True)
+    # Another item lands on dev after ours: the item commit is now behind the
+    # tip rather than the tip itself.
+    (main / "later.txt").write_text("later work\n", encoding="utf-8")
+    later = gs.commit_all(main, "other-item: Implementation complete")
+    gs.run_git(main, ["push", "-q", "origin", "dev"], check=True)
+    _seed_green_tree_verdict(main, full, monkeypatch)
+
+    # Pre-conditions (guard against a vacuous test): clean behind-the-tip
+    # worktree whose HEAD is the item commit, strictly behind origin/dev.
+    assert _git(worktree, "status", "--porcelain").strip() == ""
+    assert _git(worktree, "rev-list", "--count", "origin/dev..HEAD").strip() == "0"
+    assert _git(worktree, "rev-parse", "HEAD").strip() == full
+    assert _git(main, "rev-parse", "origin/dev").strip() == later
+    assert later != full
+    assert implement._pushed_tree_green_verdict_present(str(main), full) is True
+
+    with _finish_harness(worktree, main) as harness:
+        report = harness.run()
+
+    assert report["success"] is True, report["message"]
+
+    commit_step = report["steps"]["commit"]
+    assert commit_step["created"] is False, "the recovery must not create a commit"
+    assert commit_step["attributed"] == "already_pushed_rebase_recovery"
+    assert commit_step["hash"] == full
+
+    # Already published: no re-push, and the push step records the
+    # remote-verified already_pushed outcome naming the commit.
+    harness.push.assert_not_called()
+    push_step = report["steps"]["push"]
+    assert push_step["outcome"] == "already_pushed", push_step
+    assert push_step["hash"] == full
+
+    # One completion comment naming the published commit, and the terminal
+    # transition written and read back.
+    completion = _with_prefix(
+        harness.comments, implement.COMPLETION_COMMENT_MARKER
+    )
+    assert len(completion) == 1, completion
+    assert full in completion[0]
+    assert any(
+        kwargs.get("status") == "completed"
+        and kwargs.get("stage") == "in_review"
+        for _args, kwargs in harness.updates
+    )
+    assert report["steps"]["status_readback"]["success"] is True
+
+
+# ---------------------------------------------------------------------------
 # AC1 (fail-closed) — no green tree-keyed verdict: still refused
 # ---------------------------------------------------------------------------
 
