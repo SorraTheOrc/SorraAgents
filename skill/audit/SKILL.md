@@ -236,6 +236,24 @@ the criterion text is downgraded to `partial` and blocks closure; the
 `## Acceptance Criteria Status` row reads `partial`, and the criterion stays
 visible here with Status `downgraded to partial` rather than disappearing.
 
+## Verdict Changes vs Previous Audit
+
+Appears only when a forced or stale re-audit moved an unchanged criterion's
+verdict against the stored audit (advisory only — these verdict changes never
+alter a verdict or `readyToClose`):
+
+| Criterion | Previous verdict | Current verdict |
+|-----------|------------------|-----------------|
+| `<text>` | `met` | `partial` |
+
+Each changed criterion also prints one advisory line on **stderr**:
+`Verdict changed vs previous audit: <text> — <previous> -> <current>`. The
+diff is keyed on unchanged criterion text, so criteria whose text changed are
+skipped. It emits nothing and never errors when the stored audit is absent,
+failed or unparsable, or when the verdict set is identical; the freshness gate
+still short-circuits an unchanged-content re-audit to the stored report, so the
+diff appears on the forced/stale path only.
+
 ## Children Status
 
 ### `<child-title>` (`<child-id>`) — `<status>`/`<stage>`

@@ -93,6 +93,21 @@ def _variance_decisions_section() -> str:
     return "\n".join(lines[start:end])
 
 
+def _skill_md_verdict_changes_section() -> str:
+    """Return the ``## Verdict Changes vs Previous Audit`` section of SKILL.md."""
+    lines = SKILL_MD.read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(lines)
+        if line.strip() == "## Verdict Changes vs Previous Audit"
+    )
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("## "):
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
 def _capture_phase1_batch_prompt() -> str:
     """Build the phase-1 batch prompt via the production helper and return it."""
     prompts: list[str] = []
@@ -703,6 +718,7 @@ SKILL_REF = REPO_ROOT / "docs" / "dev" / "audit-skill-reference.md"
 class TestDocsDescribeDowngradeReportRow:
     """AC6: the skill doc and reference describe the downgrade evidence."""
 
+
     def test_skill_md_variance_decisions_documents_status_and_downgraded_row(self):
         section = _variance_decisions_section()
         assert "| Status |" in section
@@ -752,6 +768,28 @@ class TestDocsRecordVerdictBoundaryRule:
         assert "_downgrade_unjustified_adjusted" in text
         assert "Verdict changed vs previous audit:" in text
         assert "never changes" in text and "readyToClose" in text
+
+
+class TestSkillMdDocumentsAdvisoryPreviousAuditDiff:
+    """SA-0MXTGNNHQ009QH9M AC2: SKILL.md documents the advisory re-audit diff."""
+
+    def test_skill_md_documents_advisory_diff_line_and_section(self):
+        text = " ".join(SKILL_MD.read_text().split())
+        assert "Verdict changed vs previous audit:" in text, (
+            "SKILL.md must name the advisory stderr line"
+        )
+        assert "Verdict Changes vs Previous Audit" in text, (
+            "SKILL.md must document the report section"
+        )
+        assert "advisory" in text.lower()
+        assert "ready-to-close" in text.lower() or "readyToClose" in text
+        assert "forced" in text.lower() and "stale" in text.lower()
+
+    def test_skill_md_states_the_diff_emits_nothing_without_a_usable_audit(self):
+        section = _skill_md_verdict_changes_section()
+        assert "identical" in section.lower()
+        assert "unparsable" in section.lower() or "absent" in section.lower()
+
 
 
 # ===========================================================================
