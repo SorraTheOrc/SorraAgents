@@ -813,9 +813,7 @@ def _entry_is_direct_green_verdict(
         return False
     origin = str(entry.get("verdict_origin") or "")
     measured = str(entry.get("measured_tree") or tree)
-    if origin and measured != tree:
-        return False
-    return True
+    return not (origin and measured != tree)
 
 
 def change_set_reuse_refusal(
