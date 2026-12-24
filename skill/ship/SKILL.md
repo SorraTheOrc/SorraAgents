@@ -45,7 +45,8 @@ is `release`. Full inventory:
 Key entry points: `run-release.js` (wrapper + gating + verified tail),
 `release/merge-dev-to-main.sh` (canonical merge), `ship.js` (`pushToDev`),
 `release/worklog-ref-gate.sh`, `check-audit-gate.js`,
-`check-final-validation.js`, `discord-notify.js`, `release/bump-*.js`.
+`check-final-validation.js`, `discord-notify.js`, `release/bump-*.js`,
+`release/preflight-summary.js`.
 
 > **Path resolution:** every `$(skill_path ship)/scripts/...` reference is
 > resolved at runtime by the **`skill_path` shell shim** (`~/.pi/agent/bin/
@@ -103,7 +104,10 @@ node $(skill_path ship)/scripts/run-release.js --refresh-audits [--dry-run]
 Refreshes `in_review` items (children included) with the same bounded
 remediation, then exits **without merging or setting the Code Freeze marker**.
 Exit 0 when nothing remains; 12 when items still need attention. `--dry-run`
-reports the plan without invoking the runner.
+reports the plan without invoking the runner. Run the [pre-release preflight
+summary](#pre-release-preflight-summary) first to size the backlog: the refresh
+is bounded, so a large backlog is drained outside the release per
+[pre-release remediation](#pre-release-remediation).
 
 ### Narrow audit bypass (`--skip-audit-remediation`)
 
@@ -169,6 +173,68 @@ isBranchBlocked('main');                       // → true
 ```
 
 `<skill-path>` is `$(skill_path ship)` resolved via the tool.
+
+## Pre-release preflight summary
+
+**Agent step — before any gate and any git mutation, alongside the [version
+bump evaluation](#version-bump-evaluation).** Run the read-only preflight
+summary:
+
+```bash
+node $(skill_path ship)/scripts/release/preflight-summary.js          # human-readable
+node $(skill_path ship)/scripts/release/preflight-summary.js --json   # structured
+```
+
+It renders one summary combining the version bump review packet with release
+readiness: the number of `stage: in_review` release candidates, how many have
+a current passing audit, how many still need an audit
+(missing/stale/transient), how many carry a genuine failing verdict, and how
+many top-level candidates have **not yet been producer reviewed**
+(`needsProducerReview` true/unknown). **Present this summary to the producer
+before starting the full release process — together with the proposed
+`patch`/`minor`/`major` bump.** The preflight is read-only, performs no
+judgement and never blocks (exit 0 always; unreadable sources warn and are
+reported as unavailable). If the summary shows outstanding audits, failing
+verdicts or producer-review holds, complete [pre-release
+remediation](#pre-release-remediation) before invoking `run-release.js`.
+
+## Pre-release remediation
+
+A release after a busy cycle usually needs remediation before the gates can
+pass: audits may reject many items (`Ready to close: No` demotes an item to
+`open`/`plan_complete`, priority `critical`, `needsProducerReview=true`), and a
+large audit backlog cannot be drained inside the release gate's bounded
+remediation budget (`--refresh-audits` is bounded). Complete remediation
+**outside** the release so the gates only verify:
+
+- **Drain audits serially** — re-audit missing/stale items one at a time,
+  children before parents (parent epics reuse fresh child verdicts); run long
+  drains in the background via [background job
+  etiquette](../shared/background-job-etiquette.md) (`wait_for_job.py`). Service
+  pending in-main-slot child screens and persist their verdicts before
+  re-auditing the parent. Use `--ship-triggered` for verification re-audits of
+  unchanged work so a passing audit does not re-arm the producer-review flag.
+- **Batch the rework without per-item tests** — fix the rejected items first
+  and defer test execution to one full suite at the end: land code changes via
+  the implement merge queue (`IMPLEMENT_MERGE_QUEUE=1 implement.py finish <id>`
+  per item, then one `merge_queue.py drain` that runs a single full-suite gate
+  on the merged batch). Worklog-only remediation (reworded ACs, Key Files,
+  evidence comments, child screens) needs no commit and no test run; builds
+  still run per change. Verify once with the full suite after the batch, then
+  re-audit each item.
+- **Keep producer review explicit** — remediation is new work. Do not assume an
+  earlier producer review still applies: the audit content fingerprint covers
+  title + description only, so a code change can pass a previously reviewed
+  item through with the flag still `false`. Unless the producer has explicitly
+  delegated clearing a named batch **in this session**, set/keep
+  `needsProducerReview=true` on changed items and report them. When the
+  producer delegates ("clear the holds whose audit is fresh and ready to
+  close"), clear only items whose audit is fresh AND `readyToClose: true`,
+  record the basis in a comment, and list every cleared hold in the summary.
+- **Re-run the preflight and a dry run** — remediation changes the candidate
+  set: re-run `preflight-summary.js`, re-check the bump decision (especially if
+  new items were created), and run `run-release.js --dry-run --bump
+  <approved>` to validate the full gate ordering before the real release.
 
 ## Version bump evaluation
 
@@ -310,11 +376,10 @@ item is closed.
 node $(skill_path ship)/scripts/run-release.js
 ```
 
-**Agent step, before the script runs — version bump evaluation.** After any
-`--refresh-audits` pre-flight and *before* invoking the release script, the
-agent runs the read-only preflight, judges the release from the shipped items'
+**Agent step, before the script runs — pre-release preflight summary and version bump evaluation.** After any `--refresh-audits` pre-flight and *before* invoking the release script, the agent runs the read-only preflight (`release/preflight-summary.js`) to present the readiness counts (audits needed, genuine failing verdicts, top-level items not yet producer reviewed) alongside the bump decision, then judges the release from the shipped items'
 content and settles the bump: `patch` proceeds automatically, `minor`/`major`
 need in-session producer approval (see
+[Pre-release preflight summary](#pre-release-preflight-summary) and
 [Version bump evaluation](#version-bump-evaluation)). An explicit `--bump`
 overrides it. No git mutation happens before the choice is settled.
 

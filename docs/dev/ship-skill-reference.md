@@ -39,6 +39,7 @@ All scripts below are internal implementation details — they are not exposed a
 | `./skill/ship/scripts/release/changelog-merge.js` | CHANGELOG.md dev→main merge helper and post-merge release-section guard (`extractReleaseSection`, `insertReleaseSection`, `mergeReleaseSection`, `guardReleaseSection`; SA-0MVXY0VPC002B0MO) |
 | `./skill/ship/scripts/release/doc-gate.js` | Release documentation gate (`runDocGate`, `classifyItemVerdict`, `resolveAuthorModel`, `guardWorklogImmutability`, `DOC_GATE_EXIT_CODE = 15`) — per-item verdicts from the doc-review completeness stage, then the doc-review editing pass; injectable worklog/git/filesystem/doc-review boundaries (SA-0MXN5RUOQ001KYE1) |
 | `./skill/ship/scripts/release/bump-preflight.js` | Version-bump preflight (read-only): gathers `stage: in_review` release candidates, enriches each with `## Impact`/user story, type, priority and a description excerpt, and renders the review packet with the `patch`/`minor`/`major` outcomes computed by `bump-version.js` (`gatherReleaseCandidates`, `enrichCandidate`, `renderReviewPacket`, `runBumpPreflight`; SA-0MWFVQWGN006G4KA) |
+| `./skill/ship/scripts/release/preflight-summary.js` | Pre-release preflight summary (read-only, always exit 0): combines the bump review packet with release readiness — audit backlog counts (`planAuditRefresh`: fresh / missing / stale / transient / genuine failing / errors) and top-level candidates not yet producer reviewed (`getTopLevelCandidateItems` + `checkProducerReviewStatus`, `needsProducerReview` true/unknown) — (`summariseAuditPlan`, `summariseProducerReview`, `gatherReadiness`, `renderPreflightSummary`, `runPreflightSummary`) |
 | `./skill/ship/scripts/release/bump-decision.js` | Pure version-bump decision rules for the evaluation step (`shouldAskProducer`, `buildJustification`, `resolveApproval`, `normaliseProducerDecision`) — no subprocess, no filesystem access, no mutation (SA-0MWFVQX4W0080O86) |
 | `./skill/ship/scripts/release/bump-version.js` | Version bump arithmetic and version-source resolution (`bumpVersion`, `resolveVersionSource`, `writeResolvedVersion`) — the only semver arithmetic in the release path; reused by the preflight |
 | `./skill/ship/scripts/ship.js` | Push-to-dev helper (`pushToDev`, `pushToBranch`, `validatePushTarget`) — used by the implement workflow |
@@ -326,12 +327,16 @@ runs the escalation `wl update`; both are injectable.
 node ./skill/ship/scripts/run-release.js
 ```
 
-**Step 0 is agent-run and precedes every script step**: the version bump
-evaluation (below) settles the bump before any git mutation. Steps 0.1–12 are
+**Step 0 is agent-run and precedes every script step**: the read-only pre-release
+preflight summary (`release/preflight-summary.js`) is presented to the producer
+alongside the version bump evaluation (below), which settles the bump before
+any git mutation. When the summary shows outstanding audits, failing verdicts
+or producer-review holds, pre-release remediation runs outside the release
+before `run-release.js` is invoked. Steps 0.1–12 are
 executed by `run-release.js` / `merge-dev-to-main.sh`, with steps 8–12 forming
 the shared `runVerifiedPostReleaseTail()` helper.
 
-0. **Version bump evaluation (agent-run, in-session)** — the agent runs the read-only preflight (`release/bump-preflight.js`), judges the release from the shipped items' content, and chooses exactly one bump: `patch` proceeds automatically; `minor`/`major` require the producer's approval **in the PI session** before any merge, tag, PR or worklog close (a headless run that cannot ask stops with producer review instead of self-approving). An explicit `--bump` is an operator override. See [Version bump evaluation](#version-bump-evaluation-sa-0mw978one008wmib).
+0. **Pre-release preflight summary and version bump evaluation (agent-run, in-session)** — the agent runs the read-only `release/preflight-summary.js` to render one summary combining the bump packet with audit readiness counts (fresh / need audit / genuine failing verdicts / errors) and top-level items not yet producer reviewed, and presents it to the producer before starting the full release; it then runs the bump preflight (`release/bump-preflight.js`), judges the release from the shipped items' content, and chooses exactly one bump: `patch` proceeds automatically; `minor`/`major` require the producer's approval **in the PI session** before any merge, tag, PR or worklog close (a headless run that cannot ask stops with producer review instead of self-approving). An explicit `--bump` is an operator override. See [Pre-release preflight summary](#pre-release-preflight-summary) and [Version bump evaluation](#version-bump-evaluation-sa-0mw978one008wmib).
 0.1. **Locate the release script (fail-fast, SA-0MUIVIJFT0009ZNV)** — resolves the canonical release script (skill-level or repository-level) **before** the gating checks and exits 2 immediately if absent; no git or live-`wl` gate commands run.
 0.5. **Parse wrapper arguments (fail-fast, SA-0MV0PZYMI004SUFR)** — `parseReleaseArgs()` runs before the Code Freeze marker and every gate. `--help`/`-h` print usage and exit 0; an unknown flag exits 13. Nothing is executed for either path.
 1. **Unmerged branches check** — aborts with report if branches pending; `--skip-checks` bypasses.
@@ -355,6 +360,33 @@ the shared `runVerifiedPostReleaseTail()` helper.
 11. **Post-release branch cleanup (non-blocking)** — `runPostReleaseCleanup()` prunes merged local branches and stale remote branches; failures are logged as warnings and never change the release exit code.
 12. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch, checkout `dev`, merge `origin/main`, push. Runs **after** the verified tail so the only network-dependent step can never suppress the notification, closure or cleanup: a failure logs a loud `⚠️` warning naming the error and the exact recovery command `git push origin dev`, and leaves the exit code at 0. Exit code 5 is **reserved** and no longer emitted by a full release. **Transport retry (SA-0MWXMTQ4Q001N0WJ, parent SA-0MWXIY8D2001DGZ0 AC3):** transport-class failures (connection reset / closed by remote host, `RPC failed`, early EOF, TLS/proxy, DNS resolution, timeouts) are retried with exponential backoff — default 3 attempts, 500 ms then 1 000 ms, with `attempts`/`backoffMs`/`sleep` injectable for tests — and every retry replays the whole fetch → checkout → merge → push sequence from a fresh `git fetch origin --prune`. The classifier is a strict allowlist (`TRANSPORT_ERROR_PATTERNS`, `isTransportError()`) because `git merge`/`git push` are not idempotent: deterministic failures (merge conflict, non-fast-forward `[rejected]`, missing ref) and anything unrecognised abort on the first attempt. The returned `{ success, message, attempts }` names the attempt count and the last error, and the tail logs how many attempts a successful sync needed.
     > Release ops run from **main checkout**, not worktrees.
+
+### Pre-release preflight summary
+
+`release/preflight-summary.js` is the ship skill's initial read-only step before
+any gate, Code Freeze marker or git mutation. It composes the existing
+boundaries — no duplicated candidate query, semver arithmetic or audit
+classification:
+
+- **Version bump packet** — `runBumpPreflight()` (`./bump-preflight.js`).
+- **Audit readiness** — `planAuditRefresh()` (`../refresh-audits.js`): counts
+  fresh passing audits, items needing an audit (`missing` / `stale` /
+  `transient`), genuine failing verdicts and audit query errors, with the item
+  ids per bucket.
+- **Producer review** — `getTopLevelCandidateItems()` +
+  `checkProducerReviewStatus()` (`../check-audit-gate.js`): counts top-level
+  candidates (children are covered by their parent) whose
+  `needsProducerReview` is `true`/`null`/`undefined` (fail-safe unreviewed) vs
+  `false` (reviewed).
+
+All three boundaries are injectable, so tests never read the live worklog or
+real git state. Fail-safe: an empty/unreadable source appends a warning and
+reports that measure as `unavailable`; the module never throws and the CLI
+always exits 0. The rendered packet contains the bump packet, a readiness
+counts table, per-bucket item lists and a recommended next step
+(remediation required vs proceed). The agent presents this summary to the
+producer **along with the minor/patch bump check** before starting the full
+release.
 
 ### Version bump evaluation (SA-0MW978ONE008WMIB)
 
