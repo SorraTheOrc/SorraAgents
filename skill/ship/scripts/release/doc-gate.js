@@ -1,0 +1,863 @@
+#!/usr/bin/env node
+
+/**
+ * doc-gate.js — release documentation gate (SA-0MXN5RUOQ001KYE1, parent
+ * SA-0MXKAJC83003ZUAT).
+ *
+ * Runs inside the Code Freeze window after the final-validation sweep and
+ * before the dev→main merge. For the release candidate set (the unchanged
+ * `getCandidateItems()` query) it validates each item's shipped capability has
+ * a documentation entry reachable from `README.md`, judged by the doc-review
+ * skill's completeness stage, then hands the blocking gaps to the doc-review
+ * editing pass before re-validating. A successful editing-pass commit is
+ * pushed to `dev` (fast-forward, never force) so the release merge captures
+ * it; any surviving `missing`/`partial` verdict blocks the release with exit
+ * code 15.
+ *
+ * Every external boundary (worklog query/mutation, git, filesystem, doc-review
+ * invoker, completeness assessor) is injectable so unit tests never touch a
+ * live worklog, docs tree or repository.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getCandidateItems } from '../check-audit-gate.js';
+
+/** Exit code reserved for a blocking documentation-gate failure. */
+export const DOC_GATE_EXIT_CODE = 15;
+
+/** Author model used when neither an explicit model nor DOC_REVIEW_MODEL is set. */
+export const DEFAULT_AUTHOR_MODEL = 'Local Proxy/author';
+
+const VALID_VERDICTS = new Set([
+  'documented',
+  'missing',
+  'partial',
+  'not-applicable',
+]);
+
+// Resolve the doc-review script relative to this module so the gate consumes
+// the skill without modifying it.
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const SKILL_SHIP_DIR = resolve(MODULE_DIR, '..', '..');
+const DOC_REVIEW_SCRIPT = resolve(
+  SKILL_SHIP_DIR, '..', 'doc-review', 'scripts', 'doc_review.py',
+);
+
+/**
+ * Error thrown when the editing pass attempts to mutate a work item's title,
+ * description or acceptance criteria during a release.
+ */
+export class WorklogImmutabilityError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'WorklogImmutabilityError';
+  }
+}
+
+/**
+ * Resolve the author model for the editing pass.
+ *
+ * Precedence: explicit `--model` > `DOC_REVIEW_MODEL` env > default
+ * (`Local Proxy/author`), matching the doc-review skill's contract.
+ *
+ * @param {object} [options]
+ * @param {string|null} [options.model] - Explicit model override.
+ * @param {NodeJS.ProcessEnv} [options.env] - Environment to read from.
+ * @returns {string} Resolved author model.
+ */
+export function resolveAuthorModel({ model = null, env = process.env } = {}) {
+  const explicit = typeof model === 'string' ? model.trim() : '';
+  if (explicit) return explicit;
+  const fromEnv = env && typeof env.DOC_REVIEW_MODEL === 'string'
+    ? env.DOC_REVIEW_MODEL.trim()
+    : '';
+  if (fromEnv) return fromEnv;
+  return DEFAULT_AUTHOR_MODEL;
+}
+
+/**
+ * Classify one release item from its completeness evidence.
+ *
+ * `missing` and `partial` block the release. `not-applicable` must carry a
+ * non-empty reason — an exempt item is recorded explicitly, never silently
+ * skipped. Absent evidence fails closed as `missing`.
+ *
+ * @param {{id: string}} item - Release candidate item.
+ * @param {object|null} evidence - Completeness evidence from the assessor.
+ * @returns {{id: string, verdict: string, blocking: boolean,
+ *   docFile: string|null, heading: string|null, anchor: string|null,
+ *   reason: string}} Verdict row.
+ */
+export function classifyItemVerdict(item, evidence) {
+  const id = item && item.id !== undefined ? item.id : null;
+
+  if (!evidence || typeof evidence !== 'object' || evidence.verdict === undefined) {
+    return {
+      id,
+      verdict: 'missing',
+      blocking: true,
+      docFile: null,
+      heading: null,
+      anchor: null,
+      reason: 'no completeness evidence was produced; treated as missing',
+    };
+  }
+
+  const { verdict } = evidence;
+  if (!VALID_VERDICTS.has(verdict)) {
+    throw new Error(
+      `Invalid documentation verdict: ${String(verdict)} `
+      + `(expected ${[...VALID_VERDICTS].join(', ')})`,
+    );
+  }
+
+  const reason = typeof evidence.reason === 'string' ? evidence.reason : '';
+  if (verdict === 'not-applicable' && reason.trim() === '') {
+    throw new Error(
+      'A not-applicable verdict requires a non-empty reason '
+      + '(exempt items must never be silently skipped)',
+    );
+  }
+
+  const blocking = verdict === 'missing' || verdict === 'partial';
+  const defaultReason = verdict === 'missing'
+    ? 'no documentation entry reachable from README.md'
+    : '';
+
+  return {
+    id,
+    verdict,
+    blocking,
+    docFile: evidence.docFile ?? evidence.doc_file ?? evidence.file ?? null,
+    heading: evidence.heading ?? null,
+    anchor: evidence.anchor ?? null,
+    reason: reason || defaultReason,
+  };
+}
+
+const FORBIDDEN_MUTATION_KEYS = ['title', 'description', 'acceptanceCriteria', 'acceptance_criteria'];
+
+/**
+ * Throw when any update payload touches a forbidden field (title, description or
+ * acceptance criteria). Guards every worklog mutation the editing pass can
+ * attempt during a release.
+ *
+ * @param {Array<object|string>} args - Arguments passed to the worklog boundary.
+ * @throws {WorklogImmutabilityError} On any forbidden mutation attempt.
+ */
+function assertNoForbiddenMutation(args) {
+  for (const arg of args) {
+    if (!arg || typeof arg !== 'object') continue;
+    for (const key of Object.keys(arg)) {
+      if (FORBIDDEN_MUTATION_KEYS.includes(key) || /^acceptance/i.test(key)) {
+        throw new WorklogImmutabilityError(
+          'Refusing worklog immutability violation: release mode forbids '
+          + `changing work-item title, description or acceptance criteria `
+          + `(attempted key "${key}")`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Wrap a worklog boundary so release-mode reads, item creation and comments
+ * pass through, while any title/description/acceptance-criteria mutation is
+ * refused BEFORE it reaches the underlying worklog.
+ *
+ * @param {object} worklog - Worklog boundary.
+ * @returns {object} Guarded worklog boundary.
+ */
+export function guardWorklogImmutability(worklog) {
+  if (!worklog || typeof worklog !== 'object') return worklog;
+  return {
+    get: (...args) => worklog.get(...args),
+    createItem: (...args) => worklog.createItem(...args),
+    comment: (...args) => worklog.comment(...args),
+    update: (...args) => {
+      assertNoForbiddenMutation(args);
+      return worklog.update(...args);
+    },
+    updateItem: (...args) => {
+      assertNoForbiddenMutation(args);
+      return worklog.updateItem(...args);
+    },
+  };
+}
+
+// ── Default boundaries ───────────────────────────────────────────────────────
+
+/**
+ * Run the `wl` CLI and return its raw stdout.
+ *
+ * @param {string[]} args - CLI arguments.
+ * @returns {string} Captured stdout.
+ */
+function runWl(args) {
+  return execFileSync('wl', args, {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
+function parseStdoutJson(output) {
+  const text = String(output || '').trim();
+  if (!text) return {};
+  // Some wl commands emit log lines before the JSON body; take from the first
+  // opening brace to the final closing brace.
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  const body = start >= 0 && end > start ? text.slice(start, end + 1) : text;
+  return JSON.parse(body);
+}
+
+/**
+ * Default worklog boundary backed by the `wl` CLI: reads (`get`), one
+ * release-scoped item creation (`createItem`) and comments (`comment`) — the
+ * only mutations the release gate permits.
+ *
+ * @returns {object} Worklog boundary.
+ */
+/**
+ * Build the `wl create` argv for a release-scoped documentation work item.
+ * The title is passed via `--title`; `wl create` takes no positional title.
+ *
+ * @param {object} [payload] - Item fields (title, priority, description, issueType).
+ * @returns {string[]} Argv for `wl` (without the leading `wl`).
+ */
+export function buildWorklogCreateArgv(payload = {}) {
+  const args = ['create', '--title', payload.title || 'Release documentation review'];
+  const issueType = payload.issueType ?? payload.issue_type ?? 'task';
+  if (issueType) args.push('--issue-type', issueType);
+  if (payload.priority) args.push('--priority', payload.priority);
+  if (payload.description) args.push('--description', payload.description);
+  args.push('--json');
+  return args;
+}
+
+function defaultWorklogBoundary() {
+  return {
+    get(id) {
+      const data = parseStdoutJson(runWl(['show', id, '--json']));
+      const workItem = data.workItem || data;
+      const acceptanceCriteria = data.acceptanceCriteria
+        ?? data.criteria
+        ?? workItem.acceptanceCriteria
+        ?? [];
+      return { ...workItem, acceptanceCriteria };
+    },
+    createItem(payload = {}) {
+      const args = buildWorklogCreateArgv(payload);
+      const data = parseStdoutJson(runWl(args));
+      return data.workItem || data.item || data;
+    },
+    comment(id, text) {
+      const data = parseStdoutJson(runWl([
+        'comment', 'add', id, '--comment', String(text),
+        '--author', 'doc-review', '--json',
+      ]));
+      return data.comment || data;
+    },
+    update(id, payload = {}) {
+      return defaultWorklogUpdate(id, payload);
+    },
+    updateItem(id, payload = {}) {
+      return defaultWorklogUpdate(id, payload);
+    },
+  };
+}
+
+/**
+ * Default worklog update: maps each camelCase payload key to its `--kebab-case`
+ * CLI flag and invokes `wl update`.
+ *
+ * @param {string} id - Work item id.
+ * @param {object} [payload] - Field updates.
+ * @returns {object} Parsed `wl update` response.
+ */
+function defaultWorklogUpdate(id, payload) {
+  const args = ['update', id];
+  for (const [key, value] of Object.entries(payload)) {
+    const flag = `--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    args.push(flag, String(value));
+  }
+  args.push('--json');
+  return parseStdoutJson(runWl(args));
+}
+
+function defaultGitBoundary(projectRoot) {
+  const run = (args) => execFileSync('git', args, {
+    cwd: projectRoot,
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return {
+    commit({ message, files = [] }) {
+      if (files.length > 0) run(['add', '--', ...files]);
+      run(['commit', '-m', message]);
+      const hash = run(['rev-parse', 'HEAD']).trim();
+      return { hash, message, files };
+    },
+    pushToDev() {
+      // Push the documentation commit to dev only, fast-forward (never a
+      // force-push or history rewrite). The release merge script merges
+      // `origin/dev`, so the doc commit must land there before the merge.
+      run(['push', 'origin', 'HEAD:refs/heads/dev']);
+      return { ref: 'refs/heads/dev' };
+    },
+  };
+}
+
+/**
+ * Extract the item's Key Files paths (its code surface) from the description.
+ *
+ * @param {object} item - Work item with a `description`.
+ * @returns {string[]} Paths from the `## Key Files` section.
+ */
+function extractKeyFiles(item) {
+  const description = typeof item?.description === 'string' ? item.description : '';
+  const match = description.match(/^##\s*Key Files\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im);
+  if (!match) return [];
+  return match[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('- ') || line.startsWith('* '))
+    .map((line) => line.replace(/^[-*]\s+/, '').replace(/`/g, '').trim())
+    .map((line) => line.split(/\s+/)[0])
+    .filter(Boolean);
+}
+
+/**
+ * Map an item's Key Files paths to capability ids (`skill:<name>`,
+ * `command:<name>`, `script:<name>`) so the completeness verdicts can be
+ * matched by capability rather than by prose.
+ *
+ * @param {string[]} keyFiles - Paths from the `## Key Files` section.
+ * @returns {Set<string>} Capability ids.
+ */
+function capabilityIdsForKeyFiles(keyFiles) {
+  const ids = new Set();
+  for (const file of keyFiles) {
+    const skill = file.match(/^skill\/([^/]+)\//);
+    if (skill) ids.add(`skill:${skill[1]}`);
+    const command = file.match(/^command\/(?:.*\/)?([^/]+)\.md$/);
+    if (command) ids.add(`command:${command[1]}`);
+    const script = file.match(/^scripts\/([^/.]+)\.[a-z]+$/);
+    if (script) ids.add(`script:${script[1]}`);
+  }
+  return ids;
+}
+
+/**
+ * Lower-cased searchable text of a work item (title, description, impact,
+ * acceptance criteria) used for capability word-matching. Deliberately never
+ * includes the docs themselves.
+ *
+ * @param {object} item - Work item.
+ * @returns {string} Haystack text.
+ */
+function itemHaystack(item) {
+  const parts = [
+    item?.title,
+    item?.description,
+    item?.impact,
+    Array.isArray(item?.acceptanceCriteria) ? item.acceptanceCriteria.join(' ') : '',
+  ];
+  return parts.filter((p) => typeof p === 'string').join('\n').toLowerCase();
+}
+
+/**
+ * Classify obviously exempt items (chore/dependency bumps, pure internal
+ * refactor tasks) so they are recorded `not-applicable` with a reason rather
+ * than blocking.
+ *
+ * @param {object} item - Work item.
+ * @returns {string|null} Exemption reason, or `null` when not obviously exempt.
+ */
+function isObviouslyExempt(item) {
+  const type = String(item?.issueType ?? '').toLowerCase();
+  if (type === 'chore') {
+    return 'chore item (dependency bump / maintenance) with no user-visible capability';
+  }
+  const title = String(item?.title ?? '').toLowerCase();
+  if (type === 'task' && /\b(refactor|internal cleanup|dependency bump|chore)\b/.test(title)) {
+    return 'pure internal refactor/maintenance task with no user-visible capability';
+  }
+  return null;
+}
+
+/** Maximum documentation link hops from `README.md` (doc-review layout rule). */
+export const MAX_DOC_LINK_HOPS = 2;
+
+/**
+ * Extract an explicit `## Documentation` declaration from an item description.
+ *
+ * List entries are repo-relative documentation paths with an optional
+ * `#anchor` (e.g. `- docs/Guide.md#section`). Absence of the section returns
+ * `{ present: false, refs: [] }`; when present the declaration is
+ * authoritative for the item's documentation evidence.
+ *
+ * @param {object} item - Work item carrying a `description`.
+ * @returns {{present: boolean, refs: Array<{raw: string, path: string,
+ *   anchor: string|null}>}} Parsed declaration.
+ */
+export function extractDocumentationRefs(item) {
+  const description = typeof item?.description === 'string' ? item.description : '';
+  const match = description.match(
+    /^##\s*Documentation\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im,
+  );
+  if (!match) return { present: false, refs: [] };
+  const refs = match[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('- ') || line.startsWith('* '))
+    .map((raw) => {
+      const entry = raw.replace(/^[-*]\s+/, '').trim();
+      // A backtick-quoted entry keeps paths with spaces intact; unquoted
+      // entries fall back to the first whitespace-separated token.
+      const quoted = entry.match(/^`([^`]+)`/);
+      const token = quoted ? quoted[1].trim() : (entry.replace(/`/g, '').split(/\s+/)[0] || '');
+      const [pathPart, ...anchorParts] = token.split('#');
+      const path = pathPart.replace(/^\.\//, '').trim();
+      const anchor = anchorParts.length
+        ? anchorParts.join('#').trim().replace(/^#/, '').toLowerCase()
+        : null;
+      return { raw: entry, path, anchor: anchor || null };
+    })
+    .filter((ref) => ref.raw.length > 0);
+  return { present: true, refs };
+}
+
+/**
+ * Validate a declared documentation entry set against the doc-review link
+ * graph (reachable documents with their headings and hop distance).
+ *
+ * @param {{present: boolean, refs: Array<object>}} declaration - Parsed declaration.
+ * @param {Array<object>} nodes - Link-graph nodes (`path`, `hop`, `headings`).
+ * @returns {object} Evidence in the assessor shape.
+ */
+export function assessDeclaredDocumentation(declaration, nodes) {
+  if (!declaration || declaration.refs.length === 0) {
+    return {
+      verdict: 'missing',
+      reason: 'empty ## Documentation section; list at least one reachable '
+        + 'documentation path (e.g. - docs/Guide.md#section)',
+    };
+  }
+  const nodeByPath = new Map((nodes || []).map((node) => [node.path, node]));
+  const problems = [];
+  const valid = [];
+  for (const ref of declaration.refs) {
+    if (!ref.path) {
+      problems.push(`"${ref.raw}" is not a documentation path`);
+      continue;
+    }
+    if (ref.path.startsWith('/') || ref.path.split('/').includes('..')) {
+      problems.push(`"${ref.path}" must be a repo-relative path without ".."`);
+      continue;
+    }
+    const node = nodeByPath.get(ref.path);
+    if (!node) {
+      problems.push(`${ref.path} is not reachable from README.md`);
+      continue;
+    }
+    const hop = Number.isInteger(node.hop) ? node.hop : null;
+    if (hop === null || hop > MAX_DOC_LINK_HOPS) {
+      problems.push(
+        `${ref.path} is ${hop === null ? 'an unknown number of' : hop} link hops `
+        + `from README.md (max ${MAX_DOC_LINK_HOPS})`,
+      );
+      continue;
+    }
+    const headings = Array.isArray(node.headings) ? node.headings : [];
+    let heading = null;
+    if (ref.anchor) {
+      heading = headings.find(
+        (h) => String(h.anchor || '').toLowerCase() === ref.anchor,
+      ) || null;
+      if (!heading) {
+        problems.push(`${ref.path}#${ref.anchor} has no matching heading anchor`);
+        continue;
+      }
+    } else {
+      heading = headings.length ? headings[0] : null;
+    }
+    valid.push({
+      path: ref.path,
+      heading: heading ? heading.text : null,
+      anchor: heading ? (heading.anchor || null) : null,
+    });
+  }
+  if (problems.length > 0) {
+    return {
+      verdict: 'missing',
+      reason: `declared documentation entry invalid: ${problems.join('; ')}`,
+    };
+  }
+  const first = valid[0];
+  return {
+    verdict: 'documented',
+    docFile: first.path,
+    heading: first.heading,
+    anchor: first.anchor,
+    reason: 'declared documentation entry reachable from README.md '
+      + `(${valid.map((entry) => entry.path).join(', ')})`,
+  };
+}
+
+/**
+ * Run the doc-review skill's completeness stage in report-only mode and return
+ * its capability verdicts plus the reachable link-graph nodes (used to
+ * validate declared `## Documentation` entries). Read-only: never mutates the
+ * repo or the worklog.
+ *
+ * @param {string} projectRoot - Project root directory.
+ * @returns {{verdicts: Array<object>, nodes: Array<object>}} Completeness evidence.
+ */
+function loadCompletenessReport(projectRoot) {
+  const output = execFileSync('python3', [
+    DOC_REVIEW_SCRIPT,
+    '--root', projectRoot,
+    '--report-only',
+    '--stages', 'completeness',
+    '--json',
+  ], {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const report = parseStdoutJson(output);
+  return {
+    verdicts: report?.completeness?.verdicts ?? [],
+    nodes: report?.link_graph?.nodes ?? [],
+  };
+}
+
+/**
+ * Normalise a completeness verdict and its evidence into the assessor's
+ * `{ verdict, docFile, heading, anchor, reason }` evidence shape.
+ *
+ * @param {object} verdict - Completeness verdict from the doc-review stage.
+ * @returns {object} Normalised evidence.
+ */
+function normalizeEvidence(verdict) {
+  const ev = verdict && typeof verdict.evidence === 'object' && verdict.evidence
+    ? verdict.evidence
+    : {};
+  return {
+    verdict: verdict.verdict,
+    docFile: ev.file ?? null,
+    heading: ev.heading ?? null,
+    anchor: ev.anchor ?? null,
+    reason: verdict.reason ?? '',
+  };
+}
+
+/**
+ * Default completeness assessor: consumes the doc-review completeness stage
+ * (cached per gate run) and maps the item's shipped surface (Key Files and
+ * title/description/ACs, never the docs) onto the matching capability
+ * verdicts.
+ */
+function defaultAssessCompleteness(
+  item,
+  { projectRoot, cache, loadReport = loadCompletenessReport },
+) {
+  // An explicit `## Documentation` declaration is authoritative: it is
+  // validated against the link graph and an invalid declaration blocks even
+  // when the item's prose incidentally matches a documented capability name.
+  const declaration = extractDocumentationRefs(item);
+  if (declaration.present) {
+    if (cache && !cache.report) cache.report = loadReport(projectRoot);
+    return assessDeclaredDocumentation(declaration, cache?.report?.nodes ?? []);
+  }
+
+  const keyFiles = extractKeyFiles(item);
+  const capIds = capabilityIdsForKeyFiles(keyFiles);
+  const haystack = itemHaystack(item);
+
+  if (cache && !cache.report) {
+    cache.report = loadReport(projectRoot);
+  }
+  const verdicts = cache?.report?.verdicts ?? [];
+
+  const wordMatch = (name) => {
+    const lower = String(name || '').toLowerCase();
+    if (lower.length < 3) return false;
+    return new RegExp(`\\b${lower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(haystack);
+  };
+  const matched = verdicts.filter((v) => (
+    capIds.has(v.id)
+    || wordMatch(v.name)
+    || (v.source && keyFiles.includes(v.source))
+  ));
+
+  if (matched.length === 0) {
+    const exemptReason = isObviouslyExempt(item);
+    if (exemptReason) return { verdict: 'not-applicable', reason: exemptReason };
+    return {
+      verdict: 'missing',
+      reason: 'no documentation reachable from README.md matches this item\'s '
+        + 'shipped capability surface'
+        + (keyFiles.length ? ` (Key Files: ${keyFiles.join(', ')})` : ''),
+    };
+  }
+
+  if (matched.every((v) => v.verdict === 'not-applicable')) {
+    const first = matched[0];
+    return { verdict: 'not-applicable', reason: first.reason || 'explicitly exempt' };
+  }
+  if (matched.every((v) => v.verdict === 'documented')) {
+    return normalizeEvidence(matched[0]);
+  }
+  const blockingHit = matched.find((v) => v.verdict === 'missing')
+    || matched.find((v) => v.verdict === 'partial');
+  if (blockingHit) {
+    if (matched.length === 1) return normalizeEvidence(blockingHit);
+    const reason = matched
+      .map((v) => `${v.name}: ${v.verdict}${v.reason ? ` (${v.reason})` : ''}`)
+      .join('; ');
+    return { ...normalizeEvidence(blockingHit), reason };
+  }
+  return normalizeEvidence(matched[0]);
+}
+
+/**
+ * Default doc-review editing-pass invoker: runs the doc-review skill in
+ * `--release` mode (its single release-authorised exception) and returns the
+ * report's change/commit/work-item fields.
+ */
+function defaultRunDocReview({ projectRoot, model, env = process.env }) {
+  let stdout;
+  try {
+    stdout = execFileSync('python3', [
+      DOC_REVIEW_SCRIPT,
+      '--release',
+      '--json',
+      '--root', projectRoot,
+      ...(model ? ['--model', model] : []),
+    ], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+      env,
+    });
+  } catch (err) {
+    const detail = [err.stderr, err.stdout]
+      .filter(Boolean)
+      .map((s) => String(s).trim())
+      .filter(Boolean)
+      .join('\n');
+    throw new Error(
+      `Documentation review pass failed${detail ? `: ${detail}` : `: ${err.message}`}`,
+    );
+  }
+  const report = parseStdoutJson(stdout);
+  return {
+    changed: Boolean(report.changed),
+    changed_files: report.changed_files ?? [],
+    commit: report.commit ?? null,
+    work_item: report.work_item ?? null,
+  };
+}
+
+/**
+ * Run the release documentation gate.
+ *
+ * @param {object} [options]
+ * @param {string|null} [options.version] - Release version (for the editing pass).
+ * @param {string} [options.projectRoot] - Project root directory.
+ * @param {() => Array<object>} [options.getCandidateItemsFn] - Candidate query.
+ * @param {(item: object) => object|Promise<object>} [options.assessCompleteness] - Per-item assessor.
+ * @param {(args: object) => object|Promise<object>} [options.runDocReview] - Editing-pass invoker.
+ * @param {object} [options.worklog] - Worklog boundary.
+ * @param {object} [options.git] - Git boundary.
+ * @param {string|null} [options.model] - Author model override.
+ * @param {NodeJS.ProcessEnv} [options.env] - Environment.
+ * @param {boolean} [options.skipDocReview] - Emergency-only bypass.
+ * @param {(message: string) => void} [options.logWarning] - Warning sink.
+ * @returns {Promise<object>} Gate result: `ok`, `exitCode`, `verdicts`,
+ *   `hasBlockingItems`, `changed`, `changedFiles`, `commitHash`, `workItemId`
+ *   and `pushed` (plus `error`/`message` on failure, `skipped`/`warning` on the
+ *   `--skip-doc-review` bypass).
+ */
+export async function runDocGate(options = {}) {
+  const {
+    version = null,
+    projectRoot = process.cwd(),
+    getCandidateItemsFn = getCandidateItems,
+    assessCompleteness,
+    loadCompletenessReportFn = loadCompletenessReport,
+    runDocReview,
+    worklog = defaultWorklogBoundary(),
+    git = defaultGitBoundary(projectRoot),
+    model = null,
+    env = process.env,
+    skipDocReview = false,
+    logWarning = (message) => console.warn(message),
+  } = options;
+
+  const failure = (extra) => ({
+    ok: false,
+    exitCode: DOC_GATE_EXIT_CODE,
+    verdicts: [],
+    hasBlockingItems: true,
+    changed: false,
+    changedFiles: [],
+    commitHash: null,
+    workItemId: null,
+    ...extra,
+  });
+
+  if (skipDocReview) {
+    const warning = '⚠️  WARNING: --skip-doc-review is an emergency-only escape; '
+      + 'the release documentation gate (per-item validation and the doc-review '
+      + 'editing pass) is bypassed.';
+    logWarning(warning);
+    return {
+      ok: true,
+      exitCode: 0,
+      verdicts: [],
+      hasBlockingItems: false,
+      changed: false,
+      changedFiles: [],
+      commitHash: null,
+      workItemId: null,
+      skipped: true,
+      warning,
+      message: warning,
+    };
+  }
+
+  const resolvedModel = resolveAuthorModel({ model, env });
+  const guardedWorklog = guardWorklogImmutability(worklog);
+  const cache = { report: null };
+  const assess = assessCompleteness
+    ?? ((item) => defaultAssessCompleteness(item, {
+      projectRoot,
+      cache,
+      loadReport: loadCompletenessReportFn,
+    }));
+  const invokeDocReview = runDocReview ?? ((args) => defaultRunDocReview(args));
+
+  try {
+    let rawItems;
+    try {
+      rawItems = getCandidateItemsFn() || [];
+    } catch (err) {
+      return failure({
+        error: err.message,
+        message: `Documentation gate failed: could not query release candidates: ${err.message}`,
+      });
+    }
+
+    const items = [];
+    for (const raw of rawItems) {
+      let item = raw;
+      if (item && item.description === undefined && guardedWorklog
+        && typeof guardedWorklog.get === 'function') {
+        try {
+          const detail = guardedWorklog.get(item.id);
+          if (detail && typeof detail === 'object') {
+            item = { ...item, ...detail, id: item.id };
+          }
+        } catch {
+          // Keep the projected item; assessment fails closed without detail.
+        }
+      }
+      items.push(item);
+    }
+
+    const initialVerdicts = [];
+    for (const item of items) {
+      const evidence = await assess(item);
+      initialVerdicts.push(classifyItemVerdict(item, evidence));
+    }
+
+    const gaps = initialVerdicts.filter((v) => v.blocking);
+    let changed = false;
+    let changedFiles = [];
+    let commitHash = null;
+    let workItemId = null;
+
+    if (gaps.length > 0) {
+      const reviewResult = await invokeDocReview({
+        version,
+        gaps,
+        model: resolvedModel,
+        env,
+        worklog: guardedWorklog,
+        git,
+        projectRoot,
+      }) || {};
+      changed = Boolean(reviewResult.changed);
+      changedFiles = reviewResult.changed_files ?? [];
+      commitHash = reviewResult.commit?.hash ?? null;
+      workItemId = reviewResult.work_item?.id ?? null;
+      // Docs may have changed: re-read completeness evidence before re-validating.
+      cache.report = null;
+    }
+
+    const finalVerdicts = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      const initial = initialVerdicts[i];
+      if (!initial.blocking) {
+        finalVerdicts.push(initial);
+        continue;
+      }
+      const evidence = await assess(item);
+      finalVerdicts.push(classifyItemVerdict(item, evidence));
+    }
+
+    const blockingVerdicts = finalVerdicts.filter((v) => v.blocking);
+    if (blockingVerdicts.length > 0) {
+      const detail = blockingVerdicts
+        .map((v) => `${v.id}: ${v.verdict}${v.reason ? ` — ${v.reason}` : ''}`)
+        .join('; ');
+      return {
+        ok: false,
+        exitCode: DOC_GATE_EXIT_CODE,
+        verdicts: finalVerdicts,
+        hasBlockingItems: true,
+        changed,
+        changedFiles,
+        commitHash,
+        workItemId,
+        error: detail,
+        message: 'Documentation gate failed: per-item documentation validation is not satisfied.',
+      };
+    }
+
+    let pushed = false;
+    if (changed && commitHash) {
+      if (!git || typeof git.pushToDev !== 'function') {
+        throw new Error(
+          'Documentation commit was created but the git boundary cannot push it to dev',
+        );
+      }
+      git.pushToDev(commitHash);
+      pushed = true;
+    }
+
+    return {
+      ok: true,
+      exitCode: 0,
+      verdicts: finalVerdicts,
+      hasBlockingItems: false,
+      changed,
+      changedFiles,
+      commitHash,
+      workItemId,
+      pushed,
+    };
+  } catch (err) {
+    return failure({
+      error: err.message,
+      message: `Documentation gate failed: ${err.message}`,
+    });
+  }
+}

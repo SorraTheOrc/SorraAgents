@@ -593,6 +593,7 @@ class TestJsonReport:
             "recommendation",
             "applied",
             "remaining",
+            "total_token_savings",
         }
         assert payload["summary"]["total"] == len(payload["findings"]) == 3
         assert payload["summary"]["safe"] == 3
@@ -610,6 +611,7 @@ class TestJsonReport:
             "text",
             "proposed_text",
             "rationale",
+            "token_savings",
             "requires_approval",
             "action",
             "spans",
@@ -1069,7 +1071,7 @@ class TestIntegrationLifecycle:
         assert payload["dry_run"] is True
         assert {finding["kind"] for finding in payload["findings"]} == {
             lint_skills.KIND_DUPLICATE,
-            lint_skills.KIND_NEAR_DUPLICATE,
+            lint_skills.KIND_DOCUMENTED_ELSEWHERE,
             lint_skills.KIND_NONESSENTIAL_ID,
             lint_skills.KIND_WORKFLOW_COMMENT,
         }
@@ -1085,7 +1087,7 @@ class TestIntegrationLifecycle:
         assert result["dry_run"] is False
         assert result["summary"]["applied"] > 0
         assert {finding["kind"] for finding in result["findings"]} == {
-            lint_skills.KIND_NEAR_DUPLICATE
+            lint_skills.KIND_DOCUMENTED_ELSEWHERE
         }
 
         after = _snapshot(root)
@@ -1160,3 +1162,732 @@ class TestSkillMdSelfConsistency:
         payload = json.loads(result.stdout)
         assert payload["findings"] == []
         assert payload["summary"]["total"] == 0
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Context-size focus: documented elsewhere, template sections, code blocks,
+# commented-out code, body-description duplicates, reference-doc creep and
+# per-finding token-savings estimates
+#
+# Work item: SA-0MX2FKL9P002FXBL — "Extend skill-linter to shrink SKILL.md
+# bodies (context-size focus)".
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class TestDocumentedElsewhere:
+    def test_verbatim_block_shared_with_agents_global_is_a_safe_pointer(self):
+        documents = {
+            "AGENTS_GLOBAL.md": _doc(
+                "# Global rules", "", "## Tool output budget", "", *DUP_BLOCK, ""
+            ),
+            "skill/alpha/SKILL.md": _doc("# Alpha", "", "## Usage", "", *DUP_BLOCK, ""),
+        }
+
+        findings = lint_skills.scan_documents(documents)
+        documented = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_DOCUMENTED_ELSEWHERE
+        ]
+
+        assert len(documented) == 1
+        finding = documented[0]
+        assert finding.fix_class == lint_skills.FIX_SAFE
+        assert [span.path for span in finding.spans] == ["skill/alpha/SKILL.md"]
+        assert finding.spans[0].text == DUP_TEXT
+        assert finding.proposed_text == (
+            "> See AGENTS_GLOBAL.md §Tool output budget"
+        )
+        assert finding.token_savings > 0
+        # The cross-document duplicate is explained by the pointer finding.
+        assert not [
+            item for item in findings if item.kind == lint_skills.KIND_DUPLICATE
+        ]
+
+    def test_block_shared_with_another_skill_body_targets_the_first_skill(self):
+        documents = {
+            "skill/alpha/SKILL.md": _doc("# Alpha", "", "## Shared", "", *DUP_BLOCK, ""),
+            "skill/beta/SKILL.md": _doc("# Beta", "", "## Shared", "", *DUP_BLOCK, ""),
+        }
+
+        findings = lint_skills.find_documented_elsewhere(documents)
+
+        assert len(findings) == 1
+        assert findings[0].fix_class == lint_skills.FIX_SAFE
+        assert findings[0].spans[0].path == "skill/beta/SKILL.md"
+        assert findings[0].proposed_text == (
+            "> See skill/alpha/SKILL.md §Shared"
+        )
+
+    def test_near_verbatim_cross_document_block_is_a_recommendation(self):
+        variant = (
+            DUP_BLOCK[0],
+            "It normalises indentation before comparing every candidate window.",
+            DUP_BLOCK[2],
+        )
+        documents = {
+            "AGENTS.md": _doc("# Rules", "", "## Budget", "", *DUP_BLOCK, ""),
+            "skill/alpha/SKILL.md": _doc("# Alpha", "", "## Usage", "", *variant, ""),
+        }
+
+        findings = lint_skills.scan_documents(documents)
+        documented = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_DOCUMENTED_ELSEWHERE
+        ]
+
+        assert len(documented) == 1
+        finding = documented[0]
+        assert finding.fix_class == lint_skills.FIX_RECOMMENDATION
+        assert finding.spans[0].text == "\n".join(variant)
+        assert finding.proposed_text == "> See AGENTS.md §Budget"
+        assert "similarity" in finding.rationale
+        # Recommendation class is never auto-applied.
+        assert lint_skills.apply_safe_fixes(documents, findings) == {}
+
+    def test_apply_replaces_an_unchanged_copy_with_the_pointer(self, tmp_path, capsys):
+        root = _make_repo(
+            tmp_path,
+            {
+                "AGENTS_GLOBAL.md": _doc(
+                    "# Global rules", "", "## Tool output budget", "", *DUP_BLOCK, ""
+                ),
+                "skill/alpha/SKILL.md": _doc(
+                    "# Alpha", "", "## Usage", "", *DUP_BLOCK, ""
+                ),
+            },
+        )
+
+        code, out, _ = _run_cli(capsys, "--root", root, "--apply", "--json")
+
+        payload = json.loads(out)
+        assert code == lint_skills.EXIT_CLEAN
+        assert payload["summary"]["applied"] >= 1
+        cleaned = _read(root, "skill/alpha/SKILL.md")
+        assert "> See AGENTS_GLOBAL.md §Tool output budget" in cleaned
+        assert DUP_BLOCK[0] not in cleaned
+        assert DUP_BLOCK[0] in _read(root, "AGENTS_GLOBAL.md")
+
+
+class TestTemplateSection:
+    TEMPLATE_BODY = (
+        "- Trigger one runs the alpha workflow for the operator.",
+        "- Trigger two runs the alpha hygiene checks across skills.",
+        "- Trigger three deduplicates the skill documents in the repository.",
+    )
+
+    def _tree(self) -> dict[str, str]:
+        return {
+            f"skill/{name}/SKILL.md": _doc(
+                f"# {name.title()} skill",
+                "",
+                "## Triggers",
+                "",
+                *self.TEMPLATE_BODY,
+                "",
+                "## Usage",
+                "",
+                f"The {name} instruction is unique to this skill.",
+            )
+            for name in ("alpha", "beta", "gamma")
+        }
+
+    def test_repeated_section_under_one_heading_is_flagged_for_each_skill(self):
+        findings = [
+            finding
+            for finding in lint_skills.scan_documents(self._tree())
+            if finding.kind == lint_skills.KIND_TEMPLATE_SECTION
+        ]
+
+        assert len(findings) == 3
+        assert {finding.fix_class for finding in findings} == {
+            lint_skills.FIX_RECOMMENDATION
+        }
+        for finding in findings:
+            assert finding.proposed_text == (
+                "> See skill/shared/triggers.md §Triggers"
+            )
+            assert "3 skills" in finding.rationale
+            assert finding.token_savings > 0
+            assert finding.spans[0].text.startswith("## Triggers")
+
+    def test_section_requires_the_configured_number_of_skills(self):
+        tree = self._tree()
+        two_skills = {
+            "skill/alpha/SKILL.md": tree["skill/alpha/SKILL.md"],
+            "skill/beta/SKILL.md": tree["skill/beta/SKILL.md"],
+        }
+
+        assert (
+            lint_skills.find_template_sections(two_skills) == []
+        )
+        findings = lint_skills.find_template_sections(
+            two_skills, template_min_skills=2
+        )
+        assert len(findings) == 2
+
+    def test_sections_already_pointing_at_a_shared_doc_are_not_flagged(self):
+        documents = {}
+        for name in ("alpha", "beta", "gamma"):
+            documents[f"skill/{name}/SKILL.md"] = _doc(
+                f"# {name.title()}",
+                "",
+                "## Triggers",
+                "",
+                "See skill/shared/skill-boilerplate.md for the trigger contract.",
+                "Second boilerplate line explaining the shared trigger contract.",
+                "Third boilerplate line explaining the shared trigger contract.",
+            )
+
+        assert lint_skills.find_template_sections(documents) == []
+
+    def test_cli_flag_controls_the_skills_threshold(self, tmp_path, capsys):
+        tree = self._tree()
+        root = _make_repo(
+            tmp_path,
+            {
+                "skill/alpha/SKILL.md": tree["skill/alpha/SKILL.md"],
+                "skill/beta/SKILL.md": tree["skill/beta/SKILL.md"],
+            },
+        )
+
+        _, out, _ = _run_cli(
+            capsys, "--root", root, "--json", "--template-min-skills", "2"
+        )
+        payload = json.loads(out)
+        template_kinds = [
+            entry["kind"]
+            for entry in payload["findings"]
+            if entry["kind"] == lint_skills.KIND_TEMPLATE_SECTION
+        ]
+        assert len(template_kinds) == 2
+
+        code, _, err = _run_cli(
+            capsys, "--root", root, "--template-min-skills", "1"
+        )
+        assert code == lint_skills.EXIT_ERROR
+        assert "template_min_skills" in err
+
+
+class TestOversizedCodeBlock:
+    def test_code_block_over_the_threshold_is_a_recommendation(self):
+        text = _doc(
+            "# Alpha",
+            "",
+            "## Scripts",
+            "",
+            "```bash",
+            'echo "processing step one of the workflow"',
+            'echo "processing step two of the workflow"',
+            'echo "processing step three of the workflow"',
+            "```",
+        )
+        documents = {"skill/alpha/SKILL.md": text}
+
+        assert lint_skills.find_oversized_code_blocks(documents) == []
+        findings = lint_skills.find_oversized_code_blocks(
+            documents, max_code_lines=2
+        )
+
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.fix_class == lint_skills.FIX_RECOMMENDATION
+        assert (finding.spans[0].start_line, finding.spans[0].end_line) == (5, 9)
+        assert finding.spans[0].text.startswith("```bash")
+        assert "scripts/" in finding.proposed_text
+        assert "--max-code-lines=2" in finding.rationale
+        assert finding.token_savings > 0
+        assert lint_skills.apply_safe_fixes(documents, findings) == {}
+
+    def test_block_at_exactly_the_threshold_is_clean(self):
+        text = _doc("# Alpha", "", "```bash", "echo one", "echo two", "```")
+
+        assert (
+            lint_skills.find_oversized_code_blocks(
+                {"skill/alpha/SKILL.md": text}, max_code_lines=2
+            )
+            == []
+        )
+
+    def test_cli_flag_sets_the_code_block_threshold(self, tmp_path, capsys):
+        root = _make_repo(
+            tmp_path,
+            {
+                "skill/alpha/SKILL.md": _doc(
+                    "# Alpha",
+                    "",
+                    "```bash",
+                    "echo one",
+                    "echo two",
+                    "echo three",
+                    "```",
+                )
+            },
+        )
+
+        _, out, _ = _run_cli(
+            capsys, "--root", root, "--json", "--max-code-lines", "2"
+        )
+        kinds = {entry["kind"] for entry in json.loads(out)["findings"]}
+        assert kinds == {lint_skills.KIND_OVERSIZED_CODE_BLOCK}
+
+        code, _, err = _run_cli(capsys, "--root", root, "--max-code-lines", "0")
+        assert code == lint_skills.EXIT_ERROR
+        assert "max_code_lines" in err
+
+
+class TestCommentedOutCode:
+    def test_contiguous_commented_out_code_is_one_recommendation(self):
+        text = _doc(
+            "# Alpha",
+            "",
+            "Run the real instruction.",
+            "",
+            '# print("debug")',
+            "# if x == 1:",
+            "echo done",
+        )
+        documents = {"skill/alpha/SKILL.md": text}
+
+        findings = lint_skills.find_commented_out_code(documents)
+
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.fix_class == lint_skills.FIX_RECOMMENDATION
+        assert (finding.spans[0].start_line, finding.spans[0].end_line) == (5, 6)
+        assert finding.proposed_text == ""
+        assert finding.token_savings > 0
+        assert lint_skills.apply_safe_fixes(documents, findings) == {}
+
+    def test_headings_prose_comments_and_fenced_code_are_not_flagged(self):
+        text = _doc(
+            "# Alpha",
+            "",
+            "## Workflow for agents",
+            "",
+            "# see the docs for details about this workflow",
+            "",
+            "```python",
+            "# print('real code comment inside a fence')",
+            "x = 1",
+            "```",
+        )
+
+        assert lint_skills.find_commented_out_code(
+            {"skill/alpha/SKILL.md": text}
+        ) == []
+
+
+class TestBodyDescriptionDuplicate:
+    DESCRIPTION = (
+        "Scan the repository for duplicated prose and report every finding "
+        "with context and rationale."
+    )
+
+    def test_verbatim_description_restated_in_first_paragraph_is_safe(self):
+        text = _doc(
+            "---",
+            "name: alpha",
+            f'description: "{self.DESCRIPTION}"',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            self.DESCRIPTION,
+            "",
+            "Real instruction for the operator.",
+        )
+        documents = {"skill/alpha/SKILL.md": text}
+
+        findings = lint_skills.find_body_description_duplicates(documents)
+
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.fix_class == lint_skills.FIX_SAFE
+        assert (finding.spans[0].start_line, finding.spans[0].end_line) == (8, 8)
+        assert finding.spans[0].text == self.DESCRIPTION
+        assert finding.proposed_text == ""
+        assert finding.token_savings == lint_skills.estimate_tokens(
+            len(self.DESCRIPTION)
+        )
+        cleaned = lint_skills.apply_safe_fixes(documents, findings)
+        # Only the frontmatter copy of the description survives.
+        assert cleaned["skill/alpha/SKILL.md"].count(self.DESCRIPTION) == 1
+        assert f'description: "{self.DESCRIPTION}"' in cleaned["skill/alpha/SKILL.md"]
+        assert "Real instruction for the operator." in cleaned["skill/alpha/SKILL.md"]
+
+    def test_near_verbatim_restatement_is_also_safe(self):
+        near = self.DESCRIPTION.replace("rationale", "recommendations")
+        text = _doc(
+            "---",
+            "name: alpha",
+            f'description: "{self.DESCRIPTION}"',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            near,
+        )
+
+        findings = lint_skills.find_body_description_duplicates(
+            {"skill/alpha/SKILL.md": text}
+        )
+
+        assert len(findings) == 1
+        assert findings[0].fix_class == lint_skills.FIX_SAFE
+        assert "near-verbatim" in findings[0].rationale
+
+    def test_unrelated_first_paragraph_and_missing_frontmatter_are_clean(self):
+        unrelated = _doc(
+            "---",
+            "name: alpha",
+            f'description: "{self.DESCRIPTION}"',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            "Operators invoke this skill to inspect build logs and exit codes.",
+        )
+        no_frontmatter = _doc("# Alpha", "", self.DESCRIPTION)
+
+        assert (
+            lint_skills.find_body_description_duplicates(
+                {"skill/alpha/SKILL.md": unrelated}
+            )
+            == []
+        )
+        assert (
+            lint_skills.find_body_description_duplicates(
+                {"skill/alpha/SKILL.md": no_frontmatter}
+            )
+            == []
+        )
+
+
+class TestReferenceDocCreep:
+    def test_body_block_already_in_the_reference_doc_is_flagged(self):
+        reference = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha reference",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        body = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        documents = {"skill/alpha/SKILL.md": body}
+
+        findings = lint_skills.scan_documents(
+            documents, reference_docs={"skill/alpha/SKILL.md": reference}
+        )
+        creep = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_REFERENCE_DOC_CREEP
+        ]
+
+        assert len(creep) == 1
+        finding = creep[0]
+        assert finding.fix_class == lint_skills.FIX_RECOMMENDATION
+        # Frontmatter is never flagged; only the body block.
+        assert finding.spans[0].start_line == 10
+        assert finding.spans[0].text == DUP_TEXT
+        assert "docs/dev/alpha-skill-reference.md" in finding.rationale
+        assert finding.proposed_text == ""
+        assert lint_skills.apply_safe_fixes(documents, findings) == {}
+
+    def test_reference_doc_is_a_side_read_outside_the_scan_scope(self, tmp_path):
+        body = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        root = _make_repo(
+            tmp_path,
+            {
+                "skill/alpha/SKILL.md": body,
+                "docs/dev/alpha-skill-reference.md": _doc(
+                    "# Alpha reference", "", "## Usage", "", *DUP_BLOCK, ""
+                ),
+            },
+        )
+
+        findings = lint_skills.scan_paths(root)
+        creep = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_REFERENCE_DOC_CREEP
+        ]
+
+        assert [finding.spans[0].path for finding in creep] == [
+            "skill/alpha/SKILL.md"
+        ]
+        # The side-read reference is never itself a scanned document.
+        assert {span.path for item in findings for span in item.spans} == {
+            "skill/alpha/SKILL.md"
+        }
+
+    def test_creep_bindings_are_per_document(self):
+        # Regression for B023: the creep-finding closure must bind the
+        # per-iteration body_start, path and skill name, so findings from
+        # documents with different frontmatter sizes stay correct.
+        reference = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha reference",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        body = _doc(
+            "---",
+            "name: alpha",
+            'description: "Docs for alpha."',
+            "---",
+            "",
+            "# Alpha",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        # Same body layout, but a longer frontmatter shifts body_start.
+        beta_reference = _doc(
+            "---",
+            "name: beta",
+            'description: "Docs for beta."',
+            "allowed-tools: Read",
+            "---",
+            "",
+            "# Beta reference",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        beta_body = _doc(
+            "---",
+            "name: beta",
+            'description: "Docs for beta."',
+            "allowed-tools: Read",
+            "---",
+            "",
+            "# Beta",
+            "",
+            "## Usage",
+            "",
+            *DUP_BLOCK,
+            "",
+        )
+        documents = {
+            "skill/alpha/SKILL.md": body,
+            "skill/beta/SKILL.md": beta_body,
+        }
+
+        findings = lint_skills.scan_documents(
+            documents,
+            reference_docs={
+                "skill/alpha/SKILL.md": reference,
+                "skill/beta/SKILL.md": beta_reference,
+            },
+        )
+        creep = [
+            finding
+            for finding in findings
+            if finding.kind == lint_skills.KIND_REFERENCE_DOC_CREEP
+        ]
+
+        assert len(creep) == 2
+        by_path = {finding.spans[0].path: finding for finding in creep}
+        alpha = by_path["skill/alpha/SKILL.md"]
+        beta = by_path["skill/beta/SKILL.md"]
+        # body_start differs by one frontmatter line, shifting every span.
+        assert alpha.spans[0].start_line == 10
+        assert beta.spans[0].start_line == 11
+        assert alpha.spans[0].end_line == 12
+        assert beta.spans[0].end_line == 13
+        assert alpha.spans[0].text == DUP_TEXT
+        assert beta.spans[0].text == DUP_TEXT
+        # Each finding names its own skill's reference doc.
+        assert "docs/dev/alpha-skill-reference.md" in alpha.rationale
+        assert "docs/dev/beta-skill-reference.md" in beta.rationale
+
+    def test_missing_reference_doc_reports_no_creep(self, tmp_path):
+        root = _make_repo(
+            tmp_path,
+            {
+                "skill/alpha/SKILL.md": _doc(
+                    "# Alpha", "", *DUP_BLOCK, "", "Unique instruction."
+                )
+            },
+        )
+
+        assert lint_skills.scan_paths(root) == []
+
+
+class TestTokenSavings:
+    def test_estimate_tokens_uses_chars_over_four(self):
+        assert lint_skills.CHARS_PER_TOKEN == 4
+        assert lint_skills.estimate_tokens(0) == 0
+        assert lint_skills.estimate_tokens(1) == 1
+        assert lint_skills.estimate_tokens(4) == 1
+        assert lint_skills.estimate_tokens(8) == 2
+        assert lint_skills.estimate_tokens(400) == 100
+        assert lint_skills.estimate_tokens(len(DUP_TEXT)) == max(
+            1, round(len(DUP_TEXT) / 4)
+        )
+
+    def test_every_finding_carries_savings_and_summary_totals_them(
+        self, tmp_path, capsys
+    ):
+        root = _make_repo(tmp_path, {"skill/alpha/SKILL.md": CLI_DOC})
+
+        _, out, _ = _run_cli(capsys, "--root", root, "--json")
+        payload = json.loads(out)
+
+        assert payload["findings"]
+        for entry in payload["findings"]:
+            assert isinstance(entry["token_savings"], int)
+            assert entry["token_savings"] > 0
+        assert payload["summary"]["total_token_savings"] == sum(
+            entry["token_savings"] for entry in payload["findings"]
+        )
+
+    def test_duplicate_savings_count_the_removed_copy(self):
+        documents = {
+            "skill/alpha/SKILL.md": _doc("# Alpha", "", *DUP_BLOCK, "", *DUP_BLOCK)
+        }
+
+        findings = lint_skills.find_duplicates(documents)
+
+        assert findings[0].token_savings == lint_skills.estimate_tokens(len(DUP_TEXT))
+
+    def test_nonessential_id_savings_reflect_the_tidied_line(self):
+        line = f"Tracking note for {WORK_ITEM_ID}."
+        documents = {"skill/alpha/SKILL.md": _doc("# Alpha", "", line)}
+
+        findings = lint_skills.find_nonessential_ids(documents)
+
+        assert findings[0].proposed_text == "Tracking note for."
+        assert findings[0].token_savings == (
+            lint_skills.estimate_tokens(len(line))
+            - lint_skills.estimate_tokens(len("Tracking note for."))
+        )
+
+    def test_text_report_prints_savings_and_orders_highest_yield_first(self):
+        long_span = lint_skills.Span("skill/alpha/SKILL.md", 10, 10, "x" * 400)
+        short_span = lint_skills.Span("skill/alpha/SKILL.md", 2, 2, "y" * 8)
+        findings = [
+            lint_skills.Finding(
+                kind=lint_skills.KIND_WORKFLOW_COMMENT,
+                fix_class=lint_skills.FIX_SAFE,
+                text="y" * 8,
+                spans=(short_span,),
+                rationale="short finding",
+                token_savings=2,
+                proposed_text="",
+            ),
+            lint_skills.Finding(
+                kind=lint_skills.KIND_WORKFLOW_COMMENT,
+                fix_class=lint_skills.FIX_SAFE,
+                text="x" * 400,
+                spans=(long_span,),
+                rationale="long finding",
+                token_savings=100,
+                proposed_text="",
+            ),
+        ]
+        report = lint_skills.build_report(findings, {}, root=".")
+
+        text = lint_skills.render_text_report(report)
+
+        assert text.index("skill/alpha/SKILL.md:10-10") < text.index(
+            "skill/alpha/SKILL.md:2-2"
+        )
+        assert "token savings: ~100 tokens" in text
+        assert "token savings: ~2 tokens" in text
+        assert "~102 tokens saved" in text
+        # JSON findings keep their deterministic (path, line, kind) order.
+        assert [entry["start_line"] for entry in report["findings"]] == [2, 10]
+
+    def test_all_detectors_are_deterministic_and_sorted(self):
+        documents = {
+            "skill/alpha/SKILL.md": _doc(
+                "---",
+                "name: alpha",
+                'description: "Alpha description."',
+                "---",
+                "",
+                "# Alpha",
+                "",
+                "## Triggers",
+                "",
+                "- Trigger one runs the alpha workflow for the operator.",
+                "- Trigger two runs the alpha hygiene checks across skills.",
+                "- Trigger three deduplicates the skill documents in the repository.",
+                "",
+                '# print("debug")',
+                "",
+            ),
+            **{
+                f"skill/{name}/SKILL.md": _doc(
+                    f"# {name.title()}",
+                    "",
+                    "## Triggers",
+                    "",
+                    "- Trigger one runs the alpha workflow for the operator.",
+                    "- Trigger two runs the alpha hygiene checks across skills.",
+                    "- Trigger three deduplicates the skill documents in the repository.",
+                    "",
+                )
+                for name in ("beta", "gamma")
+            },
+        }
+
+        first = [finding.to_dict() for finding in lint_skills.scan_documents(documents)]
+        second = [
+            finding.to_dict() for finding in lint_skills.scan_documents(documents)
+        ]
+
+        assert first == second
+        assert first == sorted(
+            first,
+            key=lambda item: (
+                item["spans"][0]["path"],
+                item["spans"][0]["start_line"],
+                item["kind"],
+            ),
+        )

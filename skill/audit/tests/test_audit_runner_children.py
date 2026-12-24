@@ -672,7 +672,8 @@ class TestChildVerdictReuseInParentAudits:
                 ar, "CHILD-1", verdict="Yes",
                 acs=[
                     ("CAC1: child criterion", "met", "child.py:1"),
-                    ("CAC2: child criterion", "adjusted", "child.py:2"),
+                    ("CAC2: child criterion", "adjusted",
+                     "child.py:2 — equivalent behaviour accepted as variance"),
                 ],
             ),
         }
@@ -693,7 +694,10 @@ class TestChildVerdictReuseInParentAudits:
         assert "content unchanged, no fresh audit performed" in report
         # Verdicts come from the child's OWN report table.
         assert "| 1 | CAC1: child criterion | met | child.py:1 |" in report
-        assert "| 2 | CAC2: child criterion | adjusted | child.py:2 |" in report
+        assert (
+            "| 2 | CAC2: child criterion | adjusted | child.py:2 — "
+            "equivalent behaviour accepted as variance |"
+        ) in report
 
     def test_reused_child_not_repersisted(self):
         """F2 AC5 (persistence hygiene): a reused child keeps its own
@@ -2455,7 +2459,6 @@ class TestGapMappedChildAuditReuse:
         """AC2 negative control: a legacy stored audit with NO v2
         fingerprint is not provably content-fresh, so the parent persists
         its pending child report exactly as before (backwards compatible)."""
-        ar = audit_runner
         persist_calls: list[tuple[str, str]] = []
         child = self._child("CHILD-1", stage="in_progress")
         legacy_raw = {

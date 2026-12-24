@@ -85,7 +85,9 @@ launch → prepare other work → **one completion-aware wait with progress** vi
 1. **Wait completion-aware** — `python3 ../../skill/shared/wait_for_job.py
    --pid <pid> --log <log> --timeout 10800 --interval 60 --message
    "audit <work-item-id>"` returns the moment the run exits (and emits a
-   timestamped heartbeat once a minute so the pane shows progress).
+   timestamped heartbeat once a minute so the pane shows progress). Here
+   `--pid` supplies the completion marker and `--log` merely tails output;
+   add `--pattern <regex>` to also complete on a log match.
 2. **Alive check** (between heartbeats, on interest) — `kill -0 <pid>`
    (exit 0 = still running).
 3. **Tail the log** — `tail -50 <log>` and look for the runner's stderr
@@ -451,7 +453,11 @@ one-for-one except `modified` ↔ `adjusted`, which both mean "implemented with
 acceptable variance from the original wording" (`AC_STATUS_TO_VERDICT` /
 `_table_status_to_verdict`). A `modified` row is reported under the audit's
 `adjusted` verdict, carrying its preserved `original_text` and the
-`justification` for the change.
+`justification` for the change. That mapping is unchanged by the
+verdict-boundary downgrade: a `modified` row with a non-trivial `justification`
+stays `adjusted`, while one whose justification is missing or restates its
+evidence is downgraded to `partial` exactly like any other unjustified
+`adjusted` verdict.
 
 **Reconciliation in the report.** When at least one criterion came from the
 table, the `## Acceptance Criteria Status` table gains a `Table status` column.
@@ -471,6 +477,87 @@ verdict. A prose (un-migrated) report keeps its historical layout byte-for-byte
 — the table-status column and the modified-criteria section appear only when
 table statuses exist.
 
+## Verdict boundary: one shared constant at five guidance sites (WL-0MXMGGPZC009V7RS AC1)
+
+The audit verdict sits on the pass/fail boundary: `partial` blocks closure,
+`adjusted` does not. A criterion whose stated requirement is **not literally
+satisfied** while its underlying intent is met takes `partial`; `adjusted` is
+permitted only when the audit emits an explicit variance justification for the
+difference that goes beyond a restatement of the evidence.
+
+**Single source of truth.** The rule is defined once in
+`audit_runner._VERDICT_BOUNDARY_RULE`, built from its two directional clauses
+`_VERDICT_BOUNDARY_RULE_PARTIAL` and `_VERDICT_BOUNDARY_RULE_ADJUSTED`. Every
+verdict-eliciting prompt interpolates that constant verbatim — no site copies
+the prose — and the prompt-contract test
+`skill/audit/tests/test_audit_runner_verdict_boundary.py` asserts the fragment
+is present at each site, so rewording the rule needs no test edit and dropping
+a site fails.
+
+**The five guidance sites** in `skill/audit/scripts/audit_runner.py`:
+
+- `_phase1_review_children_batched` — Phase 1 batched child screen;
+- `_phase1_review_child_acs` — Phase 1 per-child screen;
+- `_phase1_parent_screening` — Phase 1 parent screen;
+- `_run_batch_phase2` — Phase 2 batched deep analysis;
+- `_run_phase2_deep_analysis` — Phase 2 parent deep analysis.
+
+The rule is also stated for readers in `skill/audit/SKILL.md` § Report format
+→ Verdict guidance.
+
+**Assembler enforcement.** Because guidance still depends on model sampling,
+`_downgrade_unjustified_adjusted` rewrites an `adjusted` verdict whose
+justification is missing or merely restates its evidence to `partial` before
+ready-to-close is computed — see
+[Verdict-boundary downgrade](#verdict-boundary-downgrade-wl-0mxmggpzc009v7rs-ac2ac5).
+
+**Advisory re-audit diff.** After a forced or stale re-audit, a criterion whose
+verdict moved against the stored audit prints
+`Verdict changed vs previous audit:` on stderr and is recorded under
+`## Verdict Changes vs Previous Audit` in the report. The diff is advisory only
+and never changes `readyToClose`; the freshness gate still short-circuits an
+unchanged-content re-audit to the stored report, so the diff appears on the
+forced/stale path only.
+
+## Verdict-boundary downgrade (WL-0MXMGGPZC009V7RS AC2/AC5)
+
+The audit's pass/fail boundary is enforced by the assembler rather than left to
+model sampling: an `adjusted` verdict without a real variance justification is
+rewritten to `partial` before `Ready to close` is computed, so it blocks
+closure. `_downgrade_unjustified_adjusted` (with `_downgrade_child_ac_results`
+for nested child rows) is pure and deterministic: it returns marked copies
+(`verdict: "partial"`, `downgraded_from: "adjusted"`) and never mutates its
+input.
+
+**Predicate.** For a table-sourced row (`table_status == "modified"` or a
+`justification` key is present), the justification is the candidate and is
+compared against the row's `evidence`; for a prompt-sourced verdict, the
+`evidence` field is the candidate. The verdict stands only when the candidate,
+after stripping `file:line` citations, punctuation and case, is non-empty, does
+not merely restate the evidence, and does not echo the criterion text.
+Anything else — a missing or citation-only justification, or one that restates
+the evidence — downgrades to `partial` with `downgraded_from: "adjusted"` so
+the report can state the downgrade. An `adjusted` verdict whose justification
+stands remains acceptable variance and does **not** block closure.
+
+**Where it runs (before closure).** The downgrade is applied at the top of
+each assembler, before its ready-to-close computation:
+
+- `_assemble_issue_report` — the parent markdown report (parent and child AC
+  rows, via `_downgrade_child_ac_results`);
+- `_assemble_child_audit_report` — the child markdown report;
+- `_build_issue_json` — the `--json` payload (parent and child rows), so the
+  JSON `readyToClose` agrees with the markdown reports.
+
+**Report evidence.** A downgraded row stays visible in `## Variance Decisions`
+with Status `downgraded to partial` and the justification
+`downgraded to partial — no variance justification beyond the evidence`; its
+`## Acceptance Criteria Status` verdict reads `partial`. The section appears
+whenever a parent or child criterion is `adjusted` or was downgraded from one.
+A `modified` table row keeps its `adjusted` mapping and is subject to the same
+predicate: a missing or evidence-restating justification downgrades it exactly
+like any other unjustified `adjusted` verdict.
+
 ## Freshness Gate
 
 Short-circuits item-level audits when a recent, valid audit exists to avoid unnecessary model calls.
@@ -484,11 +571,104 @@ Short-circuits item-level audits when a recent, valid audit exists to avoid unne
 
    The accepted set is a **set, not a single value**, because it lets the two repositories ship the schema-2 → schema-3 transition in either order: a stored audit declaring either schema is validated with **that** schema's formula (never a mismatched comparison), and ContextHub's ``python3 -c`` probe consumes the JSON-serialisable forms (``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` → ``[2, 3]`` and the ``AUDIT_CONTENT_FINGERPRINT_PREFIXES`` dict), so neither repository's release order can wedge the other's gates. A declaration outside the set is rejected (fail-stale). **Schema 2 is retained only until ContextHub ships its schema-3 reader and is dropped by a later work item** — do not remove it from the set ahead of that. Both marker versions are accepted on read: ``Audit content fingerprint (v2): <hex>`` and ``Audit content fingerprint (v3): <hex>`` (``AUDIT_CONTENT_FINGERPRINT_PREFIXES``), while ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` tracks the newest accepted schema for freshly emitted lines. When ContextHub's schema-3 landing differs, follow the reconcile procedure in [Cross-repo byte parity](#cross-repo-byte-parity-sa-0mx1ur45p0052nan). The description already contains the acceptance criteria and the Key Files section, so both are covered by ``description_hash``; schema 3 additionally pins the AC rows and their statuses. The computation performs **zero git invocations** — it never calls the touched-file resolvers or any ``git`` subprocess — and no comment-derived input and no repository state are hashed. Re-auditing an item whose title and description are unchanged returns the existing report in seconds instead of re-running the pipeline. **Only a change to this item's own data invalidates freshness:** unrelated commits, working-tree churn, changes to files the item touched, comments (``wl comment add`` bumps ``updatedAt`` but not the fingerprint) and lifecycle-field changes never do.
 2. **Time gate (floor — legacy fallback):** audits persisted **without** a versioned (``v2``/``v3``) fingerprint — legacy reports carrying the unversioned ``Audit content fingerprint: <hex>`` line (deliberately ignored: their fingerprints were computed with superseded formulas and cannot be recomputed) or no fingerprint line at all — fall back to the 60s timestamp gate: compare ``auditedAt`` against ``updatedAt + 60s`` (plus the 30 s persistence-write tolerance, SA-0MTHC710X003ORZM). The fallback is deliberate fail-open: legacy reports are never turned into a silent mass re-audit wave by the version change itself.
-3. If fresh: prints ``Skipping: audit still fresh`` + existing report, exits code 0 **without** status lifecycle.
-4. If stale or error: falls through to normal full audit.
-5. ``--force`` bypasses the gate — both for the item being audited and, on a parent run, for child verdict reuse (LP-0MSQ32MF200675AR): ``--force`` re-audits every child instead of reusing stored verdicts.
+3. **Scope component (additive, outside the digest — WL-0MXMR0X9S002BMLC):** a stored audit is fresh only when the repository recorded in its persisted report is the repository the gate is now evaluating; the component is evaluated after the item-data comparison matches and is outside the content fingerprint. See *Scope component* below.
+4. If fresh: prints ``Skipping: audit still fresh`` + existing report, exits code 0 **without** status lifecycle.
+5. If stale or error: falls through to normal full audit.
+6. ``--force`` bypasses the gate — both for the item being audited and, on a parent run, for child verdict reuse (LP-0MSQ32MF200675AR): ``--force`` re-audits every child instead of reusing stored verdicts.
 
-**Fail-open:** `_compute_content_fingerprint` returns ``None`` — and the pipeline re-runs — only when the work item cannot be fetched (``wl show`` failure) or the payload cannot be built (a garbage title/description still yields a deterministic hash). The gate is deliberately **fail-stale, never fail-fresh**: being stale is only wasteful, while being fresh when the work item's own data changed is a correctness bug.
+**Fail-open:** `_compute_content_fingerprint` returns ``None`` — and the pipeline re-runs — only when the work item cannot be fetched (``wl show`` failure) or the payload cannot be built (a garbage title/description still yields a deterministic hash). The gate is deliberately **fail-stale, never fail-fresh**: being stale is only wasteful, while being fresh when the work item's own data (or its audit scope) changed is a correctness bug.
+
+### Scope component — recorded audit scope participates in freshness (WL-0MXMR0X9S002BMLC)
+
+The content fingerprint hashes **only the item's own data**, so it cannot see that an
+audit's scope changed: the same item data hashes identically whether the evidence came
+from the owning repository or from an unrelated checkout. The scope component closes
+that gap as a separate, **additive** test. When a caller supplies a `current_scope` —
+the already-resolved per-audit root the run is evaluating (`--code-root` /
+`AUDIT_CODE_ROOT` included) — a stored report is fresh only when the repository
+recorded in its persisted report is the same repository.
+
+- **Why it sits outside the digest.** Folding scope into the content fingerprint would
+  need a schema bump and a lockstep ContextHub change (the cross-repo byte-parity test
+  pins the digest). Keeping scope additive preserves the digest's zero-git,
+  item-data-only property and the intra-repo freshness contract: unrelated commits,
+  working-tree churn, changes to touched files, comments and lifecycle changes still
+  never invalidate a fresh report. The scope comparison is evaluated **only after**
+  the item-data comparison matched, so the fingerprint itself issues zero git calls.
+- **Recorded scope.** Report assembly emits the `## Audit Scope` block and
+  `_actually_read_attestation` records `Git top-level:`; `_extract_recorded_audit_scope`
+  reads that value back (only a line *inside* the section counts). A missing block
+  (legacy report), an unparseable block, an empty value or the `<unavailable>` marker
+  all read as "not recorded" (`None`).
+- **Repository-identity normalisation and worktree parity.** `_same_audit_scope`
+  compares the recorded top-level with the current root by **repository identity**
+  (`git rev-parse --git-common-dir` via `_same_git_repository`), never by a raw
+  `--show-toplevel` string. An audit launched from an implement worktree
+  (`<root>/.worklog/worktrees/…`) records the *worktree's* top-level — a different
+  path from the main checkout, yet the same repository — so a string comparison would
+  mark that honest audit stale and break the "seconds, not minutes" reuse path for
+  worktree sessions. Identity accepts the main checkout and any of its worktrees in
+  both directions, while two unrelated checkouts (e.g. ContextHub vs SorraAgents)
+  compare unequal. Every unusable input — no recorded scope, a non-absolute or marker
+  value, a vanished root, a git failure — returns `False` (fail stale, never fail
+  fresh).
+- **Fail-safe rules.** From `_audit_scope_stale_reason`:
+  - no usable recorded scope ⇒ stale with the reason `stored audit scope not recorded`
+    (`AUDIT_SCOPE_NOT_RECORDED_REASON`);
+  - the recorded scope names a different repository ⇒ stale with the reason
+    `audit scope changed: recorded <stored> (current scope: <current>)`
+    (`AUDIT_SCOPE_CHANGED_PREFIX`) naming both sides;
+  - no current scope can be determined at all (probe, no explicit code root and no
+    owning root) ⇒ `audit scope could not be determined`
+    (`AUDIT_SCOPE_UNDETERMINED_REASON`).
+
+  A scope mismatch, an unrecorded/`<unavailable>` scope and any git failure all
+  resolve to stale; the component never fails fresh. Omitting `current_scope` (the
+  direct-call default) skips the component and keeps the item-data-only meaning.
+- **Pre-F3 ordering (WL-0MXMR0YMH0051QMK).** `_phase_gate` calls the read-only
+  `_stored_audit_scope_precheck` before the green-run/F3 suite resolution: one
+  `wl audit-show` and at most two local `git rev-parse --git-common-dir` queries, no
+  execution and no persistence. A non-`None` reason means the gate will not reuse the
+  stored report, so the suite resolution is skipped and the run re-screens in the same
+  invocation; the diagnostic names the gate's own reason
+  (`Audit scope pre-check: <reason>. Skipping the F3 suite resolution — the stored
+  audit is not reused and this run re-screens against <current>.`). The decision is
+  still the gate's: `_check_audit_freshness` receives the resolved `current_scope`, so
+  it can never reprint another repository's report. Scope boundary (deliberate): the
+  pre-check and the gate's `current_scope` are only active when the run carries an
+  **explicit** code root (`--code-root` / `AUDIT_CODE_ROOT`) — the scope-correction
+  scenario the component exists for. A run with no explicit code root keeps the
+  item-data-only meaning (the cross-repo default-scope work is WL-0MXMGGFT900783BE);
+  `--force` never consults the gate.
+- **One-time re-audit wave (expected behaviour).** Stored reports that predate the
+  `## Audit Scope` block (or record `<unavailable>`) fail the scope component once and
+  are re-audited; the re-audit persists a report that records `Git top-level:`, so the
+  wave is **bounded** (one re-audit per legacy report) and **self-healing on the next
+  audit**. There is **no config escape hatch**: no env var or flag disables the scope
+  component, and `--force` remains the only bypass (it bypasses the whole gate, not
+  the component).
+- **Probe contract.** The read-only `check-freshness` probe accepts ``--code-root DIR``
+  with the ``AUDIT_CODE_ROOT`` env fallback and derives the same scope through the
+  shared `_resolve_audit_scope_root` helper when none is supplied — the owning-project
+  root, or the launch checkout when it is a checkout of the same git repository (see
+  *Read-only probe* below). It reports the gate's own reason on a scope mismatch, a
+  not-recorded scope or an undeterminable scope, always prints one JSON object and
+  always exits 0.
+
+**Gate evaluation points, in order (`_phase_gate` → `_check_audit_freshness`):**
+
+1. **Scope resolution and pre-check** (explicit code root only): `_resolve_audit_scope_root`
+   resolves the current scope; `_stored_audit_scope_precheck` compares the stored
+   report's recorded scope before the green-run/F3 suite resolution.
+2. **Item-data comparison:** the content fingerprint (schema 2 or 3, validated with the
+   stored report's declared schema) — or the legacy 60 s time gate when the report
+   carries no versioned fingerprint.
+3. **Mode-strength guard:** a strict run never reuses a permissive `Yes`; a permissive
+   run may reuse a strict `Yes`.
+4. **Scope component:** the recorded scope must name the same repository (repository
+   identity) — unrecorded or different ⇒ stale.
+5. **Pending-screens suppression** (`cmd_issue`): outstanding in-main-slot child
+   screens suppress the fresh skip.
 
 **Persist-time recomputation + one-row-read prefetch (SA-0MX1UQUII001SXTX).** Schema 3 hashes each acceptance-criterion's ``status``, so a criterion-status write between the Phase 1 fingerprint capture and the persist would leave the freshly persisted digest stale forever — every re-audit would re-read the table, never match, and loop. Two mechanisms keep the persisted value trustworthy:
 
@@ -518,7 +698,7 @@ to stderr and falls through to the pipeline so the checkpoint resume / Phase 1 c
 
 **Migration note — one-time re-audit of legacy in-review items.** A legacy (fingerprint-less) audit whose work item's ``updatedAt`` moved after the audit (e.g. a comment was added, or the status was advanced to ``in_review``) fails the time gate once and gets a full re-audit. That re-audit persists a **schema-3** fingerprint (``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``, the newest accepted schema), so the item is thereafter gated on item data only and never re-audits for timestamp churn again. **Only one re-audit per legacy item is expected at migration** — the wave is bounded by the content-scoped fingerprint: once re-persisted the item never re-audits for a timestamp alone. The consequence to expect: **a legacy re-audit can block on the pre-flight full-suite cache gate** — exactly the failure seen on SA-0MSN04X2S006ONH0, where a verified item stuck in review was re-audited and blocked because no green full-suite run existed at HEAD. Remediation is unchanged: run the full suite once at the audited commit (``/skill:test`` or ``run_tests.py --force``) to populate the cache, or attest with ``--green-run HEAD``; a cache miss auto-executes the suite (F3) rather than hard-blocking.
 
-**Trade-off (producer decision SA-C0MVIAGIQU003WW4P):** dropping the per-path components (committed blob hashes and working-tree state) means a stored audit **may reference code that changed under it** — the protection deliberately added by SA-0MSL1YXG7004F2BZ and SA-0MSPZDALB000S18P is removed by producer decision. That is the accepted price of never re-auditing an item whose own data is unchanged: re-audit remains available explicitly via ``--force`` (or by editing the item's description/ACs), and the item-data-only rule is the strict interpretation of "an audit is invalidated only by a change to this work item's data after the audit was created". The gate is correspondingly cheap: one ``wl show`` and no repository probing, so its cost no longer scales with the number of touched paths.
+**Trade-off (producer decision SA-C0MVIAGIQU003WW4P):** dropping the per-path components (committed blob hashes and working-tree state) means a stored audit **may reference code that changed under it** — the protection deliberately added by SA-0MSL1YXG7004F2BZ and SA-0MSPZDALB000S18P is removed by producer decision. That is the accepted price of never re-auditing an item whose own data is unchanged: re-audit remains available explicitly via ``--force`` (or by editing the item's description/ACs), and the item-data-only rule is the strict interpretation of "an audit is invalidated only by a change to this work item's data after the audit was created". The gate is correspondingly cheap: one ``wl show``, plus at most one local ``git rev-parse --git-common-dir`` query per side for the additive scope component — no touched-path probing, so its cost does not scale with the number of touched paths.
 
 Configuration (in ``./scripts/audit_runner.py``): ``AUDIT_FRESHNESS_BUFFER_SECONDS = 60`` (the legacy time-gate floor); the accepted-schema set ``AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})``; the newest schema ``AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3``; and both marker prefixes ``AUDIT_CONTENT_FINGERPRINT_PREFIXES = {2: "Audit content fingerprint (v2): ", 3: "Audit content fingerprint (v3): "}``, with ``AUDIT_CONTENT_FINGERPRINT_PREFIX`` resolving to the newest (``(v3)``) for freshly emitted lines.
 
@@ -545,7 +725,8 @@ It prints one JSON object and always exits 0:
 ```
 
 ``fresh`` is the same verdict :func:`_check_audit_freshness` computes (content
-fingerprint first, then the legacy time gate). It performs no status lifecycle
+fingerprint first, then the additive recorded-scope component, or the legacy time
+gate for fingerprint-less reports). It performs no status lifecycle
 transition, persists nothing, launches no ``pi`` call, and does not acquire the
 host audit slot. The shape is fixed at ``{workItemId, fresh, hasFingerprint,
 auditedAt, reason}``: ``hasFingerprint`` is true for a stored report carrying
@@ -563,6 +744,36 @@ effect on the output. It exists because the ship gates
 (``queryContentFreshness()``) and the documentation already invoke
 ``check-freshness <id> --json`` — accepting it keeps the CLI in sync with its
 callers instead of failing with ``unrecognised arguments: --json``.
+
+**Scope-aware verdict (WL-0MXMR0ZK800463B6).** The probe reaches the same
+scope-aware conclusion as the auditing path. It accepts ``--code-root DIR``
+(help documented on the subparser) with the ``AUDIT_CODE_ROOT`` env fallback,
+and derives the current scope through the shared ``_resolve_audit_scope_root``
+helper when no code root is supplied — the owning-project root, or the launch
+checkout when it is a checkout of the same git repository — so the probe and
+the auditing path resolve the same scope for the same inputs. The resolved
+scope is handed to ``_check_audit_freshness`` as ``current_scope``:
+
+- ``fresh: true`` only when the content fingerprint (or legacy time gate)
+  **and** the recorded scope both match; the recorded scope is compared by
+  **repository identity** (``git rev-parse --git-common-dir``), so a worktree
+  and its main checkout are the same scope.
+- On a scope mismatch the probe reports ``fresh: false`` with the gate's own
+  reason naming both the recorded and the current repository
+  (``audit scope changed: recorded <stored> (current scope: <current>)``).
+- A stored report that records no usable scope (legacy report, or an
+  ``<unavailable>`` top-level) is stale with
+  ``stored audit scope not recorded`` — an unprovable scope never reads fresh.
+- If no current scope can be resolved at all, the probe reports
+  ``fresh: false`` with ``audit scope could not be determined``.
+
+Every failure mode (git failure, vanished code root, ``wl`` failure, bad JSON)
+is swallowed into ``fresh: false`` inside the JSON contract — the probe never
+raises and always exits 0. The ship gate's ``queryContentFreshness()`` keeps
+invoking ``check-freshness <id> --json`` with no code-root argument; it stays
+fail-safe (a cross-repo item reads stale and the gate falls back to the
+conservative time gate) until the follow-up plumbs a code root from the
+release gate.
 
 **Child verdict reuse uses the same content gate (primary):** the content-based fingerprint gate is the PRIMARY freshness test for child verdict reuse in parent audits, not just item-level audits (LP-0MSQ32MF200675AR). Children use the **same simplified item-data-only fingerprint**: a child whose stored audit carries an unchanged content fingerprint (either accepted schema) AND a parseable verdict is reused — its persisted AC verdict table appears in the parent report (with a ``Child verdict reused from <auditedAt> — content unchanged, no fresh audit performed.`` marker) and NO pi calls are issued for that child — no child Phase 1 screening, no child Phase 2 deep/batch entry. A **session-persisted** `wl audit-set --audit-file` report carries no embedded fingerprint line but stores the child's schema-2 digest in the audit **record**; `_resolve_stored_content_fingerprint` uses that record digest as an additive fallback, so such verdicts are reused too (SA-0MWWE4XQ8005WM3C). The time gate remains the legacy floor for fully fingerprint-less child reports. ``--force`` bypasses child reuse exactly as it bypasses the item-level gate.
 
@@ -586,8 +797,18 @@ digests and the recorded expected bytes, never a skip.
 - A **known-answer** case feeds the fixture-exact payload to ContextHub's
   ``canonicalJson``/``sha256Hex`` and pins the recorded
   ``expected_canonical_json``/``expected_sha256``, catching JS-side
-  ``ensure_ascii``/separator drift; it also matches ContextHub's shipped
-  schema-2 ``computeContentFingerprint``.
+  ``ensure_ascii``/separator drift. Its companion pins ContextHub's shipped
+  **legacy** (v2) ``computeContentFingerprint`` with an explicit
+  ``schema: 2``: ContextHub's shipped default schema advanced to 3 when
+  ``WL-0MWXJH6GF004A7KF`` landed, so an unpinned call would silently start
+  comparing schema 3 against Python's schema-2 digest.
+- A second **known-answer** pins ContextHub's **shipped default** entry point —
+  ``computeContentFingerprint`` called with the fixture payload (ordered AC
+  rows) and **no** ``schema`` argument — against the Python schema-3 digest
+  and the fixture's ``expected_sha256``, and asserts the advertised
+  default-schema constant is 3. A perturbed AC row is asserted to diverge, so
+  a future default bump (e.g. to 4) turns this test red instead of silently
+  comparing a different formula.
 - The **probe contract** ContextHub consumes is asserted: the accepted schema
   set ``sorted(_AUDIT_CONTENT_FINGERPRINT_SCHEMAS)`` is serialisable from
   ``python3 -c`` (``[2, 3]``), and ``_compute_content_fingerprint`` still
@@ -602,11 +823,16 @@ source (run with the repo's ``tsx``); discovery lives in
 compiled build/``tsx``, or ``node`` is genuinely unavailable — and the skip
 reason names the missing surface. Whenever the implementation is reachable it
 is exercised and a mismatch fails loudly. The fixture digest is the durable
-contract until ContextHub ``WL-0MWXJH6GF004A7KF`` lands.
+contract; ContextHub's schema-3 landing (``WL-0MWXJH6GF004A7KF``) is in — its
+shipped default schema is 3 — so the two known-answers pin the legacy
+(``schema: 2``) and the default formulas separately. A future default bump
+must update the shipped-default known-answer (and re-record the fixture bytes
+when the formula changes) per the reconcile procedure below; until then that
+test is red by design — the intended signal, not a silent skew.
 
-**Reconciling a ContextHub payload change.** When ContextHub's schema-3
-landing arrives with a different key set or key order, or the two repos
-disagree on the digest:
+**Reconciling a ContextHub payload change.** When a future default bump moves
+ContextHub's fingerprint schema, or the key set or key order changes, or the
+two repos disagree on the digest:
 
 1. **Locate the owning file per side of the contract.** The shared payload
    *shape* (title, description, ordered ``{id, position, text, status}`` rows)
@@ -1355,6 +1581,92 @@ content from the worklog by supplying an explicit **code-repository root**:
   any Phase 1 model call. When the touched set is empty/undeterminable the
   check is skipped (fail open) and the FILE SCOPE manifest coverage check
   remains the backstop.
+- **Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0) — additive.** The
+  pre-flight above answers "is the item's touched set entirely absent from the
+  owning repo?"; `_detect_scope_evidence_error()` answers a different question
+  and leaves `_detect_cross_repo_scope_error()`'s absent-file contract
+  unchanged. It runs immediately after the merge gate, when the gate resolved
+  **no** commits *and* no branch for the item — signalled by the structured
+  `_AuditContext.merge_gate_no_evidence` flag, never by matching the
+  human-readable "no commits/branch resolved" evidence string, so a wording
+  change cannot silently disable the guard — **and** the item's touched-file
+  set carries **positive evidence** that the audited root does not hold the
+  work:
+  - a touched path resolving outside the audited root
+    (`_path_is_outside_root` — symlink-resolving, same-repository worktrees
+    inside),
+  - a touched path held by a sibling project root (`_sibling_project_roots`
+    / `_sibling_repo_holds_path`), or
+  - a commit sha named by the item that the audited repository cannot resolve
+    to a commit object (`_AuditContext.integration_absent_shas`, retained by
+    `_resolve_item_integration_evidence` instead of being dropped).
+
+  It **fails closed only on positive evidence**: a path that is merely missing
+  or unresolvable is *no* evidence and keeps today's fail-open, so a same-repo
+  docs/admin item that legitimately carries no merge-gate evidence audits
+  exactly as before. The guard evaluates against the **effective audited root**
+  (`--code-root` when supplied, else the worklog owning root), so a correct
+  explicit code root **suppresses** it and the WL-0MWZI6QJ1004FKHI
+  no-abort-with-code-root contract is preserved; a code root that does not hold
+  the item's files still aborts (operator error worth surfacing). The abort
+  raises `AuditScopeError`, reusing the existing handler: non-zero exit,
+  **zero** `pi` calls, no persisted report, pre-audit lifecycle restored and
+  `needsProducerReview` untouched (a scope error is a launch error, not a
+  producer decision). Its message names the touched paths, the audited root,
+  the likely owning repository(ies) and the suggested `--code-root <repo>`
+  re-run. When the guard lets a run proceed but the scope stayed unresolved,
+  the report still records it — see the *unresolved-scope statement* under
+  *Audit Scope in the report* below.
+
+**Symlinked `skill/**` makes the default scope silently wrong
+(WL-0MXMR5XSF002KKJF).** The failure mode above is the loud one — the item's
+files are simply absent. The quiet variant is a path that escapes the
+repository *through a symlink*. The recorded case is ContextHub's
+`skill/shared -> ~/.pi/agent/skills/shared` → the SorraAgents checkout, so the
+Key File `skill/shared/tree_coverage.py` **exists** in the worklog owner's root
+while its content, its git history and its tests live in SorraAgents. Read the
+shape generically: any symlinked `skill/**`, `packages/**` or vendored
+directory that leaves the owning repository — any path escaping the repository
+through a symlink — makes the default worklog-owner scope silently wrong,
+because:
+
+- **Existence is not evidence.** A touched path existing in the owning root
+  does not prove the scope is correct: `_detect_cross_repo_scope_error()`
+  skips as soon as *any* touched path exists there, and a symlink satisfies
+  that probe. Classify with `_path_is_outside_root()` (which resolves
+  symlinks) instead of an existence check.
+- **No git-derived evidence contradicts it.** The path is *untracked* in the
+  owning repository (`git ls-files -- <path>` returns nothing), so the file
+  scope manifest, the HEAD attestation and the merge gate all resolve to "no
+  evidence" rather than to a contradiction — the merge gate records "no
+  commits/branch resolved for the item" and, before WL-0MXMR5E3Q002UXD0,
+  fail-opens.
+- **The verdict reads as a real rejection.** The audit publishes a specific,
+  plausible, fully-cited `Ready to close: No` about a tree the item never
+  touched. Recorded incident (WL-0MXMGGFT900783BE): an item delivered in
+  SorraAgents was demoted `completed`/`in_review` → `open`/`plan_complete`
+  with `needsProducerReview` because a documentation Key File was "absent from
+  this checkout" — true of ContextHub, false of the repository holding the
+  work.
+
+**Detection signal — read the three together, never individually:**
+
+1. a Key File that exists in the audited root but resolves through a symlink
+   out of it (`readlink -f <path>`, or `_path_is_outside_root()` reporting it
+   *outside*);
+2. the same path untracked in the owning repository (`git ls-files`);
+3. a merge gate that resolved no commits/branch for the item — historically an
+   unevidenced "Merge gate: no commits/branch resolved" line only, and from
+   WL-0MXMR5V4C005IIDD an explicit
+   `Scope verification: could not be verified — …` line in the persisted
+   report's `## Audit Scope` section.
+
+**Remedy.** Re-run with `--code-root <repo>` naming the repository that holds
+the item's files — for the recorded case
+`--code-root /home/rgardler/projects/SorraAgents`. Since WL-0MXMR5E3Q002UXD0
+the same mis-scoped launch fails loudly instead of returning a plausible `No`:
+`Audit scope error: …` naming the touched paths, the audited root, the likely
+owning repository and the suggested re-run, with **zero** `pi` calls.
 - **Read-only.** The option only *selects* a scope for read-only git queries
   and test-cache reads; the runner never fetches, checks out or mutates the
   code repository. The read-only audit mandate is preserved.
@@ -1451,7 +1763,7 @@ The Phase-2 p90 is 1085–1116 s and **25 Phase-2 calls landed exactly on the ol
 
 The check operates at two points in Phase 1 child orchestration (the pre-pass and the auto-trigger pass); at each trip the per-child checkpoint marker is persisted immediately so a killed run remains resumable.
 
-**In-process stall abort (LP-0MSQ32S2M001EA74):** any single Pi call (Phase 1 or Phase 2) that produces no output/progress for ≥ `AUDIT_STALL_TIMEOUT` seconds (default 600 = 10 min) is aborted in-process inside `_call_pi` — the process is killed, a `_timeout` verdict with stall evidence is returned, and the existing `partial — manual review required` path is followed (no fabricated verdicts). This complements the external monitored-run stale-log abort (≥10 min), which remains as a backstop.
+**In-process stall abort (LP-0MSQ32S2M001EA74):** any single Pi call (Phase 1 or Phase 2) that produces no output/progress for ≥ `AUDIT_STALL_TIMEOUT` seconds (default 600 = 10 min) is aborted in-process inside `_call_pi` — the process is killed, a `_timeout` verdict with stall evidence is returned, and the existing `partial — manual review required` path is followed (no fabricated verdicts). This complements the external monitored-run stale-log abort (≥10 min), which remains as a backstop. **Admission-wait floor (SA-0MXXZO5Y200553MX):** when the headless-safe allow-list `local-preference` extension is actually loaded, the stall threshold is floored to `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default 300 s) so a legitimate local admission wait is never misdiagnosed as a stall — see *Headless-safe extension allow-list and local preference* below.
 
 **Parent-first child pass-through (default):** item audits run a **full parent-only audit first** — Phase 1 screens parent ACs only (no child AC screening) and Phase 2 parent deep analysis completes before any child audit is considered (SA-0MSKB6VJA005N43F). The parent verdict then drives the child pass-through:
 
@@ -1573,10 +1885,55 @@ Source listing: docs, skill, src, tests
   persisted report — not merely in stdout. The section is the single intended
   report delta for a same-repo run; the file-scope manifest, HEAD attestation
   and verdict are byte-for-byte unchanged (`TestSameRepoCodeRootByteForByte`).
+- **Recorded-scope read/compare helpers (WL-0MXMR0W88007BG61):**
+  `_extract_recorded_audit_scope` reads the `Git top-level:` value back out of
+  a persisted report's `## Audit Scope` block — only a line *inside* the
+  section counts, and a legacy report with no block, an unparseable block, an
+  empty value or the `<unavailable>` marker reads as "not recorded"
+  (`None`). `_same_audit_scope` compares a recorded top-level with a current
+  root by **repository identity** (`git rev-parse --git-common-dir` via
+  `_same_git_repository`), never by a `--show-toplevel` string: a worktree of
+  the audited repository compares equal to its main checkout in both
+  directions, while two unrelated checkouts, a vanished root or any git
+  failure compare `False` (fail stale). Both helpers are read-only and cheap
+  (at most one local git query per side, no `wl` invocation, no persistence,
+  no model call), and the `audit_show_response(..., scope_top_level=…)`
+  fixture models a matching path (the default sentinel), a different path,
+  `None` (no block) and `"<unavailable>"`. **Wired into the freshness gate:**
+  `_check_audit_freshness` takes an optional `current_scope` and treats a
+  scope mismatch or an unrecorded scope as stale (WL-0MXMR0X9S002BMLC);
+  `_phase_gate` takes that decision before the F3 suite resolution
+  (WL-0MXMR0YMH0051QMK). The scope component and its fail-safe rules are
+  documented in [Freshness Gate](#freshness-gate) above.
 - **Diagnostic, not a verdict:** the section records scope; it never affects
   the `Ready to close:` header or any AC verdict. A cross-repo report whose
   scope names the code repository is distinguishable from a mis-scoped one
   whose scope names only the worklog owner.
+- **Unresolved-scope statement (WL-0MXMR5V4C005IIDD):** a report must never
+  read as *correctly scoped* by omission, so when the scope could not be
+  verified the section gains one additive trailing line beginning
+  `Scope verification: could not be verified — …` and naming every reason
+  that applies:
+  - the worklog root is unresolved (the consequence-free
+    `Worklog root: <unknown worklog root>` line);
+  - the merge gate resolved no commits or branch for the item **and** no
+    touched file resolves inside the audited root (nothing ties the item to
+    the repository being read);
+  - `N of M` touched file(s) are absent from the audited root (at most five
+    paths named, the remainder counted as `(+K more)`).
+
+  The absent/merge-gate facts are the **structured** signals the
+  scope-evidence guard recorded (`_AuditContext.merge_gate_no_evidence`,
+  `scope_touched_total`, `scope_touched_absent`) from its single
+  touched-file resolver call, so the report never spends a second git call
+  and never disagrees with the guard that let the run proceed. The statement
+  is **additive only**: `Code root:`, `Worklog root:` and the actually-read
+  attestation stay byte-identical and in order, a fully-evidenced run emits
+  nothing (no report noise), and it never changes the verdict or exit code
+  (the guard alone aborts, with `Audit scope error`). Built by
+  `_unresolved_scope_statement`; covered by
+  `skill/audit/tests/test_audit_report_audit_scope.py`
+  (`TestUnresolvedScopeStatement`).
 - Parsed by the report-format contract test
   `skill/audit/tests/test_audit_report_audit_scope.py`
   (`TestPersistedReportAuditScope`).
@@ -1638,6 +1995,8 @@ The measured size is threaded from the `_call_pi` result through every evidence 
 **Bounded JSON re-ask (SA-0MU32TCFM003B78I / SA-0MVI6VNDF001VE1S):** the Phase 1 parent/child screens and Phase 2 parent/child deep-analysis prompts are JSON-first — a strict **JSON contract** instruction is carried on the **first** call of every JSON-expecting phase: ``Return ONLY a single valid JSON array and nothing else: no prose before or after it, no Markdown code fences, and no trailing comma before a closing ']' or '}'``, with the ``index``/``verdict``/``evidence`` schema restated. Historically the strict schema was only on the re-ask, so a first response that used a fence or a trailing comma paid for a second full-length call (p50 461 s). The extractor tolerates leading/trailing prose, complete Markdown code fences, and — new — **trailing commas outside string literals** (a common model formatting slip; repaired in-place without reinterpreting values). When a response still cannot be parsed into an index-bearing verdict array, the runner issues **exactly one** bounded "[JSON RE-ASK] return only the JSON array" call, observable under the `verdict_reask` context, counted in the reliability summary as `verdict_reasks`, and bounded by the per-call timeout, before falling back to the conservative `partial` verdict. A persistent failure therefore never becomes `met`/`Yes`; the re-ask only recovers a usable array when the model can re-emit it. Genuine parse failures in the 48-day SorraAgents corpus were 7/272 (2.6%), dominated by empty/narrative/truncated responses that the re-ask targets.
 
 **Context reduction:** every Pi call (`_call_pi`) runs with `--no-context-files --no-skills`, in both tool-enabled and tool-less modes. Audit prompts are fully self-contained — they carry the read-only mandate, JSON output format, FILE SCOPE manifest, SCANNING block, and criteria — so the global+project AGENTS.md load (~40KB, byte-identical duplication) and the skills section (~7KB) are dropped from each session's static context, cutting per-call startup from ~49KB (~12.3K tokens) to ~2KB. Prompts must never depend on AGENTS.md or skill descriptions: that is an invariant of this skill (context-reduction item SA-0MSISKM8F004NW1U).
+
+**Headless-safe extension allow-list and local preference (SA-0MXXZO5Y200553MX; docs SA-0MXXZOL01007K5BL):** alongside `--no-extensions`, `_call_pi` carries exactly one explicit `-e` — the ContextHub `local-preference` extension resolved through `HERDR_CONTEXTHUB_ROOT` via `shared.headless_extensions.resolve_local_preference_extension` (header injection + bounded admission deferral; it registers **no** `turn_end` hook, so the boundary crash that motivates `--no-extensions` — SA-0MUY9PYBD009Y7J5 — cannot recur). `--no-extensions` disables extension *discovery* only; the explicit `-e` pair is additive. **Fail-open:** when `HERDR_CONTEXTHUB_ROOT` is unset or the declared checkout lacks `packages/tui/extensions/local-preference/index.ts`, the pair is skipped (logged) and the isolation flags are preserved either way — a missing checkout is never a hard failure. No `turn_end`-registering module (Worklog recovery/leaked-tool-call, `proxy-sse-signals`) may ever join this command (`FORBIDDEN_HEADLESS_EXTENSION_MARKERS`). **Behaviour:** with `HERDR_LOCAL_PREFERENCE=local-preferred` in the runner environment, every audit call's provider requests carry `X-Local-Preference: local-preferred` (proxy logs `local_preference_resolved preference=local-preferred ... session=<pi session id>`); unset or `remote-ok` stays headerless/`remote-ok` — byte-identical to the pre-feature request path. **Budgets:** the extension defers a `local-preferred` call's requests by at most `HERDR_LOCAL_ADMISSION_MAX_WAIT_S` (default 300 s) per request with no pi output; the stall-abort threshold is therefore floored to that bound *only when the extension is loaded* (no extension → the operator's `AUDIT_STALL_TIMEOUT` is honoured untouched), and the per-call budgets (1,080 s screens / 2,400 s deep, `CALL_PI_TIMEOUT`) already subsume it. The wait also removes the 429 provider error the retry budget would otherwise consume attempts on. The worktree-confinement extension is driven-children-only and never rides an audit call. Pinned hermetically by `tests/test_audit_runner_core.py` and `tests/test_headless_extensions.py`; rollout notes in [`docs/dev/local-preference-rollout.md`](local-preference-rollout.md).
 
 **Per-call timing instrumentation:** Every Pi call (`_call_pi`) records its wall-clock duration via `time.monotonic` and attaches `elapsed_seconds` to the returned result dict (all return paths, including timeouts and provider errors). `_call_pi_and_maybe_log` emits a per-call timing line to stderr in the form:
 
@@ -1710,6 +2069,8 @@ Invalid values (0, negative, non-int) fail closed to the default with a warning 
 - **Later session (D2 — checkpoint-resume re-resolution).** A previous session may die after completing the child orchestration (crash, in-process stall abort, bash-tool timeout), leaving a `phase1_children` (or `phase2`) checkpoint whose restored `child_results` still carry `MAIN_SLOT_PENDING_EVIDENCE`. Treating that phase as complete would replay the placeholders, re-derive the same pending list and rewrite the signal forever. `_run_phase_children` therefore calls `_re_resolve_pending_main_slot_children` after restoring the checkpoint state: a restored child carrying the pending marker is **not** resolved and is re-run through the same child-verdict reuse path (`_get_child_audit_verdict` → `_child_acs_from_own_audit`), so its freshly persisted audit is collected with zero `pi` calls. The refreshed `child_results` are written back with `mark_completed(PHASE_CHILDREN, …)` **before** Phase 2, so a later resume sees resolved children instead of replaying the placeholders again. Conservative by construction: a child with no stored audit, a stale stored audit (changed title/description) or under `--force` is left exactly as restored and stays pending, so the resume never fabricates a serviced state and `Ready to close: Yes` remains impossible while a genuine screen is outstanding.
 
 In both cases the composed outcome is identical: no `Child screens pending` gate, `pending_child_screens: []` in the JSON payload, the signal file removed and zero child-screening `pi` calls. Composed regression coverage lives in `skill/audit/tests/test_audit_runner_child_in_main_slot.py` (`TestResumeCycleEndToEnd`, both service cases) alongside the D1 gate tests in `test_audit_runner_freshness.py` and the checkpoint-resume tests in `TestCheckpointResumeReResolvesPendingChildren`.
+
+**Test checkpoint-directory isolation (SA-0MXNZPO80001HCWJ):** the end-to-end tests in `test_audit_runner_child_in_main_slot.py` isolate the checkpoint directory module-wide — an autouse fixture (`_isolate_checkpoint_dir`) points `AUDIT_CHECKPOINT_DIR` at the per-test pytest `tmp_path`; an explicit `--checkpoint-dir` still takes precedence — because the pending-screens signal and the unserviced-child stale-signal read resolve through the same directory. A signal leaked from a previous run into `<repo>/.worklog/audit-checkpoints` makes the next run classify the freshly emitted screens as unserviced and silently drops the `Child screens pending` gate; the module's `TestCheckpointDirIsolation` guard pins the hermetic contract.
 
 **Unserviced in-main-slot assessment (SA-0MVAWFUU0004VW45 / SA-0MVAWFYZE0040SQ3):** a child whose `[AUDIT_IN_MAIN_SLOT_WORK]` screens were emitted by a **previous** run and never serviced must not re-block the parent's readiness decision when the parent is re-audited. Detection is two-fold (`_is_unserviced_main_slot_child`): the child id appears in the *stale* pending-screens signal — the `<issue_id>.pending-screens.json` written by the PREVIOUS run, read via `_read_pending_screens_signal` (best-effort: missing/unreadable file ⇒ empty set) — AND its `ac_results` still carry the unserviced in-main-slot pending marker (`partial` verdict + `main-session review` evidence, `MAIN_SLOT_PENDING_EVIDENCE`). Screens freshly emitted in the CURRENT run never match (they are not yet in a stale signal) and keep the execution-contract behaviour above. For each unserviced child the parent applies, in both the markdown report and the JSON payload:
 
@@ -1880,6 +2241,20 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    findings are never suppressed; a cmd-only runner double keeps working via a
    retry without the `cwd` keyword.
 
+   **Invariant (SA-0MX58U57X007SO0Q):** the linter subprocess cwd must always
+   be the resolved per-audit code root (`--code-root` when supplied, else the
+   owning project root), and **every runner wrapper on the audit path must
+   preserve a `cwd` keyword** and forward it to the base runner
+   (`_cwd_aware_runner`'s wrapper and `_default_runner` both accept and forward
+   `**kwargs`, including `cwd`). Before the wrapper forwarded `cwd`, the
+   `TypeError` retry above silently dropped the pin on every cross-repo audit,
+   so ruff resolved the code-root-relative file list against the launch
+   checkout and filed one phantom high `E902` per scoped file — the audit then
+   reported `Ready to close: No`, skipped Phase 2 and created spurious high
+   work items in the launch repo's worklog. Keep the `cwd` keyword when adding
+   or changing a runner wrapper; the seam is pinned by
+   `tests/test_linter_runner_cwd.py`.
+
 - Persist from stdin: `cat report.md | python3 ./scripts/persist_audit.py --issue-id SA-123`
 - Persist from a file: `python3 ./scripts/persist_audit.py --issue-id SA-123 --file report.md`
 - Persist from a CLI string: `python3 ./scripts/persist_audit.py --issue-id SA-123 --report "Ready to close: Yes\n..."`
@@ -1921,7 +2296,9 @@ Notes:
 - **Resilient audit persistence (P8):** the final `wl update <id> --audit-text <report>` step is the last write of the run. If it rejects the assembled verdict content (malformed JSON / validation error), `persist_audit()` never leaves the audit text field as the 43-char stub (`Audit result persisted via persist_audit.py`). It (1) runs a repair pass that salvages broken JSON fragments (valid JSON prefixes extracted; per-AC rows preserved; zero model calls) and retries once; (2) if the retry fails, persists a compact markdown fallback notice (with a clear failure notice naming the work item, so the identity/readback guards pass) and returns `PERSIST_CONTENT_INVALID` (4); (3) the runner then performs a *bounded* re-ask — at most **one** additional model call to re-emit the verdict array in valid JSON — reassembles the report and retries persistence. The repair never re-runs the full audit pipeline. If every attempt fails, `persist_audit()` returns non-zero and the run reports failure.
 - **Failure-notice reports persist header-first (SA-0MW0LRBJM008Q2MC):** `wl update --audit-text` accepts only a first non-empty line of exactly `Ready to close: Yes`/`No` (otherwise `audit-invalid-first-line`). A report wrapped by `FailureNotice.wrap()` (script-failure banner on line 1) is submitted with the verdict header relocated to the top while the banner stays fully visible in the body; `wl audit-set --raw-output` keeps the original report, so `rawOutput` preservation is unchanged. When the audit-text step is rejected for a non-JSON reason (e.g. E2BIG, first-line validation), the compact fallback notice names the actual captured wl error and its remediation instead of a generic "malformed JSON" claim, and returns `1` rather than `PERSIST_CONTENT_INVALID` — `PERSIST_CONTENT_INVALID` is reserved for a genuine malformed-JSON rejection.
 - **Transient classification contract (WL-0MW2F2T1I001ZNH7):** a verdict-assembly or verdict-persistence failure is **never** stored as a bare `readyToClose: false` implying a model assessment. The persisted report always keeps the wl-required `Ready to close: <Yes|No>` first line and adds a machine-readable `Audit classification: transient (<cause>)` line, where `<cause>` is one of `verdict_persistence_failure` (the compact fallback notice persisted when the full report was rejected) or `verdict_assembly_failure: <cause>` with `cause` ∈ `timeout` \| `provider_error` \| `unparseable_output` \| `concurrency_cap` (a run whose verdicts came from an infrastructure fallback marker — Phase-2 timeout, provider error, unparseable output, concurrency cap). A clean run emits **no** classification line. `persist_audit()` mirrors the report's classification line into the `wl audit-set --summary` (`Audit result persisted; transient (…)`) so a summary-only consumer can distinguish the case. No new `wl` schema/CLI field is introduced — the classification is content in the existing `rawOutput`/`summary` fields.
-- **Priority normalisation on 'Ready to close: Yes':** when the persisted report says `Ready to close: Yes` and the work item currently carries `critical` priority, `persist_audit.py` lowers it to `high` (via `wl update <id> --priority high`) before calling `wl audit-set`, so resolved items leave the critical queue. This is best-effort: a failed priority fetch/update logs a warning and never blocks persistence. It applies to both parent and child audit persistence (single `persist_audit()` entry point).
+- **Priority normalisation (both directions):**
+  - **Escalation on 'Ready to close: No' (SA-0MX3B6NEU0000HIK):** a *genuine explicit* `No` demotion (`open`/`plan_complete`) also sets priority `critical` in the same single CAS-guarded, readback-verified demotion write — no extra `wl` call, no new retry/settle path, and `--json` stays last. This applies to top-level and child items alike (the producer-review flag stays top-level-only) and is monotonic (it only ever raises to `critical`; an already-`critical` item stays `critical` in that same write, with no duplicate/conflicting write). Because `--priority` is a non-lifecycle flag (`_lifecycle_cmd_side_effect_flags`), the demotion write is never skipped as redundant even when the item already sits at `open`/`plan_complete`, so the escalation still lands. Rejection is an escalation signal: the item ranks at the top of the queue and the ship skill's critical-items gate (`check-critical-items.js`) blocks the next release until it is fixed. **Non-demoting outcomes never touch priority:** the cascade-demotion-suppressed `No` (restores the pre-audit lifecycle), infrastructure-failure/fallback-tainted restores, model timeouts, parse failures and aborted runs (state-file/signal-handler restore) all leave the item's priority exactly as it was. A parent-persisted child audit is lifecycle-neutral and never escalates.
+  - **Lowering on 'Ready to close: Yes':** when the persisted report says `Ready to close: Yes` and the work item currently carries `critical` priority, `persist_audit.py` lowers it to `high` (via `wl update <id> --priority high`) before calling `wl audit-set`, so resolved items leave the critical queue. This is best-effort: a failed priority fetch/update logs a warning and never blocks persistence. It applies to both parent and child audit persistence (single `persist_audit()` entry point). It is the mirror of the escalation above, so a repaired item that failed audit and later passes leaves the critical queue.
 - The persister (and the runner when persisting) call: `wl audit-set <issue-id> --ready-to-close <yes|no> --summary <text> --raw-output "<report>" --json` and return a non-zero exit code on failure. Every `wl` command built by `persist_audit` resolves the worklog store exactly like the runner's READ path (explicit `--worklog-dir` > prefix-to-sibling scan > cwd-chain > no flag) via the shared `skill.shared.status_lifecycle` helpers — the PERSIST path is cwd-independent by construction (SA-0MSKQERKH002IBLG), covering the runner parent/child path, the re-ask path, and the standalone CLI. After a successful return code, the runner calls `wl audit-show <issue-id> --json` and exits non-zero if the stored audit is null, has empty `rawOutput`/`summary`, **or the stored content does not reference the target work-item ID** (content identity check — catches a stale report persisted to the wrong item). The readback runs through the same resolved store, so it verifies against the store the audit was persisted to.
 - **Child item audit persistence:** When auditing a parent work item with children, the runner also persists an individual audit report to each child work item. Each child receives a focused report covering only its own acceptance criteria. Child persistence is controlled by the same `--do-not-persist` flag — if persistence is disabled for the parent, child persistence is also skipped. Child persist failures are logged as warnings to stderr but do not prevent the parent audit from succeeding. Child readback verification is out of scope for the current release.
 

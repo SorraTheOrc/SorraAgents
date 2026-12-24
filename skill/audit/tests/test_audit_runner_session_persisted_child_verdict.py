@@ -49,7 +49,10 @@ from audit.tests.test_audit_runner_child_in_main_slot import (
     _e2e_runner,
     _stored_parent_report,
 )
-from audit.tests.test_audit_runner_phase1 import _phase1_child
+from audit.tests.test_audit_runner_phase1 import (
+    _make_phase1_runner,
+    _phase1_child,
+)
 from audit.tests.wl_helpers import stateful_wl_side_effect
 
 
@@ -219,7 +222,7 @@ class _SessionPersistedHarness:
         return mock_runner
 
     def run(self, *, parent_verdict="unmet", gap_file=None, persist=False,
-            persist_calls=None, in_main_slot=False):
+            persist_calls=None, in_main_slot=False, force=False):
         """Run ``cmd_issue`` in the parent-first flow, capturing the result."""
         captured = {}
         pi_calls = []
@@ -284,7 +287,7 @@ class _SessionPersistedHarness:
                 audit_runner, "_resolve_audited_head",
                 return_value=PARENT_HEAD))
             rc = audit_runner.cmd_issue(
-                "TEST-1", persist=persist, force=False, runner=runner,
+                "TEST-1", persist=persist, force=force, runner=runner,
                 json_mode=False, parent_timeout=None,
                 audit_children=False,
                 child_in_main_slot=in_main_slot,
@@ -673,3 +676,324 @@ class TestSessionPersistedResumeCycleEndToEnd:
         assert payload["pending_child_screens"] == []
         assert payload["ready_to_close"] is True
         assert not signal.exists(), "pending-screens signal not cleared"
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4Z2060040TLK AC3 — legacy time-gate compatibility floor
+# ---------------------------------------------------------------------------
+
+
+def _legacy_child(updated_at: str = "2026-07-31T00:00:00.000Z") -> dict:
+    desc = CHILD_DESC + f"\n\n## Key Files\n- {CHILD_KEY_FILE}"
+    return {
+        "id": "CHILD-1",
+        "title": "Child CHILD-1",
+        "status": "in_progress",
+        "stage": "in_review",
+        "updatedAt": updated_at,
+        "description": desc,
+    }
+
+
+class TestLegacyTimeGateFallback:
+    """A fingerprint-less (older ``wl``) report falls back to the legacy time
+    gate in the gap-mapped branch; a time-stale one is still re-screened."""
+
+    def test_gap_mapped_reuses_legacy_time_fresh_fingerprint_less_verdict(self):
+        updated = "2026-07-31T00:00:00.000Z"  # BEFORE auditedAt → fresh
+        h = _SessionPersistedHarness(
+            [_legacy_child(updated)],
+            child_audit_raw={"CHILD-1": _session_persisted_report()},
+            child_audit_fp={},  # no embedded line AND no record fingerprint
+            child_updated_at=updated,
+        )
+        rc, captured = h.run(parent_verdict="unmet", gap_file=CHILD_KEY_FILE)
+        assert rc == 0
+        child = {c["id"]: c for c in captured["child_results"]}["CHILD-1"]
+        assert child.get("reused_from") == AUDITED_AT, (
+            f"time-fresh legacy child must be reused: {child!r}"
+        )
+        assert child["child_audit_ready"] is True
+        assert [c for c in captured["pi_calls"] if c.startswith("child:")] == []
+
+    def test_gap_mapped_still_screens_when_legacy_time_gate_stale(self):
+        updated = "2026-08-05T00:00:00.000Z"  # AFTER auditedAt → stale
+        h = _SessionPersistedHarness(
+            [_legacy_child(updated)],
+            child_audit_raw={"CHILD-1": _session_persisted_report()},
+            child_audit_fp={},
+            child_updated_at=updated,
+        )
+        rc, captured = h.run(parent_verdict="unmet", gap_file=CHILD_KEY_FILE)
+        assert rc == 0
+        child = {c["id"]: c for c in captured["child_results"]}["CHILD-1"]
+        assert not child.get("reused_from"), (
+            f"time-stale legacy child must NOT be reused: {child!r}"
+        )
+        assert child["child_audit_ready"] is False
+        assert [c for c in captured["pi_calls"] if c.startswith("child:")]
+
+    def test_gap_mapped_still_screens_when_updated_at_unavailable(self):
+        """Fail-closed: a fingerprint-less report whose ``updatedAt`` cannot
+        be determined is NOT time-fresh (the legacy floor must not accept it
+        fail-open) — the child is still screened."""
+        child = _legacy_child()
+        child.pop("updatedAt", None)
+        h = _SessionPersistedHarness(
+            [child],
+            child_audit_raw={"CHILD-1": _session_persisted_report()},
+            child_audit_fp={},
+            child_updated_at=None,
+        )
+        rc, captured = h.run(parent_verdict="unmet", gap_file=CHILD_KEY_FILE)
+        assert rc == 0
+        result = {c["id"]: c for c in captured["child_results"]}["CHILD-1"]
+        assert not result.get("reused_from"), (
+            f"an unverifiable updatedAt must not yield reuse: {result!r}"
+        )
+        assert result["child_audit_ready"] is False
+        assert [c for c in captured["pi_calls"] if c.startswith("child:")]
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4Z4G00052ROF AC2/AC5 — shared serviced predicate + placeholder guard
+# ---------------------------------------------------------------------------
+
+
+def _pending_placeholder_report(child_id: str = "CHILD-1") -> str:
+    """A parent-persisted in-main-slot pending placeholder as stored by
+    ``wl audit-set`` (``partial`` + the main-session review marker)."""
+    return (
+        f"Ready to close: No\n\n"
+        f"Audit report for work item {child_id}\n\n"
+        "## Acceptance Criteria Status\n\n"
+        "| # | Criterion | Verdict | Evidence |\n"
+        "|---|-----------|---------|----------|\n"
+        "| 1 | CAC1: child criterion | partial | In-main-slot child Phase-1 "
+        "AC screen emitted to the main LLM slot; verdict pending "
+        "main-session review. |"
+    )
+
+
+def _verdict_runner(*, raw_output, record_fp=None,
+                    audited_at=AUDITED_AT,
+                    updated_at="2026-07-31T00:00:00.000Z"):
+    """Minimal runner for ``_stored_child_verdict_is_serviced`` unit tests."""
+    runner = mock.MagicMock()
+
+    def _side_effect(cmd):
+        cmd_str = " ".join(cmd)
+        if "audit-show" in cmd_str:
+            if raw_output is None:
+                return _proc(json.dumps({"success": True, "audit": None}))
+            audit = {"rawOutput": raw_output, "auditedAt": audited_at}
+            if record_fp is not None:
+                audit["fingerprint"] = record_fp
+            return _proc(json.dumps({"success": True, "audit": audit}))
+        if "show" in cmd_str and "--children" not in cmd_str:
+            work_item = {
+                "id": "CHILD-1", "title": "Child CHILD-1",
+                "description": CHILD_DESC,
+            }
+            if updated_at is not None:
+                work_item["updatedAt"] = updated_at
+            return _proc(json.dumps({"success": True, "workItem": work_item}))
+        return _proc(json.dumps({"success": True}))
+
+    runner.side_effect = _side_effect
+    return runner
+
+
+class TestStoredChildVerdictIsServiced:
+    """AC2: one shared predicate decides whether a stored child audit is a
+    serviced verdict (fresh by content OR legacy time gate, real verdict, and
+    not itself a pending placeholder)."""
+
+    def test_content_fresh_record_fingerprint_is_serviced(self):
+        fp = _record_fingerprint("CHILD-1", "Child CHILD-1", CHILD_DESC)
+        runner = _verdict_runner(
+            raw_output=_session_persisted_report(), record_fp=fp,
+        )
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is True
+
+    def test_legacy_time_fresh_report_is_serviced(self):
+        runner = _verdict_runner(raw_output=_session_persisted_report())
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is True
+
+    def test_stale_content_is_not_serviced(self):
+        fp = _record_fingerprint(
+            "CHILD-1", "Child CHILD-1", "## old child content",
+        )
+        runner = _verdict_runner(
+            raw_output=_session_persisted_report(), record_fp=fp,
+        )
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+    def test_legacy_time_stale_report_is_not_serviced(self):
+        runner = _verdict_runner(
+            raw_output=_session_persisted_report(),
+            updated_at="2026-08-05T00:00:00.000Z",
+        )
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+    def test_legacy_report_without_updated_at_is_not_serviced(self):
+        """Fail-closed: an unverifiable updatedAt never counts as time-fresh."""
+        runner = _verdict_runner(
+            raw_output=_session_persisted_report(), updated_at=None,
+        )
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+    def test_report_without_verdict_is_not_serviced(self):
+        runner = _verdict_runner(
+            raw_output="Audit report for work item CHILD-1\nno verdict line",
+        )
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+    def test_pending_placeholder_is_not_serviced(self):
+        runner = _verdict_runner(raw_output=_pending_placeholder_report())
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+    def test_no_stored_audit_is_not_serviced(self):
+        runner = _verdict_runner(raw_output=None)
+        assert audit_runner._stored_child_verdict_is_serviced(
+            runner, "CHILD-1",
+        ) is False
+
+
+class TestNeverClobberedSharedPredicate:
+    """AC2/AC5: the persist-overwrite guard uses the shared serviced predicate;
+    a legacy time-fresh audit is protected and a stored pending placeholder
+    stays overwritable."""
+
+    def test_persist_skips_pending_over_legacy_time_fresh_audit(self):
+        persisted: list[tuple[str, str]] = []
+        updated = "2026-07-31T00:00:00.000Z"
+        h = _SessionPersistedHarness([], child_audit_raw={
+            "CHILD-1": _session_persisted_report(),
+        }, child_updated_at=updated)
+        h.children = [_legacy_child(updated)]
+        h.children[0]["stage"] = "in_progress"
+        rc, captured = h.run(
+            parent_verdict="met", persist=True,
+            persist_calls=persisted, in_main_slot=True,
+        )
+        assert rc == 0
+        assert audit_runner._pending_main_slot_child_ids(
+            captured["child_results"])
+        assert "CHILD-1" not in [i for i, _ in persisted], (
+            "a time-fresh legacy serviced audit must not be overwritten: "
+            f"{persisted}"
+        )
+
+    def test_persist_overwrites_stored_pending_placeholder(self):
+        persisted: list[tuple[str, str]] = []
+        h = _SessionPersistedHarness([], child_audit_raw={
+            "CHILD-1": _pending_placeholder_report(),
+        })
+        h.children = [h._child("CHILD-1", stage="in_progress")]
+        rc, captured = h.run(
+            parent_verdict="met", persist=True,
+            persist_calls=persisted, in_main_slot=True,
+        )
+        assert rc == 0
+        assert audit_runner._pending_main_slot_child_ids(
+            captured["child_results"])
+        assert "CHILD-1" in [i for i, _ in persisted], (
+            "a stored pending placeholder must stay overwritable so no stale "
+            f"pending state is frozen: {persisted}"
+        )
+
+    def test_force_bypasses_the_guard_and_persists(self):
+        persisted: list[tuple[str, str]] = []
+        child_desc_with_key = CHILD_DESC + f"\n\n## Key Files\n- {CHILD_KEY_FILE}"
+        fp = _record_fingerprint(
+            "CHILD-1", "Child CHILD-1", child_desc_with_key,
+        )
+        h = _SessionPersistedHarness([], child_audit_raw={
+            "CHILD-1": _session_persisted_report(),
+        }, child_audit_fp={"CHILD-1": fp})
+        h.children = [h._child("CHILD-1", stage="in_progress")]
+        rc, _captured = h.run(
+            parent_verdict="met", persist=True,
+            persist_calls=persisted, in_main_slot=True, force=True,
+        )
+        assert rc == 0
+        assert "CHILD-1" in [i for i, _ in persisted], (
+            f"--force must bypass the overwrite guard: {persisted}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# SA-0MWY4Z9XN00256T3 AC5 — persist-command surfaces
+# ---------------------------------------------------------------------------
+
+
+class TestPersistCommandSurfaces:
+    """The emitted payload, the pending gate text and the signal instructions
+    all name the exact ``wl audit-set ... --audit-file`` persist command."""
+
+    def test_emitted_payload_carries_persist_command(self, capsys):
+        child = _phase1_child(1)
+        mock_runner, _ = _make_phase1_runner([child])
+        audit_runner._phase1_review_child_acs(
+            0, child,
+            phase1_model="test-model", full_model="test-model",
+            pi_bin="pi", debug_log=None, timeout=None,
+            runner=mock_runner,
+            script_failure_callback=lambda ctx, exc: None,
+            child_in_main_slot=True,
+        )
+        err = capsys.readouterr().err
+        line = next(
+            ln for ln in err.splitlines()
+            if audit_runner.IN_MAIN_SLOT_WORK_MARKER in ln
+        )
+        payload = json.loads(line.split(" ", 3)[3])
+        cmd = payload["persist_command"]
+        assert "wl audit-set" in cmd
+        assert "CHILD-1" in cmd
+        assert "--ready-to-close" in cmd and "--audit-file" in cmd
+
+    def test_pending_gate_text_names_persist_command(self):
+        child = {
+            "id": "CHILD-1", "title": "Child CHILD-1",
+            "status": "in_progress", "stage": "in_review",
+            "ac_results": [{
+                "text": "CAC1", "verdict": "partial",
+                "evidence": "pending "
+                + audit_runner.MAIN_SLOT_PENDING_EVIDENCE,
+            }],
+        }
+        report = audit_runner._assemble_issue_report(
+            {"id": "TEST-1"},
+            [{"text": "AC one", "verdict": "met", "evidence": "x.py:1"}],
+            [child],
+        )
+        assert "wl audit-set" in report
+        assert "--audit-file" in report
+        assert audit_runner.MAIN_SLOT_PENDING_EVIDENCE in report
+
+    def test_signal_instructions_name_persist_command(self, tmp_path):
+        audit_runner._write_pending_screens_signal(
+            ["CHILD-1"], "TEST-1", tmp_path, str(tmp_path),
+        )
+        signal = tmp_path / "TEST-1.pending-screens.json"
+        data = json.loads(signal.read_text(encoding="utf-8"))
+        instructions = data["instructions"]
+        assert "wl audit-set" in instructions
+        assert "--ready-to-close" in instructions
+        assert "--audit-file" in instructions

@@ -81,7 +81,7 @@ def test_plan_closure_ignores_an_advisory_status(status):
 
     assert review["recommendation"] == "proceed"
     assert applied["action"] == "proceed"
-    assert applied["advanced"] is False  # no target stage supplied
+    assert "advanced" not in applied  # the gate never writes the stage
     # The status reached the review as data, not as a gate.
     assert [row["status"] for row in tree_coverage.fetch_acceptance_criteria(
         PARENT, runner=runner

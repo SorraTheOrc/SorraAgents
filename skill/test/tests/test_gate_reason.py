@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXP32BBE0061TS5
+# smell: unknown
+# severity: medium
+# description: Import block is un-sorted or un-formatted
+# -->
 """Unit tests for the shared gate-failure classifier (SA-0MVSJX5HS002DJHI).
 
 ``skill/test/scripts/gate_reason.py`` is the single classifier used by the
@@ -415,6 +421,149 @@ class TestVitestFrameFallback:
         assert (
             gate_reason.classify_gate_result(result)
             == gate_reason.GATE_REASON_UNKNOWN
+        )
+
+
+class TestDependencyFramesAndWorkerTransportStall:
+    """A ``node_modules`` frame never classifies ``test_failure``
+    (SA-0MXH50373003AWD4).
+
+    The exact signature is the vitest worker-transport stall: birpc's fixed
+    60 s worker-to-main RPC budget expires and the only surviving frames belong
+    to vitest's own ``node_modules`` dist. That is an infrastructure condition
+    to re-run, never code to fix, while a genuine product frame still
+    classifies ``test_failure`` (SA-0MWDLPC3F005S9S2).
+    """
+
+    BIRPC_WORKER_STDERR = (
+        'Error: [vitest-worker]: Timeout calling "onTaskUpdate"\n'
+        " ❯ Object.onTimeoutError "
+        "../../../node_modules/vitest/dist/chunks/rpc.C3q9uwRX.js:69:17\n"
+        " ❯ Timeout._onTimeout "
+        "../../../node_modules/vitest/dist/chunks/index.68735LiX.js:55:41\n"
+    )
+    NODE_MODULES_FRAME = (
+        "../../../node_modules/vitest/dist/chunks/rpc.C3q9uwRX.js:69:17"
+    )
+
+    def test_node_modules_only_frame_is_not_reported_as_a_location(self) -> None:
+        result = _result(
+            stderr=self.BIRPC_WORKER_STDERR,
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) is None
+
+    def test_node_modules_only_frame_never_classifies_test_failure(self) -> None:
+        result = _result(
+            stderr=self.BIRPC_WORKER_STDERR,
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.classify_gate_result(result) != (
+            gate_reason.GATE_REASON_TEST_FAILURE
+        )
+
+    def test_exact_on_task_update_signature_is_infrastructure(self) -> None:
+        result = _result(
+            stderr=self.BIRPC_WORKER_STDERR,
+            suites={"all": {"returncode": 1}},
+        )
+        assert (
+            gate_reason.classify_gate_result(result)
+            == gate_reason.GATE_REASON_INFRASTRUCTURE
+        )
+
+    def test_on_timeout_error_frame_alone_is_infrastructure(self) -> None:
+        """A trimmed tail keeping only the ``onTimeoutError`` frame still
+        names the worker-transport stall, not a code failure."""
+        result = _result(
+            stderr=(
+                " ❯ Object.onTimeoutError "
+                "../../../node_modules/vitest/dist/chunks/rpc.C3q9uwRX.js:69:17\n"
+            ),
+            suites={"all": {"returncode": 1}},
+        )
+        assert (
+            gate_reason.classify_gate_result(result)
+            == gate_reason.GATE_REASON_INFRASTRUCTURE
+        )
+
+    def test_birpc_stall_beats_the_unparsed_notice(self) -> None:
+        """The captured incident carried ``unparsed_failure``; the stall is
+        more specific and must classify ``infrastructure``."""
+        result = _result(
+            stderr=self.BIRPC_WORKER_STDERR,
+            notice_codes=[run_tests.NOTICE_UNPARSED_FAILURE],
+            suites={"all": {"returncode": 1}},
+        )
+        assert (
+            gate_reason.classify_gate_result(result)
+            == gate_reason.GATE_REASON_INFRASTRUCTURE
+        )
+
+    def test_birpc_stall_remediation_says_rerun_rather_than_fix(self) -> None:
+        result = _result(
+            stderr=self.BIRPC_WORKER_STDERR,
+            suites={"all": {"returncode": 1}},
+        )
+        diagnostic = gate_reason.render_gate_diagnostic(
+            gate_reason.GATE_REASON_INFRASTRUCTURE, result
+        )
+        assert diagnostic.startswith("gate_reason=infrastructure\n")
+        assert "onTaskUpdate" in diagnostic
+        assert "re-run" in diagnostic.lower()
+        assert "rather than fixing code" in diagnostic
+        assert "Failing location" not in diagnostic
+
+    def test_product_frame_after_a_dependency_frame_still_wins(self) -> None:
+        """A genuine product frame is never masked by an earlier dependency
+        frame in the same tail."""
+        result = _result(
+            stderr=(
+                self.BIRPC_WORKER_STDERR
+                + " ❯ tests/unit/score.test.ts:14:20\n"
+            ),
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) == (
+            "tests/unit/score.test.ts:14:20"
+        )
+        assert (
+            gate_reason.classify_gate_result(result)
+            == gate_reason.GATE_REASON_TEST_FAILURE
+        )
+
+    def test_product_src_frame_still_classifies_test_failure(self) -> None:
+        """Regression guard for SA-0MWDLPC3F005S9S2 (AC 2): a genuine
+        product-file frame keeps the code-failure verdict."""
+        result = _result(
+            stderr=" ❯ src/game/score.ts:12:4\n",
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) == (
+            "src/game/score.ts:12:4"
+        )
+        assert (
+            gate_reason.classify_gate_result(result)
+            == gate_reason.GATE_REASON_TEST_FAILURE
+        )
+
+    def test_worker_transport_frames_become_no_parser_records(self) -> None:
+        """The runner's frame-only fallback must not turn a ``node_modules``
+        frame into a structured failure record — that would short-circuit the
+        gate's structured-failure rule back into ``test_failure``."""
+        assert run_tests.parse_vitest_failures(self.BIRPC_WORKER_STDERR) == []
+
+    def test_node_modules_segment_predicate_mirrors_the_runner(self) -> None:
+        assert gate_reason._NODE_MODULES_SEGMENT_RE.pattern == (
+            run_tests._NODE_MODULES_SEGMENT_RE.pattern
+        )
+        assert gate_reason._is_dependency_frame(self.NODE_MODULES_FRAME)
+        assert gate_reason._is_dependency_frame(
+            "/ws/node_modules/@vitest/browser/dist/index.js:2031:7"
+        )
+        assert not gate_reason._is_dependency_frame("src/game/score.ts:12:4")
+        assert not gate_reason._is_dependency_frame(
+            "tests/node_modules_helper.ts:1:1"
         )
 
 

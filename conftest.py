@@ -41,6 +41,28 @@ before its phase ran — a verdict decided by who ran the suite rather than by
 the code under test. The autouse fixture below drops the variable for every
 test (and every subprocess those tests spawn), keeping the suite deterministic;
 the confinement tests set it themselves.
+
+Inherited-``WL_WORKLOG_DIR`` guard (SA-0MXP7ITI5002RVVH): ``implement.py``
+exports ``WL_WORKLOG_DIR`` into a driven child session so ``wl`` resolves the
+child's owning store (SA-0MWROFAG800719G4). The ``wl`` CLI gives the variable
+precedence over cwd, so a fresh-worklog integration test that builds a
+throwaway store under ``tmp_path`` and drives ``wl``/skill scripts otherwise
+resolves the SorraAgents store and fails with ``Work item not found``. The
+autouse fixture below drops the variable for every test (and every subprocess
+those tests spawn); a test that exercises worklog-dir resolution sets it
+itself inside the test body.
+
+Inherited-``IMPLEMENT_CODE_ROOT`` guard (WL-0MXWFE4IP003WF8X): ``implement.py``
+exports ``IMPLEMENT_CODE_ROOT`` into a driven child session (WL-0MXN5KOS4003B0N6)
+so descendant phases resolve the same delivery repository. Code-root resolution
+gives the environment variable precedence over the item's ``## Code Root``
+declaration and the checkout, so a ``phase_start`` test that builds a throwaway
+fixture repository otherwise resolves the real SorraAgents repository and fails
+with ``Cross-repo refusal ... cannot resolve the delivery repository
+(reason=not_a_git_root)`` (or adds its worktree against the real repository).
+The autouse fixture below drops the variable for every test (and every
+subprocess those tests spawn); a test that exercises code-root resolution sets
+it itself inside the test body.
 """
 
 from __future__ import annotations
@@ -242,3 +264,39 @@ def _no_ambient_declared_worktree(monkeypatch):
     the test body, so an in-test ``setenv`` wins.
     """
     monkeypatch.delenv("IMPLEMENT_WORKTREE_PATH", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_worklog_dir(monkeypatch):
+    """Drop an ambient ``WL_WORKLOG_DIR`` for every test.
+
+    ``implement.py`` exports ``WL_WORKLOG_DIR`` into a driven child session so
+    ``wl`` resolves the child's owning store (SA-0MWROFAG800719G4). The ``wl``
+    CLI gives the variable precedence over cwd, so a fresh-worklog integration
+    test that builds a throwaway store under ``tmp_path`` and drives
+    ``wl``/skill scripts otherwise resolves the SorraAgents store and fails
+    with ``Work item not found`` (SA-0MXP7ITI5002RVVH). Deleting the variable
+    here (monkeypatched ``os.environ`` is inherited by the subprocesses a test
+    spawns) keeps the suite deterministic; tests that exercise worklog-dir
+    resolution set the variable themselves inside the test body.
+    """
+    monkeypatch.delenv("WL_WORKLOG_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_code_root(monkeypatch):
+    """Drop an ambient ``IMPLEMENT_CODE_ROOT`` for every test.
+
+    ``implement.py`` exports ``IMPLEMENT_CODE_ROOT`` into a driven child
+    session (WL-0MXN5KOS4003B0N6) so descendant phases resolve the same
+    delivery repository. Code-root resolution gives the environment variable
+    precedence over the item's ``## Code Root`` declaration and the checkout,
+    so a ``phase_start`` test that builds a throwaway fixture repository
+    otherwise resolves the real SorraAgents repository and fails with
+    ``Cross-repo refusal ... cannot resolve the delivery repository
+    (reason=not_a_git_root)`` (WL-0MXWFE4IP003WF8X). Deleting the variable here
+    (monkeypatched ``os.environ`` is inherited by the subprocesses a test
+    spawns) keeps the suite deterministic; tests that exercise code-root
+    resolution set the variable themselves inside the test body.
+    """
+    monkeypatch.delenv("IMPLEMENT_CODE_ROOT", raising=False)

@@ -70,6 +70,17 @@ released item is never left on a scheduling hold — see the
 [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant)
 (canonical wording; cross-referenced, not restated).
 
+**Advance-last rule.** The terminal stage advance is the **last** work-item
+mutation of the session — nothing (no comment, no estimate) follows it. The
+autoplan pre-check posts its decision comment **before** its terminal advance
+(step 11), and step 12 Finishing advances only after the coverage gate, the
+description update and effort/risk.
+
+**`intake_complete` means "brief complete".** It is the precondition for the
+effort_and_risk estimator (SA-0MMRKK51Y17XTWH6) — the brief, the effort/risk
+estimate and the autoplan pre-check are done and the item is ready for
+planning — **not** a completion claim (audit finding 5).
+
 **`startOn` is not a parking mechanism.** A session must not set `startOn`
 except for a real, time-based dependency (an external dated event, a
 release/maintenance window, or a dependent system's availability), and must
@@ -180,6 +191,22 @@ rule — a routine question is recorded in the Appendix and intake continues;
 only a genuine producer decision calls `wl reviewed <work-item-id> true` and
 stops (`false` releases the hold once answered).
 
+**Cross-repo delivery checkout (conditional, one question).** When the item's
+Key Files cannot exist in the worklog checkout, ask which repository delivers
+the work and record the answer as the `## Code Root` section. An in-repo item is
+asked nothing and gains no section. The convention (when it is asked, the form,
+the plan-side carry-forward and validation, the single reader) is stated once in
+the [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items)
+— referenced, not restated. The verdict and the write are one command:
+
+```bash
+# Verdict only — never writes; reports whether the question is needed
+python3 $(skill_path intake)/scripts/intake.py code-root <work-item-id> --worklog-checkout <worklog-checkout>
+
+# Record the answer
+python3 $(skill_path intake)/scripts/intake.py code-root <work-item-id> --path <absolute-delivery-checkout>
+```
+
 **Intake-specific interview inputs:** Skip the interview when the seed context
 suffices. Otherwise gather enough to draft user stories, ACs and related work
 (not a complete spec) — do not ask questions answerable by repo search. Per
@@ -231,20 +258,25 @@ Write the final draft to the work item description:
 python3 $(skill_path intake)/scripts/intake.py finish <work-item-id> --description-file .worklog/tmp/intake-draft-<title>-<work-item-id>.md
 ```
 
-**AC coverage verification:** After updating the description, run and apply the
-AC coverage review. Both sides are read through `fetch_acceptance_criteria`
-(table first, prose fallback); table-backed criteria are matched by row
-identity, and a parent `met` row never counts as a gap (status is advisory —
-it can only remove a gap, never gate closure):
+**AC coverage verification (agent-run, separate from `intake.py`):** After
+updating the description, run the AC coverage review yourself — `intake.py
+finish` only applies the description file and advances the stage; it does
+**not** call `apply_coverage_review` (audit finding 10). It is a **verdict-only gate** and never advances the stage
+(there is no `target_stage`, no `advanced` key); the stage advance is deferred
+to the **last** work-item mutation of the session (step 12 Finishing), after
+effort/risk and the autoplan pre-check. Both sides are read through
+`fetch_acceptance_criteria` (table first, prose fallback); table-backed criteria
+are matched by row identity, and a parent `met` row never counts as a gap
+(status is advisory — it can only remove a gap, never gate closure):
 
 ```python
 from skill.shared.tree_coverage import apply_coverage_review
-result = apply_coverage_review(<work-item-id>, target_stage="intake_complete")
+result = apply_coverage_review(<work-item-id>)
 ```
 
-`result["action"]` in (`"proceed"`, `"auto_close"`) → stage set to
-`intake_complete` (`status=open`). `result["action"] == "stop"` → **do NOT
-advance**; the item is left `open` with a conflict comment.
+`result["action"]` in (`"proceed"`, `"auto_close"`) → coverage is complete;
+continue to step 10. `result["action"] == "stop"` → **do NOT advance**; the item
+is left `open` with a conflict comment (SA-0MXN5Y46N007SN78).
 
 ### 10. Calculate Effort and Risk (agent responsibility; must follow)
 
@@ -267,12 +299,27 @@ python3 $(skill_path intake)/scripts/intake.py autoplan <work-item-id>
 Outcomes (JSON `action`): `advanced` (helper returned `skip` — effort Extra
 Small/Small **and** risk Low) advances to `plan_complete` with `status=open`,
 releases the assignee and records the decision; do **not** run `/skill:plan`.
-`unchanged` (plan/error/unknown) keeps `intake_complete` so planning runs —
-the **fail-safe** path. `no_op` (already `plan_complete` or later) writes
-nothing, so re-runs never regress or duplicate. Safe to re-run at any time.
+`unchanged` (plan/error/unknown) leaves the stage untouched for the Finishing
+advance so planning runs — the **fail-safe** path. `no_op` (already
+`plan_complete` or later) writes nothing, so re-runs never regress or duplicate.
+Safe to re-run at any time.
+
+**Ordering (advance last):** on the `skip` path the decision comment is posted
+**before** the terminal `plan_complete` advance, so the advance is the last
+`wl` mutation of the autoplan flow; a re-run after a failed advance retries it
+without duplicating the comment (SA-0MXN5YBS900141B0).
 
 ### 12. Finishing (must do as the final step only)
 
+- If the autoplan pre-check returned `unchanged` (planning is required), advance
+the stage now — this is the session's **last** work-item mutation, after the
+coverage gate, the description update and effort/risk:
+  `StatusLifecycle.update_status(<work-item-id>, "open", stage="intake_complete")`
+
+  `intake_complete` means **brief complete** — the precondition for the
+  effort_and_risk estimator (SA-0MMRKK51Y17XTWH6), not a completion claim
+  (audit finding 5). Nothing may mutate the item after this advance ("advance
+  last").
 - `wl sync` to sync changes. On a repo with **no commits yet** `wl sync` fails (unborn HEAD) — create an initial commit (`git commit --allow-empty -m "chore: initial"`) or use `wl sync --no-push`. See `docs/dev/worklog-sync.md`.
 - `wl show <work-item-id>` (not `--json`); remove the temp draft file.
 - Output a structured summary (`# Objective`, `# Acceptance Criteria`, `# Effort and Risk`; full template in [docs/dev/intake-skill-reference.md](../../docs/dev/intake-skill-reference.md)). The AC list always includes at least one testing/validation criterion; "All related documentation is updated..."; and "Full project test suite must pass with the new changes." CHANGELOG.md is **excluded** (managed by the ship release pipeline); do not include CI/CD pipeline tests.
@@ -310,7 +357,7 @@ to the final draft file AND the work item description (`wl update
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name intake --headline "<1-3 sentence headline summary>" --ac "Intake brief drafted — problem statement, users, ACs, constraints, key files | Brief file present | met" --ac "Acceptance criteria defined — testable and measurable | Brief reviewed | met" --ac "Effort and risk assessed — size and risk estimate recorded | Effort/risk report present | met" --ac "Related work gathered — find-related report collected | Related work comment present | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

@@ -1355,11 +1355,12 @@ class TestChangedScopeGroups:
     ) -> None:
         """AC6: the run report states the N-command per-command timeout total.
 
-        ``timeoutPerCommand`` stays per command, so a three-group selection
-        runs three commands sequentially with a 3 × timeout worst-case
-        budget. The report states both the command count and that total so
-        an operator never mistakes ``configured_timeout`` for a wall-clock
-        cap on the whole multi-group run (SA-0MWGB3MMZ006HX3D).
+        ``timeoutPerCommand`` stays per command, and the three-group commands
+        run concurrently under the fast lane's semaphore ceiling (4), so all
+        three fit in a single wave: the worst-case budget is 1 x timeout (90),
+        never the sequential sum (270) — an operator must not mistake
+        ``configured_timeout`` for a wall-clock cap on the whole multi-group
+        run (SA-0MWGB3MMZ006HX3D, SA-0MXP8JG3R002HGQV AC4).
         """
         repo = _make_multi_group_repo(tmp_path)
         for name in ("audit", "implement", "test"):
@@ -1389,7 +1390,7 @@ class TestChangedScopeGroups:
         assert result["configured_timeout"] == 90
         assert len(captured) == 3, captured
         assert result["command_count"] == 3, result
-        assert result["total_timeout_seconds"] == 270, result
+        assert result["total_timeout_seconds"] == 90, result
 
     def test_all_matched_groups_contribute_their_commands(self, tmp_path: Path) -> None:
         """AC1: a cross-skill change set runs every matched group's suite.
@@ -2194,7 +2195,12 @@ class TestFingerprintCLI:
         """AC3: a stored verdict for one tree is a miss for another."""
         repo = _make_repo(tmp_path)
         tree_a = self._tree_sha(repo)
-        (repo / "README.md").write_text("# test repo v2\n")
+        # Edit a file inside the pytest closure: a different tree with a
+        # changed command input must miss (README-only churn is now served
+        # from the unchanged per-command closure — SA-0MXP8JSPC001AAXQ).
+        (repo / "tests" / "test_utils.py").write_text(
+            "import src.utils\n# v2\n"
+        )
         commit_all(repo, "second")
         tree_b = self._tree_sha(repo)
         assert tree_a != tree_b

@@ -149,3 +149,114 @@ def test_routing_still_forwards_the_helper_result(monkeypatch):
 
     assert result["success"] is True
     assert result["report"]["matchedId"] == "SA-EXISTING"
+
+
+# ---------------------------------------------------------------------------
+# SA-0MX2HBO4E009UWGO — entry-level routing, mixed verdicts, attachment
+# ---------------------------------------------------------------------------
+
+
+def _observed_cache_gap_verification() -> dict:
+    """The observed Phonon payload (PH-0MX2AVP130013SJV): one cache-gap entry."""
+    return {
+        "verdict": implement.POST_PUSH_VERDICT_MISSING,
+        "entries": [
+            {
+                "command": "npm --silent test",
+                "verdict": implement.POST_PUSH_VERDICT_MISSING,
+                "cache_root": None,
+            }
+        ],
+        "reason": "",
+    }
+
+
+def test_observed_cache_gap_payload_is_routed_entry_level(monkeypatch):
+    """AC1: the observed payload requests a gate-artefact, non-blocking."""
+    captured = _capture_triage_payload(monkeypatch)
+
+    implement._route_post_push_failure_to_triage(
+        _observed_cache_gap_verification(), "034b245", "SA-WIP"
+    )
+
+    payload = captured["payload"]
+    assert payload["category"] == "gate_artefact"
+    assert payload["test_name"] == (
+        "post-push full-suite verification: no valid full-suite cache entry"
+    )
+    assert (
+        "No valid full-suite cache entry for: npm --silent test"
+        in payload["stdout_excerpt"]
+    )
+    assert payload["commit_hash"] == "034b245"
+    # AC3: never a blocking child of the implementing feature item — attached
+    # discovered-from instead.
+    assert "parent_work_item_id" not in payload
+    assert payload["discovered_from_work_item_id"] == "SA-WIP"
+
+
+def test_entry_level_routing_ignores_a_mixed_aggregate_without_red(monkeypatch):
+    """AC1: a green+missing verification (no red entry) is a gate artefact."""
+    captured = _capture_triage_payload(monkeypatch)
+    verification = {
+        "verdict": implement.POST_PUSH_VERDICT_MISSING,
+        "entries": [
+            {
+                "command": "pytest -q -r a --disable-warnings",
+                "verdict": implement.POST_PUSH_VERDICT_GREEN,
+                "exit_code": 0,
+            },
+            {
+                "command": "npm --silent test",
+                "verdict": implement.POST_PUSH_VERDICT_MISSING,
+                "cache_root": None,
+            },
+        ],
+        "reason": "",
+    }
+
+    implement._route_post_push_failure_to_triage(verification, "abc1234", "SA-WIP")
+
+    payload = captured["payload"]
+    assert payload["category"] == "gate_artefact"
+    assert "parent_work_item_id" not in payload
+    assert payload["discovered_from_work_item_id"] == "SA-WIP"
+
+
+def test_mixed_verification_signature_is_the_red_entry(monkeypatch):
+    """AC2: a red+missing verification is a test-failure whose signature is red."""
+    captured = _capture_triage_payload(monkeypatch)
+    verification = {
+        # Aggregate: red wins over missing — the case the old aggregate-keyed
+        # routing mis-signatured as the cache gap.
+        "verdict": implement.POST_PUSH_VERDICT_RED,
+        "entries": [
+            {
+                "command": "npm --silent test",
+                "verdict": implement.POST_PUSH_VERDICT_MISSING,
+                "cache_root": None,
+            },
+            {
+                "command": "pytest -q -r a --disable-warnings",
+                "verdict": implement.POST_PUSH_VERDICT_RED,
+                "exit_code": 1,
+                "stdout": "FAILED tests/test_demo.py::test_boom - AssertionError\n",
+                "stderr": "",
+            },
+        ],
+        "reason": "",
+    }
+
+    implement._route_post_push_failure_to_triage(verification, "abc1234", "SA-WIP")
+
+    payload = captured["payload"]
+    assert payload["category"] == "test_failure"
+    # AC2: the signature names the actionable red entry, never the cache gap.
+    assert payload["test_name"] == "tests/test_demo.py::test_boom"
+    assert "cache entry" not in payload["test_name"]
+    # AC4: the genuine regression still blocks the implementing item.
+    assert payload["parent_work_item_id"] == "SA-WIP"
+    # AC2: the cache gap survives as supporting evidence only.
+    assert payload["supporting_evidence"] == [
+        "No valid full-suite cache entry for: npm --silent test"
+    ]

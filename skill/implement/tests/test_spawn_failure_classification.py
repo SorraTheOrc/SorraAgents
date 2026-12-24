@@ -92,6 +92,69 @@ class TestProviderFinishReasonErrorIsInfrastructure:
         assert no_key["provider"] == "OpenAI"
 
 
+class TestOutputTokenTruncationIsInfrastructure:
+    """A model output-token truncation is retryable infrastructure.
+
+    A large multi-file slice can exhaust the resolved model's output-token
+    budget mid-response (16 384 tokens when the model config declares no
+    ``maxTokens``): Pi truncates the reply with ``Response was truncated: the
+    model reached its output token limit`` and the driven child exits non-zero
+    (RISE-0MXZYBWG00002MAO). The fragment is the full clause, never the bare
+    ``truncated`` / ``token`` words.
+    """
+
+    TRUNCATION_MESSAGE = (
+        "Response was truncated: the model reached its output token limit"
+    )
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            TRUNCATION_MESSAGE,
+            (
+                "Child session for WL-0MX0J5RV4003ZQDF exited with code 1: "
+                + TRUNCATION_MESSAGE
+            ),
+            TRUNCATION_MESSAGE.upper(),
+            "the model reached its output token limit",
+            (
+                "exit 1\nstderr: Response was truncated: the model reached "
+                "its output token limit\n"
+            ),
+        ],
+    )
+    def test_classified_infrastructure(self, reason: str) -> None:
+        result = classify_spawn_failure(reason)
+        assert result["kind"] == "infrastructure"
+        # The caller's reason is surfaced verbatim for the drive report.
+        assert result["reason"] == reason
+        assert result["remedy"]
+
+    def test_remedy_names_max_tokens_and_the_model_config(self) -> None:
+        remedy = classify_spawn_failure(self.TRUNCATION_MESSAGE)["remedy"]
+        # Actionable for a recurrence: raise the resolved model's budget.
+        assert "maxTokens" in remedy
+        assert "models.json" in remedy
+        assert "16384" in remedy
+        assert "output token" in remedy.lower()
+
+    def test_no_provider_name_is_invented(self) -> None:
+        # The truncation message names no provider, so the classifier must
+        # not fabricate one (the drive names the resolved model instead).
+        result = classify_spawn_failure(self.TRUNCATION_MESSAGE)
+        assert result["provider"] is None
+
+    def test_the_fragment_is_narrow_not_a_bare_word(self) -> None:
+        from skill.implement.scripts import implement
+
+        fragments = [fragment for fragment, _ in implement.SPAWN_INFRA_REASONS]
+        assert "the model reached its output token limit" in fragments
+        # Never the bare words: they would reclassify unrelated messages.
+        assert "truncated" not in fragments
+        assert "token" not in fragments
+        assert "token limit" not in fragments
+
+
 class TestGenuineDefectsStayUnknown:
     """The fail-safe floor: a real defect is never retried as infrastructure."""
 
@@ -115,6 +178,15 @@ class TestGenuineDefectsStayUnknown:
             "Provider finish_reason: content_filter",
             "Provider finish_reason: length",
             "Provider finish_reason: network_error",
+            # Truncation near-misses: only the full output-token clause is
+            # retryable infrastructure, never the bare words or a partial
+            # phrase (RISE-0MXZYBWG00002MAO AC5).
+            "Response was truncated",
+            "truncated",
+            "output token limit",
+            "token limit exceeded",
+            "the model reached its output token",
+            "Response was truncated: context window exceeded",
         ],
     )
     def test_unknown(self, reason: object) -> None:

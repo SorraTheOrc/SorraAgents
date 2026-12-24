@@ -254,7 +254,7 @@ class TestStatusLifecycleUnit:
         """A direct ``update_status`` terminal write releases a pre-claim.
 
         Prose-only skills (``plan``) and direct durable writes
-        (``tree_coverage._advance_stage``, ``effort-and-risk``'s status
+        (the intake autoplan advance, ``effort-and-risk``'s status
         restore) never enter the context manager, so the choke point itself
         must release the workflow pre-claim — the exact gap the producer
         review rejected (the plan skill left the item on its agent's hold).
@@ -274,7 +274,7 @@ class TestStatusLifecycleUnit:
         assert "--stage" in calls[1] and "plan_complete" in calls[1]
 
     def test_update_status_stage_advance_releases_external_claim(self, mock_run):
-        """The AC-coverage stage advance (status ``open``) releases a pre-claim."""
+        """A deferred skill stage advance (status ``open``) releases a pre-claim."""
         mock_run.side_effect = [
             _make_wl_show_proc(status="in-progress", assignee="intake-agent"),
             _make_wl_update_proc(),

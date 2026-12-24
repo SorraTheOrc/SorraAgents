@@ -184,3 +184,63 @@ def test_reference_loud_comment_contract_documents_the_new_clause() -> None:
     )
     assert "`.worklog/worktrees/*/.implement_state.json`" in section
     assert "`wl list --status in-progress`" in section
+
+
+# ---------------------------------------------------------------------------
+# Discovery ownership contract docs (SA-0MX3F57S2007UDFA)
+# ---------------------------------------------------------------------------
+
+DISCOVERY_HEADING = "## Worktree discovery ownership (SA-0MX3DNVAQ0094JCB)"
+OWNERSHIP_RULE_SENTENCE = (
+    "`.implement_state.json`'s `work_item_id` is the single authoritative "
+    "ownership record"
+)
+
+
+def test_reference_documents_the_discovery_ownership_contract() -> None:
+    """Reference doc states the owner-checked, main-root, deterministic contract."""
+    section = _flat(_section(_read(REFERENCE_DOC), DISCOVERY_HEADING))
+
+    assert OWNERSHIP_RULE_SENTENCE in section, (
+        "the reference must name the state file's work_item_id as the "
+        "single ownership record"
+    )
+    assert "state file records" in section, (
+        "the reference must state that a cwd candidate is owner-checked"
+    )
+    assert "_get_repo_root" in section and "main checkout" in section, (
+        "the reference must state that the fall-through scan is anchored at "
+        "the main checkout root"
+    )
+    assert "lexicographically first" in section and "deterministic" in section, (
+        "the reference must document the deterministic multi-match choice"
+    )
+    assert "test_implement_worktree_discovery_ownership.py" in section, (
+        "the reference must name the regression coverage"
+    )
+
+
+def test_worktree_isolation_points_at_the_discovery_ownership_rule() -> None:
+    """Isolation doc points at the ownership rule for discovery."""
+    text = _flat(_read(WORKTREE_DOC))
+
+    assert "Discovery ownership rule" in text, (
+        "worktree-isolation.md must state the discovery ownership rule"
+    )
+    assert (
+        "implement-skill-reference.md#worktree-discovery-ownership" in text
+    ), "worktree-isolation.md must link to the reference discovery contract"
+
+
+def test_discovery_and_removal_docstrings_name_the_single_ownership_rule() -> None:
+    """The four docstrings named by the AC state the single ownership rule."""
+    for func in (
+        implement._discover_worktree,
+        implement._resolve_cleanup_worktree,
+        implement.phase_cleanup,
+        implement._maybe_remove_child_worktree,
+    ):
+        doc = " ".join((func.__doc__ or "").split())
+        assert OWNERSHIP_RULE_SENTENCE in doc, (
+            f"{func.__name__} docstring must state the single ownership rule"
+        )

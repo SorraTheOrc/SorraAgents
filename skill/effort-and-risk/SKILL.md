@@ -94,7 +94,7 @@ wl show <work-item-id> --format full
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name effort-and-risk --headline "<1-3 sentence headline summary>" --ac "PERT estimate computed — O/M/P and expected effort recorded | effort report | met" --ac "Risk score assessed — probability and impact rated | risk report | met" --ac "Confidence stated and work breakdown suggested | WBS table | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

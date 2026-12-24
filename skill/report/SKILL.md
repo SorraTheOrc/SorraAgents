@@ -23,9 +23,9 @@ examples, pane-title derivation and the renderer API — lives in
 
 ## When to use
 
-- **Always at the end of a work-item skill session** — the report is the
-  **last thing the skill puts in its final response** (paste it verbatim; never
-  leave it only as tool output).
+- **Always at the end of a work-item skill session** — the report drives the
+  skill's final response (paste it verbatim; never leave it only as tool
+  output), followed by the summary line and `</end_session>` as the last line.
 - When a producer asks "what happened in that session?" — the report is the
   single place to look.
 
@@ -44,6 +44,10 @@ Exact section order (do not reorder, do not rename):
 - <use-case-2>
 
 <headline summary — 1-3 sentences, prose>
+
+## User Facing Changes
+
+<what the end user will see, and why — optional>
 
 ## Acceptance Criteria
 
@@ -88,6 +92,12 @@ This completes the <skill_name> process for <id> (<title>).
   cases, between the title line and the headline; omitted entirely (no
   heading) when none are supplied.
 - **Headline**: 1-3 sentences of prose summarising the session.
+- **User Facing Changes** (optional, `--user-facing-changes`): what the end
+  user will see (and why) after the work, between the headline and the AC
+  table; omitted when the argument is not supplied **and** the work item has
+  no level-2 `## Impact` description section (the automatic fallback). It is
+  **advisory** — it never changes the session AC table, the pane status or the
+  Conclusion.
 - **AC table**: rows are `| <ac#> | <Description> | <Metric> | <met|unmet> |`;
   the verdict column is literally `met` or `unmet`; AC numbers run 1..N in
   the order given. With no criteria, a single
@@ -200,10 +210,12 @@ Other skills end with a compact final-step section carrying only their own
 rules and path-resolution note live once in
 [`../shared/skill-boilerplate.md`](../shared/skill-boilerplate.md#standardized-end-of-session-report);
 this helper documents only what is renderer-specific: `--use-case "<string>"`
-supplies the work item's use-case text, and `--ac-table` renders the work
-item's acceptance-criteria table rows in a separate advisory section with
-their status, so a `met`/`modified` criterion is visible verbatim without
-touching the session verdict.
+supplies the work item's use-case text, `--user-facing-changes "<text>"`
+supplies the advisory `## User Facing Changes` section (omitted → fallback to
+the work item's `## Impact` description section; omitted there too → no
+section), and `--ac-table` renders the work item's acceptance-criteria table
+rows in a separate advisory section with their status, so a `met`/`modified`
+criterion is visible verbatim without touching the session verdict.
 
 ### Final step: standardized end-of-session report
 
@@ -213,14 +225,15 @@ python3 $(skill_path report)/scripts/render_report.py <work-item-id> \
   --headline "<1-3 sentence headline summary>" \
   --ac "<skill-session deliverable>|<verification metric>|met" \
   [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>] \
-  [--use-case "<use-case string>"] [--ac-table]
+  [--use-case "<use-case string>"] [--user-facing-changes "<text>"] [--ac-table]
 ```
 
 > **Note:** `--ac` records the skill session's own deliverables, not the work
 > item's feature ACs (shown in Use Cases); paste it verbatim into your final
-> response, then close with `<work-item-id>: <one-line summary>`. The rendered
-> report ends with `</end_session>` for terminal sessions; question-ended
-> sessions do not render the marker.
+> response, then close with `<work-item-id>: <one-line summary>`, followed by
+> `</end_session>` on its own line as the very last line — nothing after it. The
+> rendered report ends with `</end_session>` for terminal sessions;
+> question-ended sessions do not render the marker.
 
 ## Pane-title status indicator
 
@@ -270,9 +283,9 @@ The public functions (`render_report`, `render_report_from_workitem`,
 [reference](../../docs/dev/report-skill-reference.md#renderer), together with
 [worked example reports](../../docs/dev/report-skill-reference.md#example-rendered-reports).
 
-Tests: `./tests/test_render_report.py` and
-`./tests/test_render_report_ac_table.py` (offline — fixture JSON and the shared
-`shared.tests.ac_table_fixtures`, no live `wl` calls). Agent test execution
+Tests: `./tests/test_render_report.py`, `./tests/test_render_report_ac_table.py`
+and `./tests/test_render_report_user_facing_changes.py` (offline — fixture
+JSON and the shared `shared.tests.ac_table_fixtures`, no live `wl` calls). Agent test execution
 must go through the test skill (`/skill:test`).
 
 ## Related

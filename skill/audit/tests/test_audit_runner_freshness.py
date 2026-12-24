@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import inspect
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -16,7 +19,13 @@ if str(REPO_ROOT) not in sys.path:
 import pytest
 from audit.scripts import audit_runner
 from audit.scripts.checkpoint_store import ENV_CHECKPOINT_DIR
-from audit.tests.wl_helpers import stateful_wl_side_effect
+from audit.tests.wl_helpers import (
+    audit_content_fingerprint_prefix,
+    audit_show_response,
+    stateful_wl_side_effect,
+)
+
+from skill.shared import git_sandbox as gs
 
 
 def _proc(returncode: int, stdout: str = ""):
@@ -189,6 +198,495 @@ class TestSharedFreshnessHelpers:
         audited = datetime.datetime(2026, 8, 1, tzinfo=datetime.timezone.utc)
         updated = datetime.datetime(2026, 8, 2, tzinfo=datetime.timezone.utc)
         assert audit_runner._audit_time_is_fresh(audited, updated) is False
+
+
+class TestRecordedAuditScope:
+    """Recorded audit scope: fixture knob plus parse/compare helpers.
+
+    Slice 1 of the recorded-scope plan (WL-0MXMR0W88007BG61). Every persisted
+    report records the ``## Audit Scope`` it was produced from; these helpers
+    make that record readable (:func:`_extract_recorded_audit_scope`) and
+    comparable to the current checkout by *repository identity*
+    (:func:`_same_audit_scope`), never by a ``--show-toplevel`` string
+    comparison — a worktree of the audited repository must compare equal to
+    its main checkout. Slice 2 (WL-0MXMR0X9S002BMLC) wires the comparison into
+    the freshness gate; :class:`TestScopeAwareFreshnessGate` covers that.
+    """
+
+    # ------------------------------------------------------------------
+    # AC1 — audit_show_response models every recorded-scope case
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _raw_report(**kwargs) -> str:
+        payload = json.loads(audit_show_response(**kwargs).stdout)
+        return payload["audit"]["rawOutput"]
+
+    def test_fixture_default_emits_a_matching_scope_block(self):
+        raw = self._raw_report(ready_to_close=True, fingerprint="a" * 64)
+        assert "## Audit Scope" in raw
+        for label in ("Code root:", "Worklog root:", "Actually read root:"):
+            assert label in raw
+        recorded = audit_runner._extract_recorded_audit_scope(raw)
+        assert recorded is not None
+        # The default sentinel models a *matching* scope: the recorded
+        # top-level names the same root the audit session was pinned to.
+        assert f"Git top-level: {recorded}" in raw
+        assert f"Code root: {recorded}" in raw
+
+    def test_fixture_explicit_top_level_models_a_different_checkout(self):
+        raw = self._raw_report(
+            ready_to_close=True, scope_top_level="/other/checkout",
+        )
+        assert (audit_runner._extract_recorded_audit_scope(raw)
+                == "/other/checkout")
+
+    def test_fixture_scope_code_root_drives_the_pinned_root_lines(self):
+        raw = self._raw_report(
+            ready_to_close=True, scope_code_root="/pinned/root",
+            scope_top_level="/other/checkout",
+        )
+        assert "Code root: /pinned/root" in raw
+        assert "Actually read root: /pinned/root" in raw
+        assert "Git top-level: /other/checkout" in raw
+
+    def test_fixture_none_top_level_omits_the_block(self):
+        raw = self._raw_report(ready_to_close=True, scope_top_level=None)
+        assert "## Audit Scope" not in raw
+        assert "Git top-level:" not in raw
+        assert audit_runner._extract_recorded_audit_scope(raw) is None
+
+    def test_fixture_unavailable_marker_parses_as_unrecorded(self):
+        raw = self._raw_report(
+            ready_to_close=True, scope_top_level="<unavailable>",
+        )
+        assert "Git top-level: <unavailable>" in raw
+        assert audit_runner._extract_recorded_audit_scope(raw) is None
+
+    def test_fixture_legacy_raw_output_is_used_verbatim(self):
+        legacy = "Ready to close: Yes\n\n## Summary\nLegacy report, no scope."
+        assert self._raw_report(ready_to_close=True, raw_output=legacy) == legacy
+
+    # ------------------------------------------------------------------
+    # AC2 — _extract_recorded_audit_scope table
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        ("case", "raw_output", "expected"),
+        [
+            (
+                "standard scope block",
+                (
+                    "## Audit Scope\n\nCode root: /repo\nWorklog root: /repo\n"
+                    "Actually read root: /repo\nGit top-level: /repo\n"
+                    "Source listing: src\n\n## Summary\nok"
+                ),
+                "/repo",
+            ),
+            (
+                "worktree path value",
+                "## Audit Scope\n\nGit top-level: /main/.worklog/worktrees/wl-1\n",
+                "/main/.worklog/worktrees/wl-1",
+            ),
+            (
+                "CRLF line endings",
+                (
+                    "## Audit Scope\r\n\r\nCode root: /repo\r\n"
+                    "Git top-level: /repo\r\n"
+                ),
+                "/repo",
+            ),
+            (
+                "surrounding whitespace stripped",
+                "## Audit Scope\n\nGit top-level:    /repo   \n",
+                "/repo",
+            ),
+            (
+                "legacy report with no scope block",
+                "Ready to close: Yes\n\n## Summary\nAll criteria acceptable.",
+                None,
+            ),
+            ("heading with no body", "## Audit Scope\n", None),
+            (
+                "block with no Git top-level line",
+                "## Audit Scope\n\nCode root: /repo\n\n## Summary\nok",
+                None,
+            ),
+            (
+                "unavailable marker",
+                "## Audit Scope\n\nGit top-level: <unavailable>\n",
+                None,
+            ),
+            ("empty value", "## Audit Scope\n\nGit top-level:\n", None),
+            (
+                "whitespace-only value",
+                "## Audit Scope\n\nGit top-level:      \n",
+                None,
+            ),
+            (
+                "Git top-level outside the block",
+                "Git top-level: /repo\n\n## Audit Scope\n\nCode root: /repo\n",
+                None,
+            ),
+            (
+                "block ended by the next section",
+                (
+                    "## Audit Scope\n\nCode root: /repo\n\n## Findings\n\n"
+                    "Git top-level: /repo\n"
+                ),
+                None,
+            ),
+            (
+                "repeated heading before the line (unparseable)",
+                "## Audit Scope\n\n## Audit Scope\n\nGit top-level: /repo\n",
+                None,
+            ),
+            ("empty report", "", None),
+            ("absent report", None, None),
+        ],
+    )
+    def test_extract_recorded_audit_scope(self, case, raw_output, expected):
+        assert audit_runner._extract_recorded_audit_scope(raw_output) == expected, case
+
+    # ------------------------------------------------------------------
+    # AC3 — _same_audit_scope compares repository identity
+    # ------------------------------------------------------------------
+
+    def test_same_scope_for_one_checkout(self, tmp_path):
+        repo = gs.init_repo(tmp_path / "repo", sandbox_root=tmp_path)
+        assert audit_runner._same_audit_scope(str(repo), repo) is True
+
+    def test_worktree_and_main_checkout_share_a_scope(self, tmp_path):
+        main = gs.init_repo(tmp_path / "main", sandbox_root=tmp_path)
+        (main / "README.md").write_text("base\n", encoding="utf-8")
+        gs.commit_all(main, "base")
+        worktree = gs.add_worktree(main, tmp_path / "wt", "feature", base="dev")
+        assert audit_runner._same_audit_scope(str(worktree), main) is True
+        assert audit_runner._same_audit_scope(str(main), worktree) is True
+
+    def test_unrelated_checkouts_have_different_scopes(self, tmp_path):
+        first = gs.init_repo(tmp_path / "first", sandbox_root=tmp_path)
+        second = gs.init_repo(tmp_path / "second", sandbox_root=tmp_path)
+        assert audit_runner._same_audit_scope(str(first), second) is False
+
+    def test_non_git_root_is_stale(self, tmp_path):
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        assert audit_runner._same_audit_scope(str(plain), plain) is False
+
+    def test_vanished_recorded_root_is_stale(self, tmp_path):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        vanished = gs.init_repo(tmp_path / "vanished", sandbox_root=tmp_path)
+        recorded = str(vanished)
+        shutil.rmtree(vanished)
+        assert audit_runner._same_audit_scope(recorded, current) is False
+
+    def test_git_failure_is_stale(self, tmp_path):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        with mock.patch.object(
+            audit_runner.subprocess, "run",
+            side_effect=OSError("git not found"),
+        ):
+            assert audit_runner._same_audit_scope(str(current), current) is False
+
+    @pytest.mark.parametrize(
+        "recorded", [None, "", "   ", "<unavailable>", "relative/path"],
+    )
+    def test_unusable_recorded_scope_is_stale_without_a_git_query(
+        self, recorded, tmp_path,
+    ):
+        with mock.patch.object(audit_runner.subprocess, "run") as run:
+            assert audit_runner._same_audit_scope(recorded, tmp_path) is False
+        run.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # AC5 — at most one local git query per side, nothing else
+    # ------------------------------------------------------------------
+
+    def test_same_scope_issues_at_most_one_git_query_per_side(self, tmp_path):
+        first = gs.init_repo(tmp_path / "first", sandbox_root=tmp_path)
+        second = gs.init_repo(tmp_path / "second", sandbox_root=tmp_path)
+        calls: list[list[str]] = []
+        real_run = subprocess.run
+
+        def _spy(cmd, *args, **kwargs):
+            calls.append([str(part) for part in cmd])
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(audit_runner.subprocess, "run", side_effect=_spy):
+            assert audit_runner._same_audit_scope(str(first), second) is False
+
+        assert len(calls) == 2
+        assert all(call[:2] == ["git", "-C"] for call in calls)
+        assert all("--git-common-dir" in call for call in calls)
+
+    # ------------------------------------------------------------------
+    # AC4/AC5 — the gate gained only optional scope inputs
+    # ------------------------------------------------------------------
+
+    def test_freshness_gate_gains_only_optional_scope_params(self):
+        """Slice 2 adds two optional parameters and nothing else: a caller
+        that passes neither keeps the slice-1 signature and meaning."""
+        signature = inspect.signature(audit_runner._check_audit_freshness)
+        assert list(signature.parameters) == [
+            "runner", "issue_id", "worklog_dir", "work_item", "audit_sink",
+            "required_strict", "current_scope", "stale_reason_out",
+        ]
+        for name in ("current_scope", "stale_reason_out"):
+            assert signature.parameters[name].default is None
+
+    def test_freshness_gate_ignores_the_recorded_scope_without_a_current_scope(
+        self,
+    ):
+        """Back-compat (AC4): a caller that supplies no current scope keeps
+        the item-data-only meaning — the direct callers (child reuse, legacy
+        time gate) must not silently start failing stale."""
+        item = {
+            "id": "TEST-1",
+            "title": "Recorded scope gate",
+            "description": "## Acceptance Criteria\n- AC1: do the thing",
+            "updatedAt": "2026-07-01T00:00:00.000Z",
+        }
+        fingerprint = audit_runner._compute_content_fingerprint(
+            _FakeGitRepo(), "TEST-1", work_item=item, schema=2,
+        )
+        assert fingerprint is not None
+        raw = (
+            "Ready to close: Yes\n\n"
+            "Audit report for work item TEST-1\n\n"
+            f"{audit_content_fingerprint_prefix(2)}{fingerprint}\n\n"
+            "## Audit Scope\n\nCode root: /elsewhere\n"
+            "Git top-level: /elsewhere\n\n## Summary\nok"
+        )
+
+        def _run_wl(runner, cmd, worklog_dir=None):
+            assert "audit-show" in " ".join(cmd)
+            return {
+                "success": True,
+                "audit": {
+                    "auditedAt": "2026-08-01T00:00:00.000Z",
+                    "rawOutput": raw,
+                },
+            }
+
+        with mock.patch.object(audit_runner, "_run_wl", side_effect=_run_wl):
+            fresh = audit_runner._check_audit_freshness(
+                _FakeGitRepo(), "TEST-1", work_item=item,
+            )
+        assert fresh == raw
+
+
+class TestScopeAwareFreshnessGate:
+    """Slice 2: the recorded scope participates in the freshness decision.
+
+    WL-0MXMR0X9S002BMLC. With identical item data, a stored audit is fresh
+    only when its recorded ``## Audit Scope`` names the repository the gate is
+    now evaluating. The scope component is evaluated AFTER the content
+    fingerprint matches (the item-data comparison keeps its zero-git
+    property) and is additive — outside the digest, no schema bump.
+    """
+
+    _ITEM: ClassVar[dict] = {
+        "id": "TEST-1",
+        "title": "Scope-aware freshness gate",
+        "description": "## Acceptance Criteria\n- AC1: do the thing",
+        "updatedAt": "2026-07-01T00:00:00.000Z",
+    }
+
+    def _fingerprint(self) -> str:
+        fingerprint = audit_runner._compute_content_fingerprint(
+            _FakeGitRepo(), "TEST-1", work_item=dict(self._ITEM), schema=2,
+        )
+        assert fingerprint is not None
+        return fingerprint
+
+    def _raw(self, recorded_scope, *, scope_block: bool = True) -> str:
+        lines = [
+            "Ready to close: Yes",
+            "",
+            "Audit report for work item TEST-1",
+            "",
+            f"{audit_content_fingerprint_prefix(2)}{self._fingerprint()}",
+            "",
+        ]
+        if scope_block:
+            lines.extend([
+                "## Audit Scope",
+                "",
+                f"Code root: {recorded_scope}",
+                f"Git top-level: {recorded_scope}",
+                "",
+            ])
+        lines.extend(["## Summary", "ok"])
+        return "\n".join(lines)
+
+    def _gate(self, raw, *, current_scope, stale_reason_out=None,
+              runner=None):
+        """Run the real gate with a mocked ``wl audit-show`` (no live wl)."""
+        wl_calls: list[list[str]] = []
+
+        def _run_wl(runner_arg, cmd, worklog_dir=None):
+            wl_calls.append([str(part) for part in cmd])
+            assert "audit-show" in " ".join(str(part) for part in cmd)
+            return {
+                "success": True,
+                "audit": {
+                    "auditedAt": "2026-08-01T00:00:00.000Z",
+                    "rawOutput": raw,
+                },
+            }
+
+        with mock.patch.object(audit_runner, "_run_wl", side_effect=_run_wl):
+            fresh = audit_runner._check_audit_freshness(
+                runner if runner is not None else _FakeGitRepo(), "TEST-1",
+                work_item=dict(self._ITEM),
+                current_scope=current_scope,
+                stale_reason_out=stale_reason_out,
+            )
+        self.wl_calls = wl_calls
+        return fresh
+
+    # ------------------------------------------------------------------
+    # AC1 — changed scope is not fresh, unchanged scope still is
+    # ------------------------------------------------------------------
+
+    def test_scope_a_is_fresh_and_scope_b_is_stale_both_directions(
+        self, tmp_path,
+    ):
+        """One unit test asserts both directions: a report recorded at A is
+        fresh at A and stale at B, and a report recorded at B is fresh at B
+        and stale at A — with identical item data throughout."""
+        scope_a = gs.init_repo(tmp_path / "a", sandbox_root=tmp_path)
+        scope_b = gs.init_repo(tmp_path / "b", sandbox_root=tmp_path)
+        raw_a = self._raw(scope_a)
+        raw_b = self._raw(scope_b)
+
+        assert self._gate(raw_a, current_scope=scope_a) == raw_a
+        assert self._gate(raw_a, current_scope=scope_b) is None
+        assert self._gate(raw_b, current_scope=scope_b) == raw_b
+        assert self._gate(raw_b, current_scope=scope_a) is None
+
+    def test_mismatch_reason_names_both_scopes(self, tmp_path):
+        scope_a = gs.init_repo(tmp_path / "a", sandbox_root=tmp_path)
+        scope_b = gs.init_repo(tmp_path / "b", sandbox_root=tmp_path)
+        reason: dict = {}
+        assert self._gate(
+            self._raw(scope_a), current_scope=scope_b,
+            stale_reason_out=reason,
+        ) is None
+        assert reason["reason"].startswith("audit scope changed:")
+        assert str(scope_a) in reason["reason"]
+        assert str(scope_b) in reason["reason"]
+
+    # ------------------------------------------------------------------
+    # AC2 — an unrecorded scope is never fresh
+    # ------------------------------------------------------------------
+
+    def test_legacy_report_without_a_scope_block_is_never_fresh(
+        self, tmp_path,
+    ):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        reason: dict = {}
+        raw = self._raw(None, scope_block=False)
+        assert self._gate(
+            raw, current_scope=current, stale_reason_out=reason,
+        ) is None
+        assert reason["reason"] == audit_runner.AUDIT_SCOPE_NOT_RECORDED_REASON
+        assert "stored audit scope not recorded" in reason["reason"]
+
+    def test_unavailable_scope_marker_is_never_fresh(self, tmp_path):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        reason: dict = {}
+        assert self._gate(
+            self._raw("<unavailable>"), current_scope=current,
+            stale_reason_out=reason,
+        ) is None
+        assert reason["reason"] == audit_runner.AUDIT_SCOPE_NOT_RECORDED_REASON
+
+    # ------------------------------------------------------------------
+    # AC3 — intra-repo fast path and the zero-git property are intact
+    # ------------------------------------------------------------------
+
+    def test_unchanged_item_data_at_an_unchanged_scope_stays_fresh(
+        self, tmp_path,
+    ):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        raw = self._raw(current)
+        runner = _FakeGitRepo()
+        assert self._gate(raw, current_scope=current, runner=runner) == raw
+        # The item-data comparison itself stays zero-git: the fingerprint
+        # uses no runner command, only the separate scope probe shells out.
+        assert runner.calls == []
+
+    def test_no_current_scope_keeps_the_gate_zero_git(self, tmp_path):
+        """With no current scope supplied the gate is byte-identical to
+        slice 1: the _StatefulRepo zero-git assertion still holds (AC3)."""
+        repo = _StatefulRepo()
+        raw = self._raw("/elsewhere")
+        assert self._gate(raw, current_scope=None, runner=repo) == raw
+        assert repo.calls == []
+
+    def test_scope_probe_uses_only_repository_identity_queries(
+        self, tmp_path,
+    ):
+        """The scope component is a separate code path: it issues
+        ``rev-parse --git-common-dir`` only, never HEAD/status/diff."""
+        scope_a = gs.init_repo(tmp_path / "a", sandbox_root=tmp_path)
+        scope_b = gs.init_repo(tmp_path / "b", sandbox_root=tmp_path)
+        calls: list[list[str]] = []
+        real_run = subprocess.run
+
+        def _spy(cmd, *args, **kwargs):
+            calls.append([str(part) for part in cmd])
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(audit_runner.subprocess, "run", side_effect=_spy):
+            assert self._gate(self._raw(scope_a), current_scope=scope_b) is None
+
+        assert calls
+        for call in calls:
+            joined = " ".join(call)
+            assert "--git-common-dir" in joined, joined
+            assert "rev-parse" in joined, joined
+            assert "HEAD" not in joined, joined
+            assert "status" not in joined, joined
+            assert "diff" not in joined, joined
+
+    # ------------------------------------------------------------------
+    # AC5 — read-only: one reused wl fetch, no persistence
+    # ------------------------------------------------------------------
+
+    def test_scope_component_reuses_the_single_audit_fetch(self, tmp_path):
+        current = gs.init_repo(tmp_path / "current", sandbox_root=tmp_path)
+        audit_sink: dict = {}
+        stale_reason_out: dict = {}
+
+        def _run_wl(runner_arg, cmd, worklog_dir=None):
+            self.wl_calls.append([str(part) for part in cmd])
+            return {
+                "success": True,
+                "audit": {
+                    "auditedAt": "2026-08-01T00:00:00.000Z",
+                    "rawOutput": self._raw(current),
+                },
+            }
+
+        self.wl_calls = []
+        with mock.patch.object(audit_runner, "_run_wl", side_effect=_run_wl):
+            fresh = audit_runner._check_audit_freshness(
+                _FakeGitRepo(), "TEST-1", work_item=dict(self._ITEM),
+                audit_sink=audit_sink, current_scope=current,
+                stale_reason_out=stale_reason_out,
+            )
+
+        assert fresh is not None
+        assert len(self.wl_calls) == 1, self.wl_calls
+        assert "audit-show" in " ".join(self.wl_calls[0])
+        assert not any(
+            token in {"audit-set", "update", "issue"}
+            for call in self.wl_calls for token in call
+        ), self.wl_calls
+        assert stale_reason_out == {}
 
 
 class TestTouchedFileResolution:

@@ -21,7 +21,8 @@ Consumers exercised (one test class each):
 * ``audit`` — ``_read_acs_rows`` → advisory metadata → ``_build_issue_json``;
 * ``report`` — ``fetch_acceptance_criteria`` → ``render_work_item_...``;
 * ``plan`` — ``run_coverage_review`` / ``apply_coverage_review``;
-* ``intake`` — ``apply_coverage_review`` advancing to ``intake_complete``.
+* ``intake`` — ``apply_coverage_review`` reporting a verdict without a stage
+  write.
 
 Every consumer is parametrised over all three pre-migration failure modes
 (unknown subcommand, non-JSON output, non-zero exit) via the shared fixtures in
@@ -33,7 +34,6 @@ consumer only *read* — it never wrote to the acceptance-criteria table.
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 from pathlib import Path
 
@@ -221,7 +221,7 @@ class TestPlanConsumer:
         applied = tree_coverage.apply_coverage_review(PARENT, runner=runner)
 
         assert applied["action"] == "proceed"
-        assert applied["advanced"] is False  # no target stage supplied
+        assert "advanced" not in applied  # the gate never writes the stage
         assert applied["review"]["parent_acs"] == list(PARENT_ACS)
         _assert_read_only_against_the_ac_table(runner)
 
@@ -231,47 +231,20 @@ class TestPlanConsumer:
 # ===========================================================================
 
 
-class _StageAdvancingRunner:
-    """The legacy-store fake plus a success response for the stage write.
-
-    ``apply_coverage_review(..., target_stage=...)`` advances the item through
-    ``StatusLifecycle.update_status`` (a ``wl update``). The fake is read-only
-    by design, so a test that exercises the advance wraps it with this shim.
-    All other commands delegate unchanged, and the shim records the update in
-    the base runner's call log so the read-only assertion still sees it.
-    """
-
-    def __init__(self, base: fx.FakeAcTableRunner) -> None:
-        self.base = base
-
-    @property
-    def calls(self) -> list[list[str]]:
-        return self.base.calls
-
-    def __call__(self, cmd):
-        tokens = [str(token) for token in cmd]
-        if "update" in tokens:
-            self.base.calls.append(tokens)
-            return fx.FakeCompletedProcess(
-                json.dumps({"success": True}), 0, ""
-            )
-        return self.base(cmd)
-
-
 class TestIntakeConsumer:
     @pytest.mark.parametrize("mode", fx.PRE_MIGRATION_MODES)
-    def test_intake_advances_on_prose_coverage(self, mode):
-        legacy = _legacy_runner(mode)
-        runner = _StageAdvancingRunner(legacy)
+    def test_intake_gate_reports_verdict_without_advancing(self, mode):
+        """The intake coverage gate is verdict-only; the skill advances later.
 
-        applied = tree_coverage.apply_coverage_review(
-            PARENT, target_stage="intake_complete", runner=runner
-        )
+        The fakes are read-only by design, so a stage write through
+        ``StatusLifecycle.update_status`` would surface as an unexpected ``wl
+        update``. None may occur on any verdict path.
+        """
+        runner = _legacy_runner(mode)
+
+        applied = tree_coverage.apply_coverage_review(PARENT, runner=runner)
 
         assert applied["action"] == "proceed"
-        assert applied["advanced"] is True
-        assert any(
-            "update" in call and "intake_complete" in call
-            for call in runner.calls
-        )
-        _assert_read_only_against_the_ac_table(legacy)
+        assert "advanced" not in applied
+        assert not [call for call in runner.calls if "update" in call]
+        _assert_read_only_against_the_ac_table(runner)

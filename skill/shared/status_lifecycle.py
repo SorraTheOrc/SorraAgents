@@ -44,8 +44,9 @@ backstop and the stale-claim reaper
 
 The same rule is enforced by :meth:`StatusLifecycle.update_status`, the single
 choke point every skill's status write goes through. A **direct durable
-write** — a prose-only skill such as ``plan``, ``tree_coverage._advance_stage``,
-``effort-and-risk``'s status restore — leaves the active-work state without
+write** — a prose-only skill such as ``plan``, intake's autoplan
+advance, ``effort-and-risk``'s status restore — leaves the active-work state
+without
 entering the context manager, so it releases the observed claim too
 (``release_assignee=None`` decides automatically; ``False`` preserves an
 explicit caller decision). That is why a skill cannot reintroduce the hold by
@@ -193,7 +194,7 @@ VALID_STAGES: tuple[str, ...] = (
 #: claim through the shared choke point
 #: (:meth:`StatusLifecycle.update_status`) — not only through the context
 #: manager's exit. This is what makes a prose-only skill (``plan``) and a
-#: direct durable write (``tree_coverage._advance_stage``,
+#: direct durable write (intake's autoplan advance,
 #: ``effort-and-risk``'s status restore) honour the assignee-release invariant
 #: without having to remember an explicit ``assignee=""``
 #: (SA-0MW0F91KN004J06U).

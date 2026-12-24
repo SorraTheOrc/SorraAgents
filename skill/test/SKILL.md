@@ -166,7 +166,14 @@ Runs are cached per repo (git state + **2-hour TTL**); failed runs use a short
 `124`, signal kill, or no parsable result) **preserves the prior green entry**,
 recording `abort.json` and a `green_preserved_after_abort` notice; a red
 verdict, changed tree or expired TTL still executes fresh. The cache never
-serves a verdict for a git state it could not fingerprint.
+serves a verdict for a git state it could not fingerprint. A tree-bound gate
+run (finish/pre-push) keys each resolved command on its own **input closure**
+(test files, transitively imported sources and config/lock files), so an edit
+outside a command's closure leaves its cached verdict valid; an unresolvable
+path, a new directory or an unknown command fails closed and invalidates every
+command. Every gate reports which commands executed and which were served
+cached. The release gate is the named true-full-suite backstop (`--no-cache`
+per release).
 
 **Evidence runs must bypass the cache (`--no-cache`).** A cache hit executed
 nothing for the tree in front of you; any run consumed as evidence (a RED
@@ -215,9 +222,11 @@ runs use independent cache keys and never populate the full-suite entry.
 `--gate-commit <sha>`, so the gate's subject is the **pushed commit** (a green
 entry for any other tree is a miss and cannot satisfy the gate); feature-branch
 pushes skip tests (`TEST_SCOPE_SKIP=1` bypasses). The implement finish gate
-validates **changed scope only** during implementation — the full suite first
-runs at the dev-push integration gate, and the ship release gate re-runs it on
-the merged dev→main tree. Details: [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md).
+validates **the full suite once on a gated `dev`/`main` push** (the pre-lock
+verdict reuses the gate's tree-bound result; SA-0MXP8JKL6006U6W8) and
+**changed scope otherwise** — the dev-push integration gate serves that
+verdict, and the ship release gate re-runs the suite on the merged dev→main
+tree. Details: [docs/dev/test-skill-reference.md](../../docs/dev/test-skill-reference.md).
 
 ### 1c. Live-repo mutation guard (detect-only)
 
@@ -313,7 +322,7 @@ Scripts
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name test --headline "<1-3 sentence headline summary>" --ac "Full test suite executed | run_tests.py --scope full | met" --ac "Failures parsed into triage records | parsed results | met" --ac "Critical failures triaged into work items | wl search/create | met" --ac "Report rendered | final response | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

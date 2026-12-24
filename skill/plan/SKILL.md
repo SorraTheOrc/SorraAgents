@@ -93,13 +93,13 @@ shared [plan_helpers.py](plan_helpers.py) decision logic.
      directly. Run the **automated review stages** (defined under **Process
      step 6**) against the **existing content** (description and any existing
      children), conservatively fixing only clearly-needed, unambiguous gaps.
-     Output a summary of what each stage checked/found, then mark the item
-     complete and record a summary comment:
-     ```python
-     StatusLifecycle.update_status(work_item_id, "open", stage="plan_complete")
-     ```
+     Output a summary of what each stage checked/found, then record a summary
+     comment and advance the stage **last**:
      ```bash
      wl comment add <work-item-id> --author "plan" --comment "Auto-plan completed with review: effort and risk below threshold. Review summary: [what each stage checked and any changes]" --json
+     ```
+     ```python
+     StatusLifecycle.update_status(work_item_id, "open", stage="plan_complete")
      ```
    - **If `decision == "error"`** (could not fetch; NO writes made) or **the CLI
      fails** (non-zero exit, invalid JSON): default to full planning and log a warning.
@@ -139,8 +139,8 @@ on `false`, proceed to steps 5-6. Semantics:
    - A concise plan block exists → treat as sufficient.
 
    If planning is not needed:
-   - `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
    - `wl comment add <work-item-id> --author Map --comment "Plan auto-complete: sufficiently sized/defined for direct implementation." --json`
+   - then advance the stage **last**: `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
 
    When borderline, err toward auto-complete. Ask only when decomposition is clearly needed.
 
@@ -211,16 +211,24 @@ on `false`, proceed to steps 5-6. Semantics:
    5. **Acceptance & testability review** — ACs pass/fail and testable.
    6. **Polish & handoff review** — plan copy-pasteable and easy to execute.
 
-   **AC coverage review (final step):**
+   **AC coverage review (final step — verdict-only gate):**
 
    ```python
    from skill.shared.tree_coverage import apply_coverage_review
-   result = apply_coverage_review(<work-item-id>, target_stage="plan_complete")
+   result = apply_coverage_review(<work-item-id>)
    ```
 
+   The gate **never advances the stage** (no `target_stage`, no `advanced`
+   key). It records its verdict in `result["action"]` and the coverage comment:
+
    - `proceed` → parent ACs covered; continue to Step 7.
-   - `auto_close` → unambiguous gaps were closed by covering children; a comment records what was auto-closed.
-   - `stop` → unresolvable conflicts; **do NOT advance the stage** — leave `open` with a comment naming the conflicts and uncovered ACs.
+   - `auto_close` → unambiguous gaps were closed by covering children; a comment records what was auto-closed; continue to Step 7.
+   - `stop` → unresolvable conflicts; leave `open` with a comment naming the conflicts and uncovered ACs. Do not advance the stage.
+
+   The stage advance is deferred to the **last** work-item mutation of the
+   session (Finishing), after children, effort/risk and the "Planning Complete"
+   comment. A stage write here would mark the plan complete before that work
+   exists (SA-0MXN5Y46N007SN78).
 
    `test-failure`-tagged children (triage incident fixes) are excluded from the
    comparison and listed in `result["review"]["excluded_children"]`; tag-less
@@ -231,11 +239,56 @@ on `false`, proceed to steps 5-6. Semantics:
 7. Update work items (agent)
 
    - **Guard:** assert `StatusLifecycle.require_claimed(<work-item-id>)` before any mutation; on resume, `ensure_claimed` first.
+   - **Code Root declaration carried forward and validated:** a rewrite must not
+     drop the item's `## Code Root` declaration, and the declared checkout must
+     still exist and be a git working-tree root before the item is marked
+     `plan_complete`. An unusable declaration is an Open Question, never a silent
+     drop; a rewrite declaring a *different* checkout is a `conflict` to raise,
+     not to merge. The convention (form, when it is asked, the reasons, the
+     single reader) is stated once in the
+     [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items)
+     — referenced, not restated:
+
+     ```bash
+     python3 ./plan_helpers.py carry-code-root <work-item-id> --description-file <rewritten-description>
+     python3 ./plan_helpers.py code-root <work-item-id>
+     ```
    - **Test-first creation**: create test/verification items before implementation items.
-   - `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
+   - **Declare parent-AC coverage in every child of a parent with acceptance
+     criteria:** the child's description must carry the bold marker line
+     `**Covers parent AC:** <positions>` naming the 1-based parent AC positions
+     that child implements. Positions come from the parent's **reviewed AC
+     order** — the order `run_coverage_review()` reports as `parent_acs`: the
+     `wl ac show <work-item-id> --json` table order when the store is
+     migrated, the `## Acceptance Criteria` prose order otherwise. Use the
+     exact line form/grammar from the
+     [AC coverage marker contract](../../docs/dev/ac-coverage-marker-contract.md)
+     (the reader `../shared/tree_coverage.py::parse_parent_ac_markers()` parses
+     it — no new field, no second spelling). A child of a parent with **no**
+     acceptance criteria has nothing to declare: omit the marker line entirely,
+     never write an empty marker. Re-planning a child that already declares its
+     positions keeps them unchanged — never duplicate the marker line or churn
+     positions.
+   - **Child description template** — every feature child of a parent with ACs
+     starts with the marker line before its summary and acceptance criteria:
+
+     ```markdown
+     **Covers parent AC:** 1, 4, 6
+
+     <Feature summary>
+
+     ## Acceptance Criteria
+     - <measurable criterion>
+     ```
+
+   - Create each child with that description:
+     `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
    - Add dependency edges: `wl dep add <DependentId> <PrereqId>` (implementation depends on its test-authoring item).
    - Idempotent: reuse a child with the same canonical name.
-   - `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`; then `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
+
+   Do **not** advance the stage here. The "Planning Complete" comment and the
+   `plan_complete` advance happen in Finishing, after effort/risk (step 8) and
+   its pre-completion guard (step 8.1) have passed.
 
 8. Calculate Effort and Risk (agent responsibility; **mandatory — cannot skip**)
 
@@ -308,14 +361,23 @@ on `false`, proceed to steps 5-6. Semantics:
 
 ## 8. Finishing (final step only)
 
-- `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`, then `wl sync`.
+All planning work is complete and step 8.1 has passed. The stage advance is the
+**last** work-item mutation of the session, so record the plan comment first:
+
+- Run the Code Root gate — `python3 ./plan_helpers.py code-root <work-item-id>`;
+  an `open_question` verdict blocks the advance (record it as an Open Question
+  and stop). See the
+  [interview reference](../../docs/dev/interview-skill-reference.md#code-root-declaration-cross-repo-items).
+- `wl comment add <work-item-id> --actor <agent> --comment "Planning Complete. <Summary>" --json`
+- then advance: `StatusLifecycle.update_status(<work-item-id>, "open", stage="plan_complete")`
+- `wl sync` (not a work-item mutation).
 - Display the item with `wl show <work-item-id>` (not `--json`).
 - End with: "This completes the Plan process for <work-item-id>".
 
 ## Bundled Resources
 
 - [Tool output budget](../shared/tool-output-budget.md) — `jq` over `cat`, ~10 KB per result.
-- `plan_helpers.py` — shared autoplan module; CLI `plan-if-needed`, `check-effort-risk`, `plan-approval-gate`; importable. Full import list: [reference](../../docs/dev/plan-skill-reference.md#plan_helperspy--full-import-list).
+- `plan_helpers.py` — shared autoplan module; CLI `plan-if-needed`, `check-effort-risk`, `plan-approval-gate`, `code-root`, `carry-code-root`; importable. Full import list: [reference](../../docs/dev/plan-skill-reference.md#plan_helperspy--full-import-list).
 
 ## Appendix: Clarifying questions & answers (must include)
 
@@ -328,7 +390,7 @@ contract and example: [reference — Appendix](../../docs/dev/plan-skill-referen
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name plan --headline "<1-3 sentence headline summary>" --ac "Plan decomposition complete — features and implementation tasks defined | wl show --children | met" --ac "Child work items created in test-first dependency order | wl dep list | met" --ac "Six automated review stages completed | stage outputs recorded | met" --ac "Acceptance-criteria coverage verified | tree_coverage review | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

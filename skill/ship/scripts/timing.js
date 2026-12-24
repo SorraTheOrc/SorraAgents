@@ -59,6 +59,7 @@ class Timer {
     this.parent = parent;
     this.startNs = null;
     this.elapsedNs = 0n;
+    this.stopped = false;
     this.nestedSteps = [];
   }
 
@@ -71,9 +72,13 @@ class Timer {
     return this;
   }
 
-  /** Stop timing and return elapsed seconds. */
+  /** Stop timing and return elapsed seconds (idempotent). */
   stop() {
+    if (this.stopped) {
+      return nanosToSeconds(this.elapsedNs);
+    }
     this.elapsedNs = process.hrtime.bigint() - this.startNs;
+    this.stopped = true;
     return nanosToSeconds(this.elapsedNs);
   }
 

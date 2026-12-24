@@ -35,8 +35,9 @@ The runner owns `status`/`stage` during execution (guarded `try/finally`). **Inv
 
 - **Claim:** capture pre-audit status+stage, then set `in_progress`. A completed/`done` item cannot accept the claim (invalid `in_progress`/`done` pair), so it is skipped and the terminal state kept.
 - **`Ready to close: Yes`** → `completed`/`in_review` (keep `done` if terminal). A **top-level** `Yes` sets `needsProducerReview: true` unless the producer already reviewed unchanged content; a child (has a parent) is **not** flagged — its parent's review covers the subtree.
-- **Explicit `Ready to close: No`** → `open`/`plan_complete` (the audit-reject workflow). An **independent** `No` of a top-level item also sets `needsProducerReview`.
-- **Everything else** (infra-fallback-tainted `No`, timeout, parse failure, provider error, aborted/crashed run) restores the captured status/stage and clears the assignee — never demote an `in_review` item. A fallback-tainted `Yes` still advances; only a fallback `No` takes the restore path.
+- **Explicit `Ready to close: No`** → `open`/`plan_complete` **and priority `critical`** (the audit-reject workflow; SA-0MX3B6NEU0000HIK). The escalation rides the same single CAS-guarded, verified demotion write (no extra `wl` round-trip); rejection is an escalation signal, so the item ranks at the top of the queue and the ship skill's critical-items gate blocks the next release until it is fixed. Monotonic: it only ever raises to `critical` — the mirror of the `Yes`-path lowering below. An **independent** `No` of a top-level item also sets `needsProducerReview` in that same write.
+- **Everything else** (infra-fallback-tainted `No`, timeout, parse failure, provider error, aborted/crashed run) restores the captured status/stage and clears the assignee — never demote an `in_review` item, and never touch its priority. A fallback-tainted `Yes` still advances; only a fallback `No` takes the restore path. A **cascade-demotion-suppressed `No`** (below) is likewise not a rejection: it restores the pre-audit lifecycle and leaves priority unchanged.
+- **Priority normalisation (both directions):** a genuine explicit `No` demotion escalates priority to `critical`; a `Yes` persistence lowers a `critical` item to `high` (`persist_audit._maybe_lower_priority`) so a repaired item leaves the critical queue.
 - **Producer review is content-scoped:** preserve a stored `needsProducerReview == false` only when a prior passing audit's content fingerprint equals the current one (title + description + AC rows); every ambiguous case (no prior audit, non-passing audit, legacy report, unavailable `wl audit-show`) fails safe and flags. The runner never writes `--needs-producer-review no`; record `Producer review: preserved|required|untouched (<reason>)`.
 - **Ship-triggered audits** (`--ship-triggered`) resolve `untouched` only for an unchanged top-level `Yes`; a failure or changed content still resolves `required`.
 - **Cascade-demotion suppression:** a parent-triggered re-screen (`AUDIT_CASCADE_AUDIT`) of an already-`in_review`/`done` item restores its pre-audit state on `No` instead of demoting. An independent audit still demotes.
@@ -61,9 +62,10 @@ Without `audit_runner.py` (always `--json`; `ORIG_STATUS` = pre-audit status):
 wl update <id> --status in_progress --json
 # Yes (top-level, unreviewed/changed): wl update <id> --status completed --stage in_review --assignee "" --needs-producer-review yes --json
 # Yes (top-level, producer reviewed unchanged content) / child: wl update <id> --status completed --stage in_review --assignee "" --json
-# No (independent, top-level): wl update <id> --status open --stage plan_complete --assignee "" --needs-producer-review yes --json
-# No (cascade-suppressed / child): wl update <id> --status open --stage plan_complete --assignee "" --json
-# Fail: wl update <id> --status "$ORIG_STATUS" --assignee "" --json
+# No (independent, top-level): wl update <id> --status open --stage plan_complete --priority critical --assignee "" --needs-producer-review yes --json
+# No (independent, child): wl update <id> --status open --stage plan_complete --priority critical --assignee "" --json
+# No (cascade-suppressed: parent-triggered re-audit of an in_review/done item): wl update <id> --status completed --stage in_review --assignee "" --json
+# Fail (infra failure/timeout/parse error/abort; pre-audit state restored, priority unchanged): wl update <id> --status "$ORIG_STATUS" --assignee "" --json
 ```
 
 Every terminal write carries `--assignee ""` per the [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant).
@@ -78,7 +80,9 @@ An audit targets the project root that owns the work item. Before any phase — 
 
 **Git scope follows the worklog.** File-scope manifest, HEAD attestations, working-tree hashes and `--green-run` evidence resolve against the worklog-derived owning root, never the launch cwd. Launching from the owning project or a worktree keeps git resolving to that checkout.
 
-**Explicit code root (`--code-root` / `AUDIT_CODE_ROOT`).** For cross-repo items (tracked in one project's worklog, delivered in another's repository), `--code-root DIR` scopes the merge gate, manifest, changed files, green-run evidence, code-quality scan and Phase 2 cwd. Precedence: flag > env > owning project. A non-existent/non-git directory is a hard `Error: Audit scope error: ...` (zero pi calls). It is read-only and never changes the worklog scope. Every persisted report carries an `## Audit Scope` section naming the code root, worklog root and the root the model actually read.
+**Explicit code root (`--code-root` / `AUDIT_CODE_ROOT`).** For cross-repo items (tracked in one project's worklog, delivered in another's repository), `--code-root DIR` scopes the merge gate, manifest, changed files, green-run evidence, code-quality scan and Phase 2 cwd. The linter subprocess cwd must always be the resolved per-audit code root, so any runner wrapper on the audit path must preserve and forward a `cwd` keyword. Precedence: flag > env > owning project. A non-existent/non-git directory is a hard `Error: Audit scope error: ...` (zero pi calls). It is read-only and never changes the worklog scope. Every persisted report carries an `## Audit Scope` section naming the code root, worklog root and the root the model actually read; when the scope could not be verified (unknown worklog root, no merge-gate evidence with no touched file present, or touched files absent from the audited root) the section adds one `Scope verification: could not be verified — …` line naming the reasons, and a fully-evidenced run emits no such line.
+
+**A symlinked `skill/**` makes the default scope silently wrong.** When a path escapes the repository through a symlink (e.g. ContextHub's `shared` skill directory linking into the framework install under `~/.pi/agent/skills`), the touched file exists in the worklog owner's root yet is untracked in its git and the merge gate resolves no commits/branch — which used to produce a plausible `Ready to close: No` about the wrong tree. Detect it from that combination (existence in the owning root proves nothing; check `git ls-files` and the report's `Scope verification:` line) and correct it with `--code-root <repo>`. A mis-scoped, unevidenced launch now aborts with `Error: Audit scope error: ...` naming the likely owning repository (zero pi calls) instead of auditing it; an explicit `--code-root` always suppresses the abort.
 
 ### Reproducible verdicts and evidence scope
 
@@ -129,10 +133,11 @@ Short-circuits item-level audits when a recent, valid audit exists. Full behavio
 
    Both markers are accepted: `Audit content fingerprint (v2): <hex>` and `Audit content fingerprint (v3): <hex>`. Unchanged item data → existing report, in seconds. Only this item's own data (title, description, ACs, Key Files) invalidates; unrelated commits, working-tree churn, comments and lifecycle changes do not. **AC status is hashed but advisory — it never gates closure.** Schema 2 is **retained only until ContextHub** ships its schema-3 reader; a later work item drops it.
 2. **Time gate (floor):** reports without a versioned fingerprint (legacy unversioned lines are ignored) use the 60 s gate (`auditedAt` vs `updatedAt + 60s`). A legacy re-audit can block on the pre-flight full-suite cache gate; populate it with `/skill:test` or attest with `--green-run HEAD`.
-3. Fresh → skip fast-path notice, exit 0, **no** lifecycle/persistence. **Exception:** outstanding in-main-slot child screens are not fresh — print `Freshness gate bypassed: ...` and resume the pipeline. `--no-checkpoint` reads no signal.
-4. `--force` bypasses. Config: `AUDIT_FRESHNESS_BUFFER_SECONDS = 60`, `AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})`, `AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3`, `AUDIT_CONTENT_FINGERPRINT_PREFIXES = {2: "Audit content fingerprint (v2): ", 3: "Audit content fingerprint (v3): "}`, `AUDIT_CONTENT_FINGERPRINT_PREFIX` = the newest.
-5. **Fail-open:** the fingerprint is `None` (→ re-run) only when `wl show` fails or the payload cannot be built; a garbage payload still hashes deterministically. Stale ⇒ re-run, never fail fresh.
-6. **Mode strength:** a stored passing audit records its `Test failure mode: <mode> (source: …)`; a **strict** re-run never reuses a stored **permissive** `Yes` (a **permissive** run may reuse a stored **strict** `Yes`). Legacy reports with no mode line are permissive.
+3. **Scope component (additive, outside the digest):** a stored audit is fresh only when its recorded repository (`## Audit Scope` → `Git top-level:`) matches the current scope by **repository identity** (`git rev-parse --git-common-dir`, so a worktree and its main checkout are the same scope). Missing or `<unavailable>` stored scope ⇒ stale (`stored audit scope not recorded`); a different repository ⇒ stale with both sides named. Evaluated **before** the F3 suite resolution (`_stored_audit_scope_precheck`; explicit `--code-root` / `AUDIT_CODE_ROOT` runs only), so a corrected re-audit re-screens in one invocation without paying for suite evidence it discards. `check-freshness` accepts `--code-root DIR` / `AUDIT_CODE_ROOT` and reports the same verdict.
+4. Fresh → skip fast-path notice, exit 0, **no** lifecycle/persistence. **Exception:** outstanding in-main-slot child screens are not fresh — print `Freshness gate bypassed: ...` and resume the pipeline. `--no-checkpoint` reads no signal.
+5. `--force` bypasses. Config: `AUDIT_FRESHNESS_BUFFER_SECONDS = 60`, `AUDIT_CONTENT_FINGERPRINT_SCHEMAS = frozenset({2, 3})`, `AUDIT_CONTENT_FINGERPRINT_SCHEMA = 3`, `AUDIT_CONTENT_FINGERPRINT_PREFIXES = {2: "Audit content fingerprint (v2): ", 3: "Audit content fingerprint (v3): "}`, `AUDIT_CONTENT_FINGERPRINT_PREFIX` = the newest.
+6. **Fail-open:** the fingerprint is `None` (→ re-run) only when `wl show` fails or the payload cannot be built; a garbage payload still hashes deterministically. Stale ⇒ re-run, never fail fresh.
+7. **Mode strength:** a stored passing audit records its `Test failure mode: <mode> (source: …)`; a **strict** re-run never reuses a stored **permissive** `Yes` (a **permissive** run may reuse a stored **strict** `Yes`). Legacy reports with no mode line are permissive.
 
 ## Test Failure Modes
 
@@ -215,11 +220,39 @@ If no ACs found: "No acceptance criteria defined."
 
 ## Variance Decisions
 
-Only when at least one criterion is `adjusted`:
+Appears when at least one parent or child criterion is `adjusted`, or was
+adjusted and downgraded to `partial`:
 
-| # | Source | Criterion | Justification |
-|---|--------|-----------|---------------|
-| 1 | `<id>` | `<text>` | `<reason>` |
+| # | Source | Criterion | Status | Justification |
+|---|--------|-----------|--------|---------------|
+| 1 | `<id>` | `<text>` | adjusted | `<explicit variance justification — something beyond a restatement of the evidence>` |
+| 2 | `<id>` | `<text>` | downgraded to partial | `downgraded to partial — no variance justification beyond the evidence` |
+
+Every `adjusted` row must state an explicit variance justification for the
+difference between the criterion's literal requirement and the delivered work
+— something beyond a restatement of the evidence. An `adjusted` verdict whose
+justification is missing, only cites files, repeats its evidence, or echoes
+the criterion text is downgraded to `partial` and blocks closure; the
+`## Acceptance Criteria Status` row reads `partial`, and the criterion stays
+visible here with Status `downgraded to partial` rather than disappearing.
+
+## Verdict Changes vs Previous Audit
+
+Appears only when a forced or stale re-audit moved an unchanged criterion's
+verdict against the stored audit (advisory only — these verdict changes never
+alter a verdict or `readyToClose`):
+
+| Criterion | Previous verdict | Current verdict |
+|-----------|------------------|-----------------|
+| `<text>` | `met` | `partial` |
+
+Each changed criterion also prints one advisory line on **stderr**:
+`Verdict changed vs previous audit: <text> — <previous> -> <current>`. The
+diff is keyed on unchanged criterion text, so criteria whose text changed are
+skipped. It emits nothing and never errors when the stored audit is absent,
+failed or unparsable, or when the verdict set is identical; the freshness gate
+still short-circuits an unchanged-content re-audit to the stored report, so the
+diff appears on the forced/stale path only.
 
 ## Children Status
 
@@ -241,6 +274,7 @@ Automatically added by the runner; do NOT construct manually (empty: `No code qu
 ### Verdict guidance
 
 - **met** — satisfied (both phases confirm); **unmet** — not satisfied, blocks closure; **partial** — partially satisfied, blocks closure; **adjusted** — adapted but satisfies intent, does **not** block closure.
+- **Boundary rule (partial vs adjusted):** when a criterion's stated requirement is not literally satisfied but its underlying intent is, the verdict is 'partial'; 'adjusted' is permitted only when the audit emits an explicit variance justification (something beyond a restatement of the evidence) for the difference. An unjustified `adjusted` verdict is downgraded to `partial` by the assembler before closure (see [audit skill reference](../../docs/dev/audit-skill-reference.md#verdict-boundary-downgrade-wl-0mxmggpzc009v7rs-ac2ac5)).
 
 ## Success Criteria
 
@@ -329,7 +363,7 @@ The banner is placed **above** the report, so a wrapped report no longer leads w
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`. The Conclusion is gated on the audit verdict, so `✅ Ready to ship` always implies the audit passed.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it. The Conclusion is gated on the audit verdict, so `✅ Ready to ship` always implies the audit passed.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name audit --headline "<1-3 sentence headline summary>" --ac "Work item assessed against acceptance criteria | audit report | met" --ac "Audit verdict determined and recorded | Ready to close line | met" --ac "Ready-to-close line added | persisted audit report | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

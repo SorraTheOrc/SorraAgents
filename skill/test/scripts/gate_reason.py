@@ -23,6 +23,18 @@ failure record but the bounded output tail still carries a Vitest frame
 header and error line — the frame is reported as the failing location and the
 run classifies ``test_failure``, never ``unparsed`` (SA-0MWDLPC3F005S9S2).
 
+Which frames the fallback accepts
+---------------------------------
+The Vitest frame fallback accepts only a frame whose file path is **not**
+under a ``node_modules/`` path segment (``vitest_frame_location`` skips
+dependency frames and reports the first product frame, if any). A vitest
+worker-transport stall — birpc's fixed 60 s worker-to-main RPC budget expiring
+with ``Timeout calling "onTaskUpdate"`` / ``onTimeoutError`` frames under
+``node_modules/vitest`` — is an infrastructure condition: it classifies
+``infrastructure`` with a re-run remediation, never ``test_failure``
+(SA-0MXH50373003AWD4). A genuine product frame (``src/…:line:col``,
+``tests/…:line:col``) still classifies ``test_failure``.
+
 Reason vocabulary
 -----------------
 - ``test_failure`` — real, parsable failing tests. Fix the code.
@@ -33,7 +45,9 @@ Reason vocabulary
 - ``unparsed`` — a non-zero exit with no parsable test failure (bad command or
   configuration, not a test).
 - ``infrastructure`` — explained by a notice/refusal but not attributable to a
-  test (includes a live-repo mutation or a gate-subject refusal).
+  test (includes a live-repo mutation, a gate-subject refusal, or a Vitest
+  birpc worker-transport stall whose only frames lie under ``node_modules/``).
+  Re-run rather than fixing code.
 - ``unknown`` — last resort: no failure, no notice and no executed command.
 """
 
@@ -152,29 +166,95 @@ _VITEST_FRAME_RE = re.compile(
     re.MULTILINE,
 )
 
+#: A ``node_modules/`` path segment (SA-0MXH50373003AWD4). Mirrored from the
+#: runner's ``run_tests._NODE_MODULES_SEGMENT_RE`` (pinned by a consistency
+#: test). A dependency frame is never a product code failure.
+_NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
 
-def vitest_frame_location(result: dict[str, Any] | None) -> str | None:
-    """The first ``❯ <file>:<line>:<col>`` Vitest frame in the output tails.
 
-    Consults the already-carried bounded ``stderr``/``stdout`` tails (the
-    runner bounds each at ``NOTICE_OUTPUT_TAIL_CHARS``; ``implement.py``
-    re-bounds at ``GATE_OUTPUT_TAIL_CHARS``), stderr first — the stream the
-    gate's diagnostic tail prefers. ``None`` when neither tail carries a
-    frame, so a genuinely unparsable run (ENOSPC, missing executable) is
-    never fabricated into a code failure by an over-broad arrow match (the
-    frame-less control `` ❯ the run ended with no test failure markers to
-    attribute.`` deliberately does not match).
-    """
+def _is_dependency_frame(location: str) -> bool:
+    """True when *location*'s file path carries a ``node_modules/`` segment."""
+    return bool(_NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")))
+
+
+def _vitest_frames(result: dict[str, Any] | None) -> list[str]:
+    """Every ``❯ <file>:<line>:<col>`` frame in the tails, stderr first."""
     if not isinstance(result, dict):
-        return None
+        return []
+    locations: list[str] = []
     for key in ("stderr", "stdout"):
         tail = result.get(key)
         if not isinstance(tail, str):
             continue
-        match = _VITEST_FRAME_RE.search(tail)
-        if match:
-            return match.group("loc")
+        for match in _VITEST_FRAME_RE.finditer(tail):
+            locations.append(match.group("loc"))
+    return locations
+
+
+def vitest_frame_location(result: dict[str, Any] | None) -> str | None:
+    """The first product ``❯ <file>:<line>:<col>`` Vitest frame in the tails.
+
+    Consults the already-carried bounded ``stderr``/``stdout`` tails (the
+    runner bounds each at ``NOTICE_OUTPUT_TAIL_CHARS``; ``implement.py``
+    re-bounds at ``GATE_OUTPUT_TAIL_CHARS``), stderr first — the stream the
+    gate's diagnostic tail prefers. Frames under a ``node_modules/`` path
+    segment are skipped (SA-0MXH50373003AWD4): vitest's own dist frames are
+    never a product code failure. ``None`` when no tail carries a product
+    frame, so a genuinely unparsable run (ENOSPC, missing executable) — or a
+    tail holding only dependency frames — is never fabricated into a code
+    failure (the frame-less control `` ❯ the run ended with no test failure
+    markers to attribute.`` deliberately does not match).
+    """
+    for location in _vitest_frames(result):
+        if not _is_dependency_frame(location):
+            return location
     return None
+
+
+#: ``Timeout calling "<method>"`` — birpc's fixed worker-to-main RPC budget
+#: expiring (SA-0MXH50373003AWD4).
+_BIRPC_TIMEOUT_RE = re.compile(r'Timeout calling\s+"(?P<method>[^"]+)"')
+
+
+def worker_transport_stall(result: dict[str, Any] | None) -> str | None:
+    """The birpc worker-transport signature when the tails show one, else None.
+
+    A vitest worker-transport stall is birpc's fixed 60 s RPC budget expiring
+    (``Timeout calling "onTaskUpdate"``) with only dependency frames
+    (``onTimeoutError`` under ``node_modules/vitest``) surviving in the tail
+    (SA-0MXH50373003AWD4). Returns the matched signature (the ``Timeout
+    calling "…"`` method, or ``onTimeoutError`` when only the frame survived)
+    — or ``None`` when a product frame is present or no stall marker is found:
+    a genuine product frame stays a ``test_failure`` (SA-0MWDLPC3F005S9S2).
+    """
+    if not isinstance(result, dict):
+        return None
+    if vitest_frame_location(result) is not None:
+        return None
+    signature: str | None = None
+    saw_timeout_error_frame = False
+    for key in ("stderr", "stdout"):
+        tail = result.get(key)
+        if not isinstance(tail, str):
+            continue
+        for method in _BIRPC_TIMEOUT_RE.findall(tail):
+            if signature is None:
+                signature = f'Timeout calling "{method}"'
+        if "onTimeoutError" in tail:
+            saw_timeout_error_frame = True
+    if signature is not None:
+        return signature
+    return "onTimeoutError" if saw_timeout_error_frame else None
+
+
+def worker_transport_remediation(stall: str) -> str:
+    """Operator-facing remediation for a Vitest worker-transport stall."""
+    return (
+        f"Vitest worker transport stall ({stall}): birpc's fixed worker RPC "
+        "budget expired inside node_modules/vitest — an infrastructure "
+        "condition, not a code failure. Re-run the suite rather than fixing "
+        "code or tests."
+    )
 
 
 def classify_gate_result(result: dict[str, Any] | None) -> str:
@@ -229,6 +309,16 @@ def classify_gate_result(result: dict[str, Any] | None) -> str:
     # happened to survive in the tail.
     if exit_code is not None and exit_code > 0 and frame_location is not None:
         return GATE_REASON_TEST_FAILURE
+    # A vitest birpc worker-transport stall whose only frames lie under
+    # node_modules is infrastructure to re-run, never a code failure
+    # (SA-0MXH50373003AWD4). It beats the ``unparsed_failure`` notice, which
+    # is the generic verdict the incident's runner emitted.
+    if (
+        exit_code is not None
+        and exit_code > 0
+        and worker_transport_stall(result) is not None
+    ):
+        return GATE_REASON_INFRASTRUCTURE
     if _NOTICE_UNPARSED_FAILURE in notice_codes:
         return GATE_REASON_UNPARSED
     if exit_code is not None:
@@ -334,4 +424,8 @@ def render_gate_diagnostic(
         frame = vitest_frame_location(result)
         if frame:
             diagnostic += "\n  Failing location: " + frame
+    elif reason == GATE_REASON_INFRASTRUCTURE:
+        stall = worker_transport_stall(result)
+        if stall:
+            diagnostic += "\n  " + worker_transport_remediation(stall)
     return diagnostic

@@ -109,7 +109,7 @@ commands keep working.
 
 | Helper decision | Intake action | Stage after the step |
 |---|---|---|
-| `skip` (effort ≤ Small **and** risk `Low`) | `StatusLifecycle.update_status(id, "open", stage="plan_complete", assignee="")` + decision comment | `plan_complete` |
+| `skip` (effort ≤ Small **and** risk `Low`) | decision comment, **then** `StatusLifecycle.update_status(id, "open", stage="plan_complete", assignee="")` | `plan_complete` |
 | `plan` (above threshold) | comment only | `intake_complete` (unchanged) |
 | `error` / unknown effort-risk / helper exception | comment only | `intake_complete` (unchanged) |
 
@@ -130,6 +130,14 @@ per distinct decision.
 `StatusLifecycle.update_status(..., assignee="")` write (not a context-manager
 exit), so the release is explicit — per the
 [assignee-release invariant](../../AGENTS_GLOBAL.md#assignee-release-invariant).
+
+**Ordering (advance last).** On the `skip` path the decision comment is posted
+**before** the terminal `plan_complete` advance, so the advance is the last
+`wl` mutation of the autoplan flow (SA-0MXN5YBS900141B0). A failed advance is
+therefore retryable on re-run: the decision comment's marker stops it being
+duplicated, and the advance is attempted again. `intake_complete` itself means
+"brief complete" — the effort_and_risk estimator's precondition
+(SA-0MMRKK51Y17XTWH6), not a completion claim.
 
 ## Finishing output template (full)
 

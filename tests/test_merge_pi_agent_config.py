@@ -817,6 +817,59 @@ def test_cli_missing_dest_files_copies_tracked(tmp_path: Path) -> None:
     assert installed_settings["enabledModels"] == TRACKED_SETTINGS["enabledModels"]
 
 
+def test_local_proxy_model_metadata_propagates_from_tracked_idempotently(
+    tmp_path: Path,
+) -> None:
+    """AC4 (SA-0MY02WYDI003GPH0): the tracked Local Proxy contextWindow and
+    maxTokens reach a destination seeded with bare entries, and a re-run is a
+    semantic no-op (SA-0MY02WG8G002L4H7)."""
+    tracked_models = REPO_ROOT / ".pi-config" / "agent" / "models.json"
+    dest = tmp_path / "models.json"
+    _write(
+        dest,
+        {
+            "providers": {
+                "Local Proxy": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://192.168.0.199:8000/v1",
+                    "apiKey": "not_needed",
+                    "models": [
+                        {"id": "plan"},
+                        {"id": "code"},
+                        {"id": "author"},
+                    ],
+                }
+            }
+        },
+    )
+
+    first = merge_models_file(
+        tracked_models, dest, backup_stamp="20260101T000000Z"
+    )
+    assert first["status"] == "ok"
+    assert first["changed"] is True
+
+    merged = json.loads(dest.read_text(encoding="utf-8"))
+    models = {
+        model["id"]: model
+        for model in merged["providers"]["Local Proxy"]["models"]
+    }
+    for model_id in ("plan", "code", "author"):
+        assert models[model_id]["contextWindow"] == 256000
+        assert models[model_id]["maxTokens"] == 65536
+    first_bytes = dest.read_bytes()
+
+    second = merge_models_file(
+        tracked_models, dest, backup_stamp="20260102T000000Z"
+    )
+    assert second["status"] == "unchanged"
+    assert second["changed"] is False
+    assert dest.read_bytes() == first_bytes
+    # Only the first (changing) run writes a backup.
+    backups = list(tmp_path.glob("models.json.bak.*"))
+    assert [b.name for b in backups] == ["models.json.bak.20260101T000000Z"]
+
+
 def test_helper_is_stdlib_only() -> None:
     source = HELPER.read_text(encoding="utf-8")
     forbidden = ["import requests", "import yaml", "import toml"]

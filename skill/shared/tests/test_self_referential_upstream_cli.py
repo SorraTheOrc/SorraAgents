@@ -94,6 +94,7 @@ class TestCliContract:
             capture_output=True,
             text=True,
             env=gs.sanitized_git_env(),
+            check=False,
         )
 
     def test_cli_reports_defect_and_exits_nonzero(self, tmp_path):

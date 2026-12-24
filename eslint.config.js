@@ -14,6 +14,10 @@
  * parser (@typescript-eslint/parser) is installed — without it they
  * produce unavoidable "Parsing error" diagnostics that would become new
  * false positives.
+ *
+ * ESLint v6–v8 never reads this flat config: they read `.eslintrc.json` and
+ * `.eslintignore`, which mirror the same `ignores` list. Keep both in sync
+ * (SA-0MXZNYLAK002R1CF).
  */
 export default [
   {

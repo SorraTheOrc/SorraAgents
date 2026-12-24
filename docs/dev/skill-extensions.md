@@ -64,6 +64,11 @@ actionable step, and `implement.py finish` surfaces `SKILL_POSTFIX.md` after
 the final step. Both are also captured in the JSON report as
 `extension.prefix_prose` / `extension.postfix_prose`.
 
+The doc-review skill is a consumer (SA-0MXKA2863000NP9S): it merges project
+style rules, layout overrides and completeness waivers from `extension.json`
+and rejects any extension that removes or weakens a baseline rule — see
+[doc-review-skill-reference.md](doc-review-skill-reference.md#project-local-extension).
+
 ## Machine-readable data (`extension.json`)
 
 `extension.json` must parse to a **JSON object** at the top level. The schema

@@ -641,10 +641,13 @@ class TestProseBlockerRevalidation:
                 "SA-A", "**Blocked by (SorraAgents):** SA-BLOCKER"
             )
         ]
+        # The blocker carries an assignee scheduling hold so it is ineligible
+        # for auto-implementation and must still hold the child.
+        held_blocker = {**_item("SA-BLOCKER", "open"), "assignee": "other-agent"}
         h = ParentHarness(
             implement_mod,
             children,
-            items={"SA-BLOCKER": _item("SA-BLOCKER", "open")},
+            items={"SA-BLOCKER": held_blocker},
         )
         report = h.run()
 

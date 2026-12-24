@@ -134,6 +134,10 @@ from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 try:
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
+    from shared.headless_extensions import (
+        resolve_admission_max_wait_seconds,
+        resolve_local_preference_extension,
+    )
     from shared.main_checkout_guard import (
         main_checkout_dev_commit_refusal,
     )
@@ -1636,6 +1640,45 @@ _TOUCHED_FILES_COMMIT_MARKER = "__WL_COMMIT__"
 #: while still matching a sha that merely ends a sentence (``commit <sha>.``).
 _COMMIT_SHA_RE = re.compile(r"(?<!\.)\b[0-9a-f]{7,40}\b(?!\.\d)", re.IGNORECASE)
 
+_HEX_LETTER_RE = re.compile(r"[a-f]", re.IGNORECASE)
+
+
+def _is_commit_sha_reference(token: str, text: str,
+                            start: int, end: int) -> bool:
+    """True when *token* is a plausible standalone commit-sha citation.
+
+    ``_COMMIT_SHA_RE`` matches any 7-40 char hex token, so ordinary prose
+    tokens match too: decimal runs inside a herdr session ID
+    (``herdr-1797806003-1060279-15052``) and hashes glued to a label marker
+    (``intake-autoplan-decision:f80f95773a1fdf29``). Neither is a commit
+    reference, so treating them as absent-from-the-repository scope evidence
+    aborted audits with a bogus wrong-repository error
+    (SA-0MXYX5J1B000YE9E).
+
+    The classification is token-shape + immediate context only:
+
+    * a token with no hex letter is a decimal number, not a commit sha;
+    * a token joined to a neighbour by a hyphen is a segment of a composite
+      identifier (session ID, slugged path);
+    * a token glued to a ``label:`` prefix or ``:suffix`` is a marker value
+      rather than a free-standing citation.
+
+    Candidates that exist as git objects are unaffected: this only narrows
+    what an *absent* candidate may signal to the scope-evidence guard.
+    """
+    if not _HEX_LETTER_RE.search(token):
+        return False
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    if before == "-" or after == "-":
+        return False
+    if before == ":" and start >= 2 and not text[start - 2].isspace():
+        return False
+    return not (
+        after == ":" and end + 1 < len(text)
+        and not text[end + 1].isspace()
+    )
+
 AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS = 30
 """Tolerance (seconds) for treating an audit as fresh despite a stale check.
 
@@ -1688,6 +1731,119 @@ def _normalize_verdict(verdict: str | None) -> str:
     }
     return synonyms.get(v, v)
 
+
+#: File path / ``file:line`` citation tokens stripped when judging whether a
+#: variance justification says anything beyond the evidence.
+_JUSTIFICATION_CITATION_RE = re.compile(
+    r"\b[\w./\\-]+\.[A-Za-z0-9_]+(?::\d+(?:-\d+)?)?\b"
+)
+
+
+def _normalise_justification_text(text: str | None) -> str:
+    """Normalise a justification/evidence fragment for restatement checks.
+
+    Strips ``file:line``-style citations and punctuation, lowercases and
+    collapses whitespace so a citation-only fragment normalises to empty and
+    a verbatim restatement normalises to its source text.
+    """
+    if not isinstance(text, str):
+        return ""
+    stripped = _JUSTIFICATION_CITATION_RE.sub(" ", text.lower())
+    stripped = re.sub(r"[^a-z0-9]+", " ", stripped)
+    return " ".join(stripped.split())
+
+
+def _is_non_trivial_justification(
+    text: str | None, evidence: str | None,
+) -> bool:
+    """Return True when *text* is a variance justification beyond *evidence*.
+
+    Empty text and text that merely restates *evidence* (identical after
+    normalisation) are trivial and fail the verdict-boundary rule.
+    """
+    normalised = _normalise_justification_text(text)
+    if not normalised:
+        return False
+    other = _normalise_justification_text(evidence)
+    return not (other and normalised == other)
+
+
+def _downgrade_unjustified_adjusted(ac_results: list[dict]) -> list[dict]:
+    """Downgrade ``adjusted`` verdicts whose variance justification is trivial.
+
+    Deterministic and pure — a function of the model output plus stored state
+    only (no I/O, clock or sampling order); returns a new list. An ``adjusted``
+    row stands only when it carries a non-trivial variance justification — the
+    ``justification`` metadata for table-sourced rows, or the ``evidence``
+    field for prompt-sourced verdicts — that neither restates its evidence nor
+    merely echoes the criterion text. Offending rows are rewritten to
+    ``partial`` with a ``downgraded_from: "adjusted"`` marker so the report
+    can state the downgrade.
+    """
+    downgraded: list[dict] = []
+    for result in ac_results:
+        if (
+            not isinstance(result, dict)
+            or result.get("verdict") != VERDICT_ADJUSTED
+        ):
+            downgraded.append(result)
+            continue
+        criterion = _normalise_justification_text(result.get("text"))
+        evidence = result.get("evidence") or ""
+        table_sourced = (
+            result.get("table_status") == "modified"
+            or "justification" in result
+        )
+        if table_sourced:
+            candidate = result.get("justification") or ""
+            comparison = evidence
+        else:
+            candidate = evidence
+            comparison = ""
+        candidate_norm = _normalise_justification_text(candidate)
+        stands = _is_non_trivial_justification(candidate, comparison)
+        # A justification that is an echo of the criterion wording adds no
+        # variance reason and must not stand.
+        if (
+            stands
+            and criterion
+            and candidate_norm
+            and (candidate_norm == criterion or candidate_norm in criterion)
+        ):
+            stands = False
+        if stands:
+            downgraded.append(result)
+        else:
+            rewritten = dict(result)
+            rewritten["verdict"] = VERDICT_PARTIAL
+            rewritten["downgraded_from"] = VERDICT_ADJUSTED
+            downgraded.append(rewritten)
+    return downgraded
+
+
+def _downgrade_child_ac_results(
+    child_results: list[dict],
+) -> list[dict]:
+    """Apply ``_downgrade_unjustified_adjusted`` to every child's AC rows.
+
+    Returns copies so the caller's child dicts are never mutated.
+    """
+    adjusted_children: list[dict] = []
+    for child in child_results:
+        if (
+            isinstance(child, dict)
+            and child.get("ac_results") is not None
+        ):
+            adjusted_children.append({
+                **child,
+                "ac_results": _downgrade_unjustified_adjusted(
+                    child.get("ac_results", [])
+                ),
+            })
+        else:
+            adjusted_children.append(child)
+    return adjusted_children
+
 # ---------------------------------------------------------------------------
 # Closing-sentence constants (AC1–3)
 # ---------------------------------------------------------------------------
@@ -1707,7 +1863,11 @@ MODEL_SOURCES = frozenset({"remote", "local"})
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
-Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
+#: A subprocess runner: ``runner(cmd)``, optionally ``runner(cmd, cwd=...)``
+#: so a linter's pinned-cwd invocation (``linter_runner._invoke_pinned``)
+#: reaches the child process. Any runner wrapper on the audit path must
+#: preserve the ``cwd`` keyword (SA-0MX58U57X007SO0Q).
+Runner = Callable[..., subprocess.CompletedProcess]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1889,7 +2049,7 @@ def _cwd_aware_runner(git_root: Path,
             cmd = ["git", "-C", str(git_root)] + list(cmd[1:])
         # Forward ``cwd=``/other kwargs so the linter's pinned-cwd invocation
         # (``_invoke_pinned``) reaches the base runner instead of being
-        # dropped here (SA-0MWVZYS4S0006OCN AC3).
+        # dropped here (SA-0MWVZYS4S0006OCN AC3; SA-0MX58U57X007SO0Q AC1).
         return base(cmd, **kwargs)
 
     return _run
@@ -2465,6 +2625,219 @@ def _actually_read_attestation(read_root: Path | None) -> str:
     )
 
 
+#: ``## Audit Scope`` report heading and the recorded-top-level line prefix
+#: (LP-0MVZ6R5H8007NYLR AC4): every persisted report records the git
+#: top-level of the root its model session actually read.
+_AUDIT_SCOPE_HEADING = "## Audit Scope"
+_AUDIT_SCOPE_TOP_LEVEL_PREFIX = "Git top-level:"
+#: Fail-safe marker :func:`_actually_read_attestation` emits when the read
+#: root has no git identity; it records nothing a comparison can use.
+_AUDIT_SCOPE_UNAVAILABLE = "<unavailable>"
+#: Reason a scope-aware freshness call reports when a stored report records no
+#: usable audit scope (WL-0MXMR0X9S002BMLC AC2). A report that cannot prove
+#: which repository produced it must never read fresh — the scope component
+#: fails stale, exactly like an unprovable repository comparison.
+AUDIT_SCOPE_NOT_RECORDED_REASON = "stored audit scope not recorded"
+#: Prefix of the reason reported when the recorded scope names a DIFFERENT
+#: repository from the one the gate is evaluating (AC1). The full reason names
+#: both sides so an operator can see why the run re-screened.
+AUDIT_SCOPE_CHANGED_PREFIX = "audit scope changed: recorded "
+#: Reason the read-only probe reports when no current audit scope can be
+#: resolved at all (no explicit code root and no determinable owning root),
+#: WL-0MXMR0ZK800463B6 AC4: an undeterminable scope fails stale, never fresh.
+AUDIT_SCOPE_UNDETERMINED_REASON = "audit scope could not be determined"
+#: Placeholder the assembly prints when the worklog root cannot be resolved.
+#: It doubles as the STRUCTURED signal that the scope is unresolved
+#: (WL-0MXMR5V4C005IIDD).
+_AUDIT_SCOPE_UNKNOWN_WORKLOG = "<unknown worklog root>"
+
+#: Additive unresolved-scope statement (WL-0MXMR5V4C005IIDD): the line prefix,
+#: the stable phrase a report reader can search for, and the bounded number of
+#: absent touched paths the statement names before eliding the remainder.
+_UNRESOLVED_SCOPE_PREFIX = "Scope verification:"
+_UNRESOLVED_SCOPE_PHRASE = "could not be verified"
+_UNRESOLVED_SCOPE_MAX_PATHS = 5
+
+
+def _extract_recorded_audit_scope(raw_output: str | None) -> str | None:
+    """Return the ``Git top-level:`` path a persisted report recorded.
+
+    The recorded-scope counterpart of :func:`_actually_read_attestation`.
+    Reports assembled today carry a ``## Audit Scope`` block, but legacy and
+    manual reports predate it. Only a ``Git top-level:`` line *inside* that
+    section counts (the attestation line is not, by itself, the recorded
+    scope), and the section ends at the next ``## `` heading.
+
+    Returns the recorded path, or ``None`` when the report records no usable
+    scope: no block (legacy report), an unparseable block (including a
+    repeated heading), the ``<unavailable>`` fail-safe marker, or an empty
+    value. ``None`` means "not recorded", never "the current checkout" —
+    the caller owns the staleness policy.
+    """
+    if not raw_output:
+        return None
+    in_scope = False
+    for line in raw_output.splitlines():
+        stripped = line.strip()
+        if not in_scope:
+            if stripped == _AUDIT_SCOPE_HEADING:
+                in_scope = True
+            continue
+        if stripped.startswith("## "):
+            return None  # the next section ends the scope block
+        if not stripped.startswith(_AUDIT_SCOPE_TOP_LEVEL_PREFIX):
+            continue
+        value = stripped[len(_AUDIT_SCOPE_TOP_LEVEL_PREFIX):].strip()
+        if not value or value == _AUDIT_SCOPE_UNAVAILABLE:
+            return None
+        return value
+    return None
+
+
+def _same_audit_scope(recorded_top_level: str | None,
+                      current_root: Path | str | None) -> bool:
+    """True when a recorded audit scope names *current_root*'s repository.
+
+    Compares **repository identity** via :func:`_same_git_repository`
+    (``git rev-parse --git-common-dir``), never the recorded
+    ``--show-toplevel`` string. This is the worktree-parity rule: an audit
+    run in a worktree of the audited repository
+    (``<root>/.worklog/worktrees/…``) records the worktree's top-level — a
+    *different path* from the main checkout's, yet the same repository. A
+    string comparison would mark that honest audit stale; identity is the
+    parity that matters, and it equally accepts the other direction (a main
+    checkout reading an audit recorded from its worktree).
+
+    Returns ``True`` only when both sides resolve to the same repository.
+    Any unusable input — no recorded scope, a non-absolute or marker value,
+    a vanished root, or any git failure — returns ``False`` (fail stale,
+    never fail fresh): an unprovable match must re-run the audit.
+
+    Read-only and cheap: at most one local ``git rev-parse
+    --git-common-dir`` query per side, no ``wl`` invocation, no persistence,
+    no model call.
+    """
+    if not recorded_top_level or not current_root:
+        return False
+    try:
+        recorded = Path(recorded_top_level).expanduser()
+        current = Path(current_root).expanduser()
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return False
+    # A recorded ``--show-toplevel`` is always an absolute real path; a
+    # marker (``<unavailable>``), a relative fragment or garbage cannot be
+    # compared meaningfully — fail stale without a git query.
+    if not recorded.is_absolute() or not current.is_absolute():
+        return False
+    return _same_git_repository(recorded, current)
+
+
+def _resolve_audit_scope_root(owning_root: Path | None,
+                               code_root: str | None = None) -> Path | None:
+    """Resolve the repository root an audit (or the probe) evaluates at.
+
+    The single scope-derivation helper shared by :func:`_phase_gate` (the
+    auditing path) and :func:`cmd_check_freshness` (the read-only probe), so
+    both resolve the same scope for the same inputs
+    (WL-0MXMR0ZK800463B6 AC1):
+
+    * an explicit ``--code-root`` flag or ``AUDIT_CODE_ROOT`` env var (see
+      :func:`_resolve_code_root`) selects that checkout, resolved to an
+      absolute real path;
+    * otherwise the worklog-owning project root (*owning_root*), except that
+      the launch checkout (``TARGET_PROJECT_ROOT``) is kept when it is a
+      checkout of the *same git repository* — a worktree launch still
+      resolves git against the worktree checkout (SA-0MSLLGDW00098UCC);
+    * ``None`` when no scope can be determined (no code root and no owning
+      root).
+
+    Pure resolution — no validation, no side effects, and no exception for a
+    missing path: the caller decides how to treat an unusable root, while the
+    freshness predicate fails stale for a vanished one.
+    """
+    resolved_code_root = _resolve_code_root(code_root)
+    if resolved_code_root is not None:
+        return Path(resolved_code_root).expanduser().resolve()
+    if owning_root is None:
+        return None
+    if _same_git_repository(TARGET_PROJECT_ROOT, owning_root):
+        return TARGET_PROJECT_ROOT
+    return owning_root
+
+
+def _audit_scope_stale_reason(raw_output: str | None,
+                              current_scope: Path | str | None) -> str | None:
+    """Return why a stored report's recorded scope is not *current_scope*.
+
+    The single reason-producing form of the scope component
+    (WL-0MXMR0X9S002BMLC). :func:`_check_audit_freshness` turns a non-``None``
+    result into "not fresh" and passes the wording to its caller through
+    ``stale_reason_out``; the read-only ``check-freshness`` probe reports the
+    same wording instead of re-deriving the decision.
+
+    Returns ``None`` when the stored evidence was recorded at the current
+    scope (:func:`_same_audit_scope`, repository identity — a worktree and its
+    main checkout are the same scope). A report that records no usable scope —
+    a legacy report without an ``## Audit Scope`` block, or a
+    ``Git top-level: <unavailable>`` marker — returns
+    :data:`AUDIT_SCOPE_NOT_RECORDED_REASON`: an unprovable scope must never
+    read fresh. A different repository returns a reason naming both sides so
+    an operator can see why the run re-screened.
+
+    Read-only and cheap: at most one local ``git rev-parse --git-common-dir``
+    query per side, no ``wl`` invocation, no persistence, no model call.
+    """
+    if not raw_output:
+        return AUDIT_SCOPE_NOT_RECORDED_REASON
+    recorded = _extract_recorded_audit_scope(raw_output)
+    if recorded is None:
+        return AUDIT_SCOPE_NOT_RECORDED_REASON
+    if _same_audit_scope(recorded, current_scope):
+        return None
+    return (
+        f"{AUDIT_SCOPE_CHANGED_PREFIX}{recorded} "
+        f"(current scope: {current_scope})"
+    )
+
+
+def _stored_audit_scope_precheck(runner: Runner, issue_id: str,
+                                 current_scope: Path | str | None,
+                                 worklog_dir: str | None = None) -> str | None:
+    """Return why a stored audit cannot be reused at *current_scope*.
+
+    The pre-F3 ordering probe (WL-0MXMR0YMH0051QMK, parent AC3). ``_phase_gate``
+    calls it BEFORE the green-run/F3 suite resolution so a scope correction — a
+    corrected re-audit pointed at another repository with ``--code-root`` —
+    never pays for a full-suite execution whose evidence the freshness decision
+    then discards (the observed 91-minute run that reprinted another
+    repository's stale verdict).
+
+    The wording is the gate's own (:func:`_audit_scope_stale_reason`), so the
+    printed diagnostic and the freshness gate can never drift apart, and the
+    decision is the gate's too: a non-``None`` reason means "the gate will not
+    reuse the stored report", which is why the caller may skip the suite work
+    without changing the verdict.
+
+    Read-only and cheap: one ``wl audit-show`` plus at most one local
+    ``git rev-parse --git-common-dir`` query per side, no persistence and no
+    model call. Any lookup failure returns ``None`` — the probe must never
+    fabricate staleness; the freshness gate reaches the same conclusion (or
+    re-screens) on its own fetch.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", issue_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return None
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not isinstance(audit, dict):
+        return None  # No stored audit — nothing to scope-compare.
+    raw_output = audit.get("rawOutput")
+    if not raw_output:
+        return None  # No stored report text — no scope was recorded.
+    return _audit_scope_stale_reason(raw_output, current_scope)
+
+
 def _verify_launch_context(issue_id: str,
                            worklog_dir: str | None = None) -> str | None:
     """Return a fatal error only when the item's owner is undeterminable.
@@ -2631,6 +3004,264 @@ def _detect_cross_repo_scope_error(
         "given, so the audit would resolve the wrong repository. Re-run "
         "with an explicit code root naming the sibling repository, or "
         "launch from the sibling project."
+    )
+
+
+def _scope_evidence_owner_root(path: str, audited_root: Path) -> Path | None:
+    """Resolve the git top-level of the repository a touched *path* escapes to.
+
+    Bounded, read-only companion of :func:`_path_is_outside_root`
+    (WL-0MXMR5E3Q002UXD0): follows a symlink out of *audited_root*, walks up
+    to the nearest existing ancestor when the leaf is absent, and asks git for
+    that ancestor's top-level so the abort message can name the likely owning
+    repository. Returns ``None`` on any failure, or when the top-level IS the
+    audited root (the caller then suggests the generic ``--code-root``
+    remedy instead of naming a bogus owner). Never raises.
+    """
+    try:
+        resolved = (audited_root / Path(path).expanduser()).resolve()
+    except (OSError, ValueError):
+        return None
+    probe = resolved if resolved.is_dir() else resolved.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        owner = Path(proc.stdout.strip()).resolve()
+    except OSError:
+        return None
+    return None if owner == audited_root else owner
+
+
+def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
+    """Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0).
+
+    Additive pre-flight beside :func:`_detect_cross_repo_scope_error`: when
+    the merge gate resolved NO commits/branch for the item (the documented
+    fail-open branch, signalled structurally by
+    ``ctx.merge_gate_no_evidence``) **and** the item's touched-file set
+    carries POSITIVE out-of-scope evidence, the audit would read the wrong
+    repository and must fail loudly instead of publishing a confident — but
+    wrong-tree — verdict.
+
+    Positive evidence (the only shapes that abort):
+
+    * a touched path resolves outside the effective audited root
+      (:func:`_path_is_outside_root` — symlink-resolving, same-repo
+      checkouts inside), or
+    * a touched path is held by a sibling project root
+      (:func:`_sibling_project_roots` / :func:`_sibling_repo_holds_path`), or
+    * the item names a commit sha absent from the audited repository
+      (``ctx.integration_absent_shas``).
+
+    An unresolvable or merely missing path is NO evidence (fail open), so a
+    same-repo docs/admin item that legitimately has no merge-gate evidence
+    keeps auditing normally. Evaluated against the EFFECTIVE audited root —
+    ``--code-root`` when supplied, else the worklog owning root — so a
+    correct explicit code root suppresses the guard (no regression of
+    WL-0MWZI6QJ1004FKHI).
+
+    Returns an ``Audit scope error`` message naming the touched paths, the
+    audited root, the likely owning repository(ies) and the suggested
+    ``--code-root`` re-run; ``None`` to proceed.
+    """
+    if not ctx.merge_gate_no_evidence:
+        return None
+    audited_root: Path | None = None
+    if ctx.code_root:
+        audited_root = Path(ctx.code_root)
+    elif ctx.owning_root:
+        audited_root = Path(ctx.owning_root)
+    if audited_root is None:
+        return None
+    try:
+        audited_root = audited_root.resolve()
+    except OSError:
+        audited_root = Path(audited_root)
+
+    touched_resolved = _resolve_touched_files(
+        ctx.runner, ctx.issue_id, work_item=ctx.work_item,
+        comments=ctx.comments,
+    )
+    touched = touched_resolved or []
+    # Record the absence facts for the persisted report's additive
+    # unresolved-scope statement (WL-0MXMR5V4C005IIDD): the same resolver
+    # call feeds both the abort decision and the reader-visible statement, so
+    # the report spends no second git call and can never disagree with the
+    # guard.
+    ctx.scope_touched_total = (
+        None if touched_resolved is None else len(touched)
+    )
+    ctx.scope_touched_absent = [
+        path for path in touched
+        if not _touched_file_present(path, audited_root)
+    ]
+
+    outside: list[tuple[str, Path | None]] = []
+    sibling_held: list[tuple[Path, str]] = []
+    for path in touched:
+        if _path_is_outside_root(path, audited_root):
+            outside.append(
+                (path, _scope_evidence_owner_root(path, audited_root))
+            )
+        for candidate in _sibling_project_roots():
+            try:
+                candidate_resolved = candidate.resolve()
+            except OSError:
+                continue
+            if candidate_resolved == audited_root:
+                continue
+            if _sibling_repo_holds_path(candidate, path):
+                sibling_held.append((candidate_resolved, path))
+
+    absent_shas = list(ctx.integration_absent_shas)
+    if not outside and not sibling_held and not absent_shas:
+        return None
+
+    owners: list[Path] = []
+    for _path, owner in outside:
+        if owner is not None and owner not in owners:
+            owners.append(owner)
+    for candidate, _path in sibling_held:
+        if candidate not in owners:
+            owners.append(candidate)
+
+    details: list[str] = []
+    if outside:
+        details.append(
+            "touched path(s) resolving outside the audited root: "
+            + ", ".join(
+                f"{path} -> {owner}" if owner is not None else path
+                for path, owner in outside
+            )
+        )
+    if sibling_held:
+        details.append(
+            "touched path(s) held by a sibling project: "
+            + ", ".join(
+                f"{path} (in {candidate})"
+                for candidate, path in sibling_held
+            )
+        )
+    if absent_shas:
+        details.append(
+            "commit sha(s) named by the item but absent from the audited "
+            "repository: " + ", ".join(absent_shas)
+        )
+
+    message = (
+        "Audit scope error: the merge gate resolved no commits or branch "
+        f"for {ctx.issue_id}, and the item's touched-file set carries "
+        f"positive evidence that the audited root ({audited_root}) is not "
+        "the repository that holds the work — " + "; ".join(details) + ". "
+    )
+    if owners:
+        message += (
+            "Likely owning repository(ies): "
+            + ", ".join(str(owner) for owner in owners) + ". "
+        )
+    remedy_root = (
+        str(owners[0]) if owners
+        else "<repository holding the item's files>"
+    )
+    message += (
+        f"Re-run the audit with an explicit --code-root {remedy_root} naming "
+        "the repository that holds the item's files (or launch the audit "
+        "from that project)."
+    )
+    return message
+
+
+def _touched_file_present(path: str, audited_root: Path) -> bool:
+    """True when touched-file *path* exists in *audited_root*.
+
+    Bounded, read-only existence probe for the unresolved-scope statement
+    (WL-0MXMR5V4C005IIDD): a repo-relative touched path is joined to the
+    audited root, an absolute one is used as given (``exists()`` follows
+    symlinks). Any ``OSError`` reads as absent — the statement only ever
+    makes the report more cautious.
+    """
+    try:
+        candidate = Path(path).expanduser()
+        probe = candidate if candidate.is_absolute() else audited_root / candidate
+        return probe.exists()
+    except OSError:
+        return False
+
+
+def _unresolved_scope_statement(ctx: _AuditContext, *,
+                                worklog_root_known: bool) -> str | None:
+    """Build the additive ``## Audit Scope`` unresolved-scope statement.
+
+    WL-0MXMR5V4C005IIDD: a persisted report must never read as "correctly
+    scoped" by omission. When the scope could not be verified, the persisted
+    ``## Audit Scope`` section states so explicitly and names the reason(s):
+
+    * the worklog root is unresolved (the consequence-free
+      ``Worklog root: <unknown worklog root>`` line);
+    * the merge gate resolved no commits or branch for the item and no
+      touched file resolves inside the audited root (nothing ties the item
+      to the repository being read);
+    * some of the item's touched files are absent from the audited root
+      (``N of M`` absent — bounded to
+      :data:`_UNRESOLVED_SCOPE_MAX_PATHS` named paths).
+
+    The absent/merge-gate reasons are read from the STRUCTURED facts the
+    scope-evidence guard recorded (``ctx.scope_touched_total`` /
+    ``ctx.scope_touched_absent`` / ``ctx.merge_gate_no_evidence``), never by
+    re-deriving the touched set — one git call, and the report can never
+    disagree with the guard that decided to proceed.
+
+    Returns a single deterministic line, or ``None`` for a fully-evidenced
+    run (no report noise for the normal case). Additive only: the caller keeps
+    the existing ``Code root:`` / ``Worklog root:`` / attestation lines
+    byte-identical and in order.
+    """
+    reasons: list[str] = []
+    if not worklog_root_known:
+        reasons.append(
+            "the worklog root is unresolved "
+            f"(Worklog root: {_AUDIT_SCOPE_UNKNOWN_WORKLOG})"
+        )
+
+    if ctx.merge_gate_no_evidence:
+        total = ctx.scope_touched_total
+        absent = list(ctx.scope_touched_absent)
+        if not total:
+            reasons.append(
+                "the merge gate resolved no commits or branch for "
+                f"{ctx.issue_id} and the touched-file set could not be "
+                "determined"
+            )
+        elif len(absent) == total:
+            reasons.append(
+                "the merge gate resolved no commits or branch for "
+                f"{ctx.issue_id} and none of the {total} touched file(s) "
+                "resolves inside the audited root"
+            )
+        if absent and total:
+            shown = ", ".join(absent[:_UNRESOLVED_SCOPE_MAX_PATHS])
+            hidden = len(absent) - _UNRESOLVED_SCOPE_MAX_PATHS
+            if hidden > 0:
+                shown += f" (+{hidden} more)"
+            reasons.append(
+                f"{len(absent)} of {total} touched file(s) absent from the "
+                f"audited root: {shown}"
+            )
+
+    if not reasons:
+        return None
+    return (
+        f"{_UNRESOLVED_SCOPE_PREFIX} {_UNRESOLVED_SCOPE_PHRASE} — "
+        + "; ".join(reasons) + "."
     )
 
 
@@ -2845,7 +3476,9 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
                            worklog_dir: str | None = None,
                            work_item: dict | None = None,
                            audit_sink: dict | None = None,
-                           required_strict: bool | None = None) -> str | None:
+                           required_strict: bool | None = None,
+                           current_scope: Path | str | None = None,
+                           stale_reason_out: dict | None = None) -> str | None:
     """Check if there's a fresh audit for the work item.
 
     Two-stage freshness gate:
@@ -2892,6 +3525,27 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     pre-audit summary (``_summarise_prior_audit``) is written into the dict.
     The producer-review rule reuses this fetch on the non-forced path so the
     hot path adds no extra ``wl`` invocation.
+
+    *current_scope* (WL-0MXMR0X9S002BMLC AC1/AC2) makes the **recorded scope**
+    participate in the decision: when the stored report records the
+    repository it was produced from, and the caller passes the
+    already-resolved per-audit root it is now evaluating (``--code-root``
+    included), the audit is fresh only when both are the same repository
+    (:func:`_same_audit_scope`, repository identity — a worktree and its main
+    checkout compare equal). A report that records no usable scope (legacy
+    report, ``Git top-level: <unavailable>``) is never fresh once a current
+    scope is supplied. The component is evaluated only after the item-data
+    comparison matches, so the content fingerprint keeps its zero-git
+    property; it is additive and outside the digest. Omitted (the default),
+    the component is not evaluated and the gate keeps the item-data-only
+    meaning for direct callers.
+
+    *stale_reason_out* is an optional in-place diagnostic: on a scope-caused
+    stale verdict it receives ``{"reason": <text>}`` —
+    :data:`AUDIT_SCOPE_NOT_RECORDED_REASON` for an unrecorded scope, or a
+    message naming the recorded and current sides for a mismatch — so
+    read-only callers (``check-freshness``) can report why the stored report
+    was not reused without re-deriving the decision.
     """
 
     try:
@@ -2916,6 +3570,23 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     raw_output = audit.get("rawOutput")
     if not audited_at or not raw_output:
         return None
+
+    def _scope_is_stale() -> bool:
+        """Whether the stored recorded scope disproves freshness (AC1/AC2).
+
+        No current scope supplied (the default) means the caller did not
+        resolve one, so the component is skipped and the gate keeps its
+        item-data-only meaning. Otherwise an unrecorded or different scope
+        is stale and the reason is handed to ``stale_reason_out``.
+        """
+        if current_scope is None:
+            return False
+        reason = _audit_scope_stale_reason(raw_output, current_scope)
+        if reason is None:
+            return False
+        if stale_reason_out is not None:
+            stale_reason_out["reason"] = reason
+        return True
 
     # ── Content-based freshness gate (SA-0MSKB6US1009CNHT) ─────────────
     # When the stored audit carries a versioned content fingerprint (v2 or
@@ -2946,6 +3617,11 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
             # permissive pass; a permissive run may reuse a strict pass.
             if not _freshness_mode_allows(raw_output, required_strict):
                 return None
+            # Scope component (WL-0MXMR0X9S002BMLC): additive, outside the
+            # digest, and evaluated only AFTER the item-data comparison
+            # matched — the fingerprint itself issued zero git calls.
+            if _scope_is_stale():
+                return None
             return raw_output
         # Content changed → stale → re-run the pipeline.
         return None
@@ -2974,6 +3650,8 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
     if _audit_time_is_fresh(audit_time, update_time):
         if not _freshness_mode_allows(raw_output, required_strict):
             return None
+        if _scope_is_stale():
+            return None
         return raw_output
 
     # Persistence-write tolerance (SA-0MTHC710X003ORZM, mirrors the child
@@ -2988,6 +3666,8 @@ def _check_audit_freshness(runner: Runner, issue_id: str,
         seconds=AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS
     ):
         if not _freshness_mode_allows(raw_output, required_strict):
+            return None
+        if _scope_is_stale():
             return None
         return raw_output
 
@@ -3039,14 +3719,16 @@ def _summarise_prior_audit(audit: object) -> dict | None:
     """Normalise a ``wl audit-show`` audit object for the review predicate.
 
     Returns ``{"readyToClose": bool, "fingerprint": str | None,
-    "fingerprint_schema": int | None, "auditedAt": str | None}`` (no
-    ``currentFingerprint`` yet — the caller attaches it once the pre-audit
-    work item is known), or ``None`` when no audit record exists. The
-    fingerprint is the stored report's declared versioned content
-    fingerprint with its schema, so the caller can re-derive the CURRENT
-    digest with the same formula (SA-0MX1TWA02003XA6F); a
+    "fingerprint_schema": int | None, "auditedAt": str | None,
+    "rawOutput": str}`` (no ``currentFingerprint`` yet — the caller attaches
+    it once the pre-audit work item is known), or ``None`` when no audit
+    record exists. The fingerprint is the stored report's declared versioned
+    content fingerprint with its schema, so the caller can re-derive the
+    CURRENT digest with the same formula (SA-0MX1TWA02003XA6F); a
     legacy/manual fingerprint-less report yields ``None`` so the predicate
-    fails safe and flags (Constraint: fail-safe direction).
+    fails safe and flags (Constraint: fail-safe direction). ``rawOutput``
+    preserves the stored report text so the forced/stale re-audit path can
+    diff verdicts with ``_parse_audit_report_acs`` without a new store call.
     """
     if not isinstance(audit, dict):
         return None
@@ -3057,6 +3739,7 @@ def _summarise_prior_audit(audit: object) -> dict | None:
         "fingerprint": declared[1] if declared is not None else None,
         "fingerprint_schema": declared[0] if declared is not None else None,
         "auditedAt": audit.get("auditedAt"),
+        "rawOutput": raw_output,
     }
 
 
@@ -3512,7 +4195,8 @@ def _resolve_stored_content_fingerprint(
 
 
 def cmd_check_freshness(issue_id: str,
-                        worklog_dir: str | None = None) -> int:
+                        worklog_dir: str | None = None,
+                        code_root: str | None = None) -> int:
     """Report whether a work item's stored audit is still fresh — read-only.
 
     Read-only companion to the audit pipeline (SA-0MUOO5W8J001DYTI): it never
@@ -3521,13 +4205,23 @@ def cmd_check_freshness(issue_id: str,
     release gates) can consume the persisted content fingerprint without
     duplicating the fingerprint logic in another language.
 
+    Scope-aware (WL-0MXMR0ZK800463B6, parent AC5): *code_root* (the
+    ``--code-root`` flag; ``AUDIT_CODE_ROOT`` is honoured as the fallback via
+    :func:`_resolve_code_root`) and the owning-project default are resolved
+    through :func:`_resolve_audit_scope_root` — the same derivation as the
+    auditing path — and handed to the freshness gate as ``current_scope``. A
+    stored report whose recorded ``## Audit Scope`` repository differs (or
+    that records no usable scope) is reported stale with the gate's own
+    reason (:func:`_audit_scope_stale_reason`), never fresh.
+
     Prints a single JSON object::
 
         {"workItemId", "fresh", "hasFingerprint", "auditedAt", "reason"}
 
-    Always exits 0 (fresh/stale/absent are all valid results); a lookup
-    failure is reported as ``fresh: false`` with the reason so the caller can
-    fail open to the normal time gate.
+    Always exits 0 (fresh/stale/absent are all valid results); every failure
+    mode (git failure, vanished root, ``wl`` failure, bad JSON) is swallowed
+    into ``fresh: false`` with the reason so the caller can fail open to the
+    normal time gate and the probe never raises.
     """
     runner = _default_runner
     audited_at = None
@@ -3549,21 +4243,40 @@ def cmd_check_freshness(issue_id: str,
             declared is not None
             and declared[0] in _AUDIT_CONTENT_FINGERPRINT_SCHEMAS
         )
-        fresh_report = _check_audit_freshness(runner, issue_id,
-                                              worklog_dir=worklog_dir)
-        fresh = fresh_report is not None
-        if fresh:
-            reason = ("content fingerprint unchanged" if has_fingerprint
-                      else "within freshness window")
-        elif not audited_at:
+        if not audited_at:
+            fresh = False
             reason = "no stored audit"
-        elif has_fingerprint:
-            reason = "content changed"
-        elif declared is not None:
-            reason = "declared fingerprint schema unsupported"
         else:
-            reason = "stale (legacy audit, time gate)"
-    except RuntimeError as exc:
+            owning_root = _resolve_owning_project_root(
+                issue_id, worklog_dir=worklog_dir,
+            )
+            current_scope = _resolve_audit_scope_root(owning_root, code_root)
+            if current_scope is None:
+                fresh = False
+                reason = AUDIT_SCOPE_UNDETERMINED_REASON
+            else:
+                stale_reason: dict = {}
+                fresh_report = _check_audit_freshness(
+                    runner, issue_id, worklog_dir=worklog_dir,
+                    current_scope=current_scope,
+                    stale_reason_out=stale_reason,
+                )
+                fresh = fresh_report is not None
+                if fresh:
+                    reason = ("content fingerprint unchanged"
+                              if has_fingerprint
+                              else "within freshness window")
+                elif stale_reason.get("reason"):
+                    # The gate's own scope wording (mismatch names both
+                    # repositories; unrecorded reports the not-recorded text).
+                    reason = stale_reason["reason"]
+                elif has_fingerprint:
+                    reason = "content changed"
+                elif declared is not None:
+                    reason = "declared fingerprint schema unsupported"
+                else:
+                    reason = "stale (legacy audit, time gate)"
+    except Exception as exc:  # noqa: BLE001 -- AC4: the probe never raises
         fresh = False
         reason = f"freshness check failed: {exc}"
 
@@ -4069,6 +4782,29 @@ def _max_citations_prompt_snippet(max_citations: int) -> str:
         f"(minimum 1). Prefer fewer, stronger references over exhaustive "
         f"lists; this bound keeps deep analysis fast.\n"
     )
+
+
+#: The one shared `partial`-vs-`adjusted` verdict boundary rule
+#: (WL-0MXMGGPZC009V7RS AC1). Interpolated verbatim into every verdict-
+#: eliciting prompt — phase-1 batch/child/parent screens and phase-2
+#: batch/parent deep analysis — and stated in ``skill/audit/SKILL.md``
+#: § Report format -> Verdict guidance, so a future edit cannot silently drop
+#: the boundary from one phase. The two directions are separate constants so
+#: the prompt-contract test (WL-0MXMRGS3H001LA66) can pin both while matching on
+#: interpolation rather than duplicated prose.
+_VERDICT_BOUNDARY_RULE_PARTIAL = (
+    "when a criterion's stated requirement is not literally satisfied but "
+    "its underlying intent is, the verdict is 'partial'"
+)
+_VERDICT_BOUNDARY_RULE_ADJUSTED = (
+    "'adjusted' is permitted only when the audit emits an explicit variance "
+    "justification (something beyond a restatement of the evidence) for the "
+    "difference"
+)
+_VERDICT_BOUNDARY_RULE = (
+    f"VERDICT BOUNDARY (partial vs adjusted): "
+    f"{_VERDICT_BOUNDARY_RULE_PARTIAL}; {_VERDICT_BOUNDARY_RULE_ADJUSTED}."
+)
 
 
 def _resolve_parent_timeout(cli_value: int | None) -> int | None:
@@ -7728,6 +8464,19 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     # compatible with --mode json and --tools; prompts must never rely on
     # AGENTS.md, skill descriptions, or extensions.
     cmd.extend(["--no-context-files", "--no-skills", "--no-extensions"])
+    # Headless-safe extension allow-list (SA-0MXXZO5Y200553MX, parent epic
+    # SA-0MXXYFQ2A005MPIS): the audit allow-list carries exactly one explicit
+    # ``-e`` — the ContextHub ``local-preference`` extension (header
+    # injection + bounded admission deferral; no ``turn_end`` hook). The
+    # worktree confinement extension is driven-children-only. Fail-open: when
+    # ``HERDR_CONTEXTHUB_ROOT`` is unset or the declared checkout lacks the
+    # file the pair is skipped (logged) and the isolation flags above are
+    # preserved either way. No ``turn_end``-registering module (Worklog
+    # recovery/leaked-tool-call, ``proxy-sse-signals``) may ever join this
+    # command.
+    local_preference_extension = resolve_local_preference_extension()
+    if local_preference_extension is not None:
+        cmd.extend(["-e", str(local_preference_extension)])
     # Session-id: attach a descriptive session identifier so audit sessions
     # can be traced back to the work item being audited (SA-0MSNYMKV7005P0H9).
     if issue_id:
@@ -7736,7 +8485,23 @@ def _call_pi(prompt: str, model: str = DEFAULT_MODEL,
     effective_timeout = _resolve_call_timeout(
         timeout, child_screen=child_screen, parent_screen=parent_screen,
     )
+    # Admission-wait accounting (SA-0MXXZO5Y200553MX, parent epic
+    # SA-0MXXYFQ2A005MPIS AC3): when the allow-list ``local-preference``
+    # extension is loaded it defers a ``local-preferred`` call's provider
+    # requests by at most HERDR_LOCAL_ADMISSION_MAX_WAIT_S (default 300 s)
+    # per request, during which the pi process produces no output. The
+    # stall-abort threshold is therefore floored to that bound *only when
+    # the extension is actually loaded* (no extension, no admission wait, so
+    # the operator's stall threshold is honoured untouched), so a legitimate
+    # wait is never misdiagnosed as a stall. The per-call budgets
+    # (1,080/2,400 s) already subsume the bound. The wait also removes the
+    # 429 provider error the retry budget below would otherwise consume
+    # attempts on.
     stall_timeout = _resolve_stall_timeout()
+    if local_preference_extension is not None:
+        stall_timeout = max(
+            stall_timeout, resolve_admission_max_wait_seconds(),
+        )
     effective_max_retries = _PI_MAX_RETRIES if max_retries is None else max_retries
     attempt = 0
     provider_error: str | None = None
@@ -9547,7 +10312,9 @@ def _child_acs_assessed_in_run(child: dict) -> bool:
     ):
         return False
     return all(
-        a.get("verdict") in (VERDICT_MET, VERDICT_ADJUSTED) for a in acs
+        a.get("verdict") in (VERDICT_MET, VERDICT_ADJUSTED)
+        or a.get("downgraded_from") == VERDICT_ADJUSTED
+        for a in acs
     )
 
 
@@ -9675,7 +10442,8 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
                            snapshot_exempt: set[str] | None = None,
                            stale_pending_ids: set[str] | None = None,
                            classification: str | None = None,
-                           audit_scope: str | None = None) -> str:
+                           audit_scope: str | None = None,
+                           prior_verdict_changes: list[dict] | None = None) -> str:
     """Assemble the canonical issue-mode audit report.
 
     *ac_results* is a list of ``{"text": ..., "verdict": ..., "evidence": ...}``.
@@ -9748,6 +10516,13 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
       (LP-0MVZ6R5H8007NYLR AC4 / child LP-0MWDDRWX6006YE0Z AC1). The caller
       resolves the roots from ``_AuditContext`` before assembly.
 
+    *prior_verdict_changes* is the optional advisory list produced by
+      ``_diff_previous_audit_verdicts`` (``{"text", "before", "after"}``) for
+      a forced/stale re-audit whose verdict changed against the stored report
+      (WL-0MXMGGPZC009V7RS AC3). When non-empty it renders a
+      ``## Verdict Changes vs Previous Audit`` section; it never changes any
+      verdict or the ready-to-close computation.
+
     *classification* is the optional transient cause token (``timeout`` /
       ``provider_error`` / ``unparseable_output`` / ``concurrency_cap``) for
       a run whose verdicts came from an infrastructure fallback
@@ -9775,6 +10550,12 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         ("Ready to close: No"). Medium and low findings produce warnings
         but do NOT block closure.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): the assembler,
+    # not the model's sampling, decides whether an `adjusted` label stands, so
+    # the downgrade has to happen before closure is computed.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
+    child_results = _downgrade_child_ac_results(child_results)
+
     # UN-SERVICED in-main-slot children (SA-0MVAWFUU0004VW45 AC2): a child
     # whose screens were left pending by a PREVIOUS run (stale
     # pending-screens signal) and whose ac_results still carry the unserviced
@@ -10157,6 +10938,26 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
     # section is omitted entirely when no criterion is ``modified``.
     lines.extend(_modified_criteria_note(ac_results))
 
+    # Advisory previous-audit verdict diff (WL-0MXMGGPZC009V7RS AC3): shown
+    # only when a forced/stale re-audit moved a criterion's verdict for
+    # unchanged criterion text. Advisory only — it never feeds closure.
+    if prior_verdict_changes:
+        lines.append("")
+        lines.append("## Verdict Changes vs Previous Audit")
+        lines.append("")
+        lines.append(
+            "Advisory only — these verdict changes against the stored audit "
+            "do not change ready-to-close."
+        )
+        lines.append("")
+        lines.append("| Criterion | Previous verdict | Current verdict |")
+        lines.append("|-----------|------------------|-----------------|")
+        for change in prior_verdict_changes:
+            lines.append(
+                f"| {change.get('text', '')} | {change.get('before', '')} | "
+                f"{change.get('after', '')} |"
+            )
+
     # Merge gate evidence (SA-0MT456M27001LRTL): the Phase 1 gate's
     # integration check command + result, recorded in the persisted report
     # so the ancestor/merge verification is audit evidence (AC1/AC2/AC4).
@@ -10168,35 +10969,68 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         lines.append("")
 
     # Variance Decisions section: appears when any parent or child criterion
-    # has 'adjusted' verdict
+    # has an 'adjusted' verdict, or was downgraded from one. A downgraded row
+    # stays visible (stated as downgraded) rather than silently vanishing.
+    def _is_variance_row(r: dict) -> bool:
+        return (
+            r.get("verdict") == VERDICT_ADJUSTED
+            or r.get("downgraded_from") == VERDICT_ADJUSTED
+        )
+
     variance_criteria = [
-        {"index": i + 1, "source": "parent", "text": r["text"], "evidence": r.get("evidence", "") or ""}
+        {
+            "index": i + 1,
+            "source": "parent",
+            "text": r["text"],
+            "evidence": r.get("evidence", "") or "",
+            "justification": (
+                r.get("justification") or r.get("evidence", "") or ""
+            ),
+            "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
+        }
         for i, r in enumerate(ac_results)
-        if r["verdict"] == VERDICT_ADJUSTED
+        if _is_variance_row(r)
     ]
     for child in child_results:
         for i, r in enumerate(child.get("ac_results", [])):
-            if r["verdict"] == VERDICT_ADJUSTED:
+            if _is_variance_row(r):
                 variance_criteria.append({
                     "index": i + 1,
                     "source": f"child ({child.get('id', '')})",
                     "text": r["text"],
                     "evidence": r.get("evidence", "") or "",
+                    "justification": (
+                        r.get("justification") or r.get("evidence", "") or ""
+                    ),
+                    "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
                 })
 
     if variance_criteria:
         lines.append("")
         lines.append("## Variance Decisions")
         lines.append("")
-        lines.append("The following acceptance criteria have acceptable variance."
-                      " These criteria were adjusted during implementation but"
-                      " satisfy the user story intent.")
+        lines.append(
+            "The following acceptance criteria were adjusted during "
+            "implementation. A row marked 'downgraded to partial' lacked a "
+            "variance justification beyond its evidence and now blocks "
+            "closure."
+        )
         lines.append("")
-        lines.append("| # | Source | Criterion | Justification |")
-        lines.append("|---|--------|-----------|---------------|")
+        lines.append("| # | Source | Criterion | Status | Justification |")
+        lines.append("|---|--------|-----------|--------|---------------|")
         for vc in variance_criteria:
+            if vc["downgraded"]:
+                status = "downgraded to partial"
+                justification = (
+                    "downgraded to partial — no variance justification "
+                    "beyond the evidence"
+                )
+            else:
+                status = "adjusted"
+                justification = vc["justification"]
             lines.append(
-                f"| {vc['index']} | {vc['source']} | {vc['text']} | {vc['evidence']} |"
+                f"| {vc['index']} | {vc['source']} | {vc['text']} | "
+                f"{status} | {justification} |"
             )
 
     lines.append("")
@@ -10450,6 +11284,9 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
       - All acceptance criteria must be ``met`` or ``adjusted``.
         ``adjusted`` criteria represent acceptable variance and do not block closure.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): downgrade
+    # unjustified `adjusted` verdicts before closure is computed.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
     all_acceptable = all(r["verdict"] in _ACCEPTABLE_VERDICTS for r in ac_results) if ac_results else False
     ready = "Yes" if all_acceptable else "No"
 
@@ -10512,21 +11349,47 @@ def _assemble_child_audit_report(child: dict, ac_results: list[dict],
     lines.extend(_modified_criteria_note(ac_results))
 
     variance_criteria = [
-        {"index": i + 1, "text": r["text"], "evidence": r.get("evidence", "") or ""}
+        {
+            "index": i + 1,
+            "text": r["text"],
+            "evidence": r.get("evidence", "") or "",
+            "justification": (
+                r.get("justification") or r.get("evidence", "") or ""
+            ),
+            "downgraded": r.get("downgraded_from") == VERDICT_ADJUSTED,
+        }
         for i, r in enumerate(ac_results)
-        if r["verdict"] == VERDICT_ADJUSTED
+        if (
+            r["verdict"] == VERDICT_ADJUSTED
+            or r.get("downgraded_from") == VERDICT_ADJUSTED
+        )
     ]
     if variance_criteria:
         lines.append("")
         lines.append("## Variance Decisions")
         lines.append("")
-        lines.append("The following acceptance criteria have acceptable variance:")
+        lines.append(
+            "The following acceptance criteria were adjusted during "
+            "implementation; a row marked 'downgraded to partial' lacked a "
+            "variance justification beyond its evidence and now blocks "
+            "closure:"
+        )
         lines.append("")
-        lines.append("| # | Criterion | Justification |")
-        lines.append("|---|-----------|---------------|")
+        lines.append("| # | Criterion | Status | Justification |")
+        lines.append("|---|-----------|--------|---------------|")
         for vc in variance_criteria:
+            if vc["downgraded"]:
+                status = "downgraded to partial"
+                justification = (
+                    "downgraded to partial — no variance justification "
+                    "beyond the evidence"
+                )
+            else:
+                status = "adjusted"
+                justification = vc["justification"]
             lines.append(
-                f"| {vc['index']} | {vc['text']} | {vc['evidence']} |"
+                f"| {vc['index']} | {vc['text']} | {status} | "
+                f"{justification} |"
             )
 
     lines.append("")
@@ -11269,6 +12132,145 @@ def _get_child_content_fresh_verdict(
     return verdict, audited_at
 
 
+def _stored_report_is_pending_placeholder(raw_output: str) -> bool:
+    """True when a stored child report is an in-main-slot pending placeholder.
+
+    A pending placeholder carries the unserviced ``partial`` +
+    :data:`MAIN_SLOT_PENDING_EVIDENCE` marker in its AC table (written by the
+    parent run that emitted the child's screen). It is not a real verdict, so
+    it must never be treated as a serviced audit — a fresh pending placeholder
+    stays overwritable by the current run's pending report rather than
+    freezing stale pending state (SA-0MWY4Z4G00052ROF AC5).
+    """
+    if MAIN_SLOT_PENDING_EVIDENCE not in raw_output:
+        return False
+    rows = _parse_audit_report_acs(raw_output)
+    if not rows:
+        # No parseable AC table: the marker alone is the placeholder signature.
+        return True
+    return any(
+        row.get("verdict") == VERDICT_PARTIAL
+        and MAIN_SLOT_PENDING_EVIDENCE in str(row.get("evidence", ""))
+        for row in rows
+    )
+
+
+def _get_child_legacy_time_fresh_verdict(
+    runner: Runner, child_id: str,
+    worklog_dir: str | None = None,
+    child: dict | None = None,
+) -> tuple[bool | None, str | None]:
+    """Legacy time-gate floor for a fingerprint-less stored child audit.
+
+    Compatibility-only fallback for an older ``wl`` (SA-0MWY4Z2060040TLK AC3):
+    a report with NO declared content fingerprint (neither an embedded
+    ``Audit content fingerprint (vN):`` line nor an audit-record digest) may
+    be accepted when ``auditedAt`` is genuinely fresh against the child's
+    ``updatedAt`` (time gate or the persistence-write tolerance).
+
+    Strictly fail-closed, unlike :func:`_get_child_audit_verdict`'s
+    fail-open skip: a report that carries a declared fingerprint is NEVER
+    decided here (the content gate owns it — a stale fingerprint stays
+    stale), and an unavailable/unparseable ``updatedAt`` yields no verdict.
+
+    Returns ``(verdict, audited_at)`` or ``(None, None)``.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return None, None
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not audit:
+        return None, None
+    raw_output = audit.get("rawOutput")
+    audited_at = audit.get("auditedAt")
+    if not raw_output or not audited_at:
+        return None, None
+    # A declared fingerprint (embedded line or audit-record digest) is the
+    # content gate's decision: never fall back to the time gate for it.
+    if _resolve_stored_content_fingerprint(raw_output, audit) is not None:
+        return None, None
+    updated_at = child.get("updatedAt") if isinstance(child, dict) else None
+    if not updated_at:
+        try:
+            wi_data = _run_wl(runner, ["wl", "show", child_id, "--json"],
+                              worklog_dir=worklog_dir)
+        except RuntimeError:
+            return None, None
+        work_item = wi_data.get("workItem") if isinstance(wi_data, dict) else None
+        updated_at = work_item.get("updatedAt") if isinstance(work_item, dict) else None
+    if not updated_at:
+        return None, None
+    audit_time = _parse_iso_utc(audited_at)
+    update_time = _parse_iso_utc(updated_at)
+    if audit_time is None or update_time is None:
+        return None, None
+    fresh = _audit_time_is_fresh(audit_time, update_time)
+    if not fresh:
+        write_delta = update_time - audit_time
+        fresh = (timedelta(0) <= write_delta
+                 <= timedelta(seconds=AUDIT_PERSIST_WRITE_TOLERANCE_SECONDS))
+    if not fresh:
+        return None, None
+    verdict, _reason, _audited_at = _parse_child_audit_verdict(
+        raw_output, audited_at,
+    )
+    if verdict is None:
+        return None, None
+    return verdict, audited_at
+
+
+def _stored_child_verdict_is_serviced(
+    runner: Runner, child_id: str,
+    worklog_dir: str | None = None,
+) -> bool:
+    """Single shared predicate: does *child_id* hold a serviced audit verdict?
+
+    Used by the persist-overwrite guard (SA-0MWY4Z4G00052ROF AC2): a parent
+    re-run must never persist a pending in-main-slot placeholder over a child
+    audit that is already a serviced verdict (SA-0MWWE4XQ8005WM3C AC2).
+
+    A stored audit is **serviced** when ALL of the following hold:
+
+    * it is **fresh** — either by content (embedded versioned fingerprint, or
+      the audit-record digest a session-persisted ``wl audit-set`` report
+      carries) or, for a fingerprint-less legacy report, by the legacy time
+      gate (:func:`_get_child_legacy_time_fresh_verdict`);
+    * the stored report parses a real ``Ready to close:`` verdict; and
+    * the stored report is **not** itself a pending placeholder
+      (:func:`_stored_report_is_pending_placeholder`), so a stale pending
+      placeholder stays overwritable.
+
+    ``--force`` is authoritative and is handled by the caller (the guard skips
+    this check under ``--force``); this predicate never synthesises a
+    fingerprint and never widens a declared-fingerprint gate.
+    """
+    try:
+        data = _run_wl(runner, ["wl", "audit-show", child_id, "--json"],
+                       worklog_dir=worklog_dir)
+    except RuntimeError:
+        return False
+    audit = data.get("audit") if isinstance(data, dict) else None
+    if not audit:
+        return False
+    raw_output = audit.get("rawOutput")
+    if not raw_output:
+        return False
+    if _stored_report_is_pending_placeholder(raw_output):
+        return False
+    if _resolve_stored_content_fingerprint(raw_output, audit) is not None:
+        # Content gate decides (identical to _get_child_content_fresh_verdict).
+        verdict, _audited_at = _get_child_content_fresh_verdict(
+            runner, child_id, worklog_dir=worklog_dir,
+        )
+        return verdict is not None
+    verdict, _audited_at = _get_child_legacy_time_fresh_verdict(
+        runner, child_id, worklog_dir=worklog_dir,
+    )
+    return verdict is not None
+
+
 def _fetch_audited_at(runner: Runner, issue_id: str,
                       worklog_dir: str | None = None) -> str | None:
     """Return the audit's ``auditedAt`` for a work item (None when unavailable).
@@ -11319,6 +12321,69 @@ def _parse_audit_report_acs(raw_output: str) -> list[dict] | None:
             "evidence": match.group(4).strip(),
         })
     return rows if rows else None
+
+
+#: Exact stderr marker for a verdict that moved since the stored audit
+#: (WL-0MXMGGPZC009V7RS AC3). Advisory only — never changes ready-to-close.
+VERDICT_CHANGED_PREFIX = "Verdict changed vs previous audit:"
+
+
+def _criterion_text_key(text: object) -> str:
+    """Normalise criterion text for exact-text matching across audits."""
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text.split())
+
+
+def _diff_previous_audit_verdicts(
+    current_acs: list[dict] | None,
+    stored_report: str | None,
+) -> list[dict]:
+    """Return advisory verdict changes vs the stored audit report.
+
+    Pure and deterministic: reuses :func:`_parse_audit_report_acs` over
+    *stored_report* (no new store call), keys on unchanged criterion text
+    (a re-worded criterion is skipped rather than reported as a flip), and
+    returns ``[{"text", "before", "after"}]`` in current-AC order. An absent,
+    empty or unparsable stored report yields ``[]`` and never raises.
+    """
+    if not isinstance(stored_report, str) or not stored_report.strip():
+        return []
+    previous_rows = _parse_audit_report_acs(stored_report)
+    if not previous_rows:
+        return []
+    previous: dict[str, str] = {}
+    for row in previous_rows:
+        key = _criterion_text_key(row.get("text"))
+        if key and key not in previous:
+            previous[key] = _normalize_verdict(row.get("verdict"))
+    changes: list[dict] = []
+    for ac in current_acs or []:
+        if not isinstance(ac, dict):
+            continue
+        text = ac.get("text")
+        key = _criterion_text_key(text)
+        if not key or key not in previous:
+            continue
+        before = previous[key]
+        after = _normalize_verdict(ac.get("verdict"))
+        if before and after and before != after:
+            changes.append({
+                "text": " ".join(str(text).split()),
+                "before": before,
+                "after": after,
+            })
+    return changes
+
+
+def _emit_prior_verdict_changes(changes: list[dict] | None) -> None:
+    """Print one advisory ``Verdict changed vs previous audit:`` line each."""
+    for change in changes or []:
+        print(
+            f"{VERDICT_CHANGED_PREFIX} {change.get('text', '')} — "
+            f"{change.get('before', '')} -> {change.get('after', '')}",
+            file=sys.stderr,
+        )
 
 
 def _child_acs_from_own_audit(child: dict, runner: Runner,
@@ -11463,10 +12528,9 @@ def _phase1_review_children_batched(
         f"{children_block}\n\n"
         f"{_SCANNING_BLOCK}"
         f"{green_run_block or ''}"
-        f"If a criterion has acceptable variance (implementation differs from "
-        f"original spec but still satisfies user story intent), use verdict "
-        f"'adjusted' instead of 'unmet'. Include justification in the "
-        f"evidence field.\n\n"
+        f"{_VERDICT_BOUNDARY_RULE}\n"
+        f"State the variance justification in the evidence field when the "
+        f"verdict is 'adjusted'.\n\n"
         f"Criteria: {json.dumps(entries)}"
     )
 
@@ -11639,9 +12703,9 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
             f"{file_scope}\n\n"
             f"{_SCANNING_BLOCK}"
             f"{green_run_block or ''}"
-            f"If a criterion has acceptable variance (implementation differs from original "
-            f"spec but still satisfies user story intent), use verdict 'adjusted' instead of 'unmet'. "
-            f"Include justification in the evidence field.\n\n"
+            f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"State the variance justification in the evidence field when the "
+            f"verdict is 'adjusted'.\n\n"
             f"Criteria: {child_ac_list}"
         )
         if child_in_main_slot:
@@ -12070,6 +13134,11 @@ def _build_issue_json(
         do NOT block closure — only pre-review stages (``idea``,
         ``intake_complete``, ``plan_complete``) block.
     """
+    # Verdict-boundary enforcement (WL-0MXMGGPZC009V7RS AC2): keep the JSON
+    # payload's ready-to-close consistent with both markdown assemblers.
+    ac_results = _downgrade_unjustified_adjusted(ac_results)
+    child_results = _downgrade_child_ac_results(child_results)
+
     # UN-SERVICED in-main-slot children (SA-0MVAWFUU0004VW45 AC2): a child
     # whose screens were left pending by a PREVIOUS run (stale
     # pending-screens signal) and whose ac_results still carry the unserviced
@@ -12604,8 +13673,8 @@ def _run_batch_phase2(
         "specific file:line reference as evidence.\n\n"
         "Verdict guidance: 'met' only if the code genuinely satisfies the "
         "criterion; 'unmet' if not satisfied at all; 'partial' if partially "
-        "satisfied; 'adjusted' if the implementation differs from the original "
-        "spec but the user story intent is preserved.\n\n"
+        "satisfied.\n"
+        f"{_VERDICT_BOUNDARY_RULE}\n\n"
         f"Criteria: {json.dumps(ac_list)}"
     )
 
@@ -12896,7 +13965,7 @@ def _run_phase2_deep_analysis(
             "- Use 'met' ONLY if the code genuinely satisfies the criterion.\n"
             "- Use 'unmet' if the criterion is not satisfied at all.\n"
             "- Use 'partial' if the criterion is partially satisfied (e.g., documented but not implemented, or implemented with gaps).\n"
-            "- Use 'adjusted' if the implementation differs from the original specification but the user story intent is preserved.\n"
+            f"- {_VERDICT_BOUNDARY_RULE}\n"
             "- Evidence MUST include a file path and line number. If no line number is available, state why.\n"
             "- If a criterion says 'X is implemented' but the code only has scaffolding/stubs, use 'partial' not 'met'.\n\n"
             f"Criteria: {ac_list_json}"
@@ -13527,7 +14596,43 @@ class _AuditContext:
     integration. Cherry-pick integration creates NEW shas; captured so the
     stale-audit-base guard can verify the delivered commit against local
     HEAD."""
+    merge_gate_no_evidence: bool = False
+    """True when the merge gate resolved NO commits AND NO branch for the
+    item (the documented evidence-less fail-open branch).
 
+    Read by the scope-evidence guard (WL-0MXMR5E3Q002UXD0) so the trigger is
+    a STRUCTURED signal set by the gate — never a match on the
+    human-readable ``merge_gate_evidence`` string, which a wording change
+    could silently disable.
+    """
+    scope_touched_total: int | None = None
+    """Number of touched-file paths the scope-evidence guard resolved
+    (WL-0MXMR5V4C005IIDD); ``None`` when the set could not be determined.
+
+    Recorded by :func:`_detect_scope_evidence_error` on the evidence-less
+    (merge-gate fail-open) branch — the only branch where absence is
+    meaningful — so the persisted ``## Audit Scope`` statement reuses the
+    guard's single resolver call instead of spending a second git call.
+    """
+    scope_touched_absent: list[str] = field(default_factory=list)
+    """Touched-file paths absent from the effective audited root
+    (WL-0MXMR5V4C005IIDD), in resolver order (already sorted).
+
+    Bounded at report assembly by the unresolved-scope statement; read only
+    together with :attr:`scope_touched_total`.
+    """
+    integration_absent_shas: list[str] = field(default_factory=list)
+    """Commit shas named by the item that the audited repository cannot
+    resolve to a commit object (WL-0MXMR5E3Q002UXD0).
+
+    The named-but-absent scope-evidence shape: a plausible commit-sha
+    reference recorded in the item's description/comments that
+    ``_commit_object_exists`` drops. Populated by
+    :func:`_resolve_item_integration_evidence`; empty when every named sha
+    exists, none were named, or the matched hex tokens are prose noise
+    (session-ID digit runs, ``label:hash`` markers) rather than commit
+    references (SA-0MXYX5J1B000YE9E).
+    """
     def record_script_failure(self, script_name: str, exc: Exception) -> None:
         """Record a script execution failure (first failure wins)."""
         if self.script_failure is not None:
@@ -13666,9 +14771,20 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     #    work item is already fetched (``_phase_fetch_and_cq`` runs the
     #    merge gate after the fetch, before any Phase 1 screening), so no
     #    extra ``wl show`` is issued here.
+    #    ``plausible_refs`` records which candidates appeared as standalone
+    #    commit-sha citations (not decimal runs or glued label hashes) so the
+    #    absent scope signal below only carries real commit references
+    #    (SA-0MXYX5J1B000YE9E).
+    plausible_refs: set[str] = set()
+
+    def _scan_text(text: str) -> None:
+        for m in _COMMIT_SHA_RE.finditer(text):
+            _add_sha(m.group(0))
+            if _is_commit_sha_reference(m.group(0), text, m.start(), m.end()):
+                plausible_refs.add(m.group(0).strip().lower())
+
     desc = ctx.description or ""
-    for m in _COMMIT_SHA_RE.finditer(desc):
-        _add_sha(m.group(0))
+    _scan_text(desc)
     # ``wl show --json`` returns comments at the TOP level of the payload, not
     # under ``workItem``; prefer the explicitly-bound ``ctx.comments``,
     # falling back to a work-item-nested list for callers that pass one
@@ -13676,8 +14792,7 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     comment_list = ctx.comments or (ctx.work_item.get("comments", []) or [])
     for comment in comment_list:
         text = comment.get("comment", "") or ""
-        for m in _COMMIT_SHA_RE.finditer(text):
-            _add_sha(m.group(0))
+        _scan_text(text)
 
     # Drop hex tokens that are not commit objects in the owning repo
     # (upstream pins, URL fragments, decimal fractions): cherry-picking them
@@ -13685,7 +14800,24 @@ def _resolve_item_integration_evidence(ctx: _AuditContext) -> tuple[list[str], s
     # (SA-0MTQAF62U0085BEV AC2). Fail-open when the owning repo is unknown —
     # integration is not attempted in that case anyway.
     if owning_root is not None and commits:
-        commits = [c for c in commits if _commit_object_exists(ctx, c)]
+        verified: list[str] = []
+        absent: list[str] = []
+        for candidate in commits:
+            if _commit_object_exists(ctx, candidate):
+                verified.append(candidate)
+            else:
+                absent.append(candidate)
+        # Retain the dropped candidates as the named-but-absent scope signal
+        # (WL-0MXMR5E3Q002UXD0): the scope-evidence guard reads a structured
+        # field, never the human-readable merge-gate evidence string. Only
+        # plausible commit-sha references count — prose hex noise (session-ID
+        # digit runs, ``label:hash`` markers) must not signal a wrong
+        # repository and abort the audit (SA-0MXYX5J1B000YE9E).
+        ctx.integration_absent_shas = [
+            candidate for candidate in absent
+            if candidate in plausible_refs
+        ]
+        commits = verified
 
     return commits, branch
 
@@ -15054,6 +16186,10 @@ def _phase_merge_gate(ctx: _AuditContext) -> int | None:
         # and unintegratable).
         if (not commits and not branch) or not baseline_ok:
             if not commits and not branch:
+                # Structured signal for the scope-evidence guard
+                # (WL-0MXMR5E3Q002UXD0): the guard reads this flag, never a
+                # match on the human-readable evidence string.
+                ctx.merge_gate_no_evidence = True
                 reason = "no commits/branch resolvable for this item"
             else:
                 reason = (
@@ -15360,11 +16496,8 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # `git -C <git_root>` when git_root differs from the launch root (AC1)
     # and stays byte-identical otherwise (zero regression for owning
     # launches).
-    git_root = owning_root
-    if _same_git_repository(TARGET_PROJECT_ROOT, owning_root):
-        git_root = TARGET_PROJECT_ROOT
-    if code_root_path is not None:
-        git_root = code_root_path
+    scope_root = _resolve_audit_scope_root(owning_root, code_root)
+    git_root = scope_root if scope_root is not None else owning_root
     # Per-audit target project root (SA-0MULGDABC001T11L): same resolution as
     # the git root — the owning root by default, the launch cwd when it is the
     # same git repository (owning or worktree checkout), the explicit code
@@ -15515,6 +16648,42 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
         "issue_id": issue_id,
     }
 
+    # ------------------------------------------------------------------
+    # WL-0MXMR0YMH0051QMK (parent AC3): take the SCOPE decision BEFORE the
+    # green-run/F3 suite resolution below. The freshness gate used to be
+    # evaluated only after the suite had run, so a corrected re-audit
+    # (``--code-root B`` over a report recorded at A) paid ~90 minutes of
+    # suite evidence that a stale-verdict reprint then discarded.
+    #
+    # Read-only probe (:func:`_stored_audit_scope_precheck`): one
+    # ``wl audit-show`` and at most two local ``git rev-parse`` queries, no
+    # execution, no persistence. A non-None reason means the freshness gate
+    # will not reuse the stored report, so the suite work is pointless —
+    # skip it and let the run re-screen in this same invocation. The verdict
+    # is still the gate's (it receives ``current_scope`` below), so this
+    # reorders evidence collection; it never changes a verdict.
+    #
+    # Scope boundary (documented): the probe resolves the scope only when the
+    # run carries an EXPLICIT code root (``--code-root`` /
+    # ``AUDIT_CODE_ROOT``) — the scope-correction scenario this slice exists
+    # for. A run with no explicit code root keeps the pre-existing
+    # item-data-only meaning at the gate (the cross-repo default-scope work is
+    # WL-0MXMGGFT900783BE), and ``--force`` never consults freshness at all.
+    # ------------------------------------------------------------------
+    scope_precheck_reason: str | None = None
+    current_scope: str | None = str(per_audit_root) if ctx.code_root else None
+    if not force and current_scope is not None:
+        scope_precheck_reason = _stored_audit_scope_precheck(
+            runner, issue_id, current_scope, worklog_dir=worklog_dir,
+        )
+        if scope_precheck_reason is not None:
+            print(
+                f"Audit scope pre-check: {scope_precheck_reason}. Skipping the "
+                f"F3 suite resolution — the stored audit is not reused and "
+                f"this run re-screens against {current_scope}.",
+                file=sys.stderr,
+            )
+
     # Resolve the operator-attested green test run (if any). The attestation
     # is external evidence: the runner NEVER executes the test suite itself
     # (the read-only mandate otherwise remains in force).
@@ -15537,7 +16706,10 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     # augments the operator path (AC7) — a valid --green-run takes precedence.
     auto_green_run_sha = None
     test_skill_run_sha = None
-    if green_run_sha is None:
+    # ``scope_precheck_reason is not None`` (WL-0MXMR0YMH0051QMK): the scope
+    # already disproves reuse, so no green-run query and no F3 execution —
+    # the freshness decision makes no test-skill invocation.
+    if green_run_sha is None and scope_precheck_reason is None:
         auto_block, auto_sha, auto_status = _auto_green_run_outcome(
             runner, cwd=str(per_audit_root),
         )
@@ -15772,7 +16944,15 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
                                               worklog_dir=worklog_dir,
                                               work_item=wi,
                                               audit_sink=prior_audit_sink,
-                                              required_strict=ctx.strict)
+                                              required_strict=ctx.strict,
+                                              # WL-0MXMR0YMH0051QMK: an explicit
+                                              # code root makes the recorded
+                                              # scope part of the decision, so
+                                              # the gate itself (not just the
+                                              # pre-check above) can never
+                                              # reprint another repository's
+                                              # report.
+                                              current_scope=current_scope)
         prior_audit = prior_audit_sink or None
         if fresh_report is not None:
             # D1 (SA-0MW2J7NGP006CIEG AC1): a stored report whose own header
@@ -17233,6 +18413,17 @@ def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     if merge_gate_rc is not None:
         return None
 
+    # Scope-evidence abort guard (WL-0MXMR5E3Q002UXD0): evaluated immediately
+    # after the merge gate — where the structured "no merge-gate evidence"
+    # signal is known — and BEFORE any Phase 1 model call. An evidence-less
+    # item whose touched-file set carries positive out-of-scope evidence would
+    # otherwise publish a confident verdict about a tree it never touched.
+    # ``AuditScopeError`` reuses the existing handler (non-zero exit, no
+    # persisted report, pre-audit lifecycle restored).
+    scope_evidence_error = _detect_scope_evidence_error(ctx)
+    if scope_evidence_error:
+        raise AuditScopeError(scope_evidence_error)
+
     # Capture the content fingerprint at audit time (SA-0MSKB6US1009CNHT,
     # SA-0MVIDI8E00063OOP): a sha256 over the item's own title + description
     # (+ schema-3 AC rows) payload (zero git calls — unrelated commits /
@@ -17882,9 +19073,9 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
             f"(a one-line note with file:line reference).\n\n"
             f"Evaluate criteria against user story intent and actual implementation quality, "
             f"not just literal matching of the original specification. "
-            f"If a criterion has acceptable variance (implementation differs from original "
-            f"spec but still satisfies user story intent), use verdict 'adjusted' instead of 'unmet'. "
-            f"Include justification in the evidence field.\n\n"
+            f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"State the variance justification in the evidence field when the "
+            f"verdict is 'adjusted'.\n\n"
             f"FILE SCOPE — Read ONLY the files listed in the manifest below. "
             f"Do not explore the whole repository (no unbounded `find`, `grep -r`, "
             f"or `ls -R` across the repo). If a criterion requires a file not listed "
@@ -18938,14 +20129,24 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         # child's own audit already evaluated its ACs and the
                         # parent can reuse those verdicts without a fresh
                         # Phase 1 screen. The content-fingerprint gate is
-                        # required here (strict — legacy fingerprint-less
-                        # audits are re-screened, preserving prior behaviour).
+                        # strict: a declared fingerprint that no longer matches
+                        # stays stale and is re-screened. A fingerprint-less
+                        # legacy report falls back to the legacy time gate as
+                        # a compatibility floor (SA-0MWY4Z2060040TLK AC3).
                         verdict, audited_at = (None, None)
                         if not force:
                             verdict, audited_at = _get_child_content_fresh_verdict(
                                 runner, child["id"], worklog_dir=worklog_dir,
                                 child=child,
                             )
+                            if verdict is None:
+                                verdict, audited_at = (
+                                    _get_child_legacy_time_fresh_verdict(
+                                        runner, child["id"],
+                                        worklog_dir=worklog_dir,
+                                        child=child,
+                                    )
+                                )
                         if verdict is not None:
                             # Content-fresh stored audit — adopt its verdicts
                             # and skip re-screening (AC1).
@@ -19083,24 +20284,27 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                         # content-gate reuse.
                         continue
                     # AC2 guard: never persist a PENDING (unserviced
-                    # in-main-slot) child report over a child audit that is
-                    # content-fresh (matching content fingerprint — embedded
-                    # v2/v3 line OR the audit RECORD's schema-2 digest a
-                    # session-persisted ``wl audit-set`` report carries) and
-                    # carries real, non-pending verdicts. This is the
+                    # in-main-slot) child report over a stored child audit
+                    # that is a SERVICED verdict — one shared predicate
+                    # (_stored_child_verdict_is_serviced): fresh either by
+                    # content (embedded v2/v3 line OR the audit RECORD's
+                    # schema-2 digest a session-persisted ``wl audit-set``
+                    # report carries) or by the legacy time gate, with a real
+                    # ``Ready to close:`` verdict, and not itself a pending
+                    # ``partial``/main-session review placeholder. This is the
                     # loop-breaking guard: a serviced child's authoritative
                     # audit — persisted by the runner or by a session — must
                     # survive a parent re-run that merely re-emitted its
                     # screens (SA-0MWWE4XQ8005WM3C). A genuine (non-pending)
-                    # re-audit result still persists, and legacy
-                    # fingerprint-less audits keep their pre-existing
-                    # behaviour.
+                    # re-audit result still persists, a stored pending
+                    # placeholder stays overwritable, and ``--force``
+                    # re-audits/persists as before.
                     if (not force
                             and _pending_main_slot_child_ids([child])
-                            and _get_child_content_fresh_verdict(
+                            and _stored_child_verdict_is_serviced(
                                 runner, child["id"],
                                 worklog_dir=worklog_dir,
-                            )[0] is not None):
+                            )):
                         continue
                     child_fingerprint = _compute_content_fingerprint(
                         runner, child["id"], worklog_dir=worklog_dir,
@@ -19236,10 +20440,20 @@ def _phase_report(ctx: _AuditContext) -> int:
             ctx.per_audit_project_root
             if ctx.per_audit_project_root else str(TARGET_PROJECT_ROOT)
         )
+        worklog_root_known = True
         try:
             worklog_root = str(Path(worklog_dir).resolve().parent)
         except (TypeError, ValueError):  # pragma: no cover - defensive
-            worklog_root = "<unknown worklog root>"
+            worklog_root = _AUDIT_SCOPE_UNKNOWN_WORKLOG
+            worklog_root_known = False
+        # Additive unresolved-scope statement (WL-0MXMR5V4C005IIDD): a report
+        # must never read as "correctly scoped" by omission, so an unresolved
+        # run says the scope could not be verified — with its reasons — after
+        # the existing scope lines. Additive only (the lines above stay
+        # byte-identical and in order) and silent for a fully-evidenced run.
+        unresolved_scope = _unresolved_scope_statement(
+            ctx, worklog_root_known=worklog_root_known,
+        )
         audit_scope = (
             "## Audit Scope\n\n"
             f"Code root: {code_root}\n"
@@ -19254,9 +20468,27 @@ def _phase_report(ctx: _AuditContext) -> int:
                 Path(ctx.per_audit_project_root)
                 if ctx.per_audit_project_root else None
             )
+            + (f"\n{unresolved_scope}" if unresolved_scope else "")
         )
 
+        # Advisory previous-audit verdict diff (WL-0MXMGGPZC009V7RS AC3):
+        # compare the current AC verdicts with the stored audit report already
+        # fetched into ctx.prior_audit by the forced or stale path. A fresh
+        # re-audit returned its stored report before this phase, so the diff
+        # only appears after a forced/stale re-audit. Computed inside
+        # ``_assemble_report`` from the same post-reconciliation AC rows the
+        # report renders (table metadata attached, unjustified ``adjusted``
+        # downgraded) so the diff's current verdict matches the AC table, and
+        # recomputed on the bounded re-ask path. The stderr lines are emitted
+        # once, on the first assembly.
+        stored_prior_report = (
+            ctx.prior_audit.get("rawOutput", "")
+            if isinstance(ctx.prior_audit, dict) else ""
+        )
+        prior_verdict_emitted = False
+
         def _assemble_report() -> str:
+            nonlocal prior_verdict_emitted
             # Advisory AC-table reconciliation (SA-0MWY747SX001YBR6): re-attach
             # the parent's per-criterion table metadata from the rows read at
             # fetch time so Phase 2 (which rebuilds verdict dicts) and the
@@ -19264,6 +20496,13 @@ def _phase_report(ctx: _AuditContext) -> int:
             # or justification. Child criteria are attached when their verdicts
             # are built, and Phase 2 preserves those keys.
             _attach_ac_table_metadata(ac_results, ctx.ac_rows)
+            prior_verdict_changes = _diff_previous_audit_verdicts(
+                _downgrade_unjustified_adjusted(ac_results),
+                stored_prior_report,
+            )
+            if not prior_verdict_emitted:
+                _emit_prior_verdict_changes(prior_verdict_changes)
+                prior_verdict_emitted = True
             assembled = _assemble_issue_report(
                 work_item, ac_results, child_results,
                 code_quality_findings=cq_findings,
@@ -19284,6 +20523,7 @@ def _phase_report(ctx: _AuditContext) -> int:
                 snapshot_exempt=ctx.snapshot_exempt_children,
                 stale_pending_ids=stale_pending_ids,
                 audit_scope=audit_scope,
+                prior_verdict_changes=prior_verdict_changes,
             )
             # Wrap report with failure notice if any subprocess calls failed
             if ctx.script_failure:
@@ -19688,8 +20928,10 @@ def _lifecycle_cmd_side_effect_flags(cmd: Sequence[str]) -> list[str]:
     """Flags in *cmd* that change something beyond the lifecycle write itself.
 
     A restore/re-assert command may also carry producer-review or similar
-    flags; when it does, the write is never redundant even if the item already
-    matches the target status/stage (those flags still have to land).
+    flags (the explicit-`No` demotion carries ``--priority critical``,
+    SA-0MX3B6NEU0000HIK); when it does, the write is never redundant even if
+    the item already matches the target status/stage (those flags still have
+    to land).
     """
     allowed = {"--status", "--stage", "--assignee", "--json"}
     return [
@@ -20075,8 +21317,11 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
     #       — even when AC evidence was fallback-tainted (WL-0MSN7XAUS008WOPQ):
     #       a fallback (e.g. a read-only test skip) does not invalidate an
     #       explicit model 'Yes' verdict; the report is complete/persisted.
-    #   Ready to close: No  → open / plan_complete (only when the "No" is
-    #       a genuine explicit model verdict with parseable AC evidence)
+    #   Ready to close: No  → open / plan_complete + priority critical (only
+    #       when the "No" is a genuine explicit model verdict with parseable
+    #       AC evidence; SA-0MX3B6NEU0000HIK). Every non-demoting branch
+    #       (cascade-suppressed "No", restore, timeout, parse failure, abort)
+    #       leaves priority untouched.
     #   Failure / timeout / unparseable verdict (infrastructure failure) →
     #       restore the captured pre-audit status+stage (fall back to
     #       open/plan_complete only when the original is unknowable) +
@@ -20287,9 +21532,23 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                     file=sys.stderr,
                 )
             else:
+                # A genuine explicit 'No' demotion ALSO escalates the item to
+                # ``critical`` priority (SA-0MX3B6NEU0000HIK): rejection is an
+                # escalation signal, so the item ranks at the top of the
+                # actionable queue and the ship skill's critical-items gate
+                # blocks the next release until the rejection is fixed. The
+                # escalation rides this one CAS-guarded, readback-verified
+                # demotion write — no extra ``wl`` round-trip. Because
+                # ``--priority`` is not a lifecycle flag
+                # (``_lifecycle_cmd_side_effect_flags``) the write is never
+                # skipped as redundant, so the escalation still lands when the
+                # item already sits at open/plan_complete. Monotonic: it only
+                # ever raises to ``critical``; the 'Yes'-path lowering in
+                # ``persist_audit._maybe_lower_priority`` is its mirror.
                 restore_cmd = [
                     "wl", "update", ctx.issue_id,
                     "--status", "open", "--stage", "plan_complete",
+                    "--priority", "critical",
                     "--assignee", "", "--json",
                 ]
                 expected_status, expected_stage = "open", "plan_complete"
@@ -20304,9 +21563,12 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
                 # stay untouched (producer Q2 / AC6). The decision drives the
                 # write so the persisted report and the flag never disagree.
                 if producer_review["action"] == PRODUCER_REVIEW_REQUIRED:
+                    # The flag and the priority escalation land in the same
+                    # single write (SA-0MX3B6NEU0000HIK AC2).
                     restore_cmd = [
                         "wl", "update", ctx.issue_id,
                         "--status", "open", "--stage", "plan_complete",
+                        "--priority", "critical",
                         "--assignee", "",
                         "--needs-producer-review", "yes", "--json",
                     ]
@@ -20390,20 +21652,23 @@ def _apply_terminal_lifecycle(ctx: _AuditContext) -> int:
     # open/plan_complete. Restore writes are re-read after a bounded settle
     # interval and re-applied once if clobbered. The happy-path 'Yes' advance
     # and the deliberate explicit-'No' demotion skip this (no extra read).
-    if last_error is None and restore_write_expected:
-        if not _settle_verify_lifecycle(
+    if (
+        last_error is None
+        and restore_write_expected
+        and not _settle_verify_lifecycle(
             ctx, restore_cmd, expected_status, expected_stage,
-        ):
-            actual = _read_item_lifecycle_state(
-                ctx.runner, ctx.issue_id, ctx.worklog_dir,
-            )
-            last_error = RuntimeError(
-                "restore was clobbered after a verified write and could not "
-                f"be re-established: expected status={expected_status!r} "
-                f"stage={expected_stage!r}, readback "
-                f"status={actual[0] if actual else None!r} "
-                f"stage={actual[1] if actual else None!r}"
-            )
+        )
+    ):
+        actual = _read_item_lifecycle_state(
+            ctx.runner, ctx.issue_id, ctx.worklog_dir,
+        )
+        last_error = RuntimeError(
+            "restore was clobbered after a verified write and could not "
+            f"be re-established: expected status={expected_status!r} "
+            f"stage={expected_stage!r}, readback "
+            f"status={actual[0] if actual else None!r} "
+            f"stage={actual[1] if actual else None!r}"
+        )
 
     if last_error is not None:
         # Never a silent success: surface the failure loudly, restore the
@@ -21791,13 +23056,22 @@ def build_parser() -> argparse.ArgumentParser:
         "check-freshness",
         help=(
             "Read-only: report whether a work item's stored audit is still "
-            "fresh (content fingerprint / time gate). Never runs an audit "
-            "and never mutates the worklog (SA-0MUOO5W8J001DYTI)"
+            "fresh (content fingerprint / recorded audit scope / time gate). "
+            "Never runs an audit and never mutates the worklog "
+            "(SA-0MUOO5W8J001DYTI)"
         ),
     )
     p_freshness.add_argument("issue_id", help="Work item id to check")
     p_freshness.add_argument("--worklog-dir", default=None,
                              help="Explicit .worklog directory to target (overrides auto-resolution)")
+    p_freshness.add_argument("--code-root", default=None, metavar="DIR",
+                             help=(
+                                 "Explicit code-repository root whose scope the stored "
+                                 "audit is checked against (the auditing path's "
+                                 "--code-root). Defaults to the owning-project root "
+                                 "(or the launch checkout when it is the same git "
+                                 "repository); env: AUDIT_CODE_ROOT. Read-only."
+                             ))
     # Accepted for compatibility with the documented ship-gate invocation
     # (``queryContentFreshness()`` in check-audit-gate.js builds
     # ``check-freshness <id> --json``). The subcommand already prints JSON, so
@@ -21914,7 +23188,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "check-freshness":
         # Read-only freshness probe (SA-0MUOO5W8J001DYTI): no pi, no worklog
         # mutation, no host audit slot.
-        return cmd_check_freshness(args.issue_id, worklog_dir=args.worklog_dir)
+        return cmd_check_freshness(args.issue_id,
+                                   worklog_dir=args.worklog_dir,
+                                   code_root=args.code_root)
 
     return 2
 

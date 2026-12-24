@@ -773,3 +773,49 @@ class TestSpawnTimeProviderRecoveryDocumentation:
         assert "reverse" in section.lower(), (
             "the docs must state how to reverse the prune"
         )
+
+
+class TestOutputTokenTruncationRecoveryDocumentation:
+    """AC4: the large-slice ``maxTokens`` requirement is documented.
+
+    The truncation signature is retryable infrastructure, but the retry
+    cannot enlarge a model's output budget: the reference must state the
+    requirement and the concrete remedy (raise ``maxTokens`` in the model
+    config) so an operator raises it before a large slice burns its bounded
+    attempts (RISE-0MXZYBWG00002MAO).
+    """
+
+    TRUNCATION_FRAGMENT = "the model reached its output token limit"
+
+    def test_truncation_signature_is_documented_in_the_recovery_tiers(self):
+        section = _normalised_section("### The recovery tiers")
+        assert self.TRUNCATION_FRAGMENT in section, (
+            "the truncation signature is classified infrastructure by the "
+            "code but the recovery tiers do not state it"
+        )
+
+    def test_max_tokens_requirement_names_both_model_config_files(self):
+        section = _normalised_section("### The recovery tiers")
+        assert "maxTokens" in section, (
+            "the docs must name the model budget the remedy raises"
+        )
+        assert "16384" in section, (
+            "the docs must state the default output budget a model without "
+            "maxTokens gets"
+        )
+        assert "~/.pi/agent/models.json" in section
+        assert ".pi-config/agent/models.json" in section
+
+    def test_documented_remedy_matches_the_code_remedy(self):
+        fragments = dict(implement_mod.SPAWN_INFRA_REASONS)
+        remedy = fragments[self.TRUNCATION_FRAGMENT]
+        assert "maxTokens" in remedy
+        assert "models.json" in remedy
+
+    def test_mid_work_session_death_resume_is_documented(self):
+        section = _normalised_section("### The recovery tiers").lower()
+        assert "session died" in section or "mid-work" in section, (
+            "the docs must state that a work-carrying child's mid-work death "
+            "is resumed instead of routed to finish/reset"
+        )
+        assert "reset-for-retry" in section

@@ -538,19 +538,65 @@ class TestDispatcherIdentity:
     @pytest.mark.parametrize(
         ("assignee", "expected"),
         (
+            # The legacy literal is still readable (deprecated for new writes).
             ("dispatcher", True),
             ("Dispatcher", True),
             ("  dispatcher  ", True),
+            # The skill-derived family members: the new `* (D)` claims.
+            ("Audit (D)", True),
+            ("Implement (D)", True),
+            ("Plan (D)", True),
+            ("Intake (D)", True),
+            ("Risk-effort (D)", True),
+            # Case-insensitive.
+            ("implement (d)", True),
+            ("RISK-EFFORT (D)", True),
+            # Surrounding AND internal whitespace is tolerated.
+            ("  Implement (D)  ", True),
+            ("Implement   (D)", True),
+            ("Implement\t(D)", True),
+            (" Implement (d) ", True),
+            # Rejected: near-misses and non-family values.
             ("dispatchers", False),
+            ("Implement", False),
+            ("dispatcher (D)", False),
             ("Map", False),
             ("", False),
+            ("   ", False),
             (None, False),
+            (123, False),
+            (["Implement (D)"], False),
         ),
     )
-    def test_identity_is_recognised_case_and_whitespace_insensitively(
+    def test_family_is_recognised_case_and_whitespace_insensitively(
         self, assignee, expected
     ) -> None:
         assert claim_release.is_dispatcher_assignee(assignee) is expected
+
+    def test_family_constant_matches_the_typescript_claim_map(self) -> None:
+        """The Python family names exactly the TS ``dispatcherClaimAssignees``.
+
+        The two sides are one closed family (ContextHub
+        ``packages/herdr/src/assignee-identities.ts``); this pins the Python
+        half so a new tier cannot ship on only one side.
+        """
+        assert claim_release.DISPATCHER_ASSIGNEE_DEFAULT == "dispatcher"
+        assert claim_release.DISPATCHER_CLAIM_ASSIGNEES == (
+            "Audit (D)",
+            "Implement (D)",
+            "Plan (D)",
+            "Intake (D)",
+            "Risk-effort (D)",
+        )
+        assert claim_release.DISPATCHER_CLAIM_FAMILY == (
+            "dispatcher",
+            "Audit (D)",
+            "Implement (D)",
+            "Plan (D)",
+            "Intake (D)",
+            "Risk-effort (D)",
+        )
+        assert claim_release.is_dispatcher_assignee("Map") is False
 
     def test_dispatcher_identity_is_not_the_producer_identity(self) -> None:
         """The two identities must never collapse back into one value."""
@@ -601,6 +647,74 @@ class TestDispatcherIdentity:
         assert report["released_count"] == 1
         assert report["released"][0]["previous_assignee"] == "dispatcher"
         assert store.assignee("QZ-1") == ""
+
+    def test_release_claim_releases_an_implement_d_claim(self) -> None:
+        """A new-family ``* (D)`` claim is released like any agent claim."""
+        store = MemoryWl({"QZ-1": {"assignee": "Implement (D)"}})
+
+        result = claim_release.release_claim(
+            "QZ-1",
+            reason="session-end",
+            author=_AGENT,
+            runner=store.runner,
+        )
+
+        assert result["released"] is True
+        assert result["reason"] == "released"
+        assert result["previous_assignee"] == "Implement (D)"
+        assert store.assignee("QZ-1") == ""
+
+    def test_release_of_an_implement_d_claim_preserves_the_review_flag(
+        self,
+    ) -> None:
+        """Releasing a ``* (D)`` claim never clears ``needsProducerReview``."""
+        store = MemoryWl(
+            {"QZ-1": {"assignee": "Implement (D)", "needsProducerReview": True}}
+        )
+
+        result = claim_release.release_claim(
+            "QZ-1",
+            reason="session-end",
+            author=_AGENT,
+            runner=store.runner,
+        )
+
+        assert result["released"] is True
+        assert store.assignee("QZ-1") == ""
+        assert store.items["QZ-1"]["needsProducerReview"] is True
+
+    def test_reaper_releases_a_stale_implement_d_claim(self) -> None:
+        """A new-family ``* (D)`` claim orphaned by a dead session is reaped."""
+        store = MemoryWl({"QZ-1": _held("Implement (D)", age_hours=48)})
+
+        report = claim_release.reap_stale_claims(
+            runner=store.runner, ttl_hours=24
+        )
+
+        assert report["released_count"] == 1
+        assert report["released"][0]["previous_assignee"] == "Implement (D)"
+        assert store.assignee("QZ-1") == ""
+
+    def test_reaps_a_stale_implement_d_claim_preserving_the_review_flag(
+        self,
+    ) -> None:
+        """Reaping a ``* (D)`` claim leaves the persistent review flag set."""
+        store = MemoryWl(
+            {
+                "QZ-1": _held(
+                    "Implement (D)", age_hours=48, needsProducerReview=True
+                )
+            }
+        )
+
+        report = claim_release.reap_stale_claims(
+            runner=store.runner, ttl_hours=24
+        )
+
+        assert report["released_count"] == 1
+        assert report["released"][0]["previous_assignee"] == "Implement (D)"
+        assert store.assignee("QZ-1") == ""
+        assert store.items["QZ-1"]["needsProducerReview"] is True
 
     def test_producer_identity_is_not_a_hold_beside_a_dispatcher_claim(
         self,

@@ -396,10 +396,14 @@ class TestChangedFileToGroup:
         groups = {
             "overlay_dialogs": {
                 "commands": [
-                    "npx vitest run --project browser "
-                    "tests/overlay/dialogs.test.ts",
-                    "npx vitest run --project browser "
-                    "tests/overlay/panels.test.ts",
+                    (
+                        "npx vitest run --project browser "
+                        "tests/overlay/dialogs.test.ts"
+                    ),
+                    (
+                        "npx vitest run --project browser "
+                        "tests/overlay/panels.test.ts"
+                    ),
                 ],
                 "paths": [
                     "src/scenes/MainStreetScene.ts",
@@ -409,8 +413,10 @@ class TestChangedFileToGroup:
             },
             "webgl_clipping": {
                 "commands": [
-                    "npx vitest run --project browser "
-                    "tests/main-street/webgl-clipping.browser.test.ts",
+                    (
+                        "npx vitest run --project browser "
+                        "tests/main-street/webgl-clipping.browser.test.ts"
+                    ),
                 ],
                 "paths": ["src/scenes/MainStreetScene.ts"],
             },

@@ -141,7 +141,10 @@ Rules:
 path) into each driven child session's environment, alongside the
 `IMPLEMENT_DRIVE_ACTIVE=1` recursion guard. It is the machine-checkable
 counterpart to the human instruction above — and it is **enforced**, not
-advisory (SA-0MX0G26S4001V4VR).
+advisory (SA-0MX0G26S4001V4VR). For a cross-repo item the declared worktree
+lives under the delivering checkout named by its `## Code Root` declaration,
+never under the worklog checkout — see
+[Cross-repo items: the code root declaration](#cross-repo-items-the-code-root-declaration).
 
 ### The chokepoint
 
@@ -157,6 +160,21 @@ message names the declared worktree, the offending root and the recovery rule:
   and racing it is forbidden;
 - an **unrelated repository**, or a path outside any git work tree.
 
+**Declared submodules of the declared worktree are allowed.** A deliverable
+that lives inside a submodule checked out *inside* the declared worktree (for
+example `<worktree>/core/scripts/vitest-run-with-retry.ts`) has the submodule
+root as its nearest git toplevel, not the worktree root. The single rule
+therefore allows a path when **either** its nearest toplevel is the declared
+worktree, **or** it lies under `<worktree>/<declared-submodule-path>` for a
+submodule declared in the **worktree's own** `.gitmodules`
+(`shared.worktree_deps.iter_declared_submodule_paths`) and that inner root is a
+real submodule checkout — its git dir resolves inside the worktree's git dir
+(`<main>/.git/worktrees/<wt>/modules/<path>`). The allowance fails closed: an
+undeclared nested checkout that merely happens to live inside the worktree, a
+missing or unreadable `.gitmodules`, and an inner git dir outside the
+worktree's git dir are all refused. The verdict records the enclosing declared
+submodule path in `submodule_path` (null when none matched).
+
 A non-driven session (`IMPLEMENT_WORKTREE_PATH` unset) is a pass-through: the
 policy applies to driven children only. An **unusable** declaration — empty,
 relative, missing, or not a linked worktree — fails **closed** with an
@@ -167,10 +185,19 @@ guard removes.
 
 ```bash
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
-# {"allowed": true|false, "worktree": "<declared root>", "cwd": "<classified path>",
-#  "checkout_root": "<git root containing it>", "repo_root": "<main checkout>",
-#  "reason": "<why>"}
+# {"allowed": true|false, "worktree": "<declared root>", "code_root": "<IMPLEMENT_CODE_ROOT or null>",
+#  "cwd": "<classified path>", "checkout_root": "<git root containing it>",
+#  "repo_root": "<true main checkout root, derived from the declared worktree>",
+#  "submodule_path": "<enclosing declared submodule path or null>", "reason": "<why>"}
 ```
+
+`repo_root` is the main checkout root derived from the declared worktree
+(`_get_repo_root(declared)`), never from the path's nearest toplevel — so a
+refusal of a main-checkout submodule is not mislabelled as "the main
+checkout". `submodule_path` names the enclosing declared submodule
+(repository-relative, e.g. `core`) when the path lies under one, whether the
+submodule rule accepted it or a fail-closed check refused it; it is `null`
+otherwise.
 
 It always prints JSON and exits non-zero when the resolved path is outside the
 declared worktree. `--path` defaults to the current directory; a
@@ -206,7 +233,7 @@ and tested once, in Python. Fail modes are deliberate:
 |---|---|
 | `IMPLEMENT_WORKTREE_PATH` unset | no-op; the checker is never spawned |
 | allowed target | no block |
-| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree) | block, naming the declared worktree **and** the refused path |
+| refused target (main checkout, sibling worktree, unrelated repo, outside any work tree, undeclared nested checkout) | block, naming the declared worktree **and** the refused path |
 | set but unusable, or the checker cannot run | **block** (fail closed) |
 | `bash` tool call | not inspected — a shell redirect cannot be classified; the placement scan and finish gate are the backstop |
 
@@ -223,13 +250,201 @@ the installed `~/.pi/agent/skills/implement` symlink works. Tests:
 `skill/implement/tests/test_worktree_confinement_extension.py` (Node harness
 over a stub `confinement-check`, skipped when `node` is absent).
 
+### Store resolution for a driven child
+
+A child's worktree lives in the **host** repository, but its work item may be
+owned by a *different* project's store (e.g. a `WL-` item driven from a
+SorraAgents worktree). A plain `wl` call inside the worktree would resolve the
+host repository's repo-tracked `.worklog/config.yaml` and report the child's
+own item as missing — or silently create a throwaway
+`worktree/.worklog/worklog.db`.
+
+`phase_drive` therefore calls `_child_session_env(..., work_item_id=child_id)`
+which resolves that **specific child's** store through the shared
+`resolve_worklog_dir(child_id)` (prefix-to-sibling scan, then cwd fallback)
+and exports it as `WL_WORKLOG_DIR`. The variable is exported unconditionally
+whenever a store resolves — including for a same-prefix (`SA-`) child, whose
+resolved store is the repository default — so the child environment is a pure
+function of the resolved store. When no store resolves, the variable is
+omitted (and any inherited value dropped) with a warning, so the child
+degrades to cwd-based resolution. The variable is on the pane allow-list, so
+both drive transports deliver it.
+
+`wl` honours the store with the precedence **flag > env > cwd**: the
+`--worklog-dir` flag always wins, then `WL_WORKLOG_DIR`, then cwd-based
+resolution. The variable scopes store *resolution* only — `wl sync` keeps its
+main-checkout-only refusal (a foreign worktree cannot sync) and no second
+store is created inside a managed worktree.
+
+The `wl` side of that contract lives in the **ContextHub** repository
+(`src/worklog-paths.ts` and `src/cli-main.ts`), shipped in `wl` 1.5.1 and
+tracked as WL-0MXNREW6F0059ZB0; there are no `wl` sources in this checkout.
+The SorraAgents side (pointer export plus the end-to-end evidence in
+`skill/implement/tests/test_drive_child_session.py::TestDrivenChildStoreResolutionEndToEnd`)
+exercises the installed CLI with a real sibling store: the foreign child
+claims, reads, comments and finishes in its own store (AC1), the same-prefix
+child keeps the repository store (AC2), flag > env > cwd holds (AC3), and
+`wl sync` from the foreign worktree stays refused with no throwaway database
+(AC5). Those tests skip when the installed `wl` predates 1.5.1 (the
+`WL_WORKLOG_DIR` fallback), so an older CLI cannot yield a false pass.
+
+The pointer is **session-scoped**: the child session keeps `WL_WORKLOG_DIR` so
+its `wl` calls resolve the owning store, but the test subprocesses the child's
+dev-push full-suite gate spawns do **not** inherit it. `wl` honours the pointer
+over cwd-based discovery, so an inherited value redirected fresh-repo/temp-project
+fixtures (e.g. `skill/intake/tests/test_intake_fresh_repo_e2e.py`, the shared
+group's temp-project tests) at the host project's store and false-reddened the
+gate (SA-0MXPLVKQA000GLNA). The runner's single suite-command env builder
+(`test_runner.subprocess_env_with_scrubbed_overrides`, used by
+`run_tests._suite_command_env`) therefore scrubs `WL_WORKLOG_DIR` via
+`shared.store_pointer_env.scrub_store_pointers()` — the scrub applies only to
+the test subprocess environment, never to the driven child session itself.
+
+## Cross-repo items: the code root declaration
+
+An item can be **tracked** in one repository's worklog and **delivered** in
+another checkout — the `WL-` item tracked in ContextHub whose Key Files live
+in the SorraAgents checkout is the worked example. `implement.py start`,
+`parent` and `drive` resolve the item's delivery repository **before**
+creating a worktree or branch or spawning a session, so the tree is created
+under the checkout that holds the item's Key Files rather than under the
+worklog checkout.
+
+### Declaring the code root
+
+The delivery checkout is declared in the work item description as one
+absolute path in a `## Code Root` section (the bold `**Code Root:**` form is
+also accepted), following the `## Key Files` precedent:
+
+```markdown
+## Code Root
+
+/home/rgardler/projects/SorraAgents
+```
+
+The section holds **one absolute path**. It is parsed by the single shared
+reader `skill/shared/code_root.py`; the intake/plan writer and validator are
+documented in the
+[interview skill reference](interview-skill-reference.md#code-root-declaration-cross-repo-items).
+A declared value that is empty, names multiple paths, is relative, does not
+exist, or is not a git working-tree root is rejected with a named reason —
+never silently ignored and never downgraded to the worklog checkout.
+
+### Resolution precedence
+
+The precedence is exactly `--code-root <path>` flag > `IMPLEMENT_CODE_ROOT` >
+the item's `## Code Root` declaration > the worklog checkout. An empty value
+falls through to the next rung; a non-empty unusable value is rejected. The
+code root is **never auto-derived** (no sibling-checkout scan and no
+Key-Files guessing to pick a repository); automatic derivation is tracked by
+`WL-0MXWTXN3P0021E6S`.
+
+### What is created where
+
+- **Worktree:** `<code-root>/.worklog/worktrees/wl-<id>-<slug>` — created in
+the delivering checkout, on a fresh branch cut from that checkout's `dev`.
+- **State file:** `<worktree>/.implement_state.json` records the delivering
+repository's main checkout as `repo_root` (for an in-repo item that is the
+worklog checkout; see [the state-file contract](#the-state-file-repo_root-is-the-main-checkout)).
+- **Driven child propagation:** `IMPLEMENT_WORKTREE_PATH` points at the
+tree under the code root, and `IMPLEMENT_CODE_ROOT` carries the resolved root
+alongside `--code-root` in the child's argv, so descendant phases and
+`confinement-check` resolve the same checkout without re-parsing the
+declaration. `WL_WORKLOG_DIR` still carries the child's own worklog store.
+
+### Worked example: `WL-` item tracked in ContextHub, delivered in SorraAgents
+
+Work item `WL-0MXN4WVSB008M42R` is tracked in ContextHub but its Key Files
+live in `/home/rgardler/projects/SorraAgents` and it declares:
+
+```markdown
+## Code Root
+
+/home/rgardler/projects/SorraAgents
+```
+
+Start it with the declaration (the fixed runtime resolves it from any cwd;
+until installed, start from the delivering checkout), or with the explicit
+`--code-root` override:
+
+```bash
+cd /home/rgardler/projects/SorraAgents
+python3 skill/implement/scripts/implement.py start WL-0MXN4WVSB008M42R
+
+# Explicit override for this run only:
+python3 skill/implement/scripts/implement.py start WL-0MXN4WVSB008M42R \
+  --code-root /home/rgardler/projects/SorraAgents
+```
+
+The same `--code-root` option is accepted by `parent` and `drive` and applies
+to every child they resolve (each child's own `## Code Root` declaration wins
+over the fallback when no flag or env override is given).
+
+### Refusal verdict and remedy
+
+When the delivery repository cannot be resolved, the run is refused **before
+any worktree, branch or child session is created**; the claim is released and
+the item is left `open`. The report carries `success: false` and a
+machine-readable `cross_repo_refusal` verdict whose `reason` is one of:
+
+| `cross_repo_refusal.reason` | Meaning |
+|---|---|
+| `empty_declaration` | the `## Code Root` section is empty |
+| `multiple_paths` | the section names more than one path |
+| `relative_path` | the declared path is not absolute |
+| `path_not_found` | the declared path does not exist |
+| `not_a_git_root` | the path is not a git working-tree root |
+| `key_files_absent_from_worklog_checkout` | no declaration and none of the item's `## Key Files` exist in the worklog checkout |
+| `unresolved_code_root` | fallback when the reader supplies no specific reason |
+
+The message names the item id, the declared (or absent) value, the missing Key
+Files and the exact remedy:
+
+> Cross-repo refusal for `<id>`: cannot resolve the delivery repository
+> (reason=`<reason>`). Declared code root: `<declared>`. Key Files absent from
+> the worklog checkout `<worklog checkout>`: `<missing>`. Remedy: declare the
+> delivering checkout in the work item's `## Code Root` section, or pass
+> `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of
+> the git working-tree root that holds the item's Key Files, then re-run.
+
+Apply the remedy:
+
+```bash
+# add the declaration to the item description, then re-run:
+python3 skill/implement/scripts/implement.py start <id>
+
+# or override without editing the description:
+python3 skill/implement/scripts/implement.py start <id> \
+  --code-root /abs/path/to/delivering/checkout
+
+# or via the environment (same effect):
+IMPLEMENT_CODE_ROOT=/abs/path/to/delivering/checkout \
+  python3 skill/implement/scripts/implement.py start <id>
+```
+
+The full resolution steps, report shape and propagation details are in the
+[implement skill reference](implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
+
+### Bootstrap note
+
+Until the code-root fix is released and installed (re-run
+`scripts/install_pi.sh` to refresh the runtime skill copy), an older runtime
+derives the worktree from the checkout it is launched in. Start a cross-repo
+item **from the delivering checkout** (for example
+`cd /home/rgardler/projects/SorraAgents` before running `implement.py start`)
+so the worktree lands in the repository that holds its Key Files.
+
 ## The state file: `repo_root` is the main checkout
 
 `<worktree>/.implement_state.json` records the run's metadata. Its
-`repo_root` field has exactly one meaning: **the main checkout root** — never
-the worktree, never a path inside it.
+`repo_root` field has exactly one meaning: **the delivering repository's main
+checkout root** — never the worktree, never a path inside it. For an in-repo
+item the delivering repository is the worklog checkout; for a cross-repo item
+it is the resolved code root named by `## Code Root`, never the worklog
+checkout.
 
-This matters because every consumer of that field acts on the main checkout:
+This matters because every consumer of that field acts on the delivering
+repository's main checkout:
 
 - `finish` fast-forwards `dev` in the main checkout (hygiene only) and posts
   the parent-branch sync there;
@@ -287,6 +502,14 @@ Regression coverage (real temp git repo plus linked worktree, no
 `_get_repo_root` mocking):
 `skill/implement/tests/test_phase_start_resume_from_worktree.py`
 (SA-0MVXUGXS5006M3HF).
+
+**Discovery ownership rule.** `_discover_worktree` follows the same single
+ownership rule: `.implement_state.json`'s `work_item_id` is the authoritative
+record of which item owns a tree — a `cwd` candidate is accepted only when its
+state file records the requested item, and the otherwise main-root-anchored
+`wl-<id>-*` scan prefers the state-file holder, else the lexicographically
+first match, rather than guessing. Full contract:
+[implement-skill-reference.md](implement-skill-reference.md#worktree-discovery-ownership-sa-0mx3dnvaq0094jcb).
 
 ## Worktree removal ownership
 
@@ -789,13 +1012,25 @@ finish — at which point an unrelated, otherwise-complete item was blocked
 
 `implement.py start` now takes a **read-only** snapshot of the main checkout
 **before claiming** the item (`_main_checkout_pre_check` →
-`_snapshot_main_checkout` + `classify_dirty_tree_relevance`). When the
-checkout holds a tracked-file change that is foreign to the item, the start
-refuses and names every offending path, before any claim or worktree write:
+`_snapshot_main_checkout` + `classify_dirty_tree_relevance`). The classifier
+distinguishes **tracked modifications** from **untracked entries** (porcelain
+`??`) using a shared porcelain-entry helper:
 
-- a dirty path that overlaps the item's `## Key Files` section, or
-- any tracked-file change when the description has no `## Key Files` section
-  (relevance cannot be judged, so the guard stays conservative).
+- **untracked-only** debris never blocks the start: `git worktree add` from
+  `HEAD` never carries an untracked path into the child worktree, so it is not
+  a worktree-isolation risk — with or without a `## Key Files` section. The start
+proceeds and reports the debris (`dirty_worktree_left_behind`,
+`left_behind_kind: "untracked"`) with a WARNING naming each path.
+- a **tracked** modification that is foreign to the item blocks the start,
+  naming every offending path, before any claim or worktree write:
+  - a dirty path that overlaps the item's `## Key Files` section, or
+  - any tracked-file change when the description has no `## Key Files`
+    section (relevance cannot be judged, so the guard stays conservative).
+- a mix of untracked entries and at least one tracked modification keeps the
+  conservative behaviour above (`left_behind_kind: "mixed"` when it proceeds).
+
+The `left_behind_kind` vocabulary is `untracked` (every dirty path is `??`),
+`tracked` (no untracked entries), `mixed` (both), and `clean` (no debris).
 
 Project-declared expected-dirty paths
 (`.pi/skills_extensions/implement/extension.json` → `ignoreDirtyPaths`) and
@@ -805,6 +1040,18 @@ operator-changes pass-through is preserved. The guard is strictly read-only
 the item `open` with no assignee and creates no worktree — it never has to
 reset a claim. The snapshot and verdict are recorded in
 `report["main_checkout_pre_check"]`.
+
+A refused start that needs a human operator is a **structured stop**: the
+report also carries `stop_reason: "operator-action-required"` and an
+`operator_action` object (`{reason, paths, remediation}`), where `paths` are
+the offending dirty paths the classifier named and `remediation` names the
+operator's choices — commit, stash, revert or abort — without performing any
+of them (the guard remains read-only). `phase_parent` forwards the same
+`stop_reason` / `operator_action` to the parent and drive reports and records
+a comment on the **parent** epic naming the child, the reason and the
+offending paths. `failed_child` stays reserved for genuine child failures, so
+the two are distinguishable in `--json` (additive fields only; see the
+[implement skill reference](implement-skill-reference.md#structured-operator-action-stop-on-a-refused-child-start-sa-0mx61iylp007ulp3)).
 
 Resuming from inside the item's own linked worktree keeps the historical skip:
 the main checkout is not the surface that session writes to.

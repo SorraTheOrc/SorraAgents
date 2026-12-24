@@ -17,7 +17,7 @@ items. Recovery and full detail:
 
 ## Compaction Configuration
 
-Pi client-side auto-compaction is **disabled** (`.pi/settings.json` → `compaction.enabled: false`) for the Local Proxy/plan fallback model path. The Local Proxy at `192.168.0.199:8000` handles server-side compaction at ~88k/120k tokens before reaching the Qwen context limit. Pi's client-side compaction double-fires and miscalculates context size because the proxy has no `contextWindow` configured, causing Pi to assume a default 128k window and use stale `totalTokens` values for threshold estimation. This configuration change prevents compaction artefacts (stale token counts, double-fired compaction cycles) in long sessions using the Local Proxy fallback path.
+Pi client-side auto-compaction is **disabled** (`.pi/settings.json` → `compaction.enabled: false`) for the Local Proxy/plan fallback model path. The Local Proxy at `192.168.0.199:8000` handles server-side compaction at ~88k/120k tokens before the Qwen context limit. The tracked `.pi-config/agent/models.json` now declares `contextWindow: 256000` and a probed `maxTokens: 65536` on the Local Proxy `plan`/`code`/`author` entries, so Pi no longer defaults to 128k/16k; client compaction stays disabled because 256k is Pi's accounting window only — the upstream Qwen limit is still ~120k and server-side compaction at ~88k/120k stays the trigger.
 
 ## Project-specific guidance
 

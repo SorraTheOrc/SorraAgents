@@ -278,6 +278,7 @@ def _mocked_phase_finish(
     tmp_path=None,
     outcome="commit",
     state_verification_only: bool = False,
+    timeline: list[str] | None = None,
 ):
     """Patch every external boundary of ``phase_finish``.
 
@@ -300,6 +301,11 @@ def _mocked_phase_finish(
         state_verification_only: Record the verification-only opt-in in the
             run's state file (the ``start --verification-only`` path) rather
             than passing the CLI flag to ``phase_finish``.
+        timeline: Optional ordered event list. When given, every comment and
+            every ``StatusLifecycle.update_status`` call is appended as
+            ``"comment"`` / ``"status_write:<status>"``, so a test can assert
+            the mutation ordering (comment before the terminal write) on this
+            no-commit path too (SA-0MXN5XYAG002BS68).
 
     Yields:
         A dict of mocks; ``boundary`` is the :class:`FakeGitBoundary` so a
@@ -317,6 +323,14 @@ def _mocked_phase_finish(
     )
     if update_status is None:
         update_status = MagicMock()
+    if timeline is not None:
+        def _record_status(*args, **kwargs):
+            status = kwargs.get("status")
+            if status is None and len(args) > 1:
+                status = args[1]
+            timeline.append(f"status_write:{status}")
+
+        update_status.side_effect = _record_status
     if store_show is None:
         store_show = {"workItem": {"status": "completed", "stage": "in_review"}}
     show = MagicMock(return_value=store_show)
@@ -421,7 +435,12 @@ def _mocked_phase_finish(
                 return_value={"method": "skipped", "success": True},
             )
         )
-        add_comment = MagicMock(return_value=True)
+        if timeline is None:
+            add_comment = MagicMock(return_value=True)
+        else:
+            add_comment = MagicMock(
+                side_effect=lambda *a, **k: timeline.append("comment") or True
+            )
         stack.enter_context(
             patch.object(implement, "wl_add_comment", add_comment)
         )
@@ -516,8 +535,12 @@ def test_finish_no_diff_path_persists_terminal_status(tmp_path):
     changes / no commit and carries an empty hash.
     """
     lifecycle = MagicMock()
+    timeline: list[str] = []
     with _mocked_phase_finish(
-        update_status=lifecycle, tmp_path=tmp_path, outcome="clean"
+        update_status=lifecycle,
+        tmp_path=tmp_path,
+        outcome="clean",
+        timeline=timeline,
     ) as mocks:
         report = implement.phase_finish(
             "OSL-TEST",
@@ -549,6 +572,26 @@ def test_finish_no_diff_path_persists_terminal_status(tmp_path):
     assert completion
     assert "No changes" in completion[-1]
     assert "Commit:" not in completion[-1]
+
+    # Ordering (SA-0MXN5XYAG002BS68): the same comment-before-transition rule
+    # the push-with-diff path pins holds on the no-commit path — every
+    # comment precedes the terminal write, which is the last lifecycle
+    # mutation.
+    assert timeline.count("status_write:completed") == 1, (
+        "the no-commit finish must issue exactly one terminal lifecycle write "
+        f"(completed/in_review); timeline: {timeline}"
+    )
+    assert timeline[-1] == "status_write:completed", (
+        "the terminal write must be the last lifecycle action of the "
+        f"no-commit finish; timeline: {timeline}"
+    )
+    last_comment = max(
+        index for index, kind in enumerate(timeline) if kind == "comment"
+    )
+    assert last_comment < timeline.index("status_write:completed"), (
+        "the completion comment must precede the terminal write on the "
+        f"no-commit path; timeline: {timeline}"
+    )
 
 
 def test_finish_verification_only_state_flag_finalises(tmp_path):

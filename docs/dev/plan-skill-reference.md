@@ -253,6 +253,33 @@ parent made the coverage review return `stop`, so the item could never reach
 leaving the gate intact for real feature decompositions
 (AH-0MVWNR4XF007FX5T).
 
+## AC coverage review: a pure gate (the stage advance is last)
+
+`apply_coverage_review` is a **pure gate**. On every verdict path (`proceed`,
+`auto_close`, `stop`) it records the verdict in its result dict and the coverage
+comment and performs **no stage write** — the `target_stage` parameter and the
+`advanced` result key are gone. A coverage verdict can therefore no longer mark
+a plan `plan_complete` before its children, estimates and plan comment exist
+(SA-0MXN5Y46N007SN78).
+
+The calling skill reads `result["action"]` and advances the stage itself, as the
+session's **last** work-item mutation:
+
+- **plan** — coverage gate → children (`wl create`, `wl dep add`) → effort/risk
+  (`check-effort-risk`, step 8, guarded by 8.1) → "Planning Complete" comment →
+  `plan_complete` advance (Finishing). Step 7 no longer advances.
+- **intake** — coverage gate (step 9) → effort/risk (step 10) → autoplan
+  pre-check (step 11) → `intake_complete` advance (step 12 Finishing), only when
+  the pre-check returned `unchanged`; the `skip` path advances to
+  `plan_complete` itself.
+
+The rule is pinned by regression tests: the gate makes no stage write on any
+path (`skill/shared/tests/test_tree_coverage.py`), and the doc ordering —
+children, estimates and the "Planning Complete" comment all before the last
+stage write, with no mutation after it — is asserted by
+`tests/test_plan_stage_advance_last.py`. A stage write at the gate, or a comment
+or estimate after the advance, fails that check.
+
 ## Appendix: Clarifying questions & answers (must include)
 
 Every planning session must produce an auditable Appendix of questions asked and answers received, appended to the plan content in the parent work item (description or comment).

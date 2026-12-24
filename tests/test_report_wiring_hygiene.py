@@ -51,6 +51,7 @@ WORK_ITEM_SKILLS = [
     "author-command",
     "cleanup",
     "code-review",
+    "doc-review",
     "effort-and-risk",
     "find-related",
     "implement",

@@ -96,6 +96,12 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # imports is_code_freeze_active from it at module load.
     real_cf = (_REPO_ROOT / "skill" / "shared" / "code_freeze.py").read_text()
     (skill_pkg / "shared" / "code_freeze.py").write_text(real_cf)
+    # Provide the shared code-root declaration reader (WL-0MXN5KOS4003B0N6) —
+    # implement.py imports resolve_code_root from it at module load.
+    real_cr_root = (
+        _REPO_ROOT / "skill" / "shared" / "code_root.py"
+    ).read_text()
+    (skill_pkg / "shared" / "code_root.py").write_text(real_cr_root)
     # Provide the shared Key-Files parser (SA-0MX0G2M2J006XYQV) — implement.py
     # imports the dirty-tree classifier's parser/overlap helpers from it at
     # module load, and ``shared.concurrent_actor`` reuses it for path
@@ -112,6 +118,13 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # ``Timer`` from it at module load for timing instrumentation.
     real_timing = (_REPO_ROOT / "skill" / "shared" / "timing.py").read_text()
     (skill_pkg / "shared" / "timing.py").write_text(real_timing)
+    # Provide the shared coverage-stub predicate (WL-0MXORV0IA003PTAU) —
+    # implement.py imports is_coverage_stub_child /
+    # COVERAGE_STUB_EXCLUSION_REASON from tree_coverage at module load.
+    real_tc_cov = (
+        _REPO_ROOT / "skill" / "shared" / "tree_coverage.py"
+    ).read_text()
+    (skill_pkg / "shared" / "tree_coverage.py").write_text(real_tc_cov)
     # Provide the per-work-item lock module (SA-0MVQ5AXLF002PAQ3) —
     # implement.py imports WorkItemLock from it at module load.
     real_wil = (
@@ -134,12 +147,23 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
     # implement.py's run_tests() routes through the cache at import time.
     real_tc = (_REPO_ROOT / "skill" / "test_cache.py").read_text()
     (skill_pkg / "test_cache.py").write_text(real_tc)
+    # Provide the shared build cache (SA-0MXP8JP250008CSV) — implement.py
+    # imports it at module load to reuse content-addressed shared builds.
+    real_bc = (_REPO_ROOT / "skill" / "build_cache.py").read_text()
+    (skill_pkg / "build_cache.py").write_text(real_bc)
     real_tr = (_REPO_ROOT / "skill" / "test_runner.py").read_text()
     (skill_pkg / "test_runner.py").write_text(real_tr)
     # Provide the stdlib-only git sandbox helper (SA-0MUIA3OE40001QJX) —
     # test_runner re-exports the shared repository-override scrub from it.
     real_gs = (_REPO_ROOT / "skill" / "shared" / "git_sandbox.py").read_text()
     (skill_pkg / "shared" / "git_sandbox.py").write_text(real_gs)
+    # Provide the worklog store-pointer scrub helper (SA-0MXPLVKQA000GLNA) —
+    # test_runner re-exports/imports scrub_store_pointers from it at module
+    # load (WL_WORKLOG_DIR is stripped from every test subprocess env).
+    real_sp = (
+        _REPO_ROOT / "skill" / "shared" / "store_pointer_env.py"
+    ).read_text()
+    (skill_pkg / "shared" / "store_pointer_env.py").write_text(real_sp)
     # Provide the graceful-failure guard (F3, SA-0MSWJ9ZEU001HDVT) —
     # implement.py imports guard_shared_import at module load.
     real_ig = (_REPO_ROOT / "skill" / "import_guard.py").read_text()
@@ -152,6 +176,14 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
             _REPO_ROOT / "skill" / "shared" / herdr_module
         ).read_text()
         (skill_pkg / "shared" / herdr_module).write_text(real_herdr)
+    # Provide the headless-safe extension allow-list
+    # (SA-0MXXZO5Y200553MX) — implement.py imports the local-preference
+    # resolver and the admission-wait bound at module load for the
+    # driven-child spawners and the child-session timeout accounting.
+    real_he = (
+        _REPO_ROOT / "skill" / "shared" / "headless_extensions.py"
+    ).read_text()
+    (skill_pkg / "shared" / "headless_extensions.py").write_text(real_he)
     (skill_pkg / "__init__.py").touch()
     (skill_pkg / "shared" / "__init__.py").touch()
 

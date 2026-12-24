@@ -16,7 +16,9 @@ from audit.scripts import audit_runner
 from audit.tests.wl_helpers import stateful_wl_side_effect
 
 
-def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
+def _assert_cas_lifecycle_write(
+    updates, *, status, stage, producer_flag=None, priority=None,
+):
     """Assert the terminal lifecycle write's contract, CAS guard included.
 
     AC5 (SA-0MWFMV31W00532T3): restore/demotion writes carry
@@ -26,6 +28,11 @@ def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
     ``test_audit_runner_restore_race.py::TestRestoreCasGuards``, which drives a
     harness with full control of the observed lifecycle; here the guard's
     presence and the unchanged lifecycle contract are what matter.
+
+    *priority* (SA-0MX3B6NEU0000HIK AC8): ``None`` (default) asserts the write
+    carries no ``--priority`` flag at all — every non-demoting write keeps its
+    hands off priority; a string asserts the write sets exactly that priority
+    (the explicit-``No`` demotion passes ``"critical"``).
     """
     assert updates, "expected at least one wl update command"
     cmd = updates[-1]
@@ -43,6 +50,10 @@ def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
         assert "--needs-producer-review" not in cmd, cmd
     else:
         assert value(cmd, "--needs-producer-review") == producer_flag, cmd
+    if priority is None:
+        assert "--priority" not in cmd, cmd
+    else:
+        assert value(cmd, "--priority") == priority, cmd
     assert value(cmd, "--if-status"), cmd
     assert value(cmd, "--if-stage"), cmd
     assert cmd[-1] == "--json", cmd
@@ -167,7 +178,7 @@ class TestVerdictDrivenStatusLifecycle:
 
     def _make_runner(self, updates, status="open", stage="plan_complete",
                      description="", children=None, fail_children_show=False,
-                     parent_id=None):
+                     parent_id=None, priority="high"):
         """Build a mock runner that records every ``wl update`` command.
 
         Handles the exact ``wl`` command sequence issued by ``cmd_issue``:
@@ -190,6 +201,8 @@ class TestVerdictDrivenStatusLifecycle:
             # exercise the top-level vs child producer-review gating.
             if "show" in cmd_str and "--children" not in cmd_str:
                 wi = {"id": "TEST-1", "status": status, "stage": stage}
+                if priority is not None:
+                    wi["priority"] = priority
                 if parent_id is not None:
                     wi["parentId"] = parent_id
                 return SimpleNamespace(
@@ -362,6 +375,7 @@ class TestVerdictDrivenStatusLifecycle:
         )
         _assert_cas_lifecycle_write(
             updates, status="open", stage="plan_complete", producer_flag="yes",
+            priority="critical",
         )
 
     def test_ready_no_moves_open_item_to_plan_complete(self):
@@ -374,7 +388,105 @@ class TestVerdictDrivenStatusLifecycle:
         )
         _assert_cas_lifecycle_write(
             updates, status="open", stage="plan_complete", producer_flag="yes",
+            priority="critical",
         )
+
+    def test_ready_no_escalates_priority_to_critical(self):
+        """AC1 (SA-0MX3B6NEU0000HIK): a genuine explicit No demotion also sets
+        priority critical, and the wl show readback reports it."""
+        updates = []
+        runner = self._make_runner(
+            updates, status="completed", stage="in_review", priority="high",
+        )
+        rc = self._run_issue(
+            runner,
+            verdict_report="Ready to close: No\n\n## Summary\n2 unmet.",
+            runner=runner,
+        )
+        assert rc == 0
+        _assert_cas_lifecycle_write(
+            updates, status="open", stage="plan_complete", producer_flag="yes",
+            priority="critical",
+        )
+        show = runner(["wl", "show", "TEST-1", "--json"])
+        item = json.loads(show.stdout)["workItem"]
+        assert item["priority"] == "critical"
+
+    def test_ready_no_child_demotion_escalates_without_producer_flag(self):
+        """AC4: a child item demoted by its own independent failing audit is
+        escalated to critical too; the producer flag stays top-level-only."""
+        updates = []
+        self._run_issue(
+            updates,
+            verdict_report="Ready to close: No\n\n## Summary\nunmet.",
+            status="completed", stage="in_review",
+            parent_id="PARENT-1",
+        )
+        _assert_cas_lifecycle_write(
+            updates, status="open", stage="plan_complete",
+            priority="critical",
+        )
+
+    def test_ready_no_already_critical_is_idempotent(self):
+        """AC3: an already-critical item stays critical in one demotion write
+        (no duplicate or conflicting priority write)."""
+        updates = []
+        self._run_issue(
+            updates,
+            verdict_report="Ready to close: No\n\n## Summary\nunmet.",
+            status="completed", stage="in_review", priority="critical",
+        )
+        _assert_cas_lifecycle_write(
+            updates, status="open", stage="plan_complete", producer_flag="yes",
+            priority="critical",
+        )
+        priority_writes = [u for u in updates if "--priority" in u]
+        assert len(priority_writes) == 1, updates
+
+    def test_ready_no_from_lower_priorities_ends_critical(self):
+        """AC3: demotion from any lower (or missing) priority ends critical."""
+        for prior in ("high", "medium", "low", "", None):
+            updates = []
+            self._run_issue(
+                updates,
+                verdict_report="Ready to close: No\n\n## Summary\nunmet.",
+                status="completed", stage="in_review", priority=prior,
+            )
+            _assert_cas_lifecycle_write(
+                updates, status="open", stage="plan_complete",
+                producer_flag="yes", priority="critical",
+            )
+
+    def test_ready_yes_does_not_touch_priority(self):
+        """AC5: a passing advance never writes a priority escalation."""
+        updates = []
+        self._run_issue(
+            updates,
+            verdict_report="Ready to close: Yes\n\n## Summary\nAll met.",
+            status="completed", stage="in_review",
+        )
+        assert "--priority" not in self._last_update(updates)
+
+    def test_infra_failure_restore_does_not_escalate_priority(self):
+        """AC5: an infrastructure-failure restore leaves priority untouched."""
+        updates = []
+        self._run_issue(
+            updates,
+            verdict_report="Ready to close: Yes",
+            status="completed", stage="in_review",
+            fail_children_show=True,
+        )
+        assert "--priority" not in self._last_update(updates)
+
+    def test_unparseable_verdict_does_not_escalate_priority(self):
+        """AC5: a parse-failure restore leaves priority untouched."""
+        updates = []
+        self._run_issue(
+            updates,
+            verdict_report="## Summary\nNo verdict line present",
+            status="completed", stage="in_review",
+        )
+        assert "--priority" not in self._last_update(updates)
 
     # ------------------------------------------------------------------
     # Failure / unparseable verdict
@@ -909,6 +1021,9 @@ class TestDoneItemReaudit:
         )
         assert rc == 0
         assert (runner.status, runner.stage) == ("open", "plan_complete")
+        assert runner.updates, "expected a demotion write"
+        demotion = runner.updates[-1]
+        assert demotion[demotion.index("--priority") + 1] == "critical"
 
     def test_done_item_failure_restores_done(self):
         """An infra failure restores the pre-audit completed/done state."""

@@ -14,6 +14,18 @@ Two categories are filed:
   item with an agent-satisfiable remediation, never mislabelled as a failing
   test (SA-0MWOTZ17K005RH8P).
 
+**Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
+caller decides the category from the verification's *entries* — a real
+regression requires at least one ``red`` entry; a cache gap with no ``red``
+entry is always a gate artefact. This helper honours the requested
+``category``, and only ``test_failure`` items may become blocking children of
+the reporting work item. A ``gate_artefact`` item is attached
+``discovered-from: <reporting-id>`` (never ``--parent``): a blocking child of
+a feature child would surface to ``phase_parent`` as an epic grandchild.
+An optional ``supporting_evidence`` list (the cache-gap entries of a genuinely
+mixed verification) is rendered under ``## Supporting Evidence`` so it is
+recorded as evidence only, never as the failure signature.
+
 Matching heuristics (in order of preference), applied across **every** priority
 and both triage tags so an identical signature is enhanced wherever it was
 filed (SA-0MWOTZ17K005RH8P):
@@ -352,14 +364,28 @@ def render_template(
     commit_hash: str | None,
     ci_url: str | None,
     owner_info: dict[str, Any],
+    supporting_evidence: list[str] | None = None,
 ) -> str:
-    """Render the test-failure template with provided evidence."""
+    """Render the test-failure template with provided evidence.
+
+    *supporting_evidence* is additive (default ``None``): a genuinely mixed
+    verification's cache-gap entries are listed under ``## Supporting
+    Evidence`` so they are recorded without ever becoming the failure
+    signature (SA-0MX2HBO4E009UWGO AC2).
+    """
     commit_line = commit_hash or "(not available)"
     ci_line = ci_url or "(not available)"
     owner_line = f"{owner_info.get('assignee', 'Build')} (confidence: {owner_info.get('confidence', 0.0)}, reason: {owner_info.get('reason', 'unknown')})"
 
     # Truncate stdout excerpt to 1k characters per template spec
     excerpt = stdout_excerpt[:1000] if stdout_excerpt else "(no output captured)"
+    support_block = ""
+    if supporting_evidence:
+        support_lines = "\n".join(
+            f"- {line}" for line in supporting_evidence if line
+        )
+        if support_lines:
+            support_block = f"\n## Supporting Evidence\n\n{support_lines}\n"
 
     checkout_step = (
         f"git checkout {commit_hash}" if commit_hash else "git checkout <commit-hash>"
@@ -381,7 +407,7 @@ def render_template(
 ```
 {excerpt}
 ```
-
+{support_block}
 ## Steps To Reproduce
 
 1. Checkout the commit: `{checkout_step}`
@@ -685,11 +711,22 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
     commit_hash = payload.get("commit_hash") or sig.get("commit_hash")
     ci_url = payload.get("ci_url") or sig.get("ci_url")
     parent_work_item_id = payload.get("parent_work_item_id")
+    discovered_from_work_item_id = payload.get("discovered_from_work_item_id")
+    supporting_evidence = payload.get("supporting_evidence") or []
     category = payload.get("category") or CATEGORY_TEST_FAILURE
     if category not in (CATEGORY_TEST_FAILURE, CATEGORY_GATE_ARTEFACT):
         # Unknown categories fail safe as a real test failure rather than
         # silently dropping the evidence.
         category = CATEGORY_TEST_FAILURE
+    if category == CATEGORY_GATE_ARTEFACT and parent_work_item_id:
+        # A gate/cache artefact is never a blocking child of the reporting
+        # work item (SA-0MX2HBO4E009UWGO AC3): convert any supplied parent into
+        # a discovered-from link so the relationship is traceable without
+        # surfacing the artefact as an epic grandchild.
+        discovered_from_work_item_id = (
+            discovered_from_work_item_id or parent_work_item_id
+        )
+        parent_work_item_id = None
 
     if not test_name:
         return {"error": "test_name is required"}
@@ -713,11 +750,10 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
 
     if match:
         issue_id = _get_id(match)
-        # Advance stage to intake_complete if still in idea or unset
-        current_stage = _get_field(match, "stage")
-        if not current_stage or current_stage == "idea":
-            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
-        # Enhance existing issue with new evidence
+        # Enhance existing issue with new evidence. The evidence comment and
+        # any dependency edge are recorded before the stage advance so the
+        # item never leaves idea without the evidence that motivated the
+        # advance (SA-0MXN5YIFL000KFNW).
         comment_lines = ["Additional evidence from triage helper:"]
         if stdout_excerpt:
             comment_lines += [
@@ -745,6 +781,13 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             emit_event(
                 "triage.issue.enhanced", {"issueId": issue_id, "heuristic": heuristic_name}
             )
+
+        # Advance stage to intake_complete LAST — the evidence comment and the
+        # dependency edge are both recorded before the item leaves idea (AC2).
+        current_stage = _get_field(match, "stage")
+        if not current_stage or current_stage == "idea":
+            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
+
         return {
             "issueId": issue_id,
             "created": False,
@@ -778,9 +821,18 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             commit_hash=commit_hash,
             ci_url=ci_url,
             owner_info=owner_info,
+            supporting_evidence=supporting_evidence,
         )
         tags = ("test-failure",)
         priority = "critical"
+
+    if discovered_from_work_item_id:
+        # Non-blocking provenance link (SA-0MX2HBO4E009UWGO AC3): the item was
+        # discovered while working the referenced item, not parented to it.
+        body = (
+            f"{body.rstrip()}\n\n## Discovered From\n\n"
+            f"- discovered-from: {discovered_from_work_item_id}\n"
+        )
 
     created = create_issue(
         title, body, parent_id=parent_work_item_id, tags=tags, priority=priority
