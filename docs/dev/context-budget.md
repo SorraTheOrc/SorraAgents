@@ -194,6 +194,25 @@ SA-0MT4DFE8Y004J8SP):
 > `docs/dev/assignee-release.md`. `project_agents` and `skills_prose` are
 > unchanged. Conscious, recorded revision — the ratchet stays.
 
+> **Dispatcher claim family bump (2026-12-14, SA-0MXNBZ02M007VUDG /
+> WL-0MXL332W9005IV3T):** the "Assignee release invariant" claim paragraph
+> now names the whole dispatcher-claim family — the skill-derived
+> `Audit (D)` / `Implement (D)` / `Plan (D)` / `Intake (D)` / `Risk-effort (D)`
+> values plus the legacy `dispatcher` literal — adding 297 B to
+> `AGENTS_GLOBAL.md` (`global_agents 18039` → `18336`; `total 24801` →
+> `25098`); `project_agents` and `skills_prose` are unchanged. The family is
+> one closed predicate shared with the TypeScript `isDispatcherAssignee`, so
+> it is mandatory always-read content; the thresholds were regenerated to the
+> accepted surface. Conscious, recorded revision — the ratchet stays.
+
+> **doc-review skill description note (2026-12-19, SA-0MXKA2863000NP9S):**
+> the new `doc-review` skill adds its 90 B frontmatter description to the
+> startup surface (`skills_prose 2580` → `2670`; `total 25098` → `25188`;
+> `global_agents`, `project_agents` and `skill_implement_md` unchanged).
+> The addition is deliberate — the skill is required by the release
+> documentation gate — so the thresholds were regenerated to the new
+> measured surface. Conscious, recorded revision — the ratchet stays.
+
 ### Implement SKILL.md body gate (SA-0MVYDCUWA001Z8K0)
 
 The implement skill's `SKILL.md` is inlined verbatim into **every**
@@ -250,6 +269,40 @@ pre-push hook enforces it alongside the startup thresholds.
 > (the measured body). `SKILL_IMPLEMENT_MD_CAP` stays 23,950 B as the outer
 > ceiling; a future increase above the measured body is a conscious, recorded
 > budget revision.
+>
+> **Auto-implement blockers brief note (2026-12-16, SA-0MX0JBRKG007ZJ8Z /
+> SA-0MX28JSPV000BH05):** the implement brief now states the auto-implement
+> blockers contract — the recursion rule (depth-first, deterministic, bounded,
+> cycle-safe), the eligibility gate, the machine-readable vocabulary
+> (`auto_implemented` / `blocked_auto_implement` / `cycle_detected` /
+> `resumed_item`) and the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out — because it is
+> mandatory always-read content an agent needs when an effort is blocked. That
+> added 1,501 B (`skill_implement_md` `15620` → `17121`, a component excluded
+> from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+> Conscious, recorded revision — the ratchet stays.
+
+> **Batching rule and reference map brief note (2026-12-18,
+> SA-0MXP8K3O80070YAN):** the implement brief now states the concrete
+> batching rule (one `bash` call for independent probes, no per-file `read`
+> when one command answers, one `wl --json` call per question) and a
+> reference map naming the exact `docs/dev/implement-skill-reference.md`
+> section to open per trigger — so a leaf run stops opening the whole
+> 7,000-line reference — plus the Step 9 background-launch/`wait_for_job`
+> rule that removes the dominant finish-relaunch cause (77% of the 1.7×
+> retry rate). That added 3,096 B (`skill_implement_md` `17353` → `20449`, a
+> component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#agent-round-trips-and-skill-read-overhead-sa-0mxp8k3o80070yan).
+> Conscious, recorded revision — the ratchet stays.
+
+> **Cross-repo code-root pointer brief note (2026-12-21,
+> WL-0MXN5KWQG001V7YB):** the implement brief now carries a short pointer for
+> cross-repo items (`## Code Root`) to the worktree-isolation page and the
+> reference; the declaration, precedence, refusal verdict and remedy live in
+> those documents. That added 441 B (`skill_implement_md` `20449` → `20890`, a
+> component excluded from `total`); the depth lives in
+> [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
+> Conscious, recorded revision — the ratchet stays.
 
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):

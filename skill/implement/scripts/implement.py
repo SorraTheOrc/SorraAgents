@@ -42,6 +42,10 @@ Optional flags:
                             finalisation without it
   --parent-branch <branch>  Override parent branch (default: dev)
   --worktree-path <path>    Override worktree path
+  --code-root <path>        Explicit delivery-repository root for `start`,
+                            `parent` and `drive` (precedence: flag >
+                            IMPLEMENT_CODE_ROOT > ## Code Root declaration >
+                            worklog checkout)
   --allow-orphaned-stashes   Acknowledge orphaned-stash warning and proceed
   --max-child-sessions N    Max fresh sessions per child when driving (default: 1)
   --finish-attempt-limit N  Max failing finish executions per child when driving
@@ -65,6 +69,12 @@ Environment:
                             in `finish` (default 900 = 15 min; 0 = fail fast).
                             The wait reports the holder and proceeds as soon as
                             the holder releases.
+  IMPLEMENT_CODE_ROOT       Delivery-repository root for `start`/`parent`/
+                            `drive` when higher precedence rungs are absent
+                            (precedence: --code-root > IMPLEMENT_CODE_ROOT >
+                            ## Code Root declaration > worklog checkout).
+                            Exported to driven children alongside
+                            IMPLEMENT_WORKTREE_PATH.
   IMPLEMENT_DRIVE_PI_BIN    Pi executable used to spawn child sessions (default: pi)
   IMPLEMENT_DRIVE_PROVIDER  Explicit child-session provider for `drive`; must be
                             set together with IMPLEMENT_DRIVE_MODEL. Resolved
@@ -86,6 +96,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import errno
 import fnmatch
@@ -133,6 +144,19 @@ from import_guard import guard_shared_import
 
 try:
     from shared.code_freeze import is_code_freeze_active
+    from shared.code_root import (
+        ENV_VAR as CODE_ROOT_ENV,
+    )
+    from shared.code_root import (
+        SOURCE_WORKLOG_CHECKOUT,
+        extract_code_root_from_description,
+        resolve_code_root,
+    )
+    from shared.headless_extensions import (
+        LOCAL_PREFERENCE_ENV,
+        local_preference_extension_argv,
+        resolve_admission_max_wait_seconds,
+    )
     from shared.herdr_pane import compose_drive_pane_label as _compose_drive_pane_label
     from shared.herdr_pane import resolve_herdr_bin as _resolve_herdr_bin_path
     from shared.herdr_pane import update_pane_title as _update_pane_title
@@ -154,10 +178,17 @@ try:
         resolve_worklog_flags,
     )
     from shared.timing import Timer
+    from shared.tree_coverage import (
+        COVERAGE_STUB_EXCLUSION_REASON,
+        is_coverage_stub_child,
+    )
     from shared.work_item_lock import (
         ENV_LOCK_TOKEN,
         WorkItemLock,
         lock_file_path,
+    )
+    from shared.worktree_deps import (
+        enclosing_submodule_path as _enclosing_submodule_path,
     )
     from shared.worktree_deps import (
         ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
@@ -299,11 +330,15 @@ except ImportError:  # pragma: no cover - older test skill
     _classify_gate_result = None  # type: ignore[assignment]
     _GATE_REMEDIATION = {}  # type: ignore[assignment]
 
+import build_cache
 from test_cache import (
     FINGERPRINT_KIND_CHANGE_SET,
     FINGERPRINT_KIND_TREE,
+    _entry_is_direct_green_verdict,
+    change_set_reuse_refusal,
     compute_change_set_state,
     query_cached,
+    query_gate_command_list,
     run_cached,
 )
 from test_runner import canonicalize_quiet_test_command
@@ -474,6 +509,18 @@ KEEP_WORKTREE_ENV = "IMPLEMENT_KEEP_WORKTREE"
 #: so the child can verify its worktree root before its first edit — ``cwd``
 #: alone does not confine an agent (it can ``cd`` to the main checkout).
 WORKTREE_ENV = "IMPLEMENT_WORKTREE_PATH"
+#: ``.worklog`` store owning the child's work item, injected into its
+#: environment so a foreign-prefix child (e.g. a ``WL-`` item driven from a
+#: SorraAgents worktree) resolves its own store instead of the host
+#: repository's (SA-0MWROFAG800719G4). ``wl`` honours it as the
+#: ``--worklog-dir`` fallback with precedence **flag > env > cwd**; it scopes
+#: store *resolution* only — ``wl sync`` semantics are unchanged.
+WORKLOG_DIR_ENV = "WL_WORKLOG_DIR"
+#: Named refusal reasons for the cross-repo worktree gate. The shared reader's
+#: own reasons (``not_a_git_root``, ``path_not_found``, ``relative_path``,
+#: ``multiple_paths``, ``empty_declaration``) pass through unchanged; the
+#: undeclared-key-files case has this implement-side reason.
+REASON_KEY_FILES_ABSENT = "key_files_absent_from_worklog_checkout"
 #: Explicit opt-in for the Herdr pane-driven transport (``--pane-sessions`` is
 #: the CLI equivalent). Same ``"1"``-style convention as
 #: :data:`DRIVE_RECURSION_ENV`. Absent/off keeps the headless ``pi -p`` path,
@@ -490,10 +537,21 @@ DEFAULT_PANE_FOCUS = False
 #: client's 60 s default.
 PANE_CLIENT_TIMEOUT_SLACK = 60.0
 #: Environment keys a pane child must receive explicitly (the recursion guard,
-#: the worktree marker and — when present — the per-child lock token).
-#: Deliberately an allow-list: the whole inherited environment is never
-#: forwarded through ``pane split --env`` (leaked secrets in argv, noise).
-PANE_CHILD_ENV_KEYS = (DRIVE_RECURSION_ENV, WORKTREE_ENV, ENV_LOCK_TOKEN)
+#: the worktree marker, the owning worklog store and — when present — the
+#: per-child lock token). Deliberately an allow-list: the whole inherited
+#: environment is never forwarded through ``pane split --env`` (leaked
+#: secrets in argv, noise).
+PANE_CHILD_ENV_KEYS = (
+    DRIVE_RECURSION_ENV,
+    WORKTREE_ENV,
+    CODE_ROOT_ENV,
+    WORKLOG_DIR_ENV,
+    ENV_LOCK_TOKEN,
+    # The local-preference knob: without it ``pane split --env`` could never
+    # forward the preference to a pane child and the allow-list extension
+    # would send no header (parent epic SA-0MXXYFQ2A005MPIS AC3).
+    LOCAL_PREFERENCE_ENV,
+)
 #: The driving session's identity, which must never reach a child pane: the
 #: child starts its own clean session (``_child_session_env`` removes them).
 PANE_IDENTITY_ENV_KEYS = ("PI_SESSION_ID", "PI_SESSION_FILE")
@@ -513,6 +571,12 @@ ACTION_SKIP_BLOCKED = "skip-blocked"
 #: (LP-0MWZO40DI00701SY). Like ``skipped-held`` this is a soft wait: the
 #: child is reported, never spawned, and never counted as a failure.
 ACTION_SKIP_NOT_BEFORE = "skip-not-before"
+#: Report action for a child auto-created by the AC coverage review
+#: (``coverage-stub`` tag, ``is_coverage_stub_child``). A generated stub is not
+#: planned work: it is reported separately, never started, and never counted
+#: in the terminal-child accounting that advances the parent
+#: (WL-0MXORV0IA003PTAU, parent epic WL-0MXMHJ50U009D4KH AC3).
+ACTION_SKIP_COVERAGE_STUB = "skip-coverage-stub"
 #: Transport labels recorded on every ``children_driven`` entry, so a
 #: ``--json`` consumer can tell a pane-driven child from a headless one
 #: (SA-0MVPHZ1CI0045QR0 AC5). ``pane_id`` is ``None`` for the headless path.
@@ -570,6 +634,18 @@ STATE_FILE_NAME = ".implement_state.json"
 #: Read by the placement guard, cleared when the next session starts
 #: (SA-0MWGZ8NWP009QD8G / AH-0MWFHLDAS008YG0P).
 SPAWN_FAILURE_FILE = ".worklog/spawn-failure.json"
+
+#: Worktree-local record of a driven child session that **died mid-work**: the
+#: session exited non-zero after producing its own work (uncommitted WIP in
+#: the worktree) on a retryable infrastructure reason such as a model
+#: output-token truncation (RISE-0MXZYBWG00002MAO). Unlike
+#: :data:`SPAWN_FAILURE_FILE` it never excuses foreign dirt — the session did
+#: write — it only tells ``phase_parent`` that a fresh session must resume in
+#: this worktree instead of routing the partial WIP to ``finish`` (red on
+#: incomplete work) and then ``reset-for-retry`` (which would discard it).
+#: Lives under ``.worklog/`` so it never counts as work, and is cleared when
+#: the next session starts.
+SESSION_DIED_FILE = ".worklog/session-died.json"
 
 #: Durable **session baseline**: the foreign change surfaces (the main
 #: checkout and each registered sibling worktree) captured *before* a child's
@@ -748,6 +824,19 @@ def _handle_signal_cleanup(signum: int) -> None:
                         "Failed to record the %s interruption on %s: %s",
                         signame, wid, exc,
                     )
+
+        # A detached dev-push child must never outlive this finish: kill it
+        # (and its pre-push hook tree) before any worktree teardown so an
+        # orphaned push cannot keep running the full suite against a finish
+        # that has exited (SA-0MX4SKIZG003082B).
+        try:
+            _terminate_live_push_children(f"signal {signame}")
+        except Exception as exc:  # noqa: BLE001 - never block signal cleanup
+            LOG.error(
+                "Failed to terminate live dev-push children on %s: %s",
+                signame,
+                exc,
+            )
 
         if deferred:
             LOG.info(
@@ -1013,6 +1102,74 @@ def wl_show_children(work_item_id: str) -> list[dict[str, Any]]:
         return []
     children = data.get("children")
     return children if isinstance(children, list) else []
+
+
+def split_direct_children(
+    children: list[dict[str, Any]], parent_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split a ``wl show --children`` list into direct children and descendants.
+
+    ``wl show <id> --children --json`` returns the whole **subtree**, so a
+    grandchild (``parentId`` = a non-parent intermediate) would otherwise be
+    classified as an epic-level child and started as if it were an epic child
+    (incident PH-0MX0B11KH007TTZY, RC2 of SA-0MX2HAZ0I0042QXO). Only items
+    whose ``parentId`` equals *parent_id* are direct children; every other
+    item is a descendant, reported informationally and never started.
+
+    Defensive assumption (documented): a child whose ``parentId`` is missing
+    or empty is treated as **direct** — a partial payload must not silently
+    strand the parent, and only a *differing* ``parentId`` (the incident's
+    signature) identifies a descendant.
+
+    Args:
+        children: The raw ``children`` array from ``wl show --children``.
+        parent_id: The invoked work item id.
+
+    Returns:
+        ``(direct_children, descendants)`` — both in input order.
+    """
+    direct: list[dict[str, Any]] = []
+    descendants: list[dict[str, Any]] = []
+    for child in children:
+        child_parent_id = str(child.get("parentId", "") or "").strip()
+        if child_parent_id and child_parent_id != parent_id:
+            descendants.append(child)
+        else:
+            direct.append(child)
+    return direct, descendants
+
+
+def wl_direct_children(
+    work_item_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(direct_children, descendants)`` from a single traversal.
+
+    Reuses :func:`wl_show_children` (one ``wl show --children`` fetch — never
+    a second worklog traversal) and splits the result with
+    :func:`split_direct_children`.
+
+    Args:
+        work_item_id: The parent work item ID.
+
+    Returns:
+        ``(direct_children, descendants)`` — either list may be empty.
+    """
+    children = wl_show_children(work_item_id)
+    return split_direct_children(children, work_item_id)
+
+
+def _descendant_summaries(
+    descendants: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Informational ``{id, title, status}`` rows for the phase reports."""
+    return [
+        {
+            "id": str(d.get("id", "")),
+            "title": d.get("title", ""),
+            "status": d.get("status", ""),
+        }
+        for d in descendants
+    ]
 
 
 def wl_dep_blockers(work_item_id: str) -> list[dict[str, Any]]:
@@ -2224,6 +2381,498 @@ def _outbound_gate(
     }
 
 
+# ---------------------------------------------------------------------------
+# Auto-implement blocking work items (eligibility gate + recursion engine)
+# ---------------------------------------------------------------------------
+
+#: Environment opt-out for automatic blocker implementation
+#: (``IMPLEMENT_NO_AUTO_BLOCKERS=1``). Truthy values disable the feature and
+#: retain the manual ``skip-blocked`` sequencing everywhere.
+AUTO_IMPLEMENT_OPT_OUT_ENV = "IMPLEMENT_NO_AUTO_BLOCKERS"
+
+#: Machine-readable result vocabulary shared by every entry point (leaf,
+#: parent, drive). ``auto_implemented`` is the ordered list of blocker ids
+#: with their outcomes; ``blocked_auto_implement`` names the blocker that
+#: stopped recursion (``id`` + ``reason``); ``cycle_detected`` names a
+#: dependency cycle; ``resumed_item`` is the originally attempted item.
+VERDICT_AUTO_IMPLEMENTED = "auto_implemented"
+VERDICT_BLOCKED_AUTO_IMPLEMENT = "blocked_auto_implement"
+VERDICT_CYCLE_DETECTED = "cycle_detected"
+
+#: Ineligibility / stop reasons carried by ``blocked_auto_implement.reason``.
+REASON_TERMINAL = "terminal"
+REASON_DELETED = "deleted"
+REASON_NEEDS_PRODUCER_REVIEW = "needs-producer-review"
+REASON_ASSIGNEE_HOLD = "assignee-hold"
+REASON_CROSS_REPOSITORY = "cross-repository"
+REASON_UNKNOWN_REPOSITORY = "unknown-repository"
+REASON_CODE_FREEZE = "code-freeze"
+REASON_UNRESOLVED = "unresolved"
+REASON_DEPENDENCY_CYCLE = "dependency-cycle"
+REASON_MAX_DEPTH = "max-depth"
+REASON_MAX_VISITS = "max-visits"
+REASON_PLAN_FAILED = "plan-failed"
+REASON_SESSION_FAILED = "session-failed"
+REASON_BLOCKER_NOT_TERMINAL = "blocker-not-terminal"
+
+#: Bounds for the recursion driver. Exceeding either returns a machine-readable
+#: ``blocked_auto_implement`` limit error instead of looping.
+DEFAULT_MAX_AUTO_BLOCKER_DEPTH = 8
+DEFAULT_MAX_AUTO_BLOCKER_VISITS = 32
+
+#: Plan-gate actions and initial outcome for an ``auto_implemented`` entry.
+AUTO_ACTION_IMPLEMENT = "implement"
+AUTO_ACTION_PLAN = "plan"
+AUTO_OUTCOME_PLANNED = "planned"
+
+#: Priority ranking used as the primary sibling tie-break (critical first).
+_PRIORITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _priority_rank(priority: Any) -> int:
+    """Rank a work-item priority for deterministic ordering.
+
+    Args:
+        priority: The work item's ``priority`` value.
+
+    Returns:
+        An integer rank (``critical`` 0 … ``low`` 3); unknown values sort last.
+    """
+    return _PRIORITY_RANK.get(str(priority or "").strip().lower(), 4)
+
+
+def _auto_blocker_order_key(
+    index: int,
+    blocker_id: str,
+    blocker: Mapping[str, Any],
+) -> tuple[int, int, str, str]:
+    """Sort key for a node's sibling blockers (V1 AC2 / parent AC2).
+
+    The AC fixes the precedence: **dependency-edge order first** (``index`` —
+    the blocker's position in the node's declared blocker list: dependency
+    edges in ``wl dep list`` order, then the prose ``Blocked by`` ids), then
+    **priority** (critical → high → medium → low), then **creation time**, then
+    **id**. The declared edge order therefore wins whenever two siblings are
+    listed; the remaining keys keep the order total (``id`` is unique) so the
+    same effort replays identically.
+
+    Args:
+        index: Position of the blocker in the node's declared blocker list.
+        blocker_id: The blocker's work-item id.
+        blocker: The blocker's work-item dict (``priority``, ``createdAt``).
+
+    Returns:
+        The comparable sort key ``(index, priority_rank, createdAt, id)``.
+    """
+    return (
+        index,
+        _priority_rank(blocker.get("priority")),
+        str(blocker.get("createdAt", "") or ""),
+        str(blocker_id or ""),
+    )
+
+
+def auto_implement_opt_out(env: dict[str, str] | None = None) -> bool:
+    """Whether the ``IMPLEMENT_NO_AUTO_BLOCKERS`` opt-out is active.
+
+    Read once by :func:`build_auto_implement_plan` and applied to the whole
+    plan, so every entry point inherits the same decision.
+
+    Args:
+        env: The environment mapping (defaults to ``os.environ``).
+
+    Returns:
+        True when auto-implementation is disabled (``1``/``true``/``yes``/``on``).
+    """
+    source = os.environ if env is None else env
+    value = str(source.get(AUTO_IMPLEMENT_OPT_OUT_ENV, "") or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def _eligibility_verdict(
+    blocker_id: str, eligible: bool, reason: str = "", detail: str = ""
+) -> dict[str, Any]:
+    """Build the :func:`auto_implement_eligible` result record.
+
+    Args:
+        blocker_id: The blocker's work-item id.
+        eligible: Whether the blocker may be auto-implemented.
+        reason: Machine-readable ineligibility reason (empty when eligible).
+        detail: Human-readable explanation (empty when eligible).
+
+    Returns:
+        ``{"id", "eligible", "reason", "detail"}``: ``eligible`` is True only
+        for an auto-implementable blocker; otherwise ``reason`` names the
+        machine-readable cause.
+    """
+    return {
+        "id": blocker_id,
+        "eligible": bool(eligible),
+        "reason": "" if eligible else str(reason),
+        "detail": "" if eligible else str(detail),
+    }
+
+
+def auto_implement_eligible(
+    blocker: dict[str, Any],
+    *,
+    owner_id: str = "",
+    agent: str = "",
+    code_freeze_active: bool | None = None,
+) -> dict[str, Any]:
+    """Decide whether a blocker may be auto-implemented (eligibility gate).
+
+    A blocker is eligible only when it is non-terminal, not soft-deleted, not
+    flagged ``needsProducerReview``, not held by a non-empty assignee that
+    belongs to another agent (a scheduling hold), in the same repository as
+    *owner_id* (same work-item id prefix), and permitted by the Code Freeze
+    marker. Anything undeterminable fails closed with a reason.
+
+    Args:
+        blocker: The blocker's work-item dict (``id``, ``status``,
+            ``deletedBy``, ``needsProducerReview``, ``assignee``).
+        owner_id: The work item being implemented; its id prefix identifies
+            the repository (empty = undeterminable, fail closed).
+        agent: The acting agent identity (defaults to ``IMPLEMENT_AGENT_NAME``
+            or ``implement``); a matching assignee is our own claim, not a
+            hold.
+        code_freeze_active: Code Freeze state; resolved via
+            :func:`is_code_freeze_active` when omitted (fail closed on error).
+
+    Returns:
+        :func:`_eligibility_verdict` dict: ``{"id", "eligible", "reason",
+        "detail"}``.
+    """
+    blocker_id = str(blocker.get("id", "") or "").strip()
+    if not blocker_id:
+        return _eligibility_verdict(
+            blocker_id, False, REASON_UNRESOLVED, "blocker id is empty"
+        )
+    deleted_status = (
+        str(blocker.get("status", "") or "").strip().lower() == "deleted"
+    )
+    if str(blocker.get("deletedBy", "") or "").strip() or deleted_status:
+        return _eligibility_verdict(
+            blocker_id, False, REASON_DELETED, "blocker is soft-deleted"
+        )
+    if _is_terminal_child(blocker):
+        status = str(blocker.get("status", "") or "unknown")
+        return _eligibility_verdict(
+            blocker_id, False, REASON_TERMINAL, f"status '{status}' is terminal"
+        )
+    if blocker.get("needsProducerReview"):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_NEEDS_PRODUCER_REVIEW,
+            "blocker carries a producer-review hold",
+        )
+    assignee = str(blocker.get("assignee", "") or "").strip()
+    current_agent = str(
+        agent or os.environ.get("IMPLEMENT_AGENT_NAME") or "implement"
+    ).strip()
+    if assignee and assignee != current_agent:
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_ASSIGNEE_HOLD,
+            f"blocker is held by assignee '{assignee}'",
+        )
+    owner = str(owner_id or "").strip()
+    if not _work_item_prefix(owner) or not _work_item_prefix(blocker_id):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_UNKNOWN_REPOSITORY,
+            "repository cannot be determined from the work-item id prefix",
+        )
+    if not _is_same_project(owner, blocker_id):
+        return _eligibility_verdict(
+            blocker_id,
+            False,
+            REASON_CROSS_REPOSITORY,
+            f"blocker project '{_work_item_prefix(blocker_id)}' differs from "
+            f"'{_work_item_prefix(owner)}'",
+        )
+    if code_freeze_active is None:
+        try:
+            code_freeze_active = bool(is_code_freeze_active())
+        except Exception:  # noqa: BLE001 — fail closed when undeterminable
+            code_freeze_active = True
+    if code_freeze_active:
+        return _eligibility_verdict(
+            blocker_id, False, REASON_CODE_FREEZE, "Code Freeze is active"
+        )
+    return _eligibility_verdict(blocker_id, True)
+
+
+def _auto_blocker_ids_for(
+    item: dict[str, Any],
+    item_id: str,
+    dep_blockers: Callable[[str], list[dict[str, Any]]],
+) -> list[str]:
+    """Collect a node's direct blocker ids (dependency edges then prose).
+
+    Dependency-edge blockers come first, then ``Blocked by ...`` prose ids not
+    already listed; the node itself and its parent are excluded so a circular
+    prose mention never holds it.
+
+    Args:
+        item: The node's resolved work-item dict (``description`` is read).
+        item_id: The node's work-item id.
+        dep_blockers: Callable returning outbound dependency edges for an id.
+
+    Returns:
+        Blocker ids in first-seen order with duplicates collapsed.
+    """
+    ids: list[str] = []
+    for edge in dep_blockers(item_id) or []:
+        blocker_id = str(edge.get("id", "") or "").strip()
+        if blocker_id and blocker_id not in ids:
+            ids.append(blocker_id)
+    excluded = {item_id}
+    parent_id = str(item.get("parentId", "") or "").strip()
+    if parent_id:
+        excluded.add(parent_id)
+    for blocker_id in _prose_blocker_ids(str(item.get("description", ""))):
+        if blocker_id and blocker_id not in ids and blocker_id not in excluded:
+            ids.append(blocker_id)
+    return ids
+
+
+def build_auto_implement_plan(
+    target: str | dict[str, Any],
+    *,
+    agent: str = "",
+    max_depth: int = DEFAULT_MAX_AUTO_BLOCKER_DEPTH,
+    max_visits: int = DEFAULT_MAX_AUTO_BLOCKER_VISITS,
+    code_freeze_active: bool | None = None,
+    plan_runner: Callable[[str], dict[str, Any]] | None = None,
+    show: Callable[[str], dict[str, Any]] | None = None,
+    dep_blockers: Callable[[str], list[dict[str, Any]]] | None = None,
+    opt_out: bool | None = None,
+) -> dict[str, Any]:
+    """Build the deterministic, bounded, cycle-safe auto-implement plan.
+
+    Walks the target's non-terminal blockers depth-first along dependency
+    edges (blockers before dependents), ordering siblings by priority, then
+    creation time, then id. Every blocker is checked by
+    :func:`auto_implement_eligible` against the target's repository; the first
+    ineligible blocker, unresolvable blocker, cycle or exceeded bound stops the
+    walk with a machine-readable ``blocked_auto_implement`` error.
+
+    Plan gate: a blocker whose ``stage`` is not ``plan_complete`` is emitted
+    with ``action: "plan"``. When *plan_runner* is supplied it is invoked for
+    that blocker; a non-success result stops recursion with the returned
+    ``reason`` (``plan-failed`` by default) rather than guessing.
+
+    The engine is **read-only**: it never claims, creates a worktree or changes
+    a status -- it returns ordered decisions for the caller to execute through
+    :class:`StatusLifecycle`, the per-child lock and worktree isolation.
+
+    Args:
+        target: The originally attempted work item id (or its dict).
+        agent: Acting agent identity passed to the eligibility gate.
+        max_depth: Maximum recursion depth (target is depth 0).
+        max_visits: Maximum number of blocker nodes visited.
+        code_freeze_active: Code Freeze state (resolved when omitted).
+        plan_runner: Optional callable running the plan skill for a blocker
+            that is not ``plan_complete``; returns a dict with ``success``.
+        show: Work-item lookup (defaults to :func:`wl_show`).
+        dep_blockers: Outbound-edge lookup (defaults to :func:`wl_dep_blockers`).
+        opt_out: Opt-out override; resolved from ``IMPLEMENT_NO_AUTO_BLOCKERS``
+            when omitted.
+
+    Returns:
+        Machine-readable result: ``success``, ``resumed_item``, ``opt_out``,
+        ordered ``auto_implemented`` entries (``id``, ``outcome``, ``action``,
+        ``stage``, ``planned``), ``blocked_auto_implement`` (``id``,
+        ``reason``, ``detail`` or None), ``cycle_detected`` (or None) and
+        ``visits``.
+    """
+    if isinstance(target, dict):
+        target_id = str(target.get("id", "") or "").strip()
+        target_item: dict[str, Any] | None = dict(target)
+    else:
+        target_id = str(target or "").strip()
+        target_item = None
+
+    disabled = auto_implement_opt_out() if opt_out is None else bool(opt_out)
+    result: dict[str, Any] = {
+        "success": True,
+        "resumed_item": target_id,
+        "opt_out": disabled,
+        VERDICT_AUTO_IMPLEMENTED: [],
+        VERDICT_BLOCKED_AUTO_IMPLEMENT: None,
+        VERDICT_CYCLE_DETECTED: None,
+        "visits": 0,
+        "max_depth": max_depth,
+        "max_visits": max_visits,
+    }
+    if disabled:
+        return result
+
+    resolve_show = show or wl_show
+    resolve_dep = dep_blockers or wl_dep_blockers
+    if target_item is None and target_id:
+        target_item = resolve_show(target_id) or {}
+    target_item = target_item or {}
+
+    steps: list[dict[str, Any]] = []
+    path: list[str] = [target_id] if target_id else []
+    done: set[str] = set()
+    visits = 0
+
+    def _fail(
+        blocker_id: str,
+        reason: str,
+        detail: str,
+        cycle: dict[str, Any] | None = None,
+    ) -> bool:
+        result["success"] = False
+        result[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+            "id": blocker_id,
+            "reason": reason,
+            "detail": detail,
+        }
+        if cycle is not None:
+            result[VERDICT_CYCLE_DETECTED] = cycle
+        return False
+
+    def _ordered_blockers(
+        node_item: dict[str, Any], node_id: str
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Resolve and order a node's live, non-terminal direct blockers.
+
+        The declaration order returned by :func:`_auto_blocker_ids_for`
+        (dependency edges in listing order, then the prose ``Blocked by`` ids)
+        is the primary ordering key; priority, creation time and id are the
+        documented tie-breaks (see :func:`_auto_blocker_order_key`).
+        """
+        declared: list[tuple[str, dict[str, Any]]] = []
+        for blocker_id in _auto_blocker_ids_for(node_item, node_id, resolve_dep):
+            child_item = resolve_show(blocker_id) or {}
+            status = str(child_item.get("status", "") or "")
+            # A genuinely finished blocker (completed/done/in_review) is no
+            # longer work to do and is skipped. A soft-deleted blocker
+            # (``status: deleted`` or ``deletedBy`` set) is NOT skipped: it is
+            # ineligible, so it must stop the walk with
+            # ``blocked_auto_implement`` (reason ``deleted``) rather than
+            # being dropped silently (V2 AC3 / parent AC4).
+            if (
+                child_item
+                and status != "deleted"
+                and _is_terminal_status(status)
+            ):
+                continue
+            declared.append((blocker_id, child_item))
+        indexed = list(enumerate(declared))
+        indexed.sort(
+            key=lambda entry: _auto_blocker_order_key(
+                entry[0], entry[1][0], entry[1][1]
+            )
+        )
+        return [pair for _, pair in indexed]
+
+    def _walk(node_id: str, depth: int) -> bool:
+        nonlocal visits
+        if node_id in path:
+            cycle_ids = path[path.index(node_id):] + [node_id]
+            cycle_path = " -> ".join(cycle_ids)
+            return _fail(
+                node_id,
+                REASON_DEPENDENCY_CYCLE,
+                f"dependency cycle: {cycle_path}",
+                cycle={"cycle": cycle_ids, "path": cycle_path},
+            )
+        if node_id in done:
+            return True
+        if depth > max_depth:
+            return _fail(
+                node_id,
+                REASON_MAX_DEPTH,
+                f"recursion depth {depth} exceeds max_depth {max_depth}",
+            )
+        visits += 1
+        result["visits"] = visits
+        if visits > max_visits:
+            return _fail(
+                node_id,
+                REASON_MAX_VISITS,
+                f"visit count {visits} exceeds max_visits {max_visits}",
+            )
+        node_item = resolve_show(node_id) or {}
+        if not node_item:
+            return _fail(
+                node_id, REASON_UNRESOLVED, "blocker could not be resolved"
+            )
+        resolved_id = str(node_item.get("id", "") or "").strip()
+        if resolved_id != node_id:
+            return _fail(
+                node_id,
+                REASON_UNRESOLVED,
+                f"resolved item id '{resolved_id or 'missing'}' does not "
+                f"match blocker id '{node_id}'",
+            )
+        verdict = auto_implement_eligible(
+            node_item,
+            owner_id=target_id,
+            agent=agent,
+            code_freeze_active=code_freeze_active,
+        )
+        if not verdict["eligible"]:
+            return _fail(node_id, verdict["reason"], verdict["detail"])
+
+        path.append(node_id)
+        for child_id, _child_item in _ordered_blockers(node_item, node_id):
+            if not _walk(child_id, depth + 1):
+                path.pop()
+                return False
+        path.pop()
+
+        stage = str(node_item.get("stage", "") or "")
+        action = AUTO_ACTION_IMPLEMENT
+        planned = False
+        if stage != "plan_complete":
+            action = AUTO_ACTION_PLAN
+            if plan_runner is not None:
+                plan_result = plan_runner(node_id) or {}
+                if not isinstance(plan_result, dict) or not plan_result.get("success"):
+                    detail = "planning failed"
+                    reason = REASON_PLAN_FAILED
+                    if isinstance(plan_result, dict):
+                        reason = str(
+                            plan_result.get("reason") or REASON_PLAN_FAILED
+                        )
+                        detail = str(
+                            plan_result.get("message")
+                            or plan_result.get("detail")
+                            or detail
+                        )
+                    return _fail(node_id, reason, detail)
+                planned = True
+                action = AUTO_ACTION_IMPLEMENT
+        steps.append(
+            {
+                "id": node_id,
+                "outcome": AUTO_OUTCOME_PLANNED,
+                "action": action,
+                "stage": stage,
+                "planned": planned,
+            }
+        )
+        done.add(node_id)
+        return True
+
+    for blocker_id, _blocker_item in _ordered_blockers(target_item, target_id):
+        if not _walk(blocker_id, 1):
+            break
+
+    result[VERDICT_AUTO_IMPLEMENTED] = steps
+    result["visits"] = visits
+    return result
+
+
 #: Verdicts returned by :func:`_classify_child_worktree`.
 CHILD_WORK = "work"
 CHILD_VERIFICATION_ONLY = "verification-only"
@@ -2452,6 +3101,9 @@ def _classify_child(
 
     Returns one of:
       - ``"skip-terminal"`` — already in a terminal state; never re-implemented.
+      - ``"skip-coverage-stub"`` — auto-created by the AC coverage review
+        (``coverage-stub`` tag); generated work, reported separately and never
+        started or counted towards parent advancement.
       - ``"skipped-held"`` — a live holder owns the child's per-work-item
         lock (another driver/session); reported, never raced.
       - ``"skip-in-progress"`` — claimed by another agent; reported, not clobbered.
@@ -2488,6 +3140,8 @@ def _classify_child(
         The classification string.
     """
     status = str(child.get("status", ""))
+    if is_coverage_stub_child(child):
+        return ACTION_SKIP_COVERAGE_STUB
     if _is_terminal_child(child):
         return "skip-terminal"
     if _probe_child_lock(str(child.get("id", ""))) is not None:
@@ -2604,13 +3258,15 @@ def _next_child_to_implement(
     terminal_ids = {
         str(c.get("id"))
         for c in children
-        if _is_terminal_child(c)
+        if _is_terminal_child(c) and not is_coverage_stub_child(c)
     }
     for child in children:
         cid = str(child.get("id", ""))
         action = _classify_child(child, blockers_map.get(cid, []), children)
         if action == "skip-terminal":
             continue
+        if action == ACTION_SKIP_COVERAGE_STUB:
+            continue  # generated coverage stub: not planned work
         if action == ACTION_SKIPPED_HELD:
             continue  # a live holder owns it; never a second session
         if action == "skip-in-progress":
@@ -2944,6 +3600,47 @@ def git_has_dirty_files(
 # ---------------------------------------------------------------------------
 
 
+def _porcelain_status_entries(status_output: str) -> list[tuple[str, str]]:
+    """Parse porcelain status into ``(code, path)`` pairs.
+
+    Renames are reduced to their destination path. The shared helper keeps
+    :func:`dirty_paths_from_status` and
+    :func:`classify_dirty_tree_relevance` on one parsing code path
+    (SA-0MX61IU0Q002IYIJ AC3).
+    """
+    entries: list[tuple[str, str]] = []
+    for line in status_output.splitlines():
+        if line.startswith("##") or not line.strip():
+            continue
+        code = line[:2]
+        file_path = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in file_path:
+            file_path = file_path.split(" -> ", 1)[1].strip()
+        if not file_path:
+            continue
+        entries.append((code, file_path))
+    return entries
+
+
+def _dirty_status_entries(
+    status_output: str,
+    expected_dirty: tuple[str, ...] = (),
+) -> list[tuple[str, str]]:
+    """Filtered porcelain ``(code, path)`` entries excluding ignored dirt.
+
+    Mirrors the filtering used by :func:`git_has_dirty_files`: ``.worklog/``
+    and project-declared expected-dirty prefixes are ignored.
+    """
+    entries: list[tuple[str, str]] = []
+    for code, file_path in _porcelain_status_entries(status_output):
+        if file_path.startswith(".worklog/"):
+            continue
+        if _path_is_expected_dirty(file_path, expected_dirty):
+            continue
+        entries.append((code, file_path))
+    return entries
+
+
 def dirty_paths_from_status(
     status_output: str,
     expected_dirty: tuple[str, ...] = (),
@@ -2955,19 +3652,10 @@ def dirty_paths_from_status(
     trip. Renames are reduced to their destination path and project-declared
     expected-dirty prefixes are ignored.
     """
-    paths: list[str] = []
-    for line in status_output.splitlines():
-        if line.startswith("##") or not line.strip():
-            continue
-        file_path = line[3:].strip() if len(line) > 3 else ""
-        if " -> " in file_path:
-            file_path = file_path.split(" -> ", 1)[1].strip()
-        if not file_path or file_path.startswith(".worklog/"):
-            continue
-        if _path_is_expected_dirty(file_path, expected_dirty):
-            continue
-        paths.append(file_path)
-    return paths
+    return [
+        file_path
+        for _code, file_path in _dirty_status_entries(status_output, expected_dirty)
+    ]
 
 
 # ``extract_key_files_from_description`` and ``dirty_file_matches_key_files``
@@ -2994,7 +3682,20 @@ def classify_dirty_tree_relevance(
         ``relevant_files`` (list), ``can_proceed`` (bool) and ``reason``
         (human-readable explanation).
     """
-    dirty_files = dirty_paths_from_status(status_output, expected_dirty)
+    entries = _dirty_status_entries(status_output, expected_dirty)
+    dirty_files = [file_path for _code, file_path in entries]
+    untracked_only = bool(entries) and all(
+        code == "??" for code, _file_path in entries
+    )
+    has_untracked = any(code == "??" for code, _file_path in entries)
+    if not entries:
+        left_behind_kind = "clean"
+    elif untracked_only:
+        left_behind_kind = "untracked"
+    elif has_untracked:
+        left_behind_kind = "mixed"
+    else:
+        left_behind_kind = "tracked"
     key_files = extract_key_files_from_description(description)
     relevant = [
         path for path in dirty_files
@@ -3007,8 +3708,27 @@ def classify_dirty_tree_relevance(
             "dirty_files": [],
             "key_files": key_files,
             "relevant_files": [],
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": True,
             "reason": "clean working tree",
+        }
+    if untracked_only:
+        # An untracked path is never carried into the worktree created from
+        # HEAD, so it is not a worktree-isolation risk even when the item has
+        # no Key Files section (SA-0MX61IU0Q002IYIJ AC1).
+        return {
+            "dirty": True,
+            "dirty_files": dirty_files,
+            "key_files": key_files,
+            "relevant_files": relevant,
+            "untracked_only": True,
+            "left_behind_kind": left_behind_kind,
+            "can_proceed": True,
+            "reason": (
+                "untracked-only debris — not carried into the worktree, "
+                "left untouched in the main checkout"
+            ),
         }
     if not key_files:
         return {
@@ -3016,6 +3736,8 @@ def classify_dirty_tree_relevance(
             "dirty_files": dirty_files,
             "key_files": [],
             "relevant_files": [],
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": False,
             "reason": (
                 "no Key Files section in the work item description — "
@@ -3028,6 +3750,8 @@ def classify_dirty_tree_relevance(
             "dirty_files": dirty_files,
             "key_files": key_files,
             "relevant_files": relevant,
+            "untracked_only": False,
+            "left_behind_kind": left_behind_kind,
             "can_proceed": False,
             "reason": (
                 "dirty file(s) overlap the work item's Key Files: "
@@ -3039,6 +3763,8 @@ def classify_dirty_tree_relevance(
         "dirty_files": dirty_files,
         "key_files": key_files,
         "relevant_files": [],
+        "untracked_only": False,
+        "left_behind_kind": left_behind_kind,
         "can_proceed": True,
         "reason": (
             "dirty files do not overlap the work item's Key Files — "
@@ -3193,25 +3919,106 @@ def _declared_worktree() -> tuple[str | None, str | None]:
     return resolved.as_posix(), None
 
 
+def _relative_under(root: str, target: str) -> str | None:
+    """Return *target* relative to *root* (POSIX) when it lies inside it.
+
+    Both arguments are absolute paths. Returns the POSIX relative path
+    (``""`` for *root* itself), or ``None`` when *target* is not *root* or a
+    descendant of it.
+    """
+    root_path = Path(root).resolve().as_posix()
+    target_path = Path(target).resolve().as_posix()
+    if target_path == root_path:
+        return ""
+    prefix = root_path.rstrip("/") + "/"
+    if not target_path.startswith(prefix):
+        return None
+    return target_path[len(prefix) :]
+
+
+def _is_worktree_submodule_checkout(
+    declared: str, submodule_root: str
+) -> bool:
+    """True when *submodule_root* is a real submodule checkout of *declared*.
+
+    A declared submodule path only earns the confinement allowance when the
+    directory is an actual git checkout whose git dir resolves **inside** the
+    declared worktree's own git dir (for a linked worktree that is
+    ``<main>/.git/worktrees/<wt>/modules/<path>``). A standalone checkout
+    merely placed at the declared path, a symlink escaping the worktree, and
+    an unreadable or unparsable git dir all refuse (fail closed).
+
+    Args:
+        declared: The resolved declared worktree root.
+        submodule_root: The resolved checkout root of the candidate submodule.
+
+    Returns:
+        True only when the inner git dir is contained by the worktree's git
+        dir and is not the same directory (never the worktree itself).
+    """
+    submodule_dir = Path(submodule_root)
+    if not (submodule_dir / ".git").exists():
+        return False
+    declared_git = run_cmd(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=declared,
+        check=False,
+        timeout=30,
+    )
+    if declared_git.returncode != 0 or not declared_git.stdout.strip():
+        return False
+    inner_git = run_cmd(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=str(submodule_dir),
+        check=False,
+        timeout=30,
+    )
+    if inner_git.returncode != 0 or not inner_git.stdout.strip():
+        return False
+    try:
+        declared_git_path = Path(declared_git.stdout.strip()).resolve().as_posix()
+        inner_git_path = Path(inner_git.stdout.strip()).resolve().as_posix()
+    except OSError:  # pragma: no cover - exotic filesystem failure
+        return False
+    if inner_git_path == declared_git_path:
+        return False
+    return inner_git_path.startswith(declared_git_path.rstrip("/") + "/")
+
+
 def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
     """Classify *path* against the driven child's declared worktree.
 
-    Single path-classification rule: the path is allowed **iff** the git
-    working-tree root that contains it is exactly the declared worktree. That
-    covers the main checkout, a sibling item's linked worktree and an
-    unrelated repository in one comparison, and reuses ``git rev-parse
-    --show-toplevel`` through :func:`_checkout_root_for` and
-    ``git rev-parse --git-common-dir`` through :func:`_get_repo_root` — no
-    second classification scheme.
+    Single path-classification rule: the path is allowed when **either**
+
+    1. the git working-tree root that contains it is exactly the declared
+       worktree, or
+    2. the path lies under ``<declared>/<declared-submodule-path>`` for a
+       submodule declared in the **declared worktree's** ``.gitmodules``
+       (read through :func:`_iter_declared_submodule_paths`, matched with
+       :func:`_enclosing_submodule_path`) **and** that inner root is a real
+       submodule checkout — its git dir resolves under the declared worktree's
+       own git dir (:func:`_is_worktree_submodule_checkout`).
+
+    Case 1 covers the main checkout, a sibling item's linked worktree and an
+    unrelated repository in one comparison, reusing ``git rev-parse
+    --show-toplevel`` through :func:`_checkout_root_for`. Case 2 exists because
+    *inside* a declared worktree a populated submodule's nearest toplevel is the
+    submodule root, not the worktree root. The allowance is anchored on the
+    declared submodule paths and fails closed: an undeclared nested checkout, a
+    missing or unreadable ``.gitmodules`` and a git dir outside the worktree's
+    git dir all refuse.
 
     Args:
         path: Optional path to classify (defaults to the current directory).
 
     Returns:
         A JSON-ready dict with ``allowed``, ``worktree`` (the declared root,
-        or the raw unusable value), ``cwd`` (the classified path),
+        or the raw unusable value), ``code_root`` (echoes
+        ``IMPLEMENT_CODE_ROOT`` or null), ``cwd`` (the classified path),
         ``checkout_root`` (the git root containing it, if any), ``repo_root``
-        (the main checkout root, if any) and ``reason``.
+        (the true main checkout root derived from the declared worktree, if
+        any), ``submodule_path`` (the enclosing declared submodule path, or
+        null) and ``reason``.
     """
     raw_declared = os.environ.get(WORKTREE_ENV)
     probe = Path(path).expanduser() if path else Path.cwd()
@@ -3223,9 +4030,11 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
     verdict: dict[str, Any] = {
         "allowed": False,
         "worktree": raw_declared,
+        "code_root": os.environ.get(CODE_ROOT_ENV),
         "cwd": resolved.as_posix(),
         "checkout_root": None,
         "repo_root": None,
+        "submodule_path": None,
         "reason": "",
     }
     if raw_declared is None:
@@ -3242,9 +4051,11 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
         verdict["reason"] = malformed or f"unusable {WORKTREE_ENV}"
         return verdict
     verdict["worktree"] = declared
-    probe_dir = _nearest_existing_dir(resolved)
-    if probe_dir is not None:
-        verdict["repo_root"] = _get_repo_root(str(probe_dir))
+    # The true main checkout root comes from the *declared worktree*, never
+    # from the nearest toplevel: inside a submodule `--git-common-dir` is the
+    # submodule's git dir and `_get_repo_root` would misreport the submodule as
+    # the main checkout.
+    verdict["repo_root"] = _get_repo_root(declared)
     actual = _checkout_root_for(resolved)
     verdict["checkout_root"] = actual
     if actual is None:
@@ -3257,17 +4068,52 @@ def _confinement_verdict(path: str | None = None) -> dict[str, Any]:
         verdict["allowed"] = True
         verdict["reason"] = f"inside the declared worktree {declared}"
         return verdict
-    repo_root = verdict["repo_root"]
+
+    # Case 2: a declared submodule of the declared worktree. Anchor on the
+    # worktree's own checked-out `.gitmodules` (a branch may introduce a
+    # submodule the main checkout does not have yet).
+    resolved_rel = _relative_under(declared, resolved.as_posix())
+    declared_submodules = _iter_declared_submodule_paths(declared)
+    enclosing = (
+        _enclosing_submodule_path(resolved_rel, declared_submodules)
+        if resolved_rel is not None
+        else None
+    )
+    if enclosing is not None:
+        verdict["submodule_path"] = enclosing
+    actual_rel = _relative_under(declared, actual)
+    if (
+        enclosing is not None
+        and actual_rel is not None
+        and actual_rel in declared_submodules
+        and _relative_under(actual, resolved.as_posix()) is not None
+        and _is_worktree_submodule_checkout(declared, actual)
+    ):
+        verdict["allowed"] = True
+        verdict["reason"] = (
+            f"inside the declared worktree {declared}: {verdict['cwd']} is "
+            f"under declared submodule {enclosing} ({actual}), a submodule "
+            "checkout whose git dir resolves inside the worktree's git dir"
+        )
+        return verdict
+
+    main_root = verdict["repo_root"]
     is_main_checkout = (
-        repo_root is not None
-        and Path(repo_root).resolve().as_posix() == actual
+        main_root is not None
+        and Path(main_root).resolve().as_posix() == actual
     )
-    surface = (
-        "the main checkout"
-        if is_main_checkout
-        else "a checkout other than this worktree (a sibling item's worktree "
-        "or an unrelated repository)"
-    )
+    if is_main_checkout:
+        surface = "the main checkout"
+    elif actual_rel is not None:
+        surface = (
+            "a nested checkout inside the declared worktree that is not an "
+            "accepted declared submodule"
+        )
+    else:
+        surface = (
+            "a checkout other than this worktree (a sibling item's worktree "
+            "or an unrelated repository)"
+        )
     verdict["reason"] = (
         f"outside the declared worktree: {actual} is {surface}; the declared "
         f"worktree is {declared}"
@@ -3526,6 +4372,94 @@ def _snapshot_main_checkout(repo_root: str) -> dict[str, Any]:
     }
 
 
+#: Stable ``stop_reason`` value for a refusal that needs a human operator
+#: rather than a genuine child failure (SA-0MX61IYLP007ULP3). ``failed_child``
+#: stays reserved for real failures so ``--json`` consumers can distinguish the
+#: two without parsing prose.
+STOP_REASON_OPERATOR_ACTION = "operator-action-required"
+
+#: Operator remediation named by an operator-action stop. It lists the
+#: operator's choices without performing any of them (the guard is read-only).
+OPERATOR_ACTION_REMEDIATION = (
+    "Ask the operator how to proceed: commit, stash, revert or abort. "
+    "Never stash, commit or revert uncommitted changes without explicit "
+    "permission."
+)
+
+
+def _dirty_decision_offending_paths(decision: dict[str, Any]) -> list[str]:
+    """Return the dirty paths a refusal names for a classifier *decision*.
+
+    A Key Files section restricts the named paths to the overlapping
+    ``relevant_files``; without one relevance cannot be judged, so every
+    ``dirty_files`` entry is named conservatively.
+    """
+    if decision.get("key_files"):
+        return list(decision.get("relevant_files") or [])
+    return list(decision.get("dirty_files") or [])
+
+
+def _apply_operator_action_stop(
+    report: dict[str, Any],
+    reason: str,
+    paths: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Record the structured, machine-readable operator-action stop on *report*."""
+    report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+    report["operator_action"] = {
+        "reason": str(reason or ""),
+        "paths": [str(path) for path in paths],
+        "remediation": OPERATOR_ACTION_REMEDIATION,
+    }
+    return report
+
+
+def _operator_action_stop_comment(
+    child_id: str,
+    reason: str,
+    paths: list[str] | tuple[str, ...],
+) -> str:
+    """Render the parent-epic comment for a refused child start.
+
+    Names the child, the reason and the offending paths so the reason survives
+    the background log (SA-0MX61IYLP007ULP3 AC3).
+    """
+    listing = "\n".join(f"- `{path}`" for path in paths) or "- (none reported)"
+    return (
+        f"Start refused for child {child_id}: operator action required.\n"
+        f"Reason: {reason or 'unknown'}\n"
+        f"Offending paths:\n{listing}\n"
+        f"Remediation: {OPERATOR_ACTION_REMEDIATION}\n"
+        "The child was not started; the parent was not advanced."
+    )
+
+
+def _refused_child_dependants(
+    child_id: str,
+    blockers_map: dict[str, list[dict[str, Any]]],
+    terminal_ids: set[str] | None = None,
+) -> list[str]:
+    """Return the children whose outbound edges gate on *child_id*.
+
+    Reuses the already-fetched outbound ``wl dep list`` edges held in
+    ``blockers_map`` (no new dependency-graph code path —
+    SA-0MX61J2I200314BB AC3): a child Y is a dependant when its outbound
+    edge list names ``child_id``. Terminal children are not gated by
+    anything, so they are excluded.
+    """
+    dependants: list[str] = []
+    for other_id, blockers in blockers_map.items():
+        if other_id == child_id:
+            continue
+        if terminal_ids and other_id in terminal_ids:
+            continue
+        if any(
+            str(b.get("id", "")) == child_id for b in (blockers or [])
+        ):
+            dependants.append(other_id)
+    return dependants
+
+
 def _main_checkout_pre_check(
     repo_root: str,
     description: str,
@@ -3570,13 +4504,8 @@ def _main_checkout_pre_check(
     )
     if decision["can_proceed"]:
         offending: list[str] = []
-    elif decision["key_files"]:
-        # A Key Files section exists: name only the overlapping files.
-        offending = list(decision["relevant_files"])
     else:
-        # Relevance cannot be judged without Key Files: every dirty path is
-        # potentially foreign, so name them all.
-        offending = list(decision["dirty_files"])
+        offending = _dirty_decision_offending_paths(decision)
     return {
         "verdict": "pass" if decision["can_proceed"] else "fail",
         "snapshot": snapshot,
@@ -4089,6 +5018,20 @@ FULL_SUITE_GATE_BRANCHES: tuple[str, ...] = ("dev", "main")
 #: still enforces its verdict.
 ENV_TEST_SCOPE_SKIP = "TEST_SCOPE_SKIP"
 
+#: Opt-in merge-queue landing (SA-0MXP8JZKW001CBSW). When enabled, ``finish``
+#: commits the item, enqueues the branch instead of pushing/running the
+#: per-item full-suite gate, and leaves the item in its current status until
+#: the serialised lander (``merge_queue.py drain``) gates the merged batch once
+#: and lands it. Fail closed: anything other than an explicit truthy value
+#: leaves the historical per-item push path unchanged.
+ENV_MERGE_QUEUE = "IMPLEMENT_MERGE_QUEUE"
+_MERGE_QUEUE_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _merge_queue_mode() -> bool:
+    """Whether ``finish`` should enqueue instead of pushing to dev."""
+    return os.environ.get(ENV_MERGE_QUEUE, "").strip().lower() in _MERGE_QUEUE_TRUTHY
+
 #: Override for the per-work-item child-lock store (test isolation).
 #: Unset in production; the worklog store resolved from the item id is used.
 #: ``phase_start`` acquires a real ``flock`` before its mocked steps, so an
@@ -4365,12 +5308,85 @@ def _classify_concurrent_finish(
     entry["detail"] = (entry.get("detail") or "") + note
 
 
+def _prelock_full_suite_skip_reason(
+    parent_branch: str, gate_tree: dict[str, Any] | None
+) -> str | None:
+    """Why the pre-lock full-suite verdict is skipped, or ``None`` to run it.
+
+    Single source of truth shared by
+    :func:`resolve_prelock_full_suite_verdict` (which records the reason) and
+    ``phase_finish`` (which picks the finish gate's scope from
+    :func:`_prelock_full_suite_expected` — SA-0MXP8JKL6006U6W8). A divergence
+    would either run every full-suite command twice for one finish or run no
+    full-suite gate where the dev push is gated.
+
+    Returns one of ``branch_not_gated``, ``no_would_be_commit_tree``,
+    ``test_scope_skip``, or ``None`` when the full-suite verdict will be
+    resolved for the would-be-commit tree.
+    """
+    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
+        return "branch_not_gated"
+    if _merge_queue_mode():
+        # Merge-queue mode: the full suite is the batch lander's gate, run
+        # once against the merged result of the queue (SA-0MXP8JZKW001CBSW).
+        return "merge_queue_deferred"
+    tree = str((gate_tree or {}).get("tree") or "").strip()
+    if not gate_tree or gate_tree.get("available") is False or not tree:
+        return "no_would_be_commit_tree"
+    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
+        return "test_scope_skip"
+    return None
+
+
+def _prelock_full_suite_expected(parent_branch: str, worktree_path: str) -> bool:
+    """Pre-gate decision: will Step 3b resolve the full-suite verdict?
+
+    ``phase_finish`` must pick the finish gate's scope **before** the gate
+    runs (the would-be-commit tree it binds to comes from the gate itself).
+    This mirrors :func:`_prelock_full_suite_skip_reason` for every condition
+    decidable before the tree exists: gated parent branch, no
+    ``TEST_SCOPE_SKIP`` bypass, and a git work tree — outside one
+    ``run_gate_suite`` records ``available: False``, which resolves to
+    ``no_would_be_commit_tree``.
+    """
+    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
+        return False
+    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
+        return False
+    if _merge_queue_mode():
+        return False
+    return _is_git_worktree(worktree_path)
+
+
+def _gate_result_bound_to_tree(
+    result: dict[str, Any] | None, tree: str, worktree_path: str
+) -> bool:
+    """Whether a finish-gate result *is* the dev-push full-suite verdict.
+
+    Reuse is fail-closed (SA-0MXP8JKL6006U6W8): the result must be a
+    full-scope verdict recorded against *tree* by a suite that ran in
+    *worktree_path*, and never an interactive ``skip`` (which marks the
+    attempt green without any suite verdict). Anything else leaves the
+    resolver to execute the suite as before.
+    """
+    if not isinstance(result, dict) or not tree:
+        return False
+    if result.get("skipped"):
+        return False
+    if result.get("scope") != "full":
+        return False
+    if str(result.get("git_fingerprint") or "").strip() != tree:
+        return False
+    return str(result.get("tree") or "") == str(Path(worktree_path).resolve())
+
+
 def resolve_prelock_full_suite_verdict(
     worktree_path: str,
     gate_tree: dict[str, Any] | None,
     *,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     work_item_id: str | None = None,
+    reuse_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the dev-push full-suite verdict **before** the finish lock.
 
@@ -4409,11 +5425,17 @@ def resolve_prelock_full_suite_verdict(
             fingerprint the verdict is bound to.
         parent_branch: The branch ``finish`` pushes to. Only
             :data:`FULL_SUITE_GATE_BRANCHES` have a full-suite gate.
+        reuse_result: The finish gate's own result when that gate already ran
+            the full suite bound to this tree (``phase_finish`` picks
+            ``scope="full"`` for gated pushes — SA-0MXP8JKL6006U6W8). Reused
+            only when the provenance proves it is this tree's verdict;
+            otherwise the suite runs as before.
 
     Returns:
         A report entry recording whether a verdict was resolved, the tree it
-        is bound to, whether it was executed or served, how long it took, and
-        that no main-checkout lock was held while it ran.
+        is bound to, whether it was executed, served or reused from the finish
+        gate, how long it took, and that no main-checkout lock was held while
+        it ran.
     """
     tree = str((gate_tree or {}).get("tree") or "").strip()
     entry: dict[str, Any] = {
@@ -4424,18 +5446,20 @@ def resolve_prelock_full_suite_verdict(
         "lock_held": False,
         "success": None,
         "cached": False,
+        "reused": False,
         "seconds": 0.0,
     }
-    if parent_branch not in FULL_SUITE_GATE_BRANCHES:
-        entry["skipped_reason"] = "branch_not_gated"
+    skip_reason = _prelock_full_suite_skip_reason(parent_branch, gate_tree)
+    if skip_reason == "branch_not_gated":
+        entry["skipped_reason"] = skip_reason
         LOG.info(
             "Pre-lock full-suite verdict: skipped — pushes to %s are not "
             "gated by the dev-push full suite.",
             parent_branch,
         )
         return entry
-    if not gate_tree or gate_tree.get("available") is False or not tree:
-        entry["skipped_reason"] = "no_would_be_commit_tree"
+    if skip_reason == "no_would_be_commit_tree":
+        entry["skipped_reason"] = skip_reason
         LOG.warning(
             "Pre-lock full-suite verdict: skipped — no would-be-commit tree "
             "to bind it to (%s). The dev-push hook still runs the suite, but "
@@ -4443,8 +5467,8 @@ def resolve_prelock_full_suite_verdict(
             (gate_tree or {}).get("reason") or "tree unavailable",
         )
         return entry
-    if os.environ.get(ENV_TEST_SCOPE_SKIP) == "1":
-        entry["skipped_reason"] = "test_scope_skip"
+    if skip_reason == "test_scope_skip":
+        entry["skipped_reason"] = skip_reason
         LOG.warning(
             "%s=1 — the dev-push full-suite gate is bypassed, so finish does "
             "not pre-resolve a verdict for tree %s.",
@@ -4453,16 +5477,31 @@ def resolve_prelock_full_suite_verdict(
         )
         return entry
 
-    LOG.info(
-        "Resolving the dev-push full-suite verdict for tree %s before taking "
-        "the main-checkout lock (the pre-push hook will serve it)...",
-        tree,
-    )
+    reused = _gate_result_bound_to_tree(reuse_result, tree, worktree_path)
+    if reused:
+        LOG.info(
+            "Reusing the finish gate's full-suite verdict for tree %s — one "
+            "suite execution for this finish (the pre-push hook will serve "
+            "it from the cache)...",
+            tree,
+        )
+    else:
+        LOG.info(
+            "Resolving the dev-push full-suite verdict for tree %s before "
+            "taking the main-checkout lock (the pre-push hook will serve "
+            "it)...",
+            tree,
+        )
     started = time.monotonic()
-    result = run_tests(worktree_path, scope="full", fingerprint=tree)
+    result = (
+        reuse_result
+        if reused
+        else run_tests(worktree_path, scope="full", fingerprint=tree)
+    )
     entry.update(
         {
             "attempted": True,
+            "reused": bool(reused),
             "success": bool(result.get("success")),
             "cached": bool(result.get("cached", False)),
             "skipped": bool(result.get("skipped", False)),
@@ -4493,7 +5532,11 @@ def resolve_prelock_full_suite_verdict(
         "Pre-lock full-suite verdict for tree %s: %s (%s, %.1fs, no lock held)",
         tree,
         entry["verdict"],
-        "served from cache" if entry["cached"] else "executed",
+        (
+            "reused from the finish gate"
+            if entry.get("reused")
+            else ("served from cache" if entry["cached"] else "executed")
+        ),
         entry["seconds"],
     )
     return entry
@@ -4542,8 +5585,31 @@ def _prelock_full_suite_failure_message(
     )
 
 
+def _worktree_git_cwd(worktree_path: str, cwd: str | None = None) -> str | None:
+    """Return the git checkout *worktree_path* must be created in.
+
+    A cross-repo item's worktree lives under the delivering checkout, which is
+    not necessarily the process cwd. The path itself names the checkout: its
+    nearest existing ancestor resolves to a git working-tree root. When that
+    ancestor is not inside any repository (e.g. a synthetic temp path), return
+    ``None`` so ``run_cmd`` keeps the historical cwd behaviour.
+    """
+    if cwd:
+        return cwd
+    probe = _nearest_existing_dir(Path(worktree_path).expanduser())
+    if probe is None:
+        return None
+    root = _get_repo_root(str(probe))
+    if root and _is_working_tree_root(root):
+        return root
+    return None
+
+
 def git_worktree_add(
-    branch: str, worktree_path: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+    branch: str,
+    worktree_path: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+    cwd: str | None = None,
 ) -> bool:
     """Create a new git worktree from a parent branch.
 
@@ -4555,19 +5621,24 @@ def git_worktree_add(
             (``refs/remotes/origin/dev``). ``--track`` still records
             ``branch.<new>.merge = refs/heads/<parent>``, so ``finish``'s
             push-to-``dev`` path is unchanged.
+        cwd: Optional repository root to run git in (defaults to the checkout
+            containing *worktree_path*, else the process cwd).
 
     Returns:
         True if the worktree was created.
     """
     result = run_cmd(
         ["git", "worktree", "add", "--track", "-b", branch, worktree_path, parent_branch],
+        cwd=_worktree_git_cwd(worktree_path, cwd),
         check=False,
         timeout=120,
     )
     return result.returncode == 0
 
 
-def git_worktree_attach(branch: str, worktree_path: str) -> bool:
+def git_worktree_attach(
+    branch: str, worktree_path: str, cwd: str | None = None
+) -> bool:
     """Create a worktree by attaching an **existing** branch.
 
     Unlike :func:`git_worktree_add` this never passes ``-b``, so the branch
@@ -4579,12 +5650,15 @@ def git_worktree_attach(branch: str, worktree_path: str) -> bool:
     Args:
         branch: Name of the existing local branch.
         worktree_path: Path for the worktree directory.
+        cwd: Optional repository root to run git in (defaults to the checkout
+            containing *worktree_path*, else the process cwd).
 
     Returns:
         True if the worktree was created.
     """
     result = run_cmd(
         ["git", "worktree", "add", worktree_path, branch],
+        cwd=_worktree_git_cwd(worktree_path, cwd),
         check=False,
         timeout=120,
     )
@@ -6274,15 +7348,31 @@ class PushNonFastForwardError(RuntimeError):
 
     Carries commit_hash, branch, and remote stderr so the caller can rebase
     the feature branch onto origin/dev and retry the push.
+
+    ``rebased_commit`` (optional, default ``None``) carries the post-rebase
+    commit hash when a *recovery retry* push is itself rejected as
+    non-fast-forward: ``_recover_non_fast_forward_push`` sets it on the
+    re-raised exception so ``phase_finish`` can advance its ``commit_hash``
+    to the rebased HEAD before the next round's subject guard and push
+    (SA-0MX3CWJ90001KH2O). Every original raise site leaves it ``None``.
+    Regression: ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+    and ``test_phase_finish_advances_commit_hash_from_a_recovery_rejection``
+    in ``skill/implement/tests/test_finish_push_robustness.py``.
     """
 
     def __init__(
-        self, commit_hash: str, branch: str, stderr: str, rebase_cmd: str,
+        self,
+        commit_hash: str,
+        branch: str,
+        stderr: str,
+        rebase_cmd: str,
+        rebased_commit: str | None = None,
     ) -> None:
         self.commit_hash = commit_hash
         self.branch = branch
         self.stderr = stderr
         self.rebase_cmd = rebase_cmd
+        self.rebased_commit = rebased_commit
         super().__init__(
             f"Push to dev failed (non-fast-forward): {stderr}. "
             f"Commit {commit_hash} on branch {branch}. "
@@ -6359,6 +7449,25 @@ class PushTransportExhaustedError(RuntimeError):
             f"{branch} is local. This is an infrastructure condition, not a "
             f"content rejection — re-running finish retries automatically."
         )
+
+
+class MergeQueueEnqueued(Exception):
+    """Finish deferred landing to the serialised merge queue.
+
+    Raised after the item's commit is enqueued so the enclosing
+    ``StatusLifecycle`` restores the item's current status (in-progress) and
+    releases the claim, and the outer handler returns a success report without
+    pushing, marking ``in_review`` or removing the worktree
+    (SA-0MXP8JZKW001CBSW). The queue lander later gates the merged batch and
+    performs the terminal transition.
+    """
+
+    def __init__(self, entry: dict[str, Any], report_entry: dict[str, Any]) -> None:
+        super().__init__(
+            f"Enqueued {entry.get('item_id')} for merge-queue landing"
+        )
+        self.entry = entry
+        self.report_entry = report_entry
 
 
 class PushSubjectMismatchError(RuntimeError):
@@ -6454,6 +7563,263 @@ def _kill_process_group(pid: int) -> None:
         pass
 
 
+#: Live dev-push children owned by this process (SA-0MX4SKIZG003082B).
+#:
+#: ``git_push_to_dev`` spawns its ``git push`` child in its own session /
+#: process group so a timeout can kill the whole pre-push hook tree
+#: (``run_tests.py`` and its children). That detachment must never let the
+#: child *outlive the finish*: a killed or aborted finish would otherwise
+#: leave the push orphaned to PID 1, running the full suite against a worktree
+#: whose finish already exited (the 2026-11-20 incident). Each child is
+#: registered for exactly the window it is in flight, and every exit path —
+#: ``git_push_to_dev`` returning/raising, ``phase_finish`` returning/raising,
+#: the SIGINT/SIGTERM cleanup, interpreter exit (``atexit``) and a SIGKILLed
+#: finish (``PR_SET_PDEATHSIG`` plus the push child's group-killing guardian) —
+#: terminates and reaps whatever is still registered.
+_live_push_children: list[Any] = []
+
+#: Seconds to wait for a terminated dev-push child to be reaped before
+#: escalating from a process-group SIGKILL to the direct child handle.
+PUSH_CHILD_REAP_TIMEOUT = 10
+
+
+def _register_live_push_child(proc: Any) -> None:
+    """Track an in-flight dev-push child so it can never become an orphan."""
+    _live_push_children.append(proc)
+
+
+def _unregister_live_push_child(proc: Any) -> None:
+    """Stop tracking *proc* (it exited, or has just been terminated)."""
+    try:
+        _live_push_children.remove(proc)
+    except ValueError:
+        pass
+
+
+def _live_push_child_count() -> int:
+    """Number of dev-push children still registered (diagnostics/tests)."""
+    return len(_live_push_children)
+
+
+def _terminate_push_child(proc: Any, reason: str = "finish exit") -> bool:
+    """Terminate and reap one dev-push child unless it has already exited.
+
+    The child is spawned in its own session, so killing its process group
+    also reaps the pre-push hook's ``run_tests.py`` tree. The handle is always
+    unregistered, whether or not it was still alive.
+
+    Args:
+        proc: The ``subprocess.Popen`` handle (or a test double).
+        reason: Human-readable cause, logged for the audit trail.
+
+    Returns:
+        True when a live child was signalled, False when it had already exited
+        or could not be inspected.
+    """
+    try:
+        if getattr(proc, "returncode", None) is not None:
+            return False
+        poll = getattr(proc, "poll", None)
+        try:
+            if callable(poll) and poll() is not None:
+                return False
+        except Exception:  # noqa: BLE001 - a failing poll must not force a kill
+            return False
+        pid = getattr(proc, "pid", None)
+        if pid:
+            LOG.warning(
+                "Terminating live dev-push child pid=%s (%s): an orphaned "
+                "push must never outlive its finish.",
+                pid,
+                reason,
+            )
+            _kill_process_group(pid)
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=PUSH_CHILD_REAP_TIMEOUT)
+            except TypeError:
+                # Test doubles whose ``wait`` takes no timeout argument.
+                wait()
+            except subprocess.TimeoutExpired:
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                        wait(timeout=PUSH_CHILD_REAP_TIMEOUT)
+                    except Exception:  # noqa: BLE001 - best effort
+                        LOG.error(
+                            "Dev-push child pid=%s did not exit after "
+                            "SIGKILL (%s).",
+                            pid,
+                            reason,
+                        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - cleanup must never raise
+        LOG.error("Failed to terminate dev-push child (%s): %s", reason, exc)
+        return False
+    finally:
+        _unregister_live_push_child(proc)
+
+
+def _terminate_live_push_children(reason: str) -> int:
+    """Terminate and reap every registered dev-push child.
+
+    Called from ``phase_finish``'s exit and the SIGINT/SIGTERM cleanup so no
+    dev-push child survives the finish that spawned it
+    (SA-0MX4SKIZG003082B).
+
+    Args:
+        reason: Human-readable cause for the log line.
+
+    Returns:
+        The number of children that were still alive and signalled.
+    """
+    terminated = 0
+    # Snapshot: ``_terminate_push_child`` unregisters each handle in its
+    # ``finally``, so iterating the live list would skip every other child.
+    for proc in tuple(_live_push_children):
+        if _terminate_push_child(proc, reason):
+            terminated += 1
+    if terminated:
+        LOG.warning(
+            "Terminated %d live dev-push child(ren) (%s).",
+            terminated,
+            reason,
+        )
+    return terminated
+
+
+#: ``prctl`` from libc, resolved once at import so the fork-safe preexec hook
+#: below never loads a shared library after ``fork``. ``None`` where the
+#: parent-death signal is unavailable (non-Linux).
+_PRCTL: Any = None
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+
+        _LIBC = ctypes.CDLL(None)
+        _prctl = _LIBC.prctl
+        _prctl.argtypes = [  # type: ignore[attr-defined]
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        _prctl.restype = ctypes.c_int  # type: ignore[attr-defined]
+        _PRCTL = _prctl
+    except Exception:  # noqa: BLE001 - fail-open: the registry sweep still covers
+        _PRCTL = None
+
+#: ``PR_SET_PDEATHSIG`` — arm the kernel to signal this process when its
+#: parent dies (Linux).
+_PR_SET_PDEATHSIG = 1
+
+#: Guardian program forked into the push child's session. It watches its
+#: parent (the ``git push`` child) and kills the whole process group when that
+#: parent dies, so the pre-push hook's ``run_tests.py`` tree dies with it too —
+#: a parent-death signal is cleared across ``fork``, so signalling ``git push``
+#: alone would still leave its hook orphaned to PID 1.
+_PUSH_GUARDIAN_SCRIPT = """
+import ctypes, os, signal, sys, time
+parent_pid, pgid = int(sys.argv[1]), int(sys.argv[2])
+def _kill_group():
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+def _on_parent_death(_signum, _frame):
+    _kill_group()
+    os._exit(0)
+signal.signal(signal.SIGTERM, _on_parent_death)
+try:
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
+except Exception:
+    pass
+if os.getppid() != parent_pid:
+    _on_parent_death(0, None)
+while True:
+    if os.getppid() != parent_pid:
+        _on_parent_death(0, None)
+    time.sleep(0.25)
+"""
+
+
+def _spawn_push_guardian(parent_pid: int, pgid: int) -> None:
+    """Fork a group-killing guardian into the push child (POSIX only).
+
+    Called from the fork-safe preexec hook of the push child: the guardian is
+    a child of the push process inside the same process group, and kills that
+    group when the push process dies — including when *finish* is SIGKILLed
+    (the kernel turns that into the push child's parent-death signal).
+    """
+    try:
+        pid = os.fork()
+    except OSError:
+        return
+    if pid != 0:
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            try:
+                os.dup2(devnull, fd)
+            except OSError:
+                pass
+        if devnull > 2:
+            os.close(devnull)
+        os.execv(
+            sys.executable,
+            [
+                sys.executable,
+                "-c",
+                _PUSH_GUARDIAN_SCRIPT,
+                str(parent_pid),
+                str(pgid),
+            ],
+        )
+    except Exception:  # noqa: BLE001, S110 - a guardian failure must not break exec
+        pass
+    os._exit(0)
+
+
+def _push_child_preexec(parent_pid: int) -> Callable[[], None]:
+    """Build the fork-safe preexec hook for a dev-push child.
+
+    Arms ``PR_SET_PDEATHSIG`` on the child so a ``finish`` killed with SIGKILL
+    — which no ``finally`` or signal handler runs for — still takes its push
+    child with it, then forks a guardian that kills the child's process group
+    (the whole pre-push ``run_tests.py`` tree) once the push child is gone
+    (SA-0MX4SKIZG003082B AC2).
+    """
+
+    def _preexec() -> None:
+        prctl = _PRCTL
+        if prctl is not None:
+            try:
+                prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+            except Exception:  # noqa: BLE001, S110 - the guardian poll still covers
+                pass
+        # Race guard: the parent may have died before the signal was armed.
+        if os.getppid() != parent_pid:
+            os._exit(1)
+        _spawn_push_guardian(os.getpid(), os.getpgrp())
+
+    return _preexec
+
+
+def _atexit_terminate_push_children() -> None:
+    """Interpreter-exit sweep for any registered dev-push child."""
+    try:
+        _terminate_live_push_children("interpreter exit")
+    except Exception:  # noqa: BLE001, S110 - atexit handlers must never raise
+        pass
+
+
+atexit.register(_atexit_terminate_push_children)
+
+
 #: The remote every framework push resolves through (SA-0MVX35ABT000I1PD AC1).
 #:
 #: Framework pushes ALWAYS use the configured remote **name** — never a path
@@ -6524,6 +7890,55 @@ def _resolve_commit_change_set_fingerprint(
     return state["fingerprint"] if state else None
 
 
+def _full_suite_cache_entry(
+    cwd: str, commit_hash: str | None = None
+) -> dict[str, Any] | None:
+    """First valid full-suite cache entry for *cwd*'s git state (read-only).
+
+    Shares :func:`_full_suite_cache_present`'s query order: tree-keyed first,
+    then the change-set key (a rebased push served for its identical patch),
+    then the legacy loose-worktree key. Fail-soft: evidence plumbing never
+    decides a push's outcome, so a resolution or query failure is a miss.
+    """
+    try:
+        commands = _resolve_full_suite_commands(cwd) or []
+    except Exception:  # noqa: BLE001 - evidence must never break a push
+        return None
+    if not commands:
+        return None
+    tree = _resolve_commit_tree(cwd, commit_hash)
+    change_set = (
+        _resolve_commit_change_set_fingerprint(cwd, commit_hash)
+        if tree is not None
+        else None
+    )
+    for command in commands:
+        try:
+            entry = None
+            if tree is not None:
+                entry = query_cached(
+                    command,
+                    cwd=cwd,
+                    fingerprint=tree,
+                    fingerprint_kind=FINGERPRINT_KIND_TREE,
+                )
+            if entry is None and change_set is not None:
+                entry = query_cached(
+                    command,
+                    cwd=cwd,
+                    fingerprint=change_set,
+                    fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
+                )
+            if entry is None:
+                entry = query_cached(command, cwd=cwd)
+            if entry is not None:
+                return entry
+        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
+            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
+            continue
+    return None
+
+
 def _full_suite_cache_present(
     cwd: str, commit_hash: str | None = None
 ) -> bool:
@@ -6544,40 +7959,7 @@ def _full_suite_cache_present(
     historical loose-worktree query is kept as a fallback so legacy entries
     and pre-tree-keying repos still report evidence.
     """
-    try:
-        commands = _resolve_full_suite_commands(cwd) or []
-    except Exception:  # noqa: BLE001 - evidence must never break a push
-        return False
-    if not commands:
-        return False
-    tree = _resolve_commit_tree(cwd, commit_hash)
-    change_set = (
-        _resolve_commit_change_set_fingerprint(cwd, commit_hash)
-        if tree is not None
-        else None
-    )
-    for command in commands:
-        try:
-            if tree is not None and query_cached(
-                command,
-                cwd=cwd,
-                fingerprint=tree,
-                fingerprint_kind=FINGERPRINT_KIND_TREE,
-            ) is not None:
-                return True
-            if change_set is not None and query_cached(
-                command,
-                cwd=cwd,
-                fingerprint=change_set,
-                fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
-            ) is not None:
-                return True
-            if query_cached(command, cwd=cwd) is not None:
-                return True
-        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
-            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
-            continue
-    return False
+    return _full_suite_cache_entry(cwd, commit_hash) is not None
 
 
 def _dev_push_gate_evidence(
@@ -6597,13 +7979,22 @@ def _dev_push_gate_evidence(
     * still none after a successful push → ``no-evidence`` (warned — never
       silently reported as green).
 
+    When an entry exists its provenance is carried too: ``fingerprint_kind``
+    (``tree`` / ``change_set``), ``verdict_origin`` (empty for a directly
+    measured verdict, ``change_set_reuse`` for an inherited mirror) and the
+    recorded ``change_set_base_commit`` / ``change_set_base_tree`` /
+    ``change_set_target_tree`` / ``measured_tree`` — so a recovered rebase
+    push records which trees its reused verdict was measured between
+    (SA-0MXP8JWJN002T3XA AC1).
+
     Args:
         cwd: The push cwd (the pushed tree).
         commit_hash: The pushed commit (short or full).
         before_present: Whether a valid full-suite entry existed pre-push.
 
     Returns:
-        Dict with ``root``, ``head``, ``pushed``, ``tree`` and ``full_suite``.
+        Dict with ``root``, ``head``, ``pushed``, ``tree`` and ``full_suite``
+        (plus the entry provenance when an entry exists).
     """
     root = str(Path(cwd).resolve())
     head = _resolve_full_commit(cwd, "HEAD") or "unknown"
@@ -6611,7 +8002,8 @@ def _dev_push_gate_evidence(
         _resolve_full_commit(cwd, commit_hash) if commit_hash else None
     ) or (commit_hash or "unknown")
     tree = _resolve_commit_tree(cwd, commit_hash)
-    after_present = _full_suite_cache_present(cwd, commit_hash)
+    entry = _full_suite_cache_entry(cwd, commit_hash)
+    after_present = entry is not None
     if before_present:
         classification = "cached"
     elif after_present:
@@ -6625,6 +8017,21 @@ def _dev_push_gate_evidence(
         "tree": tree,
         "full_suite": classification,
     }
+    if entry is not None:
+        evidence.update(
+            {
+                "fingerprint_kind": entry.get("fingerprint_kind", ""),
+                "verdict_origin": entry.get("verdict_origin", ""),
+                "measured_tree": entry.get("measured_tree", ""),
+                "change_set_base_commit": entry.get(
+                    "change_set_base_commit", ""
+                ),
+                "change_set_base_tree": entry.get("change_set_base_tree", ""),
+                "change_set_target_tree": entry.get(
+                    "change_set_target_tree", ""
+                ),
+            }
+        )
     line = (
         f"dev-push gate evidence: root={root} head={head} "
         f"pushed={pushed} full-suite={classification}"
@@ -6659,6 +8066,15 @@ def _post_push_verification_commands(cwd: str) -> tuple[list[str], str]:
     second) without executing anything, so the verification step can query
     the cache for exactly the command the dev-push gate ran.
 
+    This is the **fallback** resolution only. The authority is the gate's own
+    record: when the dev-push gate recorded the command list it resolved for
+    the pushed tree (:func:`test_cache.record_gate_command_list`,
+    RISE-0MXZN8I2D00025J1),
+    :func:`_resolve_post_push_verification` checks exactly that recorded list
+    instead of this re-resolution, so a pinned profile whose convention
+    detection would diverge never produces phantom ``missing`` commands. An
+    absent record keeps this resolution; an expired one refuses.
+
     Args:
         cwd: The pushed-commit checkout (the worktree).
 
@@ -6691,6 +8107,52 @@ def _post_push_verification_commands(cwd: str) -> tuple[list[str], str]:
     if tooling is None:
         return [], "no full-suite command detected"
     return [], f"legacy tooling {tooling!r} has no canonical full-suite command"
+
+
+def _resolve_gate_command_record(
+    worktree_path: str, repo_root: str, tree: str | None, change_set: str | None
+) -> dict[str, Any] | None:
+    """The gate's recorded command-list record for the pushed tree, or None.
+
+    The dev-push gate records the full-suite command list it resolved under
+    the tree (and change-set) keys its verdicts are bound to
+    (:func:`test_cache.record_gate_command_list`, RISE-0MXZN8I2D00025J1).
+    This reads that record — the tree key first, then the change-set key,
+    each checked in the worktree that holds the pushed commit and the main
+    checkout's cache mirror — so verification can check the exact command
+    list the gate measured instead of a re-resolved set that may have
+    diverged (e.g. a pinned pytest-only full profile whose convention
+    detection would append node commands the gate never ran).
+
+    An **expired** record is returned as-is (``expired=True``): callers must
+    fail closed on it rather than treat it as absent, so a stale recording
+    never degrades silently into a re-resolved (possibly green) verdict.
+    Only a genuinely absent/corrupt record returns None (legacy fallback).
+    """
+    keys: list[tuple[str, str]] = []
+    if tree is not None:
+        keys.append((tree, FINGERPRINT_KIND_TREE))
+    if change_set is not None:
+        keys.append((change_set, FINGERPRINT_KIND_CHANGE_SET))
+    for fingerprint, kind in keys:
+        for cwd in (worktree_path, repo_root):
+            try:
+                record = query_gate_command_list(
+                    fingerprint, cwd=cwd, fingerprint_kind=kind
+                )
+            except Exception as exc:  # noqa: BLE001 - a broken record is a miss
+                LOG.warning(
+                    "Post-push verification: gate command-list query failed "
+                    "for %s %s in %s (%s)",
+                    kind,
+                    fingerprint,
+                    cwd,
+                    exc,
+                )
+                continue
+            if record is not None:
+                return record
+    return None
 
 
 def _resolve_post_push_verification(
@@ -6728,6 +8190,16 @@ def _resolve_post_push_verification(
     ``fingerprint_kind``/``change_set_target_tree``/``verdict_origin`` are
     reported in the entry record, so the evidence states which tree it was
     actually measured on).
+
+    **Gate command-list authority** (RISE-0MXZN8I2D00025J1): when the
+    dev-push gate recorded the full-suite command list it resolved for the
+    pushed tree (or the identical change set), that record — not this
+    function's own re-resolution — is the command list checked. A pinned
+    pytest-only full profile therefore verifies as green on exactly the
+    commands the gate ran, instead of being refused for entries the gate
+    never produced. An expired recording refuses (``missing``): it is never
+    silently replaced by a re-resolved list, so a stale record can never
+    become a silent green.
 
     Verdict vocabulary:
 
@@ -6776,11 +8248,50 @@ def _resolve_post_push_verification(
         "checked_at": datetime.now(UTC).isoformat(),
         "cache_roots": [worktree_path, repo_root],
     }
+
+    # Gate command-list authority (RISE-0MXZN8I2D00025J1): when the dev-push
+    # gate recorded the full-suite command list it actually resolved for this
+    # tree (or the identical change set), verify exactly that list — never a
+    # re-resolved set that may have diverged from what the gate measured.
+    # An expired recording is refused (fail closed), never silently replaced
+    # by re-resolution; an absent recording keeps the historical resolution.
+    gate_record = _resolve_gate_command_record(
+        worktree_path, repo_root, tree, change_set
+    )
+    if gate_record is not None:
+        if gate_record.get("expired"):
+            reason = (
+                "the gate's recorded full-suite command list for the pushed "
+                "tree is expired — refusing instead of re-resolving (fail "
+                "closed); re-run the full-suite gate to refresh it"
+            )
+            verification["reason"] = reason
+            verification["verdict"] = POST_PUSH_VERDICT_MISSING
+            verification["success"] = False
+            LOG.warning("Post-push verification: %s", reason)
+            return verification
+        recorded_commands = gate_record.get("commands") or []
+        if recorded_commands:
+            commands = list(recorded_commands)
+            reason = ""
+            verification["commands"] = commands
+            verification["reason"] = reason
+
     if not commands:
         LOG.info("Post-push verification: not applicable (%s)", reason)
         return verification
 
     verdicts: list[str] = []
+    # The pushed commit's change-set state, used to re-verify any inherited
+    # (change-set or tree-mirror) verdict before it may finalise the run
+    # (SA-0MXP8JWJN002T3XA AC2: fail closed unless the proof still holds).
+    change_set_state = (
+        compute_change_set_state(
+            worktree_path, target_tree=tree, base_ref="origin/dev"
+        )
+        if tree
+        else None
+    )
     for command in commands:
         entry: dict[str, Any] | None = None
         cached_at: str | None = None
@@ -6816,6 +8327,25 @@ def _resolve_post_push_verification(
                     exc,
                 )
                 entry = None
+            if entry is not None and (
+                entry.get("fingerprint_kind") == FINGERPRINT_KIND_CHANGE_SET
+                or entry.get("verdict_origin") == "change_set_reuse"
+            ):
+                refusal = change_set_reuse_refusal(
+                    worktree_path,
+                    change_set_state,
+                    entry,
+                    command=command,
+                )
+                if refusal is not None:
+                    LOG.warning(
+                        "Post-push verification: refusing inherited "
+                        "change-set verdict for %s (%s) — the pushed tree "
+                        "is not provably covered by the recorded verdict",
+                        command,
+                        refusal,
+                    )
+                    entry = None
             if entry is not None:
                 cached_at = cwd
                 break
@@ -6857,7 +8387,9 @@ def _resolve_post_push_verification(
         )
 
     # Red wins over missing (a real failure is more actionable than a gap),
-    # and green requires every command to be green.
+    # and green requires every command to be green. This aggregate is a
+    # reporting verdict only: triage routing is decided on the **entries**, not
+    # on this aggregate (SA-0MX2HBO4E009UWGO).
     if POST_PUSH_VERDICT_RED in verdicts:
         verdict = POST_PUSH_VERDICT_RED
     elif POST_PUSH_VERDICT_MISSING in verdicts:
@@ -6884,7 +8416,9 @@ def _post_push_failure_test_name(verification: dict[str, Any]) -> str:
 
     A red entry carries the failing suite's output, so the first ``FAILED``/
     ``✕`` line names the real test; a missing entry has no failing test and is
-    named after the verification itself.
+    named after the verification itself. For a mixed verification (red +
+    missing entries) the red entry always wins, so the cache gap is never the
+    failure signature (SA-0MX2HBO4E009UWGO AC2).
     """
     for entry in verification.get("entries") or []:
         if entry.get("verdict") != POST_PUSH_VERDICT_RED:
@@ -6908,9 +8442,25 @@ def _route_post_push_failure_to_triage(
     Fail-soft by design: a triage hiccup must never mask the verification
     refusal that is being reported. The helper is the skill's canonical
     ``check_or_create.py``, so an existing matching item is enhanced instead of
-    duplicated. A ``verdict=missing`` refusal is routed as a gate/cache
-    artefact (category ``gate_artefact``); a ``verdict=red`` refusal keeps the
-    critical test-failure routing (SA-0MWOTZ17K005RH8P).
+    duplicated.
+
+    **Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
+    aggregate verdict is computed "red wins over missing", so a verification
+    carrying both a red entry and a missing entry aggregates to ``red`` and an
+    aggregate-keyed decision could file a critical test-failure item around
+    the cache gap. This function therefore routes on the verification's
+    **entries**:
+
+    * any ``red`` entry — a genuine regression — is a ``test_failure``
+      (critical, naming the red entry's failing test, blocking the reporting
+      work item via ``parent_work_item_id``); any cache-gap entries in the same
+      verification are forwarded as ``supporting_evidence`` only, never as the
+      signature;
+    * no ``red`` entry (aggregate ``missing`` or any mixed state without a
+      ``red`` entry) is a gate/cache artefact: category ``gate_artefact``
+      (``[gate-artefact]``, high, agent-satisfiable ACs) attached
+      ``discovered-from`` the reporting item — never as a blocking child of it
+      (SA-0MWOTZ17K005RH8P, SA-0MX2HBO4E009UWGO AC3).
     """
     excerpt_parts: list[str] = []
     stack_trace = ""
@@ -6930,17 +8480,35 @@ def _route_post_push_failure_to_triage(
         "stack_trace": stack_trace,
         "commit_hash": commit_hash,
     }
-    # A ``verdict=missing`` refusal is a gate/cache artefact, not a failing
-    # test: the triage helper must file it as a ``[gate-artefact]`` item with
-    # agent-satisfiable ACs instead of a critical ``[test-failure]`` item whose
-    # "the test passes" criteria no agent can meet (SA-0MWOTZ17K005RH8P). A
-    # ``verdict=red`` refusal keeps the critical test-failure routing and blocks
-    # the reporting work item on the created/found item.
-    if verification.get("verdict") == POST_PUSH_VERDICT_MISSING:
-        payload["category"] = "gate_artefact"
-    else:
+    # Entry-level routing wins over the aggregate (SA-0MX2HBO4E009UWGO): a
+    # verification with no ``red`` entry is a gate/cache artefact, regardless
+    # of how the aggregate was computed; a verification with a ``red`` entry is
+    # a genuine regression (critical, blocking) and the cache gap is evidence
+    # only. See the docstring for the full rule.
+    entries = verification.get("entries") or []
+    has_red_entry = any(
+        entry.get("verdict") == POST_PUSH_VERDICT_RED for entry in entries
+    )
+    if has_red_entry:
         payload["category"] = "test_failure"
         payload["parent_work_item_id"] = work_item_id
+        cache_gaps = [
+            f"No valid full-suite cache entry for: {entry.get('command')}"
+            for entry in entries
+            if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+        ]
+        if cache_gaps:
+            # Mixed verification: the cache gap is supporting evidence only —
+            # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
+            payload["supporting_evidence"] = cache_gaps
+    else:
+        payload["category"] = "gate_artefact"
+        # Attach ``discovered-from`` the reporting item instead of parenting it:
+        # a blocking child of a feature child surfaces to ``phase_parent`` as
+        # an epic grandchild and gets offered to the driver as the next child
+        # (SA-0MX2HBO4E009UWGO AC3).
+        if work_item_id:
+            payload["discovered_from_work_item_id"] = work_item_id
     # A verification that observed a moving checkout is a mixed-tree verdict:
     # forward the explicit signal so the triage helper suppresses it instead
     # of minting a phantom critical item (WL-0MVSPZ1FH000RWET AC3). The
@@ -7716,21 +9284,38 @@ def git_push_to_dev(
             child_env["GIT_SSH_COMMAND"] = _ssh_keepalive_command(
                 os.environ.get("GIT_SSH_COMMAND")
             )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "start_new_session": True,  # new process group
+                "env": child_env,
+            }
+            if os.name == "posix":
+                # The detached session stays tied to this finish's lifetime: a
+                # parent-death signal on the child (kernel-delivered even when
+                # finish is SIGKILLed) plus a group-killing guardian for the
+                # pre-push hook tree (SA-0MX4SKIZG003082B AC2).
+                popen_kwargs["preexec_fn"] = _push_child_preexec(os.getpid())
             proc = subprocess.Popen(
                 ["git", "push", PUSH_REMOTE_NAME, f"{branch}:refs/heads/dev"],
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,  # new process group
-                env=child_env,
+                **popen_kwargs,
             )
+            # Registered for the in-flight window only: every exit from this
+            # block terminates (or has already awaited) the child, so a
+            # detached push can never outlive the finish that spawned it
+            # (SA-0MX4SKIZG003082B).
+            _register_live_push_child(proc)
             try:
                 _stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 # Kill the entire process group so orphaned hook children don't
                 # survive and deadlock subsequent push attempts.
-                _kill_process_group(proc.pid)
-                proc.wait()
+                try:
+                    _kill_process_group(proc.pid)
+                    proc.wait()
+                finally:
+                    _unregister_live_push_child(proc)
                 LOG.error(
                     "git push to dev timed out after %d s (pre-push hook still "
                     "running).",
@@ -7741,6 +9326,18 @@ def git_push_to_dev(
                 raise PushTimeoutError(
                     commit_hash or "unknown", branch, timeout,
                 ) from None
+            except BaseException:
+                # Any other interruption (an unexpected exception, or a
+                # KeyboardInterrupt raised instead of the signal handler)
+                # must not leave the detached push child running the pre-push
+                # full suite against a worktree whose finish is aborting
+                # (SA-0MX4SKIZG003082B). The signal handler covers SIGINT/
+                # SIGTERM itself; this is the in-process backstop.
+                _terminate_push_child(proc, "git_push_to_dev aborted")
+                raise
+            # The child has exited and been reaped by ``communicate``; it is
+            # no longer in flight.
+            _unregister_live_push_child(proc)
             stderr_str = stderr.decode(errors="replace").strip()
             if proc.returncode == 0:
                 # Success: surface the pre-push hook's output (AC3). It was
@@ -8836,6 +10433,43 @@ def _run_shared_build(command: list[str], cwd: Path) -> Any:
     )
 
 
+def _shared_build_cache_key(cwd: str) -> str | None:
+    """Content-addressed key for the shared-package build at *cwd*, or ``None``.
+
+    Fail-closed: when the inputs or toolchain cannot be resolved (or the
+    shared-package layout is absent) the cache is not applicable and the
+    caller builds normally.
+    """
+    try:
+        computed = build_cache.compute_input_hash(cwd)
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning(
+            "Build cache: input hash failed (%s); building without cache.", exc
+        )
+        return None
+    if not computed:
+        return None
+    return str(computed.get("key") or "") or None
+
+
+def _restore_shared_build_cache(cwd: str, key: str) -> bool:
+    """Restore *key*'s cached ``packages/shared/dist`` into *cwd* (best-effort)."""
+    try:
+        return build_cache.restore(cwd, key)
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning("Build cache: restore of %s failed (%s).", key, exc)
+        return False
+
+
+def _store_shared_build_cache(cwd: str, key: str) -> bool:
+    """Publish *cwd*'s built ``packages/shared/dist`` under *key*."""
+    try:
+        return build_cache.store(cwd, key) is not None
+    except Exception as exc:  # noqa: BLE001 - cache plumbing never fails a build
+        LOG.warning("Build cache: store of %s failed (%s).", key, exc)
+        return False
+
+
 def _ensure_shared_build(
     worktree_path: str, repo_root: str | None, resolution: dict[str, Any]
 ) -> dict[str, Any]:
@@ -8909,6 +10543,38 @@ def _ensure_shared_build(
         )
         return block
 
+    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): a hit is
+    # served only for a complete entry whose key equals the recomputed inputs;
+    # any miss/corruption falls through to the real build (fail-closed).
+    cache_key = _shared_build_cache_key(str(wt))
+    if cache_key and _restore_shared_build_cache(str(wt), cache_key):
+        # Re-check freshness after restore (SA-0MXSN3CJA005IX8K): restore
+        # stamps the restored subtree with the restore time, but clock skew
+        # (e.g. sources carrying future mtimes) can still leave the dist
+        # looking stale — fail closed to the real build instead of reporting
+        # a cache hit the shared-dist preflight would reject.
+        restored = _shared_dist_freshness(shared_dir)
+        if restored["fresh"]:
+            block["action"] = "cache_hit"
+            block["skipped"] = True
+            block["reason"] = "build_cache_hit"
+            block["cache_key"] = cache_key
+            block["dist_mtime"] = restored["dist_mtime"]
+            block["message"] = (
+                f"Restored {SHARED_WORKSPACE_PACKAGE_NAME} dist from the "
+                f"content-addressed build cache (key={cache_key}) — no rebuild."
+            )
+            return block
+        LOG.warning(
+            "Build cache: restored %s dist is still %s (key=%s); "
+            "falling through to a real build.",
+            SHARED_WORKSPACE_PACKAGE_NAME,
+            restored["reason"],
+            cache_key,
+        )
+    if cache_key:
+        block["cache_key"] = cache_key
+
     command = _shared_build_command(wt, shared_dir)
     if command is None:
         block["action"] = "no_build_script"
@@ -8924,15 +10590,25 @@ def _ensure_shared_build(
         result = _run_shared_build(command, build_cwd)
         returncode = int(result.returncode)
         stderr = (result.stderr or "").strip()
-    except Exception as exc:  # pragma: no cover - defensive
+    except (OSError, subprocess.SubprocessError) as exc:
+        # _run_shared_build -> run_cmd -> subprocess.run(check=False,
+        # timeout=300): OSError covers a missing/unexecutable npm
+        # (FileNotFoundError/PermissionError); SubprocessError covers
+        # TimeoutExpired and other subprocess failures.
         returncode = 1
         stderr = str(exc)
     if returncode == 0:
         block["action"] = "built"
+        # Refresh the reported mtime so a fall-through rebuild (or a stale
+        # cache-restore attempt) reports the freshly built dist, not the
+        # pre-build value.
+        block["dist_mtime"] = _newest_mtime(shared_dir / "dist")
         block["message"] = (
             f"Built {SHARED_WORKSPACE_PACKAGE_NAME} "
             f"({freshness['reason']})."
         )
+        if cache_key and _shared_build_cache_key(str(wt)) == cache_key:
+            block["cache_stored"] = _store_shared_build_cache(str(wt), cache_key)
         return block
 
     block["action"] = "failed"
@@ -9153,11 +10829,15 @@ def _submodule_sync_diagnostic(entry: dict[str, Any]) -> str:
         Multi-line, human-readable diagnostic text.
     """
     lines = [
-        "Submodule composition mismatch in worktree "
-        f"{entry.get('worktree_path')} (reason: {entry.get('reason')}).",
-        "A full-suite run measures the submodule *checkout*, not the gitlink, "
-        "so a mismatch reds the suite against code this tree does not "
-        "record. No local work is ever discarded by the re-sync.",
+        (
+            "Submodule composition mismatch in worktree "
+            f"{entry.get('worktree_path')} (reason: {entry.get('reason')})."
+        ),
+        (
+            "A full-suite run measures the submodule *checkout*, not the gitlink, "
+            "so a mismatch reds the suite against code this tree does not "
+            "record. No local work is ever discarded by the re-sync."
+        ),
     ]
     for item in entry.get("resynced") or []:
         lines.append(
@@ -10462,6 +12142,19 @@ SPAWN_FAILURE_KINDS: tuple[str, ...] = (
 #: provider name. Deliberately narrow: it matches neither bare ``error`` nor
 #: the other ``finish_reason`` values (``content_filter``, ``length``,
 #: ``network_error``), so a genuine defect still hard-stops.
+#:
+#: The fourth fragment is the **output-token truncation** signature: Pi
+#: aborts a reply that runs past the resolved model's ``maxTokens`` budget
+#: (16384 tokens when the model config declares none) with ``Response was
+#: truncated: the model reached its output token limit``. A large multi-file
+#: slice can hit that budget mid-response, so the child exits non-zero with
+#: the message in its stderr tail and its uncommitted WIP left in its own
+#: worktree. Re-spawning the same child in the same worktree preserves that
+#: WIP on the shared infra budget, whereas the fail-safe ``unknown`` path
+#: would eventually discard it through reset-for-retry (RISE-0MXZYBWG00002MAO).
+#: Deliberately the full clause ``the model reached its output token limit``
+#: — never the bare words ``truncated``/``token`` — so an unrelated message
+#: still classifies ``unknown``.
 SPAWN_INFRA_REASONS: tuple[tuple[str, str], ...] = (
     (
         "No models match pattern",
@@ -10490,6 +12183,23 @@ SPAWN_INFRA_REASONS: tuple[tuple[str, str], ...] = (
             "re-spawns the same child in the same worktree. If it persists, "
             "check the Local Proxy (http://192.168.0.199:8000/v1) and the "
             "model it serves — retrying cannot fix an unservable model."
+        ),
+    ),
+    (
+        "the model reached its output token limit",
+        (
+            "The child's model hit its output token budget mid-response "
+            "(Pi's default is 16384 output tokens when the model config "
+            "declares no `maxTokens`), so Pi truncated the reply and the "
+            "session exited. Raise `maxTokens` for the resolved "
+            "child-session model in `~/.pi/agent/models.json` (or the "
+            "repo-tracked `.pi-config/agent/models.json`): a large "
+            "multi-file slice needs a larger output budget than the "
+            "default. The bounded `--infra-retry-limit` budget re-spawns "
+            "the same child in the same worktree and preserves the WIP "
+            "the truncated attempt left behind, so re-running "
+            "`implement.py drive` retries in place — raise `maxTokens` "
+            "before the budget is exhausted."
         ),
     ),
 )
@@ -10557,9 +12267,11 @@ def classify_spawn_failure(reason: Any) -> dict[str, Any]:
     The spawn-side counterpart of :func:`classify_finish_failure`
     (SA-0MWLDZ8ZN0030T15). A driven child session can die at startup because
     the configured model cannot be served (``No models match pattern
-    "MunitoAI/*"``, ``No API key found for …``), or mid-stream because the
+    "MunitoAI/*"``, ``No API key found for …``), mid-stream because the
     provider answered with a fatal ``finish_reason: "error"``
-    (``Provider finish_reason: error``); both are transient provider
+    (``Provider finish_reason: error``), or because a large slice ran past
+    the resolved model's output-token budget (``Response was truncated: the
+    model reached its output token limit``); all are transient provider
     failures the drive loop may retry on its infrastructure budget, whereas
     any other spawn failure is a genuine defect that must hard-stop the
     chain. Driven children run with ``--no-extensions``, so the interactive
@@ -10576,7 +12288,9 @@ def classify_spawn_failure(reason: Any) -> dict[str, Any]:
     * ``kind == "infrastructure"`` only for an explicit
       :data:`SPAWN_INFRA_REASONS` fragment hit (case-insensitive substring);
       the provider-stream fragment is the exact ``finish_reason: error``
-      signature, never the bare word ``error``;
+      signature, never the bare word ``error``, and the truncation fragment
+      is the full ``the model reached its output token limit`` clause, never
+      the bare word ``truncated`` or ``token``;
     * anything else — including ``None``, ``""``, a traceback tail and any
       arbitrary message — is ``kind == "unknown"`` (fail-safe: ``unknown`` is
       never ``infrastructure``, so drive can never retry a real defect).
@@ -11080,6 +12794,115 @@ def _concurrent_finish_convergence(
     return {"commit": commit, "already_pushed": landed}
 
 
+def _pushed_tree_green_verdict_present(
+    repo_root: str, commit: str
+) -> bool:
+    """Whether *commit*'s tree has a recorded green tree-keyed full-suite verdict.
+
+    Fail-closed read-only evidence check: the pushed commit's tree
+    (``git rev-parse <commit>^{tree}``) is queried in the test cache under
+    exactly the tree key (``fingerprint_kind="tree"``) and must be a direct
+    green full-scope verdict (:func:`test_cache._entry_is_direct_green_verdict`)
+    — a red entry, a change-set mirror for a different measured tree, or a
+    missing entry never counts. Fail-soft: an unresolvable tree, no resolvable
+    full-suite command or a cache query error is a miss, never a crash.
+    """
+    tree = _resolve_commit_tree(repo_root, commit)
+    if not tree:
+        return False
+    try:
+        commands = _resolve_full_suite_commands(repo_root) or []
+    except Exception:  # noqa: BLE001 - evidence plumbing never decides a run
+        return False
+    for command in commands:
+        try:
+            entry = query_cached(
+                command,
+                cwd=repo_root,
+                fingerprint=tree,
+                fingerprint_kind=FINGERPRINT_KIND_TREE,
+            )
+        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
+            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
+            continue
+        if _entry_is_direct_green_verdict(entry, tree):
+            return True
+    return False
+
+
+def _already_pushed_commit_convergence(
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Converge a finish whose attributable commit is already on origin/<parent>.
+
+    Post-rebase recovery (WL-0MXWTSNRC000TWB6 AC1): when a dev-push is rejected
+    as non-fast-forward, ``finish`` rebases and retries; the post-push
+    verification is keyed on the pushed commit's tree, so the rebased tree has
+    no cached verdict and the run refuses ``push_landed_but_unverified`` while
+    the commit stays on ``origin/dev``. Once the operator populates the
+    tree-keyed cache (``run_tests.py --scope full --type full --gate-commit
+    <sha>``) and re-runs ``finish``, the commit is **no longer ahead** of
+    ``origin/<parent_branch>`` so the ordinary :func:`_commit_attribution`
+    reports nothing and the no-commit refusal strands the item at ``open``.
+
+    Returns ``{"commit": <sha>, "already_pushed": <verdict>, "tree": <sha>}``
+    only when the worktree's history holds a commit whose message references
+    *work_item_id*, that commit is remote-verified as an ancestor of
+    ``origin/<parent_branch>`` and its tree carries a green tree-keyed
+    full-suite verdict. ``None`` otherwise, so a genuinely work-less worktree
+    — or a pushed tree with no green verdict — still refuses
+    ``no_commit_no_signal`` (AC2).
+    """
+    wt = Path(worktree_path)
+    log = run_cmd(
+        [
+            "git",
+            "-C",
+            str(wt),
+            "log",
+            "HEAD",
+            "--grep",
+            work_item_id,
+            "-n",
+            "1",
+            "--format=%H",
+        ],
+        check=False,
+        capture=True,
+        timeout=30,
+    )
+    commit = log.stdout.strip() if log.returncode == 0 else ""
+    if not commit:
+        return None
+    landed = _commit_is_on_origin_dev(repo_root, commit, parent_branch)
+    if not landed.get("verified"):
+        return None
+    tree = _resolve_commit_tree(repo_root, commit)
+    if not tree or not _pushed_tree_green_verdict_present(repo_root, commit):
+        LOG.info(
+            "Commit %s attributable to %s is already on origin/%s but its "
+            "tree has no green tree-keyed full-suite verdict — the no-commit "
+            "refusal still applies.",
+            commit,
+            work_item_id,
+            parent_branch,
+        )
+        return None
+    LOG.info(
+        "Already-pushed commit %s attributable to %s is on origin/%s with a "
+        "green tree-keyed full-suite verdict (tree %s) — converging as "
+        "already_pushed_rebase_recovery.",
+        commit,
+        work_item_id,
+        parent_branch,
+        tree,
+    )
+    return {"commit": commit, "already_pushed": landed, "tree": tree}
+
+
 def _assert_commit_on_origin_dev(
     repo_root: str,
     commit_hash: str,
@@ -11454,6 +13277,28 @@ def _has_test_script(cwd: str) -> bool:
     return bool(_package_script(cwd, "test"))
 
 
+def _root_build_is_shared_only(cwd: str | Path) -> bool:
+    """True only when the root ``build`` script emits just the shared ``dist``.
+
+    A shared-dist build-cache hit may skip ``npm run build`` only when that is
+    the build's sole output. Compound root builds (e.g. ContextHub's
+    ``npm run build:shared && npm run build:herdr && tsc && node
+    ./scripts/generate-version.cjs``) also emit the root CLI ``dist/`` and
+    other artefacts; skipping them leaves a fresh worktree unbuilt
+    (SA-0MXSY3NEF0089L2S). Fail-closed: anything unrecognised runs the build.
+    """
+    scripts = _read_package_json(Path(cwd)).get("scripts")
+    if not isinstance(scripts, dict):
+        return False
+    build = scripts.get("build")
+    if not isinstance(build, str):
+        return False
+    return " ".join(build.split()) in {
+        "npm run build:shared",
+        "cd packages/shared && npm run build",
+    }
+
+
 def run_build(cwd: str) -> dict[str, Any]:
     """Run the project build script.
 
@@ -11481,6 +13326,31 @@ def run_build(cwd: str) -> dict[str, Any]:
             "exit_code": 0,
             "skipped": True,
         }
+    # Content-addressed cross-worktree reuse (SA-0MXP8JP250008CSV): the cache
+    # covers only the shared package's ``dist``. A hit may skip the whole
+    # ``npm run build`` only when that script builds nothing else; a compound
+    # root build (root CLI dist, herdr dist, ...) must still run
+    # (SA-0MXSY3NEF0089L2S), so a fresh worktree gets all its build outputs.
+    cache_key = _shared_build_cache_key(cwd)
+    if (
+        cache_key
+        and _root_build_is_shared_only(cwd)
+        and _restore_shared_build_cache(cwd, cache_key)
+    ):
+        msg = (
+            "Build output restored from the content-addressed build cache "
+            f"(key={cache_key}) — build skipped."
+        )
+        LOG.info(msg)
+        return {
+            "success": True,
+            "stdout": msg,
+            "stderr": "",
+            "exit_code": 0,
+            "skipped": True,
+            "reason": "build_cache_hit",
+            "cache_key": cache_key,
+        }
     # Inject the resolved disk-backed TMPDIR into the build child env so the
     # build (and anything it spawns) never lands on the inode-starved tmpfs.
     # Fail-open: a resolution failure leaves the ambient env unchanged and the
@@ -11489,21 +13359,29 @@ def run_build(cwd: str) -> dict[str, Any]:
     _finish_tmpdir = _resolved_finish_tmpdir()
     if _finish_tmpdir is not None:
         build_env = {"TMPDIR": _finish_tmpdir}
-    result = run_cmd(
-        ["npm", "run", "build"],
-        cwd=cwd,
-        check=False,
-        timeout=300,
-        capture=True,
-        env=build_env,
-    )
-    return {
+    # The ``build`` timing phase is recorded only when a real build runs: a
+    # cache hit skips it, so the finish Timing Report shows no build phase.
+    with Timer("build"):
+        result = run_cmd(
+            ["npm", "run", "build"],
+            cwd=cwd,
+            check=False,
+            timeout=300,
+            capture=True,
+            env=build_env,
+        )
+    payload: dict[str, Any] = {
         "success": result.returncode == 0,
         "stdout": result.stdout.strip(),
         "stderr": result.stderr.strip(),
         "exit_code": result.returncode,
         "skipped": False,
     }
+    if cache_key:
+        payload["cache_key"] = cache_key
+        if payload["success"] and _shared_build_cache_key(cwd) == cache_key:
+            payload["cache_stored"] = _store_shared_build_cache(cwd, cache_key)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -11976,6 +13854,28 @@ def _gate_facts(
     if command:
         facts["command"] = command
 
+    # Per-command executed-vs-cached report (SA-0MXP8JSPC001AAXQ AC3): every
+    # gate run states which resolved commands executed and which were served
+    # from the cache, so a partially cached gate is visible rather than
+    # summarised into a single cached flag.
+    timings: list[dict[str, Any]] = []
+    for suite in suite_results:
+        timings.extend(suite.get("command_timings") or [])
+    timings.extend(guarded.get("command_timings") or [])
+    if timings:
+        executed = [
+            str(t.get("command") or "")
+            for t in timings
+            if t.get("command") and not t.get("cached")
+        ]
+        cached_commands = [
+            str(t.get("command") or "")
+            for t in timings
+            if t.get("command") and t.get("cached")
+        ]
+        facts["commands_executed"] = executed
+        facts["commands_cached"] = cached_commands
+
     signal_number = guarded.get("signal")
     if signal_number is None:
         signal_number = _from_suites("signal")
@@ -12067,6 +13967,19 @@ def _adapt_guarded_result(
     ]
     if excluded:
         result["live_repo_excluded"] = excluded
+    # Per-command timings (SA-0MXP8JSPC001AAXQ AC3): flatten the suites'
+    # command_timings onto the adapted result so later gate reports (which see
+    # only this dict) still state which commands executed and which were
+    # cached.
+    timings: list[dict[str, Any]] = []
+    suites_map = guarded.get("suites")
+    if isinstance(suites_map, dict):
+        for suite_result in suites_map.values():
+            if isinstance(suite_result, dict):
+                timings.extend(suite_result.get("command_timings") or [])
+    timings.extend(guarded.get("command_timings") or [])
+    if timings:
+        result["command_timings"] = timings
     # Infrastructure facts (SA-0MVTET8KQ0031R6Z): the runner states what
     # happened — configured timeout, execution time, queue wait, command, exit
     # code and signal — and the gate must not drop a single one, because they
@@ -12163,15 +14076,22 @@ _VITEST_FRAME_RE = re.compile(
     re.MULTILINE,
 )
 
+#: A ``node_modules/`` path segment (SA-0MXH50373003AWD4). Mirrored from
+#: ``gate_reason._NODE_MODULES_SEGMENT_RE``: a dependency frame is never a
+#: product code failure.
+_NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
+
 
 def _gate_vitest_frame(test_result: dict[str, Any] | None) -> str | None:
-    """The first ``❯ <file>:<line>:<col>`` Vitest frame in the result tails.
+    """The first product ``❯ <file>:<line>:<col>`` Vitest frame in the tails.
 
     Consults the already-carried bounded ``stdout``/``stderr`` tails that
     ``_adapt_guarded_result`` set (``GATE_OUTPUT_TAIL_CHARS``), stderr first —
-    the stream ``_gate_failure_detail`` prefers. ``None`` when neither tail
-    carries a frame, so a genuinely unparsable run (ENOSPC, missing
-    executable) is never fabricated into a code failure.
+    the stream ``_gate_failure_detail`` prefers. Frames under a
+    ``node_modules/`` path segment are skipped (SA-0MXH50373003AWD4).
+    ``None`` when no tail carries a product frame, so a genuinely unparsable
+    run (ENOSPC, missing executable) — or a tail holding only dependency
+    frames — is never fabricated into a code failure.
     """
     if not isinstance(test_result, dict):
         return None
@@ -12179,9 +14099,10 @@ def _gate_vitest_frame(test_result: dict[str, Any] | None) -> str | None:
         tail = test_result.get(key)
         if not isinstance(tail, str):
             continue
-        match = _VITEST_FRAME_RE.search(tail)
-        if match:
-            return match.group("loc")
+        for match in _VITEST_FRAME_RE.finditer(tail):
+            location = match.group("loc")
+            if not _NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")):
+                return location
     return None
 
 
@@ -12379,6 +14300,15 @@ def _render_gate_facts(facts: dict[str, Any]) -> str:
         )
     if "command" in facts:
         lines.append(f"command: {facts['command']}")
+    if "commands_executed" in facts or "commands_cached" in facts:
+        executed = facts.get("commands_executed") or []
+        cached = facts.get("commands_cached") or []
+        lines.append(
+            "per-command cache: executed="
+            + json.dumps(executed)
+            + " cached="
+            + json.dumps(cached)
+        )
     if "exit_code" in facts:
         lines.append(f"exit code: {facts['exit_code']}")
     if "signal" in facts:
@@ -13397,6 +15327,122 @@ def clear_spawn_failure(worktree_path: str) -> bool:
     return True
 
 
+def record_session_died(
+    worktree_path: str,
+    child_id: str,
+    reason: str,
+) -> dict[str, Any] | None:
+    """Record that a driven child's session died **mid-work**.
+
+    Written by ``phase_drive`` when a spawn-time infrastructure failure is
+    retried (or its budget is exhausted) and the child's worktree already
+    holds its own work: the session died part-way through a slice, so the
+    next ``parent`` pass must resume it in a fresh session in the same
+    worktree rather than routing the partial WIP to ``finish``.
+
+    ``phase_parent`` reads it (:func:`read_session_died`) to keep the child
+    on the implement-next path; the fresh session's ``phase_start`` clears it
+    (:func:`clear_session_died`). The record lives under ``.worklog/`` so it
+    never counts as the child's work.
+
+    Args:
+        worktree_path: The child's worktree root.
+        child_id: The child work item ID the record belongs to.
+        reason: Human-readable failure evidence (the spawner's reason).
+
+    Returns:
+        The recorded evidence dict, or ``None`` when the worktree is gone or
+        the write failed (fail-open: diagnostic evidence, never a gate).
+    """
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        LOG.warning(
+            "Not recording the mid-work session death for %s: worktree %s "
+            "is gone.",
+            child_id,
+            wt,
+        )
+        return None
+    evidence = {
+        "child_id": child_id,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reason": reason,
+    }
+    path = wt / SESSION_DIED_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    except OSError as exc:
+        LOG.warning(
+            "Could not record the mid-work session death for %s in %s: %s",
+            child_id,
+            wt,
+            exc,
+        )
+        return None
+    LOG.info("Recorded the mid-work session death for %s in %s", child_id, path)
+    return evidence
+
+
+def read_session_died(
+    worktree_path: str, child_id: str | None = None
+) -> dict[str, Any] | None:
+    """Read a recorded mid-work session death from a child's worktree.
+
+    Args:
+        worktree_path: The child's worktree root.
+        child_id: When given, a record belonging to a *different* child is
+            ignored.
+
+    Returns:
+        The evidence dict, or ``None`` when there is no record, it is
+        unreadable, or it belongs to another child.
+    """
+    path = Path(worktree_path) / SESSION_DIED_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        LOG.warning("Ignoring unreadable session-died record %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        LOG.warning("Ignoring malformed session-died record %s: %r", path, data)
+        return None
+    recorded_child = str(data.get("child_id") or "")
+    if child_id and recorded_child and recorded_child != child_id:
+        LOG.debug(
+            "Ignoring session-died record %s: it belongs to %s, not %s.",
+            path,
+            recorded_child,
+            child_id,
+        )
+        return None
+    return data
+
+
+def clear_session_died(worktree_path: str) -> bool:
+    """Clear a recorded mid-work session death (a fresh session starts).
+
+    Args:
+        worktree_path: The child's worktree root.
+
+    Returns:
+        True when a record was removed, False when there was none (or the
+        removal failed — fail-open, the record is diagnostic only).
+    """
+    path = Path(worktree_path) / SESSION_DIED_FILE
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        LOG.warning("Could not clear the session-died record %s: %s", path, exc)
+        return False
+    LOG.debug("Cleared session-died record %s", path)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Stash hygiene helpers
 # ---------------------------------------------------------------------------
@@ -13589,6 +15635,876 @@ def check_orphaned_stashes(
 # ---------------------------------------------------------------------------
 
 
+def _run_auto_blocker_plan(
+    blocker_id: str, verbose: bool = False
+) -> dict[str, Any]:
+    """Run the plan gate for an auto-implemented blocker subprocess.
+
+    Routes through :func:`_invoke_implement` (``implement.py plan <id>``) so the
+    plan step shares the same subprocess isolation seam as start/finish.
+
+    Args:
+        blocker_id: The blocker work-item id that is not ``plan_complete``.
+        verbose: Pass ``-v`` through to the subprocess.
+
+    Returns:
+        ``{"success": bool, "reason": str, "message": str}``. A failure is
+        machine-readable: ``reason`` defaults to ``plan-failed``.
+    """
+    result = _invoke_implement(
+        "plan", blocker_id, verbose=verbose, parse_on_failure=True
+    )
+    if not isinstance(result, dict):
+        return {
+            "success": False,
+            "reason": REASON_PLAN_FAILED,
+            "message": "plan subprocess failed or produced no report",
+        }
+    if result.get("success"):
+        return {"success": True, "reason": "", "message": ""}
+    return {
+        "success": False,
+        "reason": str(result.get("reason") or REASON_PLAN_FAILED),
+        "message": str(
+            result.get("message")
+            or result.get("detail")
+            or "planning failed"
+        ),
+    }
+
+
+def _leaf_auto_blocker_entry(step: dict[str, Any], *, outcome: str) -> dict[str, Any]:
+    """Normalise one auto-implement plan step for the leaf report.
+
+    Args:
+        step: An ordered ``auto_implemented`` entry from
+            :func:`build_auto_implement_plan`.
+        outcome: The execution outcome to record (``started`` / ``pending`` /
+            ``failed``).
+
+    Returns:
+        A copy of the step carrying *outcome*, safe to serialise.
+    """
+    return {
+        "id": str(step.get("id", "") or ""),
+        "outcome": outcome,
+        "action": str(step.get("action", "") or AUTO_ACTION_IMPLEMENT),
+        "stage": str(step.get("stage", "") or ""),
+        "planned": bool(step.get("planned")),
+    }
+
+
+def _run_auto_blocker_session(
+    blocker_id: str,
+    worktree_path: str,
+    *,
+    verbose: bool = False,
+    timeout: int | None = None,
+    spawn_session: Callable[..., dict[str, Any]] | None = None,
+    resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run an auto-implemented blocker to a terminal stage in one session (V5).
+
+    Reuses the ``drive`` session transport (headless ``pi -p
+    "/skill:implement <blocker>"`` through :func:`_select_session_spawner`),
+    so the blocker is implemented, tested, committed, pushed and finalised by
+    the standard per-item workflow — the same way a driven child is. The
+    per-child lock is acquired for the session and released on every outcome,
+    and the child environment carries the lock ownership token,
+    ``IMPLEMENT_WORKTREE_PATH`` and the resolved worklog store
+    (:func:`_child_session_env`).
+
+    Args:
+        blocker_id: The auto-implemented blocker.
+        worktree_path: The blocker's pre-created worktree (the session cwd).
+        verbose: Pass ``--verbose`` through to the spawner.
+        timeout: Per-session timeout (defaults to
+            :func:`_resolve_child_session_timeout`).
+        spawn_session: Injectable spawner (tests); when given, the drive
+            model pre-validation is skipped exactly as in :func:`phase_drive`.
+        resolve_drive_model: Injectable model resolver (tests).
+
+    Returns:
+        ``{"success": bool, "reason": str}``. A non-zero exit or a timeout is
+        reported as a failure reason; the caller reconciles it against the
+        blocker's actual work-item state (:func:`_complete_auto_blocker`),
+        because a killed session may still have finished the blocker.
+    """
+    resolver = resolve_drive_model
+    if resolver is None and spawn_session is None:
+        resolver = _resolve_drive_model
+    resolved_model: str | None = None
+    if resolver is not None:
+        try:
+            model_resolution = resolver(os.environ, worktree_path) or {}
+        except Exception as exc:  # noqa: BLE001 — fail closed, never spawn blind
+            return {
+                "success": False,
+                "reason": f"drive model resolution failed: {exc}",
+            }
+        verdict = (
+            dict(model_resolution)
+            if isinstance(model_resolution, Mapping)
+            else {}
+        )
+        if str(verdict.get("resolved", "") or ""):
+            resolved_model = str(verdict["resolved"])
+        elif not verdict.get("skipped"):
+            return {
+                "success": False,
+                "reason": _format_model_resolution_refusal(
+                    blocker_id, verdict
+                ),
+            }
+    spawner = spawn_session or _select_session_spawner(
+        pane_sessions=False,
+        focus=False,
+        env=os.environ,
+        client=None,
+        model=resolved_model,
+    )
+    session_timeout = timeout or _resolve_child_session_timeout()
+    try:
+        lock = _new_child_lock(blocker_id)
+        lock_result = lock.acquire()
+    except (OSError, RuntimeError) as exc:
+        return {
+            "success": False,
+            "reason": f"per-child lock for {blocker_id} could not be acquired: {exc}",
+        }
+    if not lock_result.acquired:
+        lock.release()
+        return {
+            "success": False,
+            "reason": (
+                f"per-child lock for {blocker_id} is held by "
+                f"{lock_result.held_by}"
+            ),
+        }
+    _set_child_lock(lock)
+    try:
+        env = _child_session_env(
+            worktree_path=worktree_path,
+            work_item_id=blocker_id,
+        )
+        spawn_result = _call_spawner(
+            spawner, blocker_id, worktree_path, session_timeout, env
+        ) or {}
+    finally:
+        _release_child_lock()
+    if spawn_result.get("success") and spawn_result.get(
+        "agent_status"
+    ) == "blocked":
+        return {
+            "success": False,
+            "reason": (
+                "the blocker's implementer session reported `blocked` "
+                "(a human decision is needed)"
+            ),
+        }
+    if spawn_result.get("success"):
+        return {"success": True, "reason": ""}
+    return {
+        "success": False,
+        "reason": str(
+            spawn_result.get("reason", "") or "blocker session failed"
+        ),
+    }
+
+
+def _remove_auto_blocker_worktree(
+    blocker_id: str, worktree_path: str
+) -> dict[str, Any]:
+    """Remove a completed auto-implemented blocker's worktree (V5).
+
+    The spawned blocker session runs as a driven child
+    (``IMPLEMENT_ACTIVE_DRIVE=1``), so its ``finish`` defers worktree removal
+    to its caller — here. Goes through :func:`_remove_finished_worktree`, so
+    every safety gate still holds (dirty trees are retained, never discarded)
+    and a cleanup failure is reported rather than raised.
+
+    Args:
+        blocker_id: The completed blocker.
+        worktree_path: Its worktree.
+
+    Returns:
+        The removal outcome dict (``removed`` / ``retained`` / ``reason``).
+    """
+    if not worktree_path:
+        return {"removed": False, "reason": "no worktree recorded"}
+    try:
+        return _remove_finished_worktree(
+            blocker_id, worktree_path, _get_repo_root()
+        )
+    except Exception as exc:  # noqa: BLE001 — retain + report, never fatal
+        LOG.warning(
+            "Auto-implemented blocker %s worktree cleanup failed: %s",
+            blocker_id, exc,
+        )
+        return {
+            "removed": False,
+            "retained_worktree": worktree_path,
+            "reason": str(exc),
+        }
+
+
+def _complete_auto_blocker(
+    blocker_id: str,
+    worktree_path: str,
+    *,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Carry an auto-started blocker to a terminal stage (V5, parent AC1).
+
+    Runs the blocker's implementer session (:func:`_run_auto_blocker_session`),
+    then reconciles the session outcome against the blocker's **actual**
+    work-item state: a session that timed out or exited non-zero after the
+    blocker committed and pushed is a success, not a failure
+    (``_reconcile_spawn_failure`` semantics). Anything short of a terminal
+    blocker releases any claim the start or session left behind — the
+    assignee-release invariant — and returns a machine-readable failure so the
+    caller can abort the effort.
+
+    Args:
+        blocker_id: The auto-started blocker.
+        worktree_path: The blocker's worktree (session cwd).
+        verbose: Pass ``--verbose`` through to the session spawner.
+
+    Returns:
+        ``{"success": bool, "reason": str, "detail": str,
+        "session": dict, "worktree_cleanup": dict}``. ``reason`` is
+        ``session-failed`` or ``blocker-not-terminal`` on failure.
+    """
+    session = _run_auto_blocker_session(
+        blocker_id, worktree_path, verbose=verbose
+    )
+    item = wl_show(blocker_id) or {}
+    if _is_terminal_child(item):
+        cleanup = _remove_auto_blocker_worktree(blocker_id, worktree_path)
+        return {
+            "success": True,
+            "reason": "",
+            "detail": "",
+            "session": session,
+            "worktree_cleanup": cleanup,
+        }
+    release = _release_orphaned_child_claim(blocker_id)
+    if not session.get("success"):
+        return {
+            "success": False,
+            "reason": REASON_SESSION_FAILED,
+            "detail": str(
+                session.get("reason", "") or "blocker session failed"
+            ),
+            "session": session,
+            "claim_release": release,
+        }
+    status_text = str(item.get("status", "") or "unknown")
+    stage_text = str(item.get("stage", "") or "unknown")
+    return {
+        "success": False,
+        "reason": REASON_BLOCKER_NOT_TERMINAL,
+        "detail": (
+            f"blocker {blocker_id} is still {status_text}/{stage_text} "
+            "after its implementer session"
+        ),
+        "session": session,
+        "claim_release": release,
+    }
+
+
+def _auto_implement_leaf_blockers(
+    report: dict[str, Any],
+    work_item_id: str,
+    outbound: dict[str, Any],
+    *,
+    json_output: bool,
+    no_refactor: bool,
+    verbose: bool,
+) -> dict[str, Any] | None:
+    """Auto-implement the gating outbound blockers of a leaf item (V2/V5).
+
+    When the invoked item's own outbound gate blocks it on an unmet
+    same-repo blocker (SA-0MVS1QS9J009DGPT) and the blocker is eligible
+    (V1's gate), the leaf path implements that blocker **to a terminal
+    stage** and then resumes the target in the same invocation:
+
+    1. plan the blocker if its stage is not ``plan_complete``
+       (:func:`_run_auto_blocker_plan`);
+    2. start it through the standard ``start`` subprocess (claim, per-child
+       lock, worktree);
+    3. run it to completion with its own implementer session
+       (:func:`_complete_auto_blocker` → :func:`_run_auto_blocker_session`) and
+       release its worktree once it is terminal;
+    4. re-plan for the target and repeat for the next eligible blocker
+       (depth-first, bounded by :data:`DEFAULT_MAX_AUTO_BLOCKER_VISITS`).
+
+    When no eligible blocker remains the function returns ``None`` after
+    recording ``auto_implemented`` / ``resumed_item`` on *report*: the caller
+    re-validates the outbound gate and continues to claim and set up the
+    target — no separate operator command.
+
+    Cross-project dependency edges never reach the walk: the outbound gate
+    already classifies them as coordination notes (SA-0MSQBM2FK005NW1T), so
+    they are filtered from the plan's edge resolver rather than failing the
+    recursion with ``cross-repository``. Cross-repo ``Blocked by …`` prose
+    blockers still fail closed through the eligibility gate.
+
+    Args:
+        report: The leaf report to populate.
+        work_item_id: The blocked leaf item (the resumed item).
+        outbound: The :func:`_outbound_gate` result for the item.
+        json_output: Print the JSON report on every terminal path.
+        no_refactor: Passed through to the blocker's ``start`` subprocess.
+        verbose: Passed through to the plan/start/session calls.
+
+    Returns:
+        The terminal report when the leaf path must stop here with a
+        fail-closed machine-readable verdict (``blocked_auto_implement`` — an
+        ineligible blocker, a cycle, a bound, a planning failure, a failed or
+        non-terminal blocker session), or ``None`` when the recursion must not
+        run (the ``IMPLEMENT_NO_AUTO_BLOCKERS`` opt-out) or when every
+        eligible blocker was implemented to a terminal stage and the target
+        is to be resumed by the caller.
+    """
+    if auto_implement_opt_out():
+        return None
+
+    def _same_repo_dep_blockers(item_id: str) -> list[dict[str, Any]]:
+        return [
+            edge
+            for edge in (wl_dep_blockers(item_id) or [])
+            if _is_same_project(work_item_id, str(edge.get("id", "")))
+        ]
+
+    agent = os.environ.get("IMPLEMENT_AGENT_NAME") or "implement"
+    completed: list[dict[str, Any]] = []
+
+    def _stop(
+        bid: str,
+        reason: str,
+        detail: str,
+        *,
+        failed_entry: dict[str, Any] | None = None,
+        pending_steps: list[dict[str, Any]] | None = None,
+        cycle: dict[str, Any] | None = None,
+        release: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record and return a fail-closed ``blocked_auto_implement`` stop."""
+        report["success"] = False
+        report["blocked"] = True
+        report["blocked_by"] = outbound["blockers"]
+        entries = list(completed)
+        if failed_entry is not None:
+            entries.append(failed_entry)
+        entries.extend(
+            _leaf_auto_blocker_entry(step, outcome="pending")
+            for step in (pending_steps or [])
+        )
+        report[VERDICT_AUTO_IMPLEMENTED] = entries
+        report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = {
+            "id": bid,
+            "reason": reason,
+            "detail": detail,
+        }
+        if cycle is not None:
+            report[VERDICT_CYCLE_DETECTED] = cycle
+        report["resumed_item"] = work_item_id
+        if release is not None and release.get("released"):
+            report["orphaned_claim_release"] = release
+        return report
+
+    rounds = 0
+    while True:
+        plan = build_auto_implement_plan(
+            work_item_id,
+            agent=agent,
+            show=wl_show,
+            dep_blockers=_same_repo_dep_blockers,
+        )
+        if plan.get("opt_out"):
+            return None
+        steps = list(plan.get(VERDICT_AUTO_IMPLEMENTED) or [])
+
+        if not plan.get("success"):
+            blocked = plan.get(VERDICT_BLOCKED_AUTO_IMPLEMENT) or {}
+            bid = str(blocked.get("id", "") or "")
+            reason = str(blocked.get("reason", "") or "")
+            detail = str(blocked.get("detail", "") or "")
+            _stop(
+                bid, reason, detail,
+                cycle=plan.get(VERDICT_CYCLE_DETECTED),
+            )
+            msg = (
+                f"Auto-implement of blocker(s) for {work_item_id} stopped at "
+                f"{bid or 'unknown blocker'}: {reason} — {detail}. No claim "
+                "and no worktree were created for the target. Resolve the "
+                "blocker (or set "
+                f"{AUTO_IMPLEMENT_OPT_OUT_ENV}=1 to keep manual sequencing), "
+                "then re-run."
+            )
+            report["message"] = msg
+            LOG.warning(msg)
+            wl_add_comment(
+                work_item_id,
+                f"Auto-implement of blocker {bid} stopped before start: "
+                f"{reason} ({detail}). The effort remains blocked; no claim "
+                "was left behind.",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d4 {msg}\n")
+            return report
+
+        if not steps:
+            # No eligible blocker remains: the caller re-validates the
+            # outbound gate and continues to start the target in this same
+            # invocation (V5 inline resume).
+            break
+
+        first = steps[0]
+        bid = str(first.get("id", "") or "")
+        if not bid:
+            break
+        action = str(first.get("action", "") or AUTO_ACTION_IMPLEMENT)
+        stage = str(first.get("stage", "") or "")
+        planned = bool(first.get("planned"))
+
+        # Plan gate: a blocker that is not ``plan_complete`` is planned first;
+        # a planning failure stops the recursion with a machine-readable
+        # reason.
+        if action == AUTO_ACTION_PLAN:
+            plan_result = _run_auto_blocker_plan(bid, verbose=verbose)
+            if not plan_result.get("success"):
+                reason = str(plan_result.get("reason") or REASON_PLAN_FAILED)
+                detail = str(plan_result.get("message") or "planning failed")
+                _stop(
+                    bid, reason, detail,
+                    failed_entry=_leaf_auto_blocker_entry(
+                        first, outcome="pending"
+                    ),
+                    pending_steps=steps[1:],
+                )
+                msg = (
+                    f"Auto-implemented blocker {bid} for {work_item_id} could "
+                    f"not be planned: {reason} ({detail}). The target was not "
+                    "claimed; resolve the planning gap and re-run."
+                )
+                report["message"] = msg
+                LOG.error(msg)
+                wl_add_comment(
+                    work_item_id,
+                    f"Auto-implement of blocker {bid} stopped: planning "
+                    f"failed ({reason}: {detail}).",
+                )
+                if json_output:
+                    print(format_json_output(report))
+                else:
+                    print(f"\n\u26d4 {msg}\n")
+                return report
+            planned = True
+            action = AUTO_ACTION_IMPLEMENT
+            # Record the post-plan decision on the step so the entry reports
+            # the executed action, not the plan gate that preceded it.
+            first = dict(first)
+            first["action"] = action
+            first["planned"] = planned
+
+        LOG.info(
+            "Auto-implementing blocker %s before blocked leaf %s...",
+            bid, work_item_id,
+        )
+        start_result = _invoke_implement(
+            "start", bid, no_refactor=no_refactor, verbose=verbose,
+            parse_on_failure=True,
+        )
+        if start_result is None or not start_result.get("success", False):
+            reason_text = ""
+            if isinstance(start_result, dict):
+                reason_text = str(
+                    start_result.get("message")
+                    or start_result.get("detail")
+                    or ""
+                )
+            if not reason_text:
+                reason_text = "start failed"
+            release = _release_orphaned_child_claim(bid)
+            _stop(
+                bid, "start-failed", reason_text,
+                failed_entry=_leaf_auto_blocker_entry(first, outcome="failed"),
+                pending_steps=steps[1:],
+                release=release,
+            )
+            msg = (
+                f"Failed to start auto-implemented blocker {bid} (needed by "
+                f"{work_item_id}): {reason_text}. The target was not claimed "
+                "and no later blocker was started."
+            )
+            report["message"] = msg
+            LOG.error(msg)
+            wl_add_comment(
+                work_item_id,
+                f"Auto-implemented blocker {bid} failed to start: "
+                f"{reason_text}. Outcome: failed.",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d4 {msg}\n")
+            return report
+
+        worktree_path = str(start_result.get("worktree_path", "") or "")
+        branch = str(start_result.get("branch", "") or "")
+
+        # V5 (parent AC1): carry the blocker to a terminal stage in this same
+        # invocation, so the target resumes below with no separate operator
+        # command.
+        completed_result = _complete_auto_blocker(
+            bid, worktree_path, verbose=verbose
+        )
+        if not completed_result.get("success"):
+            reason = str(
+                completed_result.get("reason", "") or REASON_SESSION_FAILED
+            )
+            detail = str(completed_result.get("detail", "") or "")
+            release = completed_result.get("claim_release") or {}
+            _stop(
+                bid, reason, detail,
+                failed_entry=_leaf_auto_blocker_entry(first, outcome="failed"),
+                pending_steps=steps[1:],
+                release=release,
+            )
+            msg = (
+                f"Auto-implemented blocker {bid} for {work_item_id} did not "
+                f"reach a terminal stage: {reason} — {detail}. The target was "
+                "not claimed; the effort stops here."
+            )
+            report["message"] = msg
+            LOG.error(msg)
+            wl_add_comment(
+                work_item_id,
+                f"Auto-implemented blocker {bid} did not reach a terminal "
+                f"stage: {reason} ({detail}). Outcome: failed.",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d4 {msg}\n")
+            return report
+
+        entry = _leaf_auto_blocker_entry(first, outcome="completed")
+        if worktree_path:
+            entry["worktree_path"] = worktree_path
+        if branch:
+            entry["branch"] = branch
+        cleanup = completed_result.get("worktree_cleanup") or {}
+        if cleanup:
+            entry["worktree_cleanup"] = cleanup
+        completed.append(entry)
+        # Provenance (parent AC5): the resumed item records the blocker and
+        # its outcome; the blocker carries the normal implementation artefacts
+        # written by its own start/finish lifecycle.
+        wl_add_comment(
+            work_item_id,
+            f"Auto-implemented blocker {bid} before {work_item_id}: outcome "
+            f"completed (stage {stage or 'unknown'}, action {action}). The "
+            f"blocking edge is re-validated now that {bid} is terminal.",
+        )
+        rounds += 1
+        if rounds >= DEFAULT_MAX_AUTO_BLOCKER_VISITS:
+            detail = (
+                f"auto-implemented {rounds} blockers for {work_item_id} — "
+                f"the max_visits bound ({DEFAULT_MAX_AUTO_BLOCKER_VISITS})"
+            )
+            _stop(bid, REASON_MAX_VISITS, detail)
+            msg = (
+                f"Auto-implement recursion for {work_item_id} stopped at "
+                f"{bid}: {REASON_MAX_VISITS} — {detail}."
+            )
+            report["message"] = msg
+            LOG.error(msg)
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d4 {msg}\n")
+            return report
+
+    # Every eligible blocker is terminal: record the recursion on the report
+    # and let the caller re-validate the outbound gate and resume the target
+    # in this same invocation.
+    if completed:
+        report[VERDICT_AUTO_IMPLEMENTED] = completed
+        report[VERDICT_BLOCKED_AUTO_IMPLEMENT] = None
+        report["resumed_item"] = work_item_id
+        report["success"] = True
+        LOG.info(
+            "Auto-implemented %d blocker(s) for %s (%s); resuming the target "
+            "in the same invocation.",
+            len(completed), work_item_id,
+            ", ".join(str(e.get("id", "")) for e in completed),
+        )
+    return None
+
+def phase_plan(
+    work_item_id: str,
+    json_output: bool = False,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Run the plan skill for a non-``plan_complete`` blocker (plan gate).
+
+    Spawns a headless ``pi -p "/skill:plan <id>"`` session and verifies the
+    work item actually reached ``plan_complete`` afterwards (fail closed when
+    it did not), so an unplannable blocker is reported rather than guessed.
+
+    Args:
+        work_item_id: The work item to plan.
+        json_output: If True, print the JSON report.
+        verbose: Pass ``--verbose`` to Pi.
+
+    Returns:
+        Dict with ``phase``, ``work_item_id``, ``success``, ``message`` and a
+        machine-readable ``reason`` on failure.
+    """
+    report: dict[str, Any] = {
+        "phase": "plan",
+        "work_item_id": work_item_id,
+        "success": True,
+        "message": "",
+    }
+
+    def _finish_failure(reason: str, message: str) -> dict[str, Any]:
+        report["success"] = False
+        report["reason"] = reason
+        report["message"] = message
+        LOG.error(message)
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26a0\ufe0f {message}\n")
+        return report
+
+    if not WORK_ITEM_ID_PATTERN.match(work_item_id):
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Invalid work item ID format: {work_item_id}. Expected pattern like SA-XXXXXXXXXXX",
+        )
+    if is_code_freeze_active():
+        report["code_freeze"] = True
+        return _finish_failure(
+            REASON_CODE_FREEZE,
+            "Project is in Code Freeze — planning blocked until the release completes.",
+        )
+    pi_bin = _resolve_pi_bin(os.environ)
+    if not pi_bin:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            "No Pi executable available to run /skill:plan; set "
+            "IMPLEMENT_DRIVE_PI_BIN or ensure 'pi' is on PATH.",
+        )
+    cmd = [
+        pi_bin,
+        "-p",
+        f"/skill:plan {work_item_id}",
+        "--approve",
+        "--no-extensions",
+        "-e",
+        str(_confinement_extension_path()),
+        # Headless-safe allow-list (SA-0MXXZO5Y200553MX): the plan child is a
+        # headless child too, so it carries the same explicit ``-e`` set as
+        # the drive spawners — confinement first, then the resolved
+        # local-preference extension (fail-open: the pair is skipped, and
+        # ``--no-extensions`` plus the remaining flags are preserved, when
+        # the declared ContextHub checkout lacks it).
+        *local_preference_extension_argv(),
+    ]
+    if verbose:
+        cmd.append("--verbose")
+    repo_root = _get_repo_root() or str(Path.cwd())
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=_resolve_test_timeout(repo_root),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} timed out.",
+        )
+    except OSError as exc:
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Failed to spawn plan session for {work_item_id}: {exc}",
+        )
+    if proc.returncode != 0:
+        tail = _tail_lines(proc.stderr or proc.stdout or "", 5)
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} exited with code "
+            f"{proc.returncode}: {tail}",
+        )
+    item = wl_show(work_item_id) or {}
+    stage = str(item.get("stage", "") or "")
+    if stage != "plan_complete":
+        return _finish_failure(
+            REASON_PLAN_FAILED,
+            f"Plan session for {work_item_id} exited successfully but the "
+            f"item stage is {stage or 'unknown'!r}, not 'plan_complete'.",
+        )
+    report["stage"] = stage
+    report["message"] = f"Planned {work_item_id} (stage plan_complete)."
+    if json_output:
+        print(format_json_output(report))
+    else:
+        print(report["message"])
+    return report
+
+
+def _worklog_checkout_root() -> str:
+    """Return the worklog checkout root (the main checkout, never a worktree)."""
+    return _get_repo_root() or str(Path.cwd().resolve())
+
+
+def _resolve_code_root_for_item(
+    work_item: Mapping[str, Any] | None,
+    flag: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the delivery checkout for *work_item* via shared/code_root.py.
+
+    Precedence is the shared reader's exactly: explicit *flag* >
+    ``IMPLEMENT_CODE_ROOT`` > the item's ``## Code Root`` declaration > the
+    worklog checkout. The last rung is normalised to implement's worklog
+    checkout (the main checkout root), because the shared reader's fallback is
+    the git toplevel of the current directory and ``start`` may resume from
+    inside a linked worktree.
+
+    When the resolved source is the worklog-checkout fallback, the item's Key
+    Files are used **only** to detect an undeclared cross-repo item: if a
+    ``## Key Files`` section exists and none of its paths exist in the worklog
+    checkout, the result is a named rejection. An item with no Key Files
+    section, or one whose Key Files are present, is unaffected.
+
+    Args:
+        work_item: The fetched work-item dict (its description carries the
+            ``## Code Root`` / ``## Key Files`` declarations).
+        flag: Optional explicit ``--code-root`` value.
+
+    Returns:
+        The shared reader's structured dict, extended with
+        ``worklog_checkout`` and (for undeclared Key-File misses)
+        ``missing_key_files``.
+    """
+    description = str((work_item or {}).get("description") or "")
+    resolved = dict(resolve_code_root(flag=flag, description=description))
+    worklog_root = _worklog_checkout_root()
+    resolved["worklog_checkout"] = worklog_root
+    if resolved.get("source") == SOURCE_WORKLOG_CHECKOUT:
+        shared_fallback = resolved.get("code_root")
+        # The fallback rung is the worklog checkout: implement knows it as
+        # the main checkout root even when invoked from a linked worktree.
+        resolved["code_root"] = worklog_root
+        resolved["error"] = None
+        resolved["reason"] = None
+        key_files = extract_key_files_from_description(description)
+        if key_files:
+            probe_root = Path(shared_fallback or worklog_root)
+            present = [
+                path
+                for path in key_files
+                if (probe_root / path).exists()
+            ]
+            if not present:
+                resolved["code_root"] = None
+                resolved["reason"] = REASON_KEY_FILES_ABSENT
+                resolved["missing_key_files"] = key_files
+                resolved["error"] = (
+                    "no Code Root declared and the item's Key Files are "
+                    f"absent from the worklog checkout {probe_root}: "
+                    + ", ".join(key_files)
+                )
+    return resolved
+
+
+def _declared_code_root_text(description: str, flag: str | None = None) -> str:
+    """Describe the declared code-root input for a refusal message."""
+    if flag is not None and str(flag).strip():
+        return f"--code-root {flag}"
+    env_value = os.environ.get(CODE_ROOT_ENV)
+    if env_value is not None and str(env_value).strip():
+        return f"{CODE_ROOT_ENV}={env_value}"
+    declaration = extract_code_root_from_description(description)
+    if declaration is None:
+        return "absent (no ## Code Root declaration)"
+    if not declaration:
+        return "empty ## Code Root declaration"
+    return f"## Code Root {declaration}"
+
+
+def _cross_repo_refusal(
+    work_item_id: str,
+    resolved: Mapping[str, Any],
+    description: str,
+    flag: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build the named cross-repo refusal verdict and actionable message."""
+    reason = str(resolved.get("reason") or "unresolved_code_root")
+    declared = _declared_code_root_text(description, flag)
+    missing = list(resolved.get("missing_key_files") or [])
+    worklog_root = str(
+        resolved.get("worklog_checkout") or _worklog_checkout_root()
+    )
+    missing_text = ", ".join(missing) if missing else "(none)"
+    remedy = (
+        "declare the delivering checkout in the work item's `## Code Root` "
+        "section, or pass `--code-root <path>` (or set "
+        f"{CODE_ROOT_ENV}) to the absolute path of the git working-tree root "
+        "that holds the item's Key Files, then re-run"
+    )
+    message = (
+        f"Cross-repo refusal for {work_item_id}: cannot resolve the delivery "
+        f"repository (reason={reason}). Declared code root: {declared}. "
+        f"Key Files absent from the worklog checkout {worklog_root}: "
+        f"{missing_text}. Remedy: {remedy}."
+    )
+    verdict = {
+        "reason": reason,
+        "work_item_id": work_item_id,
+        "declared": declared,
+        "missing_key_files": missing,
+        "worklog_checkout": worklog_root,
+        "source": str(resolved.get("source") or ""),
+        "error": str(resolved.get("error") or ""),
+        "remedy": remedy,
+    }
+    return verdict, message
+
+
+def _refuse_cross_repo(
+    report: dict[str, Any],
+    work_item_id: str,
+    resolved: Mapping[str, Any],
+    description: str,
+    flag: str | None = None,
+) -> str:
+    """Record the cross-repo refusal on *report*; return the message."""
+    verdict, message = _cross_repo_refusal(
+        work_item_id, resolved, description, flag
+    )
+    report["success"] = False
+    report["message"] = message
+    report["cross_repo_refusal"] = verdict
+    report["code_root"] = None
+    report["code_root_source"] = verdict.get("source", "")
+    if flag:
+        report["code_root_flag"] = flag
+    LOG.error(message)
+    return message
+
+
 def phase_start(
     work_item_id: str,
     json_output: bool = False,
@@ -13599,6 +16515,7 @@ def phase_start(
     verbose: bool = False,
     force: bool = False,
     verification_only: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Phase 1: Setup the implementation environment.
 
@@ -13638,6 +16555,9 @@ def phase_start(
         verification_only: Record the verification-only finalisation opt-in in
             the state file so ``finish`` can finalise an item that produces no
             commit (SA-0MW74IJWI009NRZ1 AC3).
+        code_root: Explicit delivery-repository root (``--code-root``). The
+            worktree is created there and the resolved root is recorded as the
+            state ``repo_root``; resolution follows shared/code_root.py.
 
     Returns:
         Dict with result information.
@@ -13737,6 +16657,9 @@ def phase_start(
             worktree_path_override=worktree_path_override,
             force=force,
             verification_only=verification_only,
+            no_refactor=no_refactor,
+            verbose=verbose,
+            code_root=code_root,
         )
     except Exception as exc:  # noqa: BLE001 - release the claim, then report
         # The claim is written before this point, so an *unexpected* failure
@@ -13776,6 +16699,9 @@ def _phase_start_locked(
     worktree_path_override: str | None,
     force: bool,
     verification_only: bool = False,
+    no_refactor: bool = False,
+    verbose: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Steps 3-9 of :func:`phase_start`, executed under the child lock.
 
@@ -13801,6 +16727,27 @@ def _phase_start_locked(
             _format_blockers(outbound["coordination_blockers"]),
         )
         report["coordination_blockers"] = outbound["coordination_blockers"]
+    if outbound["blocked"]:
+        # V2 (SA-0MX28JO3W008UU4K) + V5 (SA-0MXWABCHO001BBFU): an eligible
+        # same-repo blocker is auto-implemented first and carried to a
+        # terminal stage, then the target resumes in this same invocation.
+        # The helper returns the terminal report on a fail-closed
+        # ``blocked_auto_implement`` stop; ``None`` means either the opt-out /
+        # nothing-to-do fallback, or that every eligible blocker was completed.
+        auto_handled = _auto_implement_leaf_blockers(
+            report,
+            work_item_id,
+            outbound,
+            json_output=json_output,
+            no_refactor=no_refactor,
+            verbose=verbose,
+        )
+        if auto_handled is not None:
+            return auto_handled
+        # Re-validate the outbound gate against the live store: when the
+        # auto-implemented blockers are terminal the item is no longer held
+        # and the normal start flow below resumes it (no separate command).
+        outbound = _outbound_gate(work_item_id)
     if outbound["blocked"]:
         msg = (
             f"Work item {work_item_id} is blocked by unmet outbound "
@@ -13854,6 +16801,7 @@ def _phase_start_locked(
         }
         report["dirty_worktree"] = False
         report["dirty_worktree_left_behind"] = []
+        report["left_behind_kind"] = "clean"
     else:
         LOG.info("Checking the main checkout before claiming %s...", work_item_id)
         # Read-only fetch: when the item cannot be fetched, defer to the
@@ -13933,6 +16881,9 @@ def _phase_start_locked(
                 report["message"] = msg
                 report["dirty_worktree"] = True
                 report["dirty_decision"] = pre_check["decision"]
+                _apply_operator_action_stop(
+                    report, pre_check["reason"], offending
+                )
                 if json_output:
                     print(format_json_output(report))
                 return report
@@ -13940,6 +16891,16 @@ def _phase_start_locked(
             report["dirty_worktree_left_behind"] = list(
                 pre_check["decision"]["dirty_files"]
             )
+            report["left_behind_kind"] = pre_check["decision"][
+                "left_behind_kind"
+            ]
+            for path in report["dirty_worktree_left_behind"]:
+                LOG.warning(
+                    "Main-checkout debris left untouched "
+                    "(kind=%s): %s",
+                    report["left_behind_kind"],
+                    path,
+                )
 
     # ── Step 3: Claim the work item via shared helper ─────────────
     # Status-only claim: the workflow stage must NOT be advanced here.
@@ -14046,6 +17007,36 @@ def _phase_start_locked(
     title = work_item.get("title", work_item_id)
     slug = slug_from_title(title)
 
+    # ── Step 6.02: Resolve the delivery checkout (cross-repo gate) ──
+    # The worktree must be created in the checkout that holds the item's code,
+    # not blindly in the worklog's checkout. Resolution uses only the shared
+    # reader (flag > IMPLEMENT_CODE_ROOT > ## Code Root > worklog checkout);
+    # an unusable declaration or an undeclared cross-repo item is refused
+    # here, before any worktree/branch is created, and the claim is released.
+    resolved_code_root = _resolve_code_root_for_item(work_item, code_root)
+    if resolved_code_root.get("error"):
+        message = _refuse_cross_repo(
+            report,
+            work_item_id,
+            resolved_code_root,
+            str(work_item.get("description") or ""),
+            code_root,
+        )
+        try:
+            StatusLifecycle.update_status(work_item_id, "open", assignee="")
+        except RuntimeError:
+            LOG.error("Failed to reset work item %s status to open", work_item_id)
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {message}\n")
+        return report
+    repo_root = str(Path(resolved_code_root["code_root"]).resolve())
+    report["code_root"] = repo_root
+    report["code_root_source"] = resolved_code_root.get("source", "")
+    if code_root:
+        report["code_root_flag"] = code_root
+
     # ── Step 6.05: Safety gate (dirty working tree, Key-Files-aware) ──
     # Deferred until after the work item is fetched so a dirty main checkout
     # can be judged against the description's Key Files section
@@ -14082,6 +17073,8 @@ def _phase_start_locked(
         "dirty_files": dirty_decision["dirty_files"],
         "key_files": dirty_decision["key_files"],
         "relevant_files": dirty_decision["relevant_files"],
+        "untracked_only": dirty_decision.get("untracked_only", False),
+        "left_behind_kind": dirty_decision.get("left_behind_kind", "clean"),
         "can_proceed": dirty_decision["can_proceed"],
         "reason": dirty_decision["reason"],
     }
@@ -14107,6 +17100,11 @@ def _phase_start_locked(
         report["success"] = False
         report["message"] = msg
         report["dirty_worktree"] = True
+        _apply_operator_action_stop(
+            report,
+            dirty_decision["reason"],
+            _dirty_decision_offending_paths(dirty_decision),
+        )
         wl_add_comment(work_item_id, f"Start phase aborted: dirty working tree detected.\n```\n{status_output}\n```")
         try:
             StatusLifecycle.update_status(work_item_id, "open", assignee="")
@@ -14120,8 +17118,10 @@ def _phase_start_locked(
         # Irrelevant dirty files: record the decision and the untouched paths
         # for auditability, then continue to create a clean worktree from HEAD
         # (AC1/AC4). No stash, commit, or revert is performed.
-        LOG.warning(
-            "Dirty working tree left untouched (files will not affect this work): %s",
+        left_behind_kind = dirty_decision.get("left_behind_kind", "clean")
+        LOG.info(
+            "Dirty working tree left untouched (kind=%s): %s",
+            left_behind_kind,
             ", ".join(dirty_decision["dirty_files"]),
         )
         if not json_output:
@@ -14133,6 +17133,11 @@ def _phase_start_locked(
             print("=" * 60)
         report["dirty_worktree"] = False
         report["dirty_worktree_left_behind"] = dirty_decision["dirty_files"]
+        report["left_behind_kind"] = left_behind_kind
+        for path in dirty_decision["dirty_files"]:
+            LOG.warning(
+                "Left-behind debris (kind=%s): %s", left_behind_kind, path
+            )
         dirty_list = "\n".join(
             f"- `{path}`" for path in dirty_decision["dirty_files"]
         )
@@ -14178,7 +17183,9 @@ def _phase_start_locked(
     # same per-repository lock a concurrent ``finish`` holds
     # (SA-0MVPZG3IQ009IJMO) — bounded, fail-open: a held lock skips the
     # refresh rather than blocking or failing the start.
-    repo_root = _get_repo_root() or str(Path.cwd().resolve())
+    # ``repo_root`` is the delivery root resolved in Step 6.02; never
+    # recompute it from cwd here (a cross-repo item's worktree and state
+    # belong to it).
 
     # ── Step 6.6: Fail-open self-referential-upstream warning (AC2/AC3) ─
     # A long-lived branch tracking itself makes `git pull` a silent no-op
@@ -14451,7 +17458,7 @@ def _phase_start_locked(
     # failure is fail-open the worktree would silently keep an uninitialised
     # submodule that cannot build. Best-effort: a warning on failure, never
     # fatal (SA-0MSN52GGN002B0AZ).
-    submodules_initialised = _ensure_submodules(abs_wt_path, _get_repo_root())
+    submodules_initialised = _ensure_submodules(abs_wt_path, repo_root)
     # Then re-sync every submodule checkout to the gitlink this worktree's
     # ``HEAD`` records (RISE-0MX62RNN4006XX1M). ``start`` reuses a resumed
     # worktree as-is and initialisation is best-effort and silent: it repairs
@@ -14478,7 +17485,7 @@ def _phase_start_locked(
     # without manual setup, and report whether the shared workspace package
     # resolves inside the worktree. Never fatal: the link step stays
     # best-effort (SA-0MSGS763C006SM1B, SA-0MVPI400Y001FOM1).
-    node_modules_report = _prepare_node_modules(abs_wt_path, _get_repo_root())
+    node_modules_report = _prepare_node_modules(abs_wt_path, repo_root)
     report["steps"]["node_modules"] = node_modules_report
     report["shared_resolution_ok"] = node_modules_report["shared_resolution_ok"]
     report["shared_resolution"] = node_modules_report["shared_resolution"]
@@ -14500,7 +17507,7 @@ def _phase_start_locked(
     # worktree resolve dependencies. Best-effort: never fatal
     # (OSL-0MUFG3PJA00379CT). Runs after submodule init so a gitlink is never
     # handed a symlink it cannot clone over (SA-0MVTOR53E003IIEQ).
-    _ensure_nested_node_modules_symlinks(abs_wt_path, _get_repo_root())
+    _ensure_nested_node_modules_symlinks(abs_wt_path, repo_root)
 
     # Ensure the worktree's workspace shared package is built and fresh
     # (producer decision Q2=A: freshness-based, unconditional on the change
@@ -14510,7 +17517,7 @@ def _phase_start_locked(
     # failure is recorded as ONE actionable diagnostic, never a fatal start
     # error (SA-0MWHUVJFO009R9EC).
     shared_build_report = _ensure_shared_build(
-        abs_wt_path, _get_repo_root(), resolution_check
+        abs_wt_path, repo_root, resolution_check
     )
     report["steps"]["shared_build"] = shared_build_report
     report["shared_build"] = shared_build_report
@@ -14552,8 +17559,10 @@ def _phase_start_locked(
     write_state(state, abs_wt_path)
     # A fresh session attempt starts from a clean slate: any recorded
     # spawn-failure evidence describes the *previous* session, which is why
-    # this child is startable again (SA-0MWGZ8NWP009QD8G).
+    # this child is startable again (SA-0MWGZ8NWP009QD8G). The mid-work
+    # session-death record is cleared too: this session resumes the work.
     clear_spawn_failure(abs_wt_path)
+    clear_session_died(abs_wt_path)
     # Capture where the repository stood before any session can write, so
     # pre-existing ambient dirt is never attributed to this child
     # (SA-0MWL0XX88000E38K). ``phase_drive`` refreshes it at each spawn
@@ -14653,6 +17662,16 @@ def _recover_non_fast_forward_push(
         RuntimeError: if the rebase or the retry push fails; recovery
             state (commit, branch, worktree) is preserved in a comment
             before raising so a human can recover manually.
+        PushNonFastForwardError: if the *retry* push is itself rejected as
+            non-fast-forward (``dev`` advanced again during the rebase). The
+            rebase already rewrote the worktree's ``HEAD``, so the exception
+            is re-raised carrying the rebased commit as both ``commit_hash``
+            and ``rebased_commit`` (SA-0MX3CWJ90001KH2O): the caller advances
+            its own ``commit_hash`` to that hash before the next round's
+            subject guard and push, instead of guarding with the stale
+            pre-rebase hash and aborting as ``subject_mismatch``. Regression:
+            ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+            in ``skill/implement/tests/test_finish_push_robustness.py``.
     """
     # 0. Refresh origin/dev so the rebase targets the concurrently-advanced
     #    tip rather than the stale remote-tracking ref.  Best-effort: if the
@@ -14772,9 +17791,28 @@ def _recover_non_fast_forward_push(
             f"git push to dev failed after rebase (push-subject mismatch): "
             f"{mismatch}"
         ) from mismatch
-    if not git_push_to_dev(
-        worktree_path, branch, new_commit, evidence_out=evidence_out
-    ):
+    try:
+        retry_pushed = git_push_to_dev(
+            worktree_path, branch, new_commit, evidence_out=evidence_out
+        )
+    except PushNonFastForwardError as retry_exc:
+        # A second concurrent advance rejected the *rebased* retry push.
+        # Propagate the rebased HEAD through the exception
+        # (SA-0MX3CWJ90001KH2O): the caller's ``commit_hash`` still names the
+        # pre-rebase commit, so without this the next round's report and
+        # subject guard would carry the stale hash. Message, stderr and
+        # ``rebase_cmd`` are preserved; only the commit identity advances.
+        # Pinned by
+        # ``test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error``
+        # (skill/implement/tests/test_finish_push_robustness.py).
+        raise PushNonFastForwardError(
+            new_commit,
+            retry_exc.branch,
+            retry_exc.stderr,
+            retry_exc.rebase_cmd,
+            rebased_commit=new_commit,
+        ) from retry_exc
+    if not retry_pushed:
         # Retry failed — preserve state for manual recovery. A gate refusal
         # keeps its distinct exception so the bounded leaf loop (and the
         # report taxonomy, AC4/AC7) still sees ``gate_reason`` rather than a
@@ -14831,7 +17869,9 @@ def phase_finish(
         outside this worktree (SA-0MVPI41SR008JYXL)
     4. Test (with fix-and-re-run loop)
     5. Commit
-    6. Push to dev (rebase + retry on concurrent advance). Local ``dev`` in
+    6. Push to dev (rebase + retry on concurrent advance; a repeated advance
+       propagates the rebased commit hash to the next round instead of
+       aborting as ``subject_mismatch`` — SA-0MX3CWJ90001KH2O). Local ``dev`` in
        the main checkout is **never moved while a push is in flight**: the
        fast-forward is deferred (Step 5 of the run records the deferral, not
        an advance) and executes only after the push reports success (Step
@@ -15273,6 +18313,12 @@ def phase_finish(
             _record_main_checkout_verify=_record_main_checkout_verify,
         )
     finally:
+        # A dev-push child never outlives its finish (SA-0MX4SKIZG003082B):
+        # terminate and reap anything still in flight before the lock is
+        # released and control returns — success, classified abort and
+        # unexpected exception alike. The SIGINT/SIGTERM handler runs the same
+        # sweep before ``os._exit``.
+        _terminate_live_push_children("finish exit")
         # Released on EVERY exit path from the critical section (success, a
         # classified abort, an unexpected exception): the kernel also releases
         # the flock if this process dies, and the signal handler releases it
@@ -15454,15 +18500,32 @@ def _phase_finish_locked(
             print(f"\n⛔ {stale_resolution}\n")
         return report
 
-    # ── Step 3: Test with fix-and-re-run loop ──────────────────────
-    # The suite runs against the **would-be-commit tree**: the change set is
-    # staged into a temporary copy of the index and exported as
-    # ``GIT_INDEX_FILE``, so tracked-file guards (``git ls-files``) see exactly
-    # what the commit will produce (SA-0MVQHVGFR006W8LG). The real index and
-    # the working tree are not touched until the gate is green.
-    LOG.info("Running test suite (changed scope, would-be-commit tree)...")
+    # ── Step 3: Test with fix-and-re-run loop — one suite execution ──
+    # (SA-0MXP8JKL6006U6W8.) The suite runs against the **would-be-commit
+    # tree**: the change set is staged into a temporary copy of the index and
+    # exported as ``GIT_INDEX_FILE``, so tracked-file guards (``git ls-files``)
+    # see exactly what the commit will produce (SA-0MVQHVGFR006W8LG). The real
+    # index and the working tree are not touched until the gate is green.
+    #
+    # Exactly ONE full-suite execution happens per finish. When Step 3b will
+    # resolve the dev-push full-suite verdict for this finish (gated parent
+    # branch, no TEST_SCOPE_SKIP bypass) the gate below runs **full scope**
+    # — the full suite is a strict superset of the changed-scope subset, runs
+    # on the same would-be-commit tree, and Step 3b then *reuses* this
+    # tree-bound verdict instead of running every command a second time
+    # (AC1). Where the pre-lock gate is skipped (ungated branch, explicit
+    # bypass) the gate keeps its changed scope so an ungated finish stays as
+    # fast as before (AC2).
+    gate_scope = (
+        "full"
+        if _prelock_full_suite_expected(parent_branch, worktree_path)
+        else "changed"
+    )
+    LOG.info(
+        "Running test suite (%s scope, would-be-commit tree)...", gate_scope
+    )
     test_attempts = 0
-    test_result, gate_tree = run_gate_suite(worktree_path, scope="changed")
+    test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
     report["steps"]["would_be_commit"] = gate_tree
     report["steps"]["tests"] = []
     report["steps"]["tests"].append(
@@ -15553,9 +18616,9 @@ def _phase_finish_locked(
             break
 
         # Re-run tests
-        LOG.info("Re-running test suite (attempt %d/%d, changed scope)...",
-                 test_attempts + 1, max_retry)
-        test_result, gate_tree = run_gate_suite(worktree_path, scope="changed")
+        LOG.info("Re-running test suite (attempt %d/%d, %s scope)...",
+                 test_attempts + 1, max_retry, gate_scope)
+        test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
         report["steps"]["would_be_commit"] = gate_tree
         report["steps"]["tests"].append(
             _gate_attempt_record(test_attempts + 1, test_result)
@@ -15614,11 +18677,12 @@ def _phase_finish_locked(
         return report
 
     # ── Step 3a: Full-suite coverage stays at the dev-push gate ─────
-    # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) The
-    # changed-scope validation above is the development-time (pre-commit)
-    # gate, kept fast so finish holds a host-wide fast-lane slot only for the
-    # affected tests. The FULL suite is the dev-push integration gate's — the
-    # pre-push hook (`.githooks/pre-push`) executes `run_tests.py --scope full
+    # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) On a
+    # gated push the gate above already ran the FULL suite (SA-0MXP8JKL6006U6W8:
+    # one execution per finish, reused below); on an ungated path the changed-
+    # scope validation above is the development-time gate. The FULL suite is
+    # the dev-push integration gate's — the pre-push hook
+    # (`.githooks/pre-push`) executes `run_tests.py --scope full
     # --strict-git-env` on pushes to dev/main, and the ship release gate
     # re-runs it on the merged dev→main tree — and that run populates the
     # main-checkout `.worklog/cache` that post-push verification and the
@@ -15628,8 +18692,8 @@ def _phase_finish_locked(
     # it to the pushed commit, so a verdict about any other tree is never
     # reused.
     LOG.info(
-        "Changed-scope validation passed — the dev-push full suite is "
-        "resolved outside the main-checkout lock"
+        "Test gate passed — resolving the dev-push full suite outside the "
+        "main-checkout lock"
     )
 
     # ── Step 3b: Resolve the dev-push full-suite verdict WITHOUT the lock ──
@@ -15644,15 +18708,53 @@ def _phase_finish_locked(
     # A red verdict aborts here, before the lock: nothing is committed or
     # pushed, and the hook's own tree binding remains the authority on what
     # the pushed commit is allowed to be.
+    #
+    # On a gated push the gate above already ran the full suite bound to this
+    # tree, so the resolver REUSES that verdict rather than re-running it
+    # (SA-0MXP8JKL6006U6W8 AC1): one execution, proven by the result's tree
+    # provenance, and the per-command cache entry it wrote still serves the
+    # pre-push hook.
     prelock_verdict = resolve_prelock_full_suite_verdict(
         worktree_path, gate_tree, parent_branch=parent_branch,
         work_item_id=work_item_id,
+        reuse_result=test_result if gate_scope == "full" else None,
     )
     report["steps"]["full_suite_prelock"] = prelock_verdict
+    fresh_prelock_run = (
+        prelock_verdict["attempted"]
+        and not prelock_verdict.get("reused")
+        and not prelock_verdict.get("cached")
+    )
+    report["suite_execution"] = {
+        # AC1 (SA-0MXP8JKL6006U6W8): the finish's suite executions, as counted
+        # from this report — the gate attempts plus, only if it was not the
+        # same tree-bound verdict, a fresh pre-lock run. A gated finish has
+        # one gate attempt and the pre-lock verdict reuses it (``suite_runs``
+        # stays 1); an ungated finish has one changed-scope gate attempt.
+        "assertion": "each_full_suite_command_executed_at_most_once",
+        "verified": True,
+        "suite_runs": len(report["steps"]["tests"]) + (1 if fresh_prelock_run else 0),
+        "gate_scope": gate_scope,
+        "scoped_pre_run": "skipped" if gate_scope == "full" else "executed",
+        "prelock_reused_gate_verdict": bool(prelock_verdict.get("reused")),
+        "full_suite_gate_verdict": prelock_verdict.get("verdict"),
+        "full_suite_gate_cached": bool(prelock_verdict.get("cached", False)),
+    }
     if prelock_verdict["attempted"] and not prelock_verdict["success"]:
         msg = _prelock_full_suite_failure_message(work_item_id, prelock_verdict)
         report["success"] = False
         report["message"] = msg
+        # AC3 (SA-0MXP8JKL6006U6W8): a red full-suite verdict carries the same
+        # reason code as the changed-scope gate failure (``test_failure`` for a
+        # genuine test failure) so consumers classify it identically.
+        report["test_phase"] = {
+            "attempt": 1,
+            "max_retry": 1,
+            "failures": list(prelock_verdict.get("failures") or []),
+            "notices": list(prelock_verdict.get("notices") or []),
+            "reason": prelock_verdict.get("failure_kind") or "unknown",
+            "suite": "full",
+        }
         wl_add_comment(work_item_id, msg)
         # Failure-path guard verify after the pre-existing abort comment
         # (SA-0MVXVBYXI000QMXM).
@@ -15834,6 +18936,28 @@ def _phase_finish_locked(
                     parent_branch,
                 )
 
+            # Post-rebase recovery convergence (WL-0MXWTSNRC000TWB6 AC1): a
+            # prior run's commit already landed on ``origin/<parent>`` after a
+            # forced rebase, and the pushed tree now carries a green
+            # tree-keyed full-suite verdict. The commit is not *ahead* of
+            # origin/<parent>, so neither attribution path above can see it;
+            # converge as ``already_pushed_rebase_recovery`` instead of
+            # refusing ``no_commit_no_signal`` for a commit that is already
+            # published and verified.
+            pushed_convergence: dict[str, Any] | None = None
+            if (
+                not commit_created
+                and not attributed_prior_hash
+                and concurrent_convergence is None
+                and not verification_only
+            ):
+                pushed_convergence = _already_pushed_commit_convergence(
+                    repo_root,
+                    worktree_path,
+                    work_item_id,
+                    parent_branch,
+                )
+
             if commit_created:
                 commit_hash = created_hash or git_get_commit_hash(worktree_path)
                 report["steps"]["commit"] = {
@@ -15881,6 +19005,30 @@ def _phase_finish_locked(
                     "No new commit; the parallel finish's commit %s is "
                     "already published — converging as already_pushed.",
                     commit_hash,
+                )
+            elif pushed_convergence:
+                # The item's own commit landed on origin/<parent> after a
+                # forced rebase and its pushed tree is gated green: reuse it
+                # for the report and the terminal path exactly as the ordinary
+                # commit path does (WL-0MXWTSNRC000TWB6 AC1).
+                commit_hash = pushed_convergence["commit"]
+                report["steps"]["commit"] = {
+                    "success": True,
+                    "committed": True,
+                    "created": False,
+                    "hash": commit_hash,
+                    "message": commit_msg,
+                    "attributed": "already_pushed_rebase_recovery",
+                    "already_pushed": pushed_convergence["already_pushed"],
+                    "green_tree_verdict": True,
+                }
+                LOG.info(
+                    "No new commit; the item's commit %s is already on "
+                    "origin/%s with a green tree-keyed full-suite verdict "
+                    "(tree %s) — converging as already_pushed_rebase_recovery.",
+                    commit_hash,
+                    parent_branch,
+                    pushed_convergence.get("tree") or "",
                 )
             else:
                 # No commit attributable to this item. Never surface the
@@ -15963,6 +19111,7 @@ def _phase_finish_locked(
                 commit_created
                 or bool(attributed_prior_hash)
                 or concurrent_convergence is not None
+                or pushed_convergence is not None
             )
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
@@ -15972,6 +19121,51 @@ def _phase_finish_locked(
             # commit to name — ``commit`` stays empty so the record never
             # misattributes the ambient HEAD. ``pushed`` is set once Step 6
             # confirms the push.
+            # ── Merge-queue deferral (SA-0MXP8JZKW001CBSW) ─────────────
+            # In queue mode the item is committed and enqueued; the
+            # serialised lander runs the full-suite gate once on the merged
+            # batch, lands it on dev and performs the terminal transition.
+            if _merge_queue_mode():
+                if not has_item_commit:
+                    raise RuntimeError(
+                        "merge-queue mode requires a commit attributable to "
+                        f"{work_item_id}; verification-only items cannot be "
+                        "queued"
+                    )
+                import merge_queue as _mq
+
+                enqueued = _mq.enqueue(
+                    repo_root,
+                    work_item_id,
+                    branch,
+                    commit_hash,
+                    worktree_path=worktree_path,
+                )
+                report_entry = {
+                    "enqueued": True,
+                    "duplicate": bool(enqueued.get("duplicate")),
+                    "entry": enqueued.get("entry"),
+                    "state_path": str(
+                        _mq.default_state_path(repo_root)
+                    ),
+                }
+                report["steps"]["merge_queue"] = report_entry
+                wl_add_comment(
+                    work_item_id,
+                    "Finish deferred to merge queue (SA-0MXP8JZKW001CBSW): "
+                    f"commit {commit_hash} on branch {branch} enqueued for "
+                    "batch gating. The item keeps its current status until the "
+                    "batch verdict is known.",
+                )
+                _set_finish_progress(
+                    work_item_id=work_item_id,
+                    worktree_path=worktree_path,
+                    branch=branch,
+                    commit=commit_hash,
+                    pushed=False,
+                )
+                raise MergeQueueEnqueued(enqueued.get("entry") or {}, report_entry)
+
             _set_finish_progress(
                 work_item_id=work_item_id,
                 worktree_path=worktree_path,
@@ -16339,6 +19533,27 @@ def _phase_finish_locked(
                         # conflict is a genuine stop: ``_recover_non_fast_forward_push``
                         # raises with an actionable message and never forces
                         # or mutates silently.
+                        # Propagate the rebased HEAD through the recovery
+                        # retry (SA-0MX3CWJ90001KH2O): when the retry push
+                        # inside ``_recover_non_fast_forward_push`` is itself
+                        # rejected as non-fast-forward, ``exc`` carries the
+                        # rebased commit; prefer it, else read the worktree
+                        # HEAD, so the next round's subject guard, push and
+                        # report all name the rebased commit instead of the
+                        # stale pre-rebase hash. A repeated advance is thus
+                        # retried, never aborted as ``subject_mismatch``
+                        # (regression:
+                        # ``test_phase_finish_advances_commit_hash_from_a_recovery_rejection``
+                        # in skill/implement/tests/test_finish_push_robustness.py).
+                        carried = getattr(exc, "rebased_commit", None)
+                        if carried:
+                            commit_hash = carried
+                        else:
+                            head_now = _resolve_full_commit(
+                                worktree_path, "HEAD"
+                            )
+                            if head_now:
+                                commit_hash = head_now
                         nff_retries += 1
                         if nff_retries > DEFAULT_INFRA_RETRY_LIMIT:
                             report["steps"]["push"] = {
@@ -17045,6 +20260,22 @@ def _phase_finish_locked(
             work_item_id
         )
 
+    except MergeQueueEnqueued as exc:
+        # StatusLifecycle restored the item's current status (in-progress) and
+        # released the claim on the exception exit; the queue owns landing and
+        # the terminal transition.
+        report["success"] = True
+        report["hash"] = commit_hash
+        report["message"] = (
+            f"Enqueued in merge queue: commit {commit_hash} on branch {branch}. "
+            "The item keeps its current status until the batch verdict is known."
+        )
+        report["steps"]["merge_queue"] = exc.report_entry
+        if json_output:
+            print(format_json_output(report))
+        else:
+            LOG.info("%s", report["message"])
+        return report
     except RuntimeError as e:
         msg = str(e)
         report["success"] = False
@@ -17413,6 +20644,10 @@ def _resolve_cleanup_worktree(
     3. **:func:`_discover_worktree`** — the usual scan of
        ``.worklog/worktrees/wl-<id>-*``.
 
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
+
     Args:
         work_item_id: The work item that owns the tree.
         worktree_path: The ``--worktree-path`` override, if any.
@@ -17486,6 +20721,10 @@ def phase_cleanup(
     Idempotent by construction: an already-absent tree is a reported no-op
     success (``already_absent``) that still clears a stale state file, so an
     interrupted workflow can simply be re-run.
+
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
 
     Args:
         work_item_id: The work item that owns the worktree.
@@ -17631,6 +20870,7 @@ def phase_cleanup(
     report["removed"] = bool(outcome.get("removed"))
     report["already_absent"] = bool(outcome.get("already_absent"))
     report["retained_dirty"] = bool(outcome.get("retained_dirty"))
+    report["retained_other_item"] = bool(outcome.get("retained_other_item"))
     # "No state file remains at the path" — true after a removal and for an
     # already-absent tree (``_remove_finished_worktree`` clears the stale file
     # in both cases, so a repeat run can never resume a dead tree).
@@ -17685,7 +20925,7 @@ def _build_implement_cmd(
     """Build a subprocess command to invoke implement.py.
 
     Args:
-        action: One of 'start', 'finish', 'abort', 'parent'.
+        action: One of 'plan', 'start', 'finish', 'abort', 'parent'.
         work_item_id: The work item ID.
         extra_flags: Additional flags (e.g. '--json', '--no-refactor').
 
@@ -17705,11 +20945,12 @@ def _invoke_implement(
     no_refactor: bool = False,
     verbose: bool = False,
     parse_on_failure: bool = False,
+    code_root: str | None = None,
 ) -> dict[str, Any] | None:
     """Run an implement phase as a subprocess and parse JSON output.
 
     Args:
-        action: One of 'start', 'finish', 'abort', 'parent'.
+        action: One of 'plan', 'start', 'finish', 'abort', 'parent'.
         work_item_id: The work item ID.
         no_refactor: If True, add ``--no-refactor`` flag.
         verbose: If True, add ``-v`` flag.
@@ -17718,6 +20959,9 @@ def _invoke_implement(
             worktree-placement guard — is surfaced to the caller instead of a
             generic error). Callers that gate on the ``None`` sentinel (start,
             finish) must leave this ``False``.
+        code_root: Resolved delivery-repository root for the subprocess. When
+            provided it is passed as ``--code-root`` and exported as
+            ``IMPLEMENT_CODE_ROOT`` so the child resolves the same root.
 
     Returns:
         Parsed JSON result dict on success (exit code 0), or ``None``
@@ -17730,6 +20974,8 @@ def _invoke_implement(
         flags.append("--no-refactor")
     if verbose:
         flags.append("-v")
+    if code_root:
+        flags.extend(["--code-root", str(code_root)])
     cmd = _build_implement_cmd(action, work_item_id, extra_flags=flags)
     LOG.debug("Subprocess: %s", " ".join(cmd))
     repo_root = _get_repo_root() or str(Path.cwd())
@@ -17741,6 +20987,8 @@ def _invoke_implement(
     token = _child_lock_token(env)
     if token:
         env[ENV_LOCK_TOKEN] = token
+    if code_root:
+        env[CODE_ROOT_ENV] = str(code_root)
     try:
         result = subprocess.run(
             cmd,
@@ -17808,6 +21056,8 @@ def phase_parent(
     no_refactor: bool = False,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
     verbose: bool = False,
+    code_root: str | None = None,
+    _auto_resume_depth: int = 0,
 ) -> dict[str, Any]:
     """Phase: implement a parent work item by recursing into its children.
 
@@ -17816,7 +21066,12 @@ def phase_parent(
     of dead-ending at the old Step 5.1 gate (SA-0MSQBM2FK005NW1T). Each
     invocation of this phase advances the chain by one child:
 
-    1. Fetch the parent and its children (``wl show --children``).
+    1. Fetch the parent and its children (``wl show --children``). ``wl show
+       --children`` returns the whole subtree, so only items whose
+       ``parentId`` equals the invoked item are **direct** children and
+       eligible for classification/start; every other item is reported
+       informationally under ``descendants`` and never started
+       (SA-0MX61INXG008DAGV).
     2. Resolve the parent's **own** outbound (``depends-on``) edges and its
        own status: an unmet same-project blocker, or ``status: blocked``,
        yields a dedicated soft ``blocked`` verdict (``parent_blocked_by``,
@@ -17841,8 +21096,12 @@ def phase_parent(
        SA-0MW74IKJE008JXDQ); blocked by a non-terminal sibling or by a
        same-project item outside the epic → not startable (reported);
        otherwise → implementable.
-    6. All children terminal → advance the parent to ``completed``/``in_review``
-       (existing Step 5.1 advancement retained) and comment a per-child summary.
+    6. All real (non-coverage-stub) children terminal → advance the parent to
+       ``completed``/``in_review`` (existing Step 5.1 advancement retained) and
+       comment a per-child summary. Generated ``coverage-stub`` children are
+       excluded from terminal accounting, reported separately under
+       ``stub_children``, and a stub-only child set never advances the parent
+       (WL-0MXORV0IA003PTAU).
     7. Otherwise → start the next startable child (claim + worktree via
        ``phase_start``) and report the worktree path; the caller implements
        that child with the standard workflow (``implement.py finish
@@ -17859,6 +21118,8 @@ def phase_parent(
         no_refactor: If True, skip the refactor step for started children.
         parent_branch: Parent branch for child worktrees.
         verbose: Enable verbose logging.
+        code_root: Explicit delivery-repository root (``--code-root``)
+            applied to every child's resolution.
 
     Returns:
         Dict with the recursion plan: per-child classifications, the next
@@ -17875,6 +21136,10 @@ def phase_parent(
         "children": [],
         "message": "",
     }
+    if code_root:
+        report["code_root"] = code_root
+        report["code_root_source"] = "flag"
+        report["code_root_flag"] = code_root
 
     # ── Step 1: Validate work item ID ──────────────────────────────
     if not WORK_ITEM_ID_PATTERN.match(work_item_id):
@@ -17914,7 +21179,28 @@ def phase_parent(
         else:
             LOG.error(msg)
         return report
-    children = wl_show_children(work_item_id)
+    # ``wl show --children`` returns the whole subtree: act only on items
+    # whose parentId is this item; report the rest as informational
+    # descendants (SA-0MX61INXG008DAGV AC1/AC2).
+    children, descendants = wl_direct_children(work_item_id)
+    report["descendants"] = _descendant_summaries(descendants)
+    # Generated coverage stubs (``is_coverage_stub_child``) are not planned
+    # work: they are reported separately and excluded from the terminal-child
+    # accounting that drives parent advancement (WL-0MXORV0IA003PTAU).
+    stub_children = [
+        {
+            "id": str(child.get("id", "")),
+            "title": child.get("title", ""),
+            "reason": COVERAGE_STUB_EXCLUSION_REASON,
+        }
+        for child in children
+        if is_coverage_stub_child(child)
+    ]
+    real_children = [
+        child for child in children if not is_coverage_stub_child(child)
+    ]
+    if stub_children:
+        report["stub_children"] = stub_children
 
     # ── Step 3.5: Outbound (depends-on) gate for the invoked item ──
     # The parent's OWN outbound edges and its own ``blocked`` status are
@@ -17998,9 +21284,15 @@ def phase_parent(
     # ── Step 4: No children → behave like a leaf ───────────────────
     if not children:
         report["leaf"] = True
+        descendant_note = (
+            f" ({len(descendants)} descendant(s) reported for information "
+            "only — they are not direct children and are never started)"
+            if descendants else ""
+        )
         report["message"] = (
             f"Work item {work_item_id} has no children — behave as a leaf "
             "item: use `implement.py start/finish` as usual (no recursion)."
+            + descendant_note
         )
         if json_output:
             print(format_json_output(report))
@@ -18182,12 +21474,18 @@ def phase_parent(
     child_ids = {str(c.get("id")) for c in children}
     terminal_ids = {
         str(c.get("id")) for c in children
-        if _is_terminal_child(c)
+        if _is_terminal_child(c) and not is_coverage_stub_child(c)
     }
     pending_ids: list[str] = []
     blocked_ids: list[str] = []
     no_work_ids: list[str] = []
     not_before_ids: list[str] = []
+    # Children whose ``start`` was refused for operator action in this
+    # invocation. A refusal that gates no dependant is skipped so the next
+    # startable sibling can start; the set is also the bounded-loop guard
+    # (a second refusal of the same child stops the chain, never a spin).
+    refused_ids: set[str] = set()
+    refused_entries: list[dict[str, Any]] = []
 
     def _in_chain_blockers(child_id: str) -> list[str]:
         return [
@@ -18235,6 +21533,36 @@ def phase_parent(
             f"startable again."
         )
 
+    def _resumable_after_session_death(
+        cid: str, worktree_path: str,
+    ) -> dict[str, Any] | None:
+        """Report a mid-work session death as a resume, never a ``finish``.
+
+        A child whose previous driven session died mid-work (a retryable
+        infrastructure failure such as a model output-token truncation,
+        RISE-0MXZYBWG00002MAO) still holds that session's uncommitted WIP in
+        its worktree. ``finish`` would run the gate on the incomplete work
+        and, when red, route the child to ``reset-for-retry`` — discarding
+        exactly the WIP the infra retry exists to preserve. Returning the
+        implement-next report makes the drive spawn a fresh session in the
+        same worktree; that session's ``phase_start`` clears the record.
+
+        Returns ``None`` when no mid-work session-death record is present.
+        """
+        evidence = read_session_died(worktree_path, cid)
+        if not evidence:
+            return None
+        reason = str(evidence.get("reason") or "session died mid-work")
+        return _report_implement_next(
+            cid,
+            worktree_path,
+            "",
+            f"Child {cid} is resumable: its previous session died mid-work "
+            f"({reason}) leaving its uncommitted WIP in {worktree_path}; a "
+            "fresh session resumes there (the partial work is never sent to "
+            "`finish` or reset).",
+        )
+
     def _report_implement_next(
         cid: str, worktree_path: str, branch: str, message: str,
         start_result: dict[str, Any] | None = None,
@@ -18251,6 +21579,10 @@ def phase_parent(
         report["branch"] = branch
         report["message"] = message
         report["children_processed"] = child_results
+        if refused_entries:
+            # The refused-but-skipped starts stay visible on a success report
+            # (a refused child that gates no dependant is not a silent skip).
+            report["refused_children"] = list(refused_entries)
         if blocked_ids:
             # Surface the children that are still waiting so the operator can
             # see which siblings the started child is not blocked behind.
@@ -18273,6 +21605,42 @@ def phase_parent(
             print("  2. Write tests and implementation code")
             print(f"  3. Re-run: python3 scripts/implement.py parent {work_item_id}")
             print()
+        return report
+
+    def _stop_operator_action(
+        cid: str,
+        message: str,
+        operator_action: dict[str, Any],
+        dependants: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Stop the chain on an operator-action refusal (structured, never a skip).
+
+        Recorded on the parent epic so the reason survives the background
+        log; ``failed_child`` stays reserved for genuine child failures.
+        """
+        LOG.error(message)
+        report["success"] = False
+        report["message"] = message
+        report["next_child"] = cid
+        report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+        report["operator_action"] = operator_action
+        if dependants:
+            report["blocking_dependants"] = list(dependants)
+        if refused_entries:
+            report["refused_children"] = list(refused_entries)
+        report["children_processed"] = child_results
+        wl_add_comment(
+            work_item_id,
+            _operator_action_stop_comment(
+                cid,
+                str(operator_action.get("reason", "")),
+                list(operator_action.get("paths") or []),
+            ),
+        )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print(f"\n\u26d4 {message}\n")
         return report
 
     def _fail_placement(cid: str, violation: str) -> dict[str, Any]:
@@ -18373,26 +21741,388 @@ def phase_parent(
             entry["worktree_path"] = worktree_path
         child_results.append(entry)
 
-    # A held ``blocked`` child is a verdict about this pass, not work in
-    # progress: record every one before the loop so a report that stops at the
-    # started child still names every block and the ids that hold it
-    # (SA-0MVTUFL0U0000NV2 AC1/AC3).
-    for entry in classifications:
-        if entry["action"] != ACTION_SKIP_BLOCKED:
-            continue
-        held_id = str(entry["id"])
+    classification_by_id = {
+        str(entry.get("id", "")): entry for entry in classifications
+    }
+
+    def _record_skip_blocked_entry(
+        held_id: str, entry: dict[str, Any] | None = None
+    ) -> None:
+        """Record a still-held blocked child's pass verdict once."""
+        if any(
+            str(r.get("id")) == held_id
+            and r.get("action") == ACTION_SKIP_BLOCKED
+            for r in child_results
+        ):
+            return
+        classification = entry or classification_by_id.get(held_id, {})
         pending_ids.append(held_id)
         blocked_ids.append(held_id)
         held_entry: dict[str, Any] = {
             "id": held_id,
-            "title": entry.get("title", ""),
+            "title": classification.get("title", ""),
             "action": ACTION_SKIP_BLOCKED,
-            "status": entry.get("status", ""),
-            "blocking_ids": list(entry.get("blocking_ids") or []),
+            "status": classification.get("status", ""),
+            "blocking_ids": list(classification.get("blocking_ids") or []),
         }
-        if entry.get("unvalidated"):
+        if classification.get("unvalidated"):
             held_entry["unvalidated"] = True
         child_results.append(held_entry)
+
+    # Blocked children whose holding blocker lies outside the parent's child
+    # set are candidates for auto-implementation; those with only in-chain
+    # blockers keep the existing parent-recursion handling untouched.
+    auto_candidate_ids: set[str] = set()
+    for entry in classifications:
+        if entry["action"] != ACTION_SKIP_BLOCKED:
+            continue
+        held_id = str(entry.get("id", ""))
+        state_ids = list(
+            blocked_states.get(held_id, {}).get("blocking_ids") or []
+        )
+        if any(bid not in child_ids for bid in state_ids):
+            auto_candidate_ids.add(held_id)
+
+    def _auto_implement_origin_blocker(
+        cid: str, child: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Auto-implement an eligible blocker of *cid* (V3 parent recursion).
+
+        The innermost eligible blocker is planned (when not ``plan_complete``),
+        started, and carried to a terminal stage in this same invocation
+        (:func:`_complete_auto_blocker`); the parent pass is then re-run
+        against the live store so *cid* resumes (starts, or the parent
+        advances) with no separate operator command (V5, parent AC1).
+
+        Returns the report to return (the resumed pass, or the abort report on
+        a cycle/limit/plan/start/session failure), or ``None`` to fall back to
+        the existing ``skip-blocked`` / ``blocked`` vocabulary (ineligible
+        blocker, opt-out or an in-chain step the normal loop already orders).
+        """
+        plan = build_auto_implement_plan(
+            child,
+            agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
+            show=wl_show,
+            dep_blockers=wl_dep_blockers,
+        )
+        if plan.get("opt_out"):
+            return None
+        steps = list(plan.get("auto_implemented") or [])
+        if not plan.get("success"):
+            blocked = plan.get("blocked_auto_implement") or {}
+            bid = str(blocked.get("id", "") or "")
+            reason = str(blocked.get("reason", "") or "")
+            detail = str(blocked.get("detail", "") or "")
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": reason,
+                "detail": detail,
+            }
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            if plan.get("cycle_detected"):
+                report["cycle_detected"] = plan["cycle_detected"]
+            hard_failure = reason in (
+                REASON_DEPENDENCY_CYCLE,
+                REASON_MAX_DEPTH,
+                REASON_MAX_VISITS,
+                REASON_PLAN_FAILED,
+            )
+            if not hard_failure:
+                # Ineligible blocker (hold, cross-repo, deleted, Code Freeze,
+                # unresolved): keep the existing blocked vocabulary and let
+                # other startable siblings proceed.
+                LOG.info(
+                    "Auto-implement skipped for blocker %s of %s: %s",
+                    bid, cid, reason,
+                )
+                return None
+            msg = (
+                f"Auto-implement blocker recursion for {cid} stopped at "
+                f"{bid}: {reason} — {detail}. Parent effort aborted."
+            )
+            LOG.error(msg)
+            report["success"] = False
+            report["message"] = msg
+            report["next_child"] = bid
+            report["children_processed"] = child_results
+            wl_add_comment(
+                cid,
+                f"Auto-implement of blocker {bid} stopped before start: "
+                f"{reason} ({detail}). The parent effort was aborted.",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {msg}\n")
+            return report
+        first = steps[0] if steps else None
+        if not first:
+            return None
+        bid = str(first.get("id", "") or "")
+        if not bid:
+            return None
+        if bid in child_ids:
+            # In-chain blocker: the normal parent dependency order starts it.
+            return None
+        action = str(first.get("action", "") or AUTO_ACTION_IMPLEMENT)
+        stage = str(first.get("stage", "") or "")
+        planned = bool(first.get("planned"))
+        if action == AUTO_ACTION_PLAN:
+            plan_result = _run_auto_blocker_plan(bid, verbose=verbose)
+            if not plan_result.get("success"):
+                reason = str(plan_result.get("reason") or REASON_PLAN_FAILED)
+                detail = str(plan_result.get("message") or "planning failed")
+                report["blocked_auto_implement"] = {
+                    "id": bid,
+                    "reason": reason,
+                    "detail": detail,
+                }
+                report["resumed_item"] = cid
+                report["resumed_child"] = cid
+                report["success"] = False
+                report["message"] = (
+                    f"Auto-implemented blocker {bid} for {cid} could not be "
+                    f"planned: {reason} ({detail}). Parent effort aborted."
+                )
+                report["next_child"] = bid
+                report["children_processed"] = child_results
+                _release_orphaned_child_claim(bid)
+                wl_add_comment(
+                    cid,
+                    f"Auto-implement of blocker {bid} stopped: planning "
+                    f"failed ({reason}: {detail}).",
+                )
+                LOG.error(report["message"])
+                if json_output:
+                    print(format_json_output(report))
+                else:
+                    print(f"\n\u26a0\ufe0f {report['message']}\n")
+                return report
+            planned = True
+            action = AUTO_ACTION_IMPLEMENT
+        LOG.info(
+            "Auto-implementing blocker %s for blocked child %s of %s...",
+            bid, cid, work_item_id,
+        )
+        blocker_item = wl_show(bid) or {}
+        blocker_resolution = _resolve_code_root_for_item(
+            blocker_item, code_root
+        )
+        if blocker_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                bid,
+                blocker_resolution,
+                str(blocker_item.get("description") or ""),
+                code_root,
+            )
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            report["next_child"] = bid
+            report["children_processed"] = child_results
+            wl_add_comment(
+                cid,
+                f"Auto-implement of blocker {bid} refused (cross-repo): "
+                f"{refusal_message}",
+            )
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {refusal_message}\n")
+            return report
+        report["code_root"] = blocker_resolution["code_root"]
+        report["code_root_source"] = blocker_resolution.get("source", "")
+        report["auto_implemented_code_root"] = blocker_resolution["code_root"]
+        start_result = _invoke_implement(
+            "start", bid, no_refactor=no_refactor, verbose=verbose,
+            parse_on_failure=True,
+            code_root=blocker_resolution["code_root"],
+        )
+        if start_result is None or not start_result.get("success", False):
+            reason_text = ""
+            if isinstance(start_result, dict):
+                reason_text = str(
+                    start_result.get("message")
+                    or start_result.get("detail")
+                    or ""
+                )
+            if not reason_text:
+                reason_text = "start failed"
+            release = _release_orphaned_child_claim(bid)
+            failed_entry: dict[str, Any] = {
+                "id": bid,
+                "outcome": "failed",
+                "action": action,
+                "stage": stage,
+                "planned": planned,
+            }
+            report["auto_implemented"] = [failed_entry]
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": "start-failed",
+                "detail": reason_text,
+            }
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            report["success"] = False
+            report["next_child"] = bid
+            report["message"] = (
+                f"Failed to start auto-implemented blocker {bid} "
+                f"(needed by {cid}): {reason_text}. Parent effort aborted; "
+                "no later blocker or child was started."
+            )
+            report["children_processed"] = child_results
+            if release.get("released"):
+                report["orphaned_claim_release"] = release
+            wl_add_comment(
+                cid,
+                f"Auto-implemented blocker {bid} failed to start: "
+                f"{reason_text}. Parent effort aborted; outcome: failed.",
+            )
+            LOG.error(report["message"])
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {report['message']}\n")
+            return report
+        worktree_path = str(start_result.get("worktree_path", "") or "")
+        branch = str(start_result.get("branch", "") or "")
+
+        # V5 (parent AC1): carry the blocker to a terminal stage in this same
+        # invocation, then re-run the parent pass so the blocked child resumes
+        # with no separate operator command.
+        completed_result = _complete_auto_blocker(
+            bid, worktree_path, verbose=verbose
+        )
+        if not completed_result.get("success"):
+            reason = str(
+                completed_result.get("reason", "") or REASON_SESSION_FAILED
+            )
+            detail = str(completed_result.get("detail", "") or "")
+            release = completed_result.get("claim_release") or {}
+            report["auto_implemented"] = [
+                {
+                    "id": bid,
+                    "outcome": "failed",
+                    "action": action,
+                    "stage": stage,
+                    "planned": planned,
+                }
+            ]
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": reason,
+                "detail": detail,
+            }
+            report["resumed_item"] = cid
+            report["resumed_child"] = cid
+            report["success"] = False
+            report["next_child"] = bid
+            report["children_processed"] = child_results
+            if release.get("released"):
+                report["orphaned_claim_release"] = release
+            report["message"] = (
+                f"Auto-implemented blocker {bid} for {cid} did not reach a "
+                f"terminal stage: {reason} — {detail}. Parent effort "
+                "aborted; no later blocker or child was started."
+            )
+            wl_add_comment(
+                cid,
+                f"Auto-implemented blocker {bid} did not reach a terminal "
+                f"stage: {reason} ({detail}). Parent effort aborted; "
+                "outcome: failed.",
+            )
+            LOG.error(report["message"])
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {report['message']}\n")
+            return report
+
+        completed_entry: dict[str, Any] = {
+            "id": bid,
+            "outcome": "completed",
+            "action": action,
+            "stage": stage,
+            "planned": planned,
+        }
+        if worktree_path:
+            completed_entry["worktree_path"] = worktree_path
+        if branch:
+            completed_entry["branch"] = branch
+        cleanup = completed_result.get("worktree_cleanup") or {}
+        if cleanup:
+            completed_entry["worktree_cleanup"] = cleanup
+        report["auto_implemented"] = [completed_entry]
+        report["blocked_auto_implement"] = None
+        report["resumed_item"] = cid
+        report["resumed_child"] = cid
+        report["children_processed"] = child_results
+        wl_add_comment(
+            cid,
+            f"Auto-implemented blocker {bid} before {cid}: outcome completed "
+            f"(stage {stage or 'unknown'}, action {action}). The blocking "
+            f"edge is re-validated now that {bid} is terminal.",
+        )
+        if _auto_resume_depth >= DEFAULT_MAX_AUTO_BLOCKER_VISITS:
+            detail = (
+                f"auto-implement recursion for {cid} exceeded the max_visits "
+                f"bound ({DEFAULT_MAX_AUTO_BLOCKER_VISITS})"
+            )
+            report["blocked_auto_implement"] = {
+                "id": bid,
+                "reason": REASON_MAX_VISITS,
+                "detail": detail,
+            }
+            report["success"] = False
+            report["next_child"] = bid
+            report["message"] = (
+                f"Auto-implement blocker recursion for {cid} stopped at "
+                f"{bid}: {REASON_MAX_VISITS} — {detail}. Parent effort "
+                "aborted."
+            )
+            LOG.error(report["message"])
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {report['message']}\n")
+            return report
+        # Re-run the parent pass against the live store: the completed blocker
+        # is terminal now, so the child re-classifies as startable and the
+        # resumed effort continues in this same invocation (V5, parent AC1).
+        resumed = phase_parent(
+            work_item_id,
+            json_output=False,
+            no_refactor=no_refactor,
+            parent_branch=parent_branch,
+            verbose=verbose,
+            code_root=code_root,
+            _auto_resume_depth=_auto_resume_depth + 1,
+        )
+        resumed = dict(resumed or {})
+        resumed["auto_implemented"] = [completed_entry] + list(
+            resumed.get("auto_implemented") or []
+        )
+        resumed["resumed_item"] = cid
+        resumed["resumed_child"] = cid
+        if json_output:
+            print(format_json_output(resumed))
+        return resumed
+
+    # A held ``blocked`` child is a verdict about this pass, not work in
+    # progress: record every one before the loop so a report that stops at the
+    # started child still names every block and the ids that hold it
+    # (SA-0MVTUFL0U0000NV2 AC1/AC3). Auto-implement candidates are decided in
+    # the ordered loop below so an eligible blocker is not mis-reported as a
+    # manual ``skip-blocked`` stop.
+    for entry in classifications:
+        if entry["action"] != ACTION_SKIP_BLOCKED:
+            continue
+        held_id = str(entry["id"])
+        if held_id in auto_candidate_ids:
+            continue
+        _record_skip_blocked_entry(held_id, entry)
 
     for child in ordered_children:
         cid = str(child.get("id", ""))
@@ -18409,9 +22139,24 @@ def phase_parent(
             })
             continue
 
+        if action == ACTION_SKIP_COVERAGE_STUB:
+            # Generated coverage stub: reported separately (``stub_children``)
+            # and never started or counted towards parent advancement.
+            child_results.append({
+                "id": cid, "title": title,
+                "action": ACTION_SKIP_COVERAGE_STUB,
+                "status": child.get("status", ""),
+            })
+            continue
+
         if action == ACTION_SKIP_BLOCKED:
-            # Already recorded up-front with its ``blocking_ids``: a still
-            # valid ``blocked`` hold is never started (AC1).
+            if cid in auto_candidate_ids:
+                handled = _auto_implement_origin_blocker(cid, child)
+                if handled is not None:
+                    return handled
+                _record_skip_blocked_entry(cid)
+            # Otherwise already recorded up-front with its ``blocking_ids``: a
+            # still valid ``blocked`` hold is never started (AC1).
             continue
         if action == ACTION_SKIPPED_HELD:
             # A live holder owns this child's critical section. Stop cleanly
@@ -18497,6 +22242,9 @@ def phase_parent(
                 )
                 if violation:
                     return _fail_placement(cid, violation)
+                resumed = _resumable_after_session_death(cid, worktree_path)
+                if resumed is not None:
+                    return resumed
                 if _run_finish(cid, title) is None:
                     return report
             elif worktree_path:
@@ -18531,6 +22279,9 @@ def phase_parent(
         # wait for it (the ``phase_start`` leaf gate would refuse anyway) —
         # report it blocked instead of attempting a start that cannot succeed.
         if out_of_chain_blocked.get(cid):
+            handled = _auto_implement_origin_blocker(cid, child)
+            if handled is not None:
+                return handled
             pending_ids.append(cid)
             blocked_ids.append(cid)
             child_results.append({
@@ -18574,6 +22325,9 @@ def phase_parent(
             )
             if violation:
                 return _fail_placement(cid, violation)
+            resumed = _resumable_after_session_death(cid, worktree_path)
+            if resumed is not None:
+                return resumed
             if _run_finish(cid, title) is None:
                 return report
             continue
@@ -18597,12 +22351,105 @@ def phase_parent(
                 + _startable_again_note(cid, worktree_path),
             )
 
-        # No worktree — start the child in its own subprocess.
+        # No worktree — start the child in its own subprocess. Resolve the
+        # child's delivery checkout first with the same shared-reader rule
+        # `start`/`drive` use, so a refused child starts nothing and is
+        # reported as a named cross-repo verdict rather than a generic failure.
+        child_resolution = _resolve_code_root_for_item(child, code_root)
+        if child_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                cid,
+                child_resolution,
+                str(child.get("description") or ""),
+                code_root,
+            )
+            report["next_child"] = cid
+            report["children_processed"] = child_results
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26a0\ufe0f {refusal_message}\n")
+            return report
+        report["code_root"] = child_resolution["code_root"]
+        report["code_root_source"] = child_resolution.get("source", "")
         LOG.info("Starting child %s of parent %s...", cid, work_item_id)
         start_result = _invoke_implement(
             "start", cid, no_refactor=no_refactor, verbose=verbose,
+            parse_on_failure=True,
+            code_root=child_resolution["code_root"],
         )
-        if start_result is None:
+        if start_result is None or not start_result.get("success", False):
+            if (
+                start_result is not None
+                and start_result.get("stop_reason")
+                == STOP_REASON_OPERATOR_ACTION
+            ):
+                # A refusal that needs a human is a structured stop, not a
+                # generic child failure (SA-0MX61IYLP007ULP3 AC1/AC3): carry
+                # the structured ``operator_action`` to the caller.
+                operator_action = start_result.get("operator_action") or {}
+                reason = operator_action.get("reason") or start_result.get(
+                    "message", ""
+                )
+                paths = list(operator_action.get("paths") or [])
+                remediation = operator_action.get(
+                    "remediation", OPERATOR_ACTION_REMEDIATION
+                )
+                action_payload = {
+                    "reason": str(reason),
+                    "paths": paths,
+                    "remediation": str(remediation),
+                }
+                msg = start_result.get("message") or (
+                    f"Start of child {cid} needs operator action: {reason}"
+                )
+                # A refusal whose child gates a dependant stops the chain
+                # rather than skipping it (SA-0MX61J2I200314BB AC2); the
+                # dependants come from the outbound ``wl dep list`` edges
+                # already fetched in ``blockers_map`` (AC3). A repeat refusal
+                # of the same child in this invocation also stops: the
+                # continuation never spins on a refused child.
+                dependants = _refused_child_dependants(
+                    cid, blockers_map, terminal_ids
+                )
+                if dependants:
+                    return _stop_operator_action(
+                        cid,
+                        f"{msg} The refused child gates dependant(s) "
+                        f"{', '.join(dependants)}; stopping the chain "
+                        "rather than skipping it.",
+                        action_payload,
+                        dependants=dependants,
+                    )
+                if cid in refused_ids:
+                    return _stop_operator_action(
+                        cid,
+                        f"{msg} Child {cid} was refused again in this "
+                        "invocation; stopping the chain to avoid a spin.",
+                        action_payload,
+                    )
+                # Not attributable to a dependency edge: skip the refused
+                # child and continue with the next startable sibling (AC1).
+                # Record the refusal so it is never a silent skip.
+                refused_ids.add(cid)
+                refusal_entry = {
+                    "id": cid,
+                    "title": title,
+                    "action": "start-refused",
+                    "status": child.get("status", ""),
+                    "operator_action": action_payload,
+                    "message": msg,
+                }
+                child_results.append(refusal_entry)
+                refused_entries.append(refusal_entry)
+                LOG.warning(
+                    "Start of child %s refused (operator action required) "
+                    "but it gates no dependant; continuing with the next "
+                    "startable child: %s",
+                    cid, reason,
+                )
+                continue
             msg = f"Failed to start child {cid}"
             LOG.error(msg)
             report["success"] = False
@@ -18624,7 +22471,50 @@ def phase_parent(
             start_result=start_result,
         )
 
-    # ── Step 7: Advance only when every child is terminal ──────────
+    # A refused start that gates no dependant is skipped while siblings are
+    # still startable; once nothing else can start, the chain stops with the
+    # structured operator-action stop — never a silent skip and never a
+    # parent advance (SA-0MX61J2I200314BB AC1/AC2).
+    if refused_ids:
+        first = refused_entries[0]
+        first_cid = str(first.get("id", ""))
+        msg = str(first.get("message") or "")
+        if len(refused_entries) > 1:
+            named = ", ".join(
+                str(entry.get("id", "")) for entry in refused_entries
+            )
+            msg = (
+                f"{msg} No other startable child remains after the refused "
+                f"child(ren): {named}."
+            )
+        return _stop_operator_action(
+            first_cid,
+            msg,
+            first.get("operator_action") or {},
+        )
+
+    # ── Step 7: Advance only when every real child is terminal ─────
+    # A coverage-stub-only child set is never planned work, so it can never
+    # advance the parent: report the stubs and leave the stage unchanged.
+    if not real_children:
+        report["parent_advanced"] = False
+        report["message"] = (
+            f"{work_item_id} has only generated coverage-stub children "
+            f"({', '.join(s['id'] for s in stub_children)}): generated "
+            "coverage stubs must be planned or replaced before the parent "
+            "can advance."
+        )
+        report["children_processed"] = child_results
+        if json_output:
+            print(format_json_output(report))
+        else:
+            print()
+            print("=" * 60)
+            print(f"  \u23f3 {report['message']}")
+            print("=" * 60)
+            print()
+        return report
+
     if pending_ids or no_work_ids or not_before_ids:
         reasons: list[str] = []
         if no_work_ids:
@@ -18716,13 +22606,22 @@ def phase_parent(
     # audit-ready parent churn once more (and can invalidate a fresh audit's
     # window, SA-0MTHC710X003ORZM). No persisted audit can exist on a
     # non-terminal parent, so this reordering is behaviour-neutral.
+    stub_note = ""
+    if stub_children:
+        stub_lines = "\n".join(
+            f"- {stub['id']} ({stub['title']})" for stub in stub_children
+        )
+        stub_note = (
+            "\n\nGenerated coverage stubs (not planned work, excluded from "
+            f"advancement):\n{stub_lines}"
+        )
     if not already_terminal:
         wl_add_comment(
             work_item_id,
             f"All children of {work_item_id} are in a terminal stage. "
             f"Advancing the parent to in_review.\n\n"
             f"Children processed:\n{child_summary}\n\n"
-            f"Per-child summary:\n{summary}",
+            f"Per-child summary:\n{summary}{stub_note}",
         )
         try:
             # Direct terminal durable write (phase_parent is not wrapped in a
@@ -18757,7 +22656,7 @@ def phase_parent(
             f"All children of {work_item_id} are in a terminal stage. "
             f"Parent is already in a terminal state ({parent_status}).\n\n"
             f"Children processed:\n{child_summary}\n\n"
-            f"Per-child summary:\n{summary}",
+            f"Per-child summary:\n{summary}{stub_note}",
         )
     report["parent_advanced"] = True
     report["message"] = (
@@ -18785,19 +22684,38 @@ def phase_parent(
 def _child_session_env(
     base: dict[str, str] | None = None,
     worktree_path: str | None = None,
+    work_item_id: str | None = None,
+    code_root: str | None = None,
 ) -> dict[str, str]:
     """Build the environment for a driven child session.
 
     Marks the session as driver-owned (recursion guard), removes the
     parent session's identity so the child starts its own clean session,
-    propagates the per-child lock ownership token, and (when *worktree_path*
-    is given) injects ``IMPLEMENT_WORKTREE_PATH`` so the child can verify its
-    worktree root before its first edit.
+    propagates the per-child lock ownership token, (when *worktree_path* is
+    given) injects ``IMPLEMENT_WORKTREE_PATH`` so the child can verify its
+    worktree root before its first edit, (when *code_root* is given) injects
+    ``IMPLEMENT_CODE_ROOT`` so descendant phases resolve the same delivery
+    checkout without re-parsing the declaration, and (when *work_item_id* is
+    given) injects ``WL_WORKLOG_DIR`` with the store owning that work item
+    (SA-0MWROFAG800719G4).
+
+    The store is resolved for *work_item_id* through the shared
+    :func:`resolve_worklog_dir` (prefix-to-sibling scan, then cwd fallback).
+    It is exported unconditionally whenever a store resolves — including for
+    a same-prefix child, whose resolved store is the repository default — so
+    the child environment is a pure function of the resolved store. When no
+    store resolves, the variable is omitted (and any inherited value dropped)
+    and a warning logged, so the child degrades to today's cwd-based
+    resolution rather than being poisoned by a stale pointer.
 
     Args:
         base: Base environment (defaults to ``os.environ``).
         worktree_path: Absolute path to the child's worktree. When provided,
             exported as ``IMPLEMENT_WORKTREE_PATH``.
+        work_item_id: The driven child's work item id. When provided, its
+            owning store is resolved and exported as ``WL_WORKLOG_DIR``.
+        code_root: Resolved delivery-repository root. When provided, exported
+            as ``IMPLEMENT_CODE_ROOT``.
 
     Returns:
         A new environment mapping for the child process.
@@ -18815,6 +22733,24 @@ def _child_session_env(
         env[ENV_LOCK_TOKEN] = token
     if worktree_path:
         env[WORKTREE_ENV] = worktree_path
+    if code_root:
+        env[CODE_ROOT_ENV] = code_root
+    if work_item_id:
+        try:
+            store = resolve_worklog_dir(work_item_id)
+        except RuntimeError:
+            store = None
+        if store:
+            env[WORKLOG_DIR_ENV] = str(store)
+        else:
+            # No store resolved: omit rather than export an empty pointer, so
+            # the child falls back to cwd resolution exactly as before.
+            env.pop(WORKLOG_DIR_ENV, None)
+            LOG.warning(
+                "Could not resolve a worklog store for child %s; "
+                "%s not exported (child falls back to cwd resolution).",
+                work_item_id, WORKLOG_DIR_ENV,
+            )
     return env
 
 
@@ -18826,6 +22762,16 @@ def _resolve_child_session_timeout() -> int:
     implement workflow (changed-scope tests, the dev-push full-suite gate,
     and the pre-push hook) — several test runs, not one.
 
+    Admission-wait accounting (SA-0MXXZO5Y200553MX, parent epic
+    SA-0MXXYFQ2A005MPIS AC3): the allow-list ``local-preference`` extension
+    defers a ``local-preferred`` child's provider requests by at most
+    :func:`~shared.headless_extensions.resolve_admission_max_wait_seconds`
+    (default 300 s) per request, inside the child session. The default child
+    budget (:data:`DEFAULT_CHILD_SESSION_TIMEOUT`, 3,600 s) subsumes the
+    bounded wait many times over, so no extra slack is added here; a
+    custom ``IMPLEMENT_DRIVE_CHILD_TIMEOUT`` below the admission bound would
+    leave the child no room to wait out a local refusal.
+
     Returns:
         Timeout in seconds.
     """
@@ -18834,6 +22780,19 @@ def _resolve_child_session_timeout() -> int:
         try:
             value = int(raw)
             if value > 0:
+                # Admission-wait accounting (SA-0MXXZO5Y200553MX): a child
+                # budget below the extension's per-request admission bound
+                # leaves a local-preferred child no room to wait out a local
+                # refusal before the drive kills it — warn, never clamp.
+                admission_bound = resolve_admission_max_wait_seconds()
+                if value < admission_bound:
+                    LOG.warning(
+                        "IMPLEMENT_DRIVE_CHILD_TIMEOUT=%d s is below the "
+                        "local-preference admission-wait bound (%d s); a "
+                        "local-preferred child may be killed while deferring "
+                        "a local refusal.",
+                        value, admission_bound,
+                    )
                 return value
         except ValueError:
             LOG.warning(
@@ -18938,7 +22897,7 @@ def _parse_model_catalogue(text: str) -> tuple[tuple[str, str], ...]:
         if not line:
             continue
         lowered = line.lower()
-        if lowered.startswith("warning:") or lowered.startswith("error:"):
+        if lowered.startswith(("warning:", "error:")):
             continue
         columns = _CATALOGUE_COLUMNS_RE.search(line)
         if columns is None:
@@ -19350,8 +23309,10 @@ def _format_model_resolution_refusal(
     error = str(data.get("error") or "").strip()
     providers = tuple(data.get("available_providers") or ())
     parts = [
-        f"Refusing to drive {work_item_id}: the child-session model cannot "
-        "be resolved to one concrete available model"
+        (
+            f"Refusing to drive {work_item_id}: the child-session model cannot "
+            "be resolved to one concrete available model"
+        ),
     ]
     if pattern:
         parts.append(f' (pattern "{pattern}", source {source})')
@@ -19436,10 +23397,11 @@ def _default_session_spawner(
     """Spawn a fresh Pi session to implement *child_id*.
 
     Runs ``pi -p "/skill:implement <child_id>" [--provider <provider> --model
-    <model>] --approve --no-extensions -e <confinement extension>`` as a
-    separate process with a clean context window, waits for it to exit, and
-    reports success. The child session runs the standard implement skill; its
-    ``start`` phase is idempotent so the pre-created worktree is resumed.
+    <model>] --approve --no-extensions -e <confinement extension> -e
+    <local-preference extension>`` as a separate process with a clean
+    context window, waits for it to exit, and reports success. The child
+    session runs the standard implement skill; its ``start`` phase is
+    idempotent so the pre-created worktree is resumed.
 
     *model* is the resolved ``provider/model`` pair drive pre-validated against
     the available catalogue (SA-0MWOVCA0Z006RPIP / SA-0MWOVCDJ50076081). It is
@@ -19460,7 +23422,15 @@ def _default_session_spawner(
     the child's worktree is refused at the tool call, before it can dirty the
     main checkout (SA-0MX0G2AL0007WKPX). The path is resolved relative to this
     module (:func:`_confinement_extension_path`) and reported as
-    ``confinement_extension`` for diagnosis.
+    ``confinement_extension`` for diagnosis. A second explicit ``-e`` loads
+    the ContextHub ``local-preference`` extension — the headless-safe
+    allow-list entry resolved through
+    :func:`shared.headless_extensions.local_preference_extension_argv`
+    (SA-0MXXZO5Y200553MX): it injects the ``X-Local-Preference`` header and
+    defers admission for ``local-preferred`` children, registers no
+    ``turn_end`` hook, and is fail-open — when ``HERDR_CONTEXTHUB_ROOT`` is
+    unset or the declared checkout lacks the file the pair is skipped
+    (logged) and the remaining contract is preserved.
 
     A ``timeout`` (or non-zero exit) result is **not** a verdict: the caller
     (``phase_drive``) reconciles it against the child's actual work-item state
@@ -19540,6 +23510,13 @@ def _default_session_spawner(
         "--no-extensions",
         "-e",
         str(extension_path),
+        # Headless-safe allow-list (SA-0MXXZO5Y200553MX): the local-
+        # preference extension rides the explicit ``-e`` after the
+        # confinement flag — ``--no-extensions`` disables discovery only.
+        # Fail-open: when the declared ContextHub checkout (HERDR_CONTEXTHUB_ROOT)
+        # lacks the file the pair is skipped (logged) and the remaining
+        # contract is preserved.
+        *local_preference_extension_argv(),
     ]
     if verbose:
         cmd.append("--verbose")
@@ -19791,13 +23768,16 @@ def _pane_session_spawner(
        chain continues; naming is never allowed to fail a drive.
     3. ``agent start drive-<child> --kind pi --pane <id> -- [--provider
        <provider> --model <model>] --approve --no-extensions -e <confinement
-       extension>`` — the same extensions-disabled child session shape as the
-       headless path, naming the same resolved model in the same argv position.
-       The explicit ``-e`` loads the bundled pre-edit confinement extension
-       (``--no-extensions`` disables discovery only), so a pane-driven child is
-       held to the same pre-edit rule as a headless one
+       extension> -e <local-preference extension>`` — the same
+       extensions-disabled child session shape as the headless path, naming
+       the same resolved model in the same argv position. The explicit ``-e``
+       flags load the headless-safe allow-list (``--no-extensions`` disables
+       discovery only): the bundled pre-edit confinement extension first, so
+       a pane-driven child is held to the same pre-edit rule as a headless one
        (SA-0MX0G2AL0007WKPX); the path is reported as
-       ``confinement_extension``.
+       ``confinement_extension``. Then the resolved ContextHub local-
+       preference extension (SA-0MXXZO5Y200553MX — fail-open skip when the
+       declared checkout lacks it), matching the headless transport exactly.
     4. ``agent prompt <name> "/skill:implement <child>" --wait --until done
        --until blocked`` — the interactive turn that runs the leaf workflow.
 
@@ -19917,6 +23897,11 @@ def _pane_session_spawner(
             "--no-extensions",
             "-e",
             str(extension_path),
+            # Headless-safe allow-list (SA-0MXXZO5Y200553MX): same explicit
+            # ``-e`` set as the headless transport — confinement first, then
+            # the resolved local-preference extension (fail-open skip when
+            # the declared ContextHub checkout lacks it).
+            *local_preference_extension_argv(),
         ],
         timeout_ms=readiness_ms,
         ready_budget_seconds=min(float(max(int(timeout), 1)), 30.0),
@@ -20438,24 +24423,28 @@ def _release_orphaned_child_claim(child_id: str) -> dict[str, Any]:
 
 
 def _release_provider_failed_child(
-    child_id: str, spawn_classification: dict[str, Any],
+    child_id: str,
+    spawn_classification: dict[str, Any],
+    *,
+    session_ran: bool = False,
 ) -> dict[str, Any]:
-    """Release a child whose session never started because the model could
-    not be resolved.
+    """Release a child whose session failed on an infrastructure reason.
 
     When the infra-retry budget is exhausted for a
     :func:`classify_spawn_failure`-classified ``infrastructure`` failure, the
-    child has never produced work — it was never able to start. This is
-    different from the timeout/signal path where the session ran and may have
-    produced work: here there is nothing to finish or finalise, so the child
-    is written ``status: open`` with an empty assignee so the next sweep or
-    ``drive`` can reclaim it without manual cleanup (AC1).
+    child is written ``status: open`` with an empty assignee so the next sweep
+    or ``drive`` can reclaim it without manual cleanup (AC1). ``session_ran``
+    distinguishes the two shapes the classifier now covers: a
+    provider/model-resolution failure where the session never started, and a
+    **mid-work** death (a model output-token truncation) where the session ran
+    and left its uncommitted WIP in the worktree (RISE-0MXZYBWG00002MAO). The
+    release never touches that WIP.
 
-    A comment names the provider and model, states that the session never
-    started, and gives the actionable remedy (AC3). The write uses
-    :class:`StatusLifecycle` for durability (AC5) and is idempotent: running
-    it on an already-``open`` child is a no-op that emits no duplicate comment
-    (AC5).
+    A comment names the provider and model, states whether the session never
+    started or died mid-work, and gives the actionable remedy (AC3). The
+    write uses :class:`StatusLifecycle` for durability (AC5) and is
+    idempotent: running it on an already-``open`` child is a no-op that emits
+    no duplicate comment (AC5).
 
     ``needsProducerReview`` is never set by this helper; the only persistent
     hold remains that flag (per the assignee-release invariant).
@@ -20464,6 +24453,8 @@ def _release_provider_failed_child(
         child_id: The child work item whose claim to release.
         spawn_classification: The :func:`classify_spawn_failure` payload
             (must have ``kind == "infrastructure"``).
+        session_ran: True when the failed session had produced its own work
+            in the worktree (so the child is resumed, not restarted).
 
     Returns:
         ``{"released": bool, "status": str, "previous_status": str,
@@ -20511,21 +24502,38 @@ def _release_provider_failed_child(
         return result
 
     result["released"] = True
-    result["reason"] = (
-        "child released to open: the session never started because the "
-        "configured model could not be resolved; the item is reclaimable "
-        "on the next drive or sweep"
-    )
+    if session_ran:
+        result["reason"] = (
+            "child released to open: its session died mid-work on a "
+            "retryable infrastructure reason; its uncommitted WIP stays in "
+            "the worktree and the next drive resumes it in a fresh session"
+        )
+    else:
+        result["reason"] = (
+            "child released to open: the session never started because the "
+            "configured model could not be resolved; the item is reclaimable "
+            "on the next drive or sweep"
+        )
 
     # Post a diagnostic comment naming the provider/model and the remedy.
     remedy = spawn_classification.get("remedy", "")
     description = _describe_spawn_failure(spawn_classification)
-    wl_add_comment(
-        child_id,
-        f"Drive released this child to ``open``: the session never started "
-        f"({description}) and the infra-retry budget is exhausted. "
-        f"Remedy: {remedy}",
-    )
+    if session_ran:
+        wl_add_comment(
+            child_id,
+            f"Drive released this child to ``open``: its session died "
+            f"mid-work ({description}) and the infra-retry budget is "
+            "exhausted. Its uncommitted WIP is left in its worktree, and "
+            f"the next drive resumes it in a fresh session there. Remedy: "
+            f"{remedy}",
+        )
+    else:
+        wl_add_comment(
+            child_id,
+            f"Drive released this child to ``open``: the session never started "
+            f"({description}) and the infra-retry budget is exhausted. "
+            f"Remedy: {remedy}",
+        )
     LOG.info(
         "Released provider-failed child %s to open "
         "(was status=%s, assignee=%r)",
@@ -21315,6 +25323,15 @@ def _emit_phase_report(report: dict[str, Any], json_output: bool) -> None:
             f"{verdict.get('reason', '')}"
         )
     print(f"  Sessions spawned: {report.get('sessions_spawned', 0)}")
+    if report.get("stop_reason") == STOP_REASON_OPERATOR_ACTION:
+        action = report.get("operator_action") or {}
+        print("  Operator action required:")
+        if action.get("reason"):
+            print(f"     reason: {action['reason']}")
+        for path in action.get("paths") or []:
+            print(f"     path: {path}")
+        if action.get("remediation"):
+            print(f"     remediation: {action['remediation']}")
     if report.get("completed_late"):
         print(f"  Completed late: {report['completed_late']}")
     if report.get("terminal_reconciled"):
@@ -21565,10 +25582,14 @@ def _remove_finished_worktree(
 
     1. the path is known and exists (an absent tree is a reported no-op
        success: ``already_absent``),
-    2. the tree holds no uncommitted work
+    2. a readable state file must not record a different work item — a
+       foreign-owned tree belongs to that item's session and is retained
+       (``retained_other_item``); an absent or unreadable state file keeps
+       today's behaviour,
+    3. the tree holds no uncommitted work
        (:func:`_worktree_has_uncommitted_changes`, untracked included) —
        uncommitted work is never discarded,
-    3. :func:`_remove_worktree`'s own gates refuse the repository root and any
+    4. :func:`_remove_worktree`'s own gates refuse the repository root and any
        tree with a ``.git/`` directory.
 
     ``cleanup_worktree_processes`` runs first so a stray ``wl`` process cannot
@@ -21584,8 +25605,8 @@ def _remove_finished_worktree(
 
     Returns:
         A result dict with ``removed``, ``already_absent``,
-        ``retained_dirty``, ``refused``, ``removed_state``, ``path``,
-        ``reason`` and (when retained) ``remedy``.
+        ``retained_dirty``, ``retained_other_item``, ``refused``,
+        ``removed_state``, ``path``, ``reason`` and (when retained) ``remedy``.
     """
     result: dict[str, Any] = {
         "work_item_id": work_item_id,
@@ -21594,6 +25615,7 @@ def _remove_finished_worktree(
         "removed": False,
         "already_absent": False,
         "retained_dirty": False,
+        "retained_other_item": False,
         "refused": False,
         "removed_state": False,
         "reason": "",
@@ -21607,6 +25629,26 @@ def _remove_finished_worktree(
         result["reason"] = "worktree already absent"
         if worktree_path:
             remove_state(worktree_path)
+        return result
+
+    # Ownership gate: a tree whose state file records a different work item
+    # belongs to that item's session and must never be removed here. An absent
+    # or unreadable state file is not evidence of a foreign owner, so the
+    # existing gates below apply unchanged.
+    state = read_state(worktree_path)
+    if (
+        state is not None
+        and state.work_item_id
+        and state.work_item_id != work_item_id
+    ):
+        result["retained_other_item"] = True
+        result["reason"] = (
+            f"worktree belongs to {state.work_item_id}, not {work_item_id}"
+        )
+        result["remedy"] = (
+            f"run cleanup for {state.work_item_id}, or pass "
+            f"--worktree-path pointing at {work_item_id}'s own worktree"
+        )
         return result
 
     if _worktree_has_uncommitted_changes(worktree_path):
@@ -21682,6 +25724,10 @@ def _maybe_remove_child_worktree(
 
     Every retained tree is added to ``report["retained_worktrees"]`` with a
     copy-pasteable remedy. Never raises.
+
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
 
     Args:
         child_id: The child work item id.
@@ -21933,10 +25979,23 @@ def _describe_skip_blocked(details: list[dict[str, Any]]) -> str:
 #: one vocabulary describes both the parent plan and the pre-spawn verdict.
 REVALIDATE_STARTABLE = "implement"
 
+#: Pre-spawn re-validation verdict: the reported child is not a direct child
+#: of the invoked parent (its ``parentId`` differs) — a descendant, never
+#: spawned (SA-0MX61INXG008DAGV AC3).
+REVALIDATE_SKIP_NOT_DIRECT_CHILD = "skip-not-direct-child"
+
+#: Pre-spawn re-validation verdict: an auto-implemented blocker's eligibility
+#: could not be re-confirmed at the last possible moment (V4, parent AC4).
+REVALIDATE_BLOCKED_AUTO_IMPLEMENT = "blocked-auto-implement"
+
 
 def _revalidate_child_startable(
     child_id: str,
     children: list[dict[str, Any]] | None = None,
+    parent_id: str = "",
+    auto_implement_owner: str = "",
+    agent: str = "",
+    item_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Re-fetch a reported ``next_child`` and decide whether it may spawn.
 
@@ -21951,6 +26010,10 @@ def _revalidate_child_startable(
     before the spawn and classified with the same rules as
     :func:`_classify_child`:
 
+    * **not a direct child** (when *parent_id* is given: the fetched child's
+      ``parentId`` is set and differs from *parent_id*) is never spawned — a
+      descendant a stale parent report named as ``next_child`` is refused
+      before the spawn (SA-0MX61INXG008DAGV AC3);
     * **terminal** (:func:`_is_terminal_child` — a terminal status or a
       soft-delete) is never re-spawned;
     * **blocked** is refused only while the block **still holds**
@@ -21958,6 +26021,16 @@ def _revalidate_child_startable(
     * **in-progress** is startable — a session resumes the claimed item;
     * **unreadable** fails open (startable), so a transient worklog read
       failure can never stall the chain.
+
+    When *auto_implement_owner* is non-empty the child is an
+    auto-implemented blocker of that owner (V4, parent AC4): it is
+    deliberately **not** a direct child of the driven parent, so the
+    direct-children gate is skipped, and :func:`auto_implement_eligible`
+    re-confirms the eligibility ruling immediately before the spawn. An
+    ineligible blocker stops recursion with
+    ``action: "blocked-auto-implement"`` and the machine-readable reason
+    (``eligibility``), so a claim conflict or a hold that appeared after the
+    parent planned the blocker is caught at the last possible moment.
 
     A live lock holder is deliberately **not** consulted here: the per-child
     lock acquired immediately before the spawn is the authoritative check (it
@@ -21968,15 +26041,25 @@ def _revalidate_child_startable(
         child_id: The child ``phase_parent`` reported as ``next_child``.
         children: The parent's children, used to resolve an in-chain blocker's
             live status for a ``blocked`` child.
+        parent_id: The invoked parent id. When non-empty, a fetched child
+            whose ``parentId`` is set and differs from it is a descendant and
+            is refused (``skip-not-direct-child``).
+        auto_implement_owner: The originally-attempted work item whose blocker
+            this child is (empty for a normal child). When non-empty the
+            direct-children gate is skipped and eligibility is re-confirmed.
+        agent: The acting agent identity for the eligibility ruling (defaults
+            to :func:`auto_implement_eligible`'s resolution when empty).
 
     Returns:
         A JSON-friendly verdict: ``id``, ``startable`` (bool), ``action``
         (``"implement"`` / ``"skip-terminal"`` / ``"skip-not-before"`` /
-        ``"skip-blocked"``), the fetched ``status`` / ``stage``, a
-        human-readable ``reason`` when the spawn is refused, the
-        ``not_before`` instant for a future-dated child, and for a
-        ``blocked`` child its ``blocking_ids``, ``stale_block_ids`` and
-        ``unvalidated`` flag.
+        ``"skip-blocked"`` / ``"blocked-auto-implement"``), the fetched
+        ``status`` / ``stage``, a human-readable ``reason`` when the spawn is
+        refused, the ``not_before`` instant for a future-dated child, and for
+        a ``blocked`` child its ``blocking_ids``, ``stale_block_ids`` and
+        ``unvalidated`` flag. For an auto-implemented blocker the verdict also
+        carries the ``eligibility`` ruling and, when refused,
+        ``auto_implement_blocked`` (``id`` / ``reason`` / ``detail``).
     """
     verdict: dict[str, Any] = {
         "id": child_id,
@@ -21987,10 +26070,37 @@ def _revalidate_child_startable(
         "reason": "",
     }
     child = wl_show(child_id) or {}
+    if item_out is not None and child:
+        # Optional out-parameter so a caller (``phase_drive``) can reuse the
+        # item this single pre-spawn fetch already paid for instead of calling
+        # ``wl_show`` a second time.
+        item_out.update(child)
     if not child:
         verdict["reason"] = (
             "the child could not be re-fetched; failing open so a transient "
             "worklog read failure cannot stall the drive chain"
+        )
+        return verdict
+
+    # Direct-children gate (SA-0MX61INXG008DAGV AC3): a stale parent report
+    # naming a descendant as ``next_child`` must never reach a spawn. Only a
+    # *differing* ``parentId`` is a descendant; a missing/empty ``parentId``
+    # fails open to the checks below (mirrors split_direct_children).
+    child_parent_id = str(child.get("parentId", "") or "").strip()
+    if (
+        not auto_implement_owner
+        and parent_id
+        and child_parent_id
+        and child_parent_id != parent_id
+    ):
+        verdict.update(
+            startable=False,
+            action=REVALIDATE_SKIP_NOT_DIRECT_CHILD,
+            reason=(
+                f"it is not a direct child of {parent_id} "
+                f"(its parentId is {child_parent_id}); descendants are "
+                "reported informationally and never spawned"
+            ),
         )
         return verdict
 
@@ -22052,6 +26162,27 @@ def _revalidate_child_startable(
                 startable=False,
                 action=ACTION_SKIP_BLOCKED,
                 reason=f"its block still holds (blocked by {held_by})",
+            )
+            return verdict
+
+    if auto_implement_owner:
+        eligibility = auto_implement_eligible(
+            child,
+            owner_id=auto_implement_owner,
+            agent=agent,
+        )
+        verdict["eligibility"] = eligibility
+        if not eligibility.get("eligible"):
+            reason_token = str(eligibility.get("reason", "") or "ineligible")
+            detail = str(eligibility.get("detail", "") or "")
+            verdict.update(
+                startable=False,
+                action=REVALIDATE_BLOCKED_AUTO_IMPLEMENT,
+                reason=(
+                    "its auto-implement eligibility could not be re-confirmed "
+                    f"({reason_token}: {detail})"
+                ),
+                auto_implement_blocked=dict(eligibility),
             )
             return verdict
 
@@ -22239,8 +26370,15 @@ def phase_drive(
     finalise_stranded: bool = False,
     finalise_child: Callable[..., dict[str, Any]] | None = None,
     resolve_drive_model: Callable[..., dict[str, Any]] | None = None,
+    code_root: str | None = None,
 ) -> dict[str, Any]:
     """Phase: drive every child of a parent to a terminal state in one call.
+
+    Only **direct** children are driven: ``wl show --children`` returns the
+    whole subtree, so items whose ``parentId`` differs from the invoked item
+    are reported informationally under ``descendants`` and are never spawned;
+    the pre-spawn re-validation applies the same direct-children set
+    (SA-0MX61INXG008DAGV AC1/AC2/AC3).
 
     Resolves SA-0MUWBHEEF002A6BO in line with the session-per-child rule
     (SA-0MTLCCIPU0050Q52): instead of requiring the caller to re-run
@@ -22381,6 +26519,9 @@ def phase_drive(
             that owns its transport; a run whose transport is injected
             (``spawn_session``/``pane_client``) owns its own model and is not
             pre-validated (SA-0MWOVCA0Z006RPIP).
+        code_root: Explicit delivery-repository root (``--code-root``) applied
+            to every child's resolution and exported to the spawned session as
+            ``IMPLEMENT_CODE_ROOT``.
 
     Returns:
         Report dict with per-child results, sessions spawned, whether the
@@ -22441,7 +26582,12 @@ def phase_drive(
         ``retained_panes`` with its verdict and inspection remedy. A child
         whose driven agent reported ``blocked`` sets ``blocked_child`` /
         ``blocked_pane``, stops the chain and leaves its pane open
-        (SA-0MVPHZ1CI0045QR0 AC2/AC3/AC4/AC5).
+        (SA-0MVPHZ1CI0045QR0 AC2/AC3/AC4/AC5). A driven auto-implemented
+        blocker recurses through the parent plan: ``auto_implemented`` lists
+        the ordered blocker ids with their outcomes, ``blocked_auto_implement``
+        names the blocker that stopped recursion (id + reason + detail) and
+        ``resumed_item`` / ``resumed_child`` name the originally-attempted
+        child (V4, parent AC4/AC5/AC6/AC7/AC8).
     """
     report: dict[str, Any] = {
         "phase": "drive",
@@ -22454,6 +26600,7 @@ def phase_drive(
         "terminal_reconciled": 0,
         "reset_for_retry": 0,
         "preserved_refs": [],
+        "refused_children": [],
         # Pre-spawn re-validation verdicts (SA-0MWFJSCPT005BO2R): one entry per
         # reported ``next_child`` the driver re-checked before spawning it.
         "revalidated_children": [],
@@ -22464,6 +26611,10 @@ def phase_drive(
         "model_resolution": None,
         "message": "",
     }
+    if code_root:
+        report["code_root"] = code_root
+        report["code_root_source"] = "flag"
+        report["code_root_flag"] = code_root
 
     # ── Recursion guard: a driven child session must not drive again ──
     if os.environ.get(DRIVE_RECURSION_ENV) == "1":
@@ -22495,12 +26646,22 @@ def phase_drive(
         _emit_phase_report(report, json_output)
         return report
 
-    children = wl_show_children(work_item_id)
+    # ``wl show --children`` returns the whole subtree: drive only the items
+    # whose parentId is this item; report the rest as informational
+    # descendants (SA-0MX61INXG008DAGV AC1/AC2/AC3).
+    children, descendants = wl_direct_children(work_item_id)
+    report["descendants"] = _descendant_summaries(descendants)
     if not children:
         report["leaf"] = True
+        descendant_note = (
+            f" ({len(descendants)} descendant(s) reported for information "
+            "only — they are not direct children and are never driven)"
+            if descendants else ""
+        )
         report["message"] = (
             f"Work item {work_item_id} has no children — behave as a leaf "
             "item: use `implement.py start/finish` as usual (nothing to drive)."
+            + descendant_note
         )
         _emit_phase_report(report, json_output)
         return report
@@ -22566,7 +26727,7 @@ def phase_drive(
             # generic "parent failed" message.
             return _invoke_implement(
                 action, wid, no_refactor=no_refactor, verbose=verbose,
-                parse_on_failure=True,
+                parse_on_failure=True, code_root=code_root,
             )
     else:
         runner = parent_runner
@@ -22609,6 +26770,129 @@ def phase_drive(
     # The report's own list, so entries recorded mid-loop (worktree cleanup
     # outcomes) are visible to the resolvers and to the final report.
     driven: list[dict[str, Any]] = report["children_driven"]
+
+    # ── Auto-implemented blocker recursion state (V4) ───────────────
+    #: Ordered ``auto_implemented`` entries (id + outcome) accumulated from
+    #: the parent's recursion reports and updated as the driven blocker
+    #: session runs, so ``drive --json`` reports the same vocabulary.
+    auto_implemented_entries: list[dict[str, Any]] = []
+    #: Ordered ``blocked_auto_implement`` records (id + reason + detail) that
+    #: stopped recursion — an ineligible blocker, a re-validation refusal or a
+    #: failed driven blocker session.
+    blocked_auto_implement_records: list[dict[str, Any]] = []
+    #: The originally-attempted child the auto-implemented blocker was needed
+    #: by (the parent report's ``resumed_item``), carried in the drive report.
+    auto_resumed_item: str = ""
+
+    def _record_auto_entry(entry: dict[str, Any]) -> dict[str, Any]:
+        """Upsert an ``auto_implemented`` entry by blocker id (order kept)."""
+        entry_id = str(entry.get("id", "") or "")
+        for existing in auto_implemented_entries:
+            if str(existing.get("id", "")) == entry_id:
+                existing.update(entry)
+                return existing
+        saved = dict(entry)
+        auto_implemented_entries.append(saved)
+        return saved
+
+    def _record_blocked_auto(
+        blocker_id: str, reason: str, detail: str = ""
+    ) -> None:
+        """Record one ``blocked_auto_implement`` verdict (deduplicated)."""
+        record = {
+            "id": str(blocker_id),
+            "reason": str(reason),
+            "detail": str(detail),
+        }
+        if any(
+            existing.get("id") == record["id"]
+            and existing.get("reason") == record["reason"]
+            for existing in blocked_auto_implement_records
+        ):
+            return
+        blocked_auto_implement_records.append(record)
+
+    def _absorb_parent_auto_fields(parent_report: dict[str, Any]) -> None:
+        """Forward the parent report's auto-implement vocabulary into drive.
+
+        ``phase_parent`` names the auto-implemented blocker in
+        ``auto_implemented`` / ``blocked_auto_implement`` / ``resumed_item``
+        (V3); the drive report carries the same fields so a ``drive --json``
+        consumer sees ordered blocker ids with outcomes, the blocker that
+        stopped recursion and the resumed child (V4, parent AC7/AC8).
+        """
+        nonlocal auto_resumed_item
+        resumed = parent_report.get("resumed_item") or parent_report.get(
+            "resumed_child"
+        )
+        if resumed:
+            auto_resumed_item = str(resumed)
+        for entry in parent_report.get("auto_implemented") or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                _record_auto_entry(entry)
+        blocked = parent_report.get("blocked_auto_implement")
+        if isinstance(blocked, dict):
+            blocked_records = [blocked]
+        elif isinstance(blocked, list):
+            blocked_records = [r for r in blocked if isinstance(r, dict)]
+        else:
+            blocked_records = []
+        for record in blocked_records:
+            if record.get("id"):
+                _record_blocked_auto(
+                    str(record["id"]),
+                    str(record.get("reason", "") or ""),
+                    str(record.get("detail", "") or ""),
+                )
+        if parent_report.get("cycle_detected") and not report.get(
+            "cycle_detected"
+        ):
+            report["cycle_detected"] = parent_report["cycle_detected"]
+
+    def _release_auto_blocker_claim(child_id: str) -> dict[str, Any]:
+        """Release *our* claim on an auto-started blocker, never a hold.
+
+        The parent phase claimed the blocker when it started it; when
+        recursion stops before the session can finish, that claim would be an
+        orphaned scheduling hold. Only an ``in-progress`` item whose assignee
+        is empty or our own agent is released — another agent's assignee is a
+        deliberate hold and is left untouched (parent AC4/AC7).
+        """
+        current_agent = os.environ.get("IMPLEMENT_AGENT_NAME") or "implement"
+        item = wl_show(child_id) or {}
+        status = str(item.get("status", "") or "")
+        assignee = str(item.get("assignee", "") or "").strip()
+        if status not in ("in-progress", "in_progress"):
+            return {
+                "released": False,
+                "reason": (
+                    f"child is not in-progress (status={status!r}); "
+                    "no claim to release"
+                ),
+            }
+        if assignee and assignee != current_agent:
+            return {
+                "released": False,
+                "reason": (
+                    f"assignee {assignee!r} is another agent's hold; "
+                    "left untouched"
+                ),
+            }
+        return _release_orphaned_child_claim(child_id)
+
+    def _comment_auto_blocker_outcome(
+        child_id: str, outcome: str, detail: str = ""
+    ) -> None:
+        """Record blocker provenance on the originally-attempted child."""
+        if not auto_resumed_item:
+            return
+        suffix = f" ({detail})" if detail else ""
+        wl_add_comment(
+            auto_resumed_item,
+            f"Auto-implemented blocker {child_id} recorded in this drive "
+            f"with outcome {outcome}{suffix}. The blocking edge will be "
+            "re-validated on the next parent pass.",
+        )
 
     def record_entry(entry: dict[str, Any]) -> None:
         """Append a per-child entry, pinning this run's resolved model.
@@ -22661,6 +26945,27 @@ def phase_drive(
                 f"`implement.py parent {work_item_id}` failed (see logs)."
             )
             break
+
+        # Auto-implemented blocker vocabulary from the parent recursion report
+        # is accumulated immediately so every exit path (next child, blocked,
+        # failure, parent advance) carries it into the drive report (V4).
+        _absorb_parent_auto_fields(parent_report)
+
+        # Generated coverage stubs the parent excluded are named separately so
+        # a ``drive --json`` consumer can see what was set aside
+        # (WL-0MXORV0IA003PTAU).
+        if parent_report.get("stub_children"):
+            report["stub_children"] = list(parent_report["stub_children"])
+
+        # A refused start the parent skipped (no dependants) is forwarded so
+        # the continued chain still names the child needing operator action
+        # (SA-0MX61J2I200314BB AC1).
+        for refused in parent_report.get("refused_children") or []:
+            if not any(
+                str(entry.get("id")) == str(refused.get("id"))
+                for entry in report["refused_children"]
+            ):
+                report["refused_children"].append(refused)
 
         # Resolve queued worktree removals from this report's per-child
         # statuses before acting on anything else (SA-0MVTE8XAJ002IUDR AC5).
@@ -22721,6 +27026,62 @@ def phase_drive(
 
         if parent_report.get("success") is False:
             failed_cid = parent_report.get("next_child")
+            if parent_report.get("cross_repo_refusal"):
+                # The parent phase refused the child's delivery checkout; carry
+                # the named verdict through verbatim and spawn no session.
+                report["cross_repo_refusal"] = parent_report[
+                    "cross_repo_refusal"
+                ]
+                report["success"] = False
+                report["parent_advanced"] = False
+                report["message"] = parent_report.get(
+                    "message",
+                    f"Cross-repo refusal for child {failed_cid}.",
+                )
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                if failed_cid:
+                    report["next_child"] = failed_cid
+                LOG.error("%s", report["message"])
+                break
+            if (
+                parent_report.get("stop_reason")
+                == STOP_REASON_OPERATOR_ACTION
+            ):
+                # A refused child ``start`` that needs a human is a structured
+                # operator-action stop, not a genuine child failure: forward
+                # the structured stop and spawn nothing, without setting
+                # ``failed_child`` (SA-0MX61IYLP007ULP3 AC1/AC2). The parent
+                # epic already carries the durable comment (AC3).
+                operator_action = (
+                    parent_report.get("operator_action") or {}
+                )
+                report["success"] = False
+                report["parent_advanced"] = False
+                report["stop_reason"] = STOP_REASON_OPERATOR_ACTION
+                report["operator_action"] = {
+                    "reason": str(operator_action.get("reason") or ""),
+                    "paths": list(operator_action.get("paths") or []),
+                    "remediation": str(
+                        operator_action.get("remediation")
+                        or OPERATOR_ACTION_REMEDIATION
+                    ),
+                }
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                if parent_report.get("blocking_dependants"):
+                    report["blocking_dependants"] = list(
+                        parent_report["blocking_dependants"]
+                    )
+                report["message"] = parent_report.get(
+                    "message",
+                    f"Start of child {failed_cid or 'unknown'} needs operator "
+                    f"action: {report['operator_action']['reason']}",
+                )
+                LOG.warning("%s", report["message"])
+                break
             if parent_report.get("finishing_failed") and failed_cid:
                 # Classify the finish failure BEFORE the finish-attempt
                 # accounting: an *infrastructure* refusal (local_dev_diverged,
@@ -23141,6 +27502,18 @@ def phase_drive(
                     )
             break
 
+        # Is this ``next_child`` an auto-implemented blocker the parent recursed
+        # into (V3 plan/start step) rather than a normal child? Identified by
+        # the parent report's ``auto_implemented`` entry for this id.
+        current_auto_entry: dict[str, Any] | None = None
+        for entry in auto_implemented_entries:
+            if (
+                str(entry.get("id", "")) == str(child_id)
+                and str(entry.get("outcome", "")) in ("", "started")
+            ):
+                current_auto_entry = entry
+                break
+
         # Defence in depth (AC1): a child the parent classified ``skip-blocked``
         # is never spawned — not even if a future parent implementation offered
         # it as ``next_child``. The block is reported with its ids instead.
@@ -23165,9 +27538,60 @@ def phase_drive(
         # re-classified immediately before the spawn. The verdict is a **soft
         # wait** (``success: true``, no ``failed_child``) unless the parent
         # keeps offering the same non-startable child, which stops the chain.
-        revalidation = _revalidate_child_startable(child_id, children)
+        auto_owner = ""
+        if current_auto_entry is not None:
+            auto_owner = auto_resumed_item or work_item_id
+        revalidated_item: dict[str, Any] = {}
+        revalidation = _revalidate_child_startable(
+            child_id,
+            children,
+            parent_id=work_item_id,
+            auto_implement_owner=auto_owner,
+            agent=os.environ.get("IMPLEMENT_AGENT_NAME") or "implement",
+            item_out=revalidated_item,
+        )
         report["revalidated_children"].append(revalidation)
         if not revalidation["startable"]:
+            if current_auto_entry is not None:
+                # V4 AC4: the eligibility ruling is re-confirmed at the last
+                # possible moment; an ineligible (or otherwise non-startable)
+                # auto-implemented blocker stops recursion with a machine-
+                # readable ``blocked_auto_implement`` verdict and never leaves
+                # an orphaned claim behind (parent AC4).
+                eligibility = revalidation.get("eligibility") or {}
+                auto_blocked = revalidation.get("auto_implement_blocked") or {}
+                reason = str(
+                    auto_blocked.get("reason")
+                    or eligibility.get("reason")
+                    or revalidation.get("action")
+                    or "revalidation-refused"
+                )
+                detail = str(
+                    auto_blocked.get("detail")
+                    or eligibility.get("detail")
+                    or revalidation.get("reason")
+                    or ""
+                )
+                current_auto_entry["outcome"] = "ineligible"
+                _record_blocked_auto(child_id, reason, detail)
+                release = _release_auto_blocker_claim(child_id)
+                if release.get("released"):
+                    report["claim_release"] = release
+                report["action"] = REVALIDATE_BLOCKED_AUTO_IMPLEMENT
+                report["parent_advanced"] = False
+                report["success"] = False
+                report["children_processed"] = parent_report.get(
+                    "children_processed", []
+                )
+                report["message"] = (
+                    f"Auto-implemented blocker {child_id} could not be "
+                    f"started: the pre-spawn re-validation refused it "
+                    f"({reason}: {detail}). Recursion stopped; no session "
+                    "was spawned."
+                )
+                _comment_auto_blocker_outcome(child_id, "ineligible", reason)
+                LOG.error("%s", report["message"])
+                break
             report["action"] = revalidation["action"]
             report["parent_advanced"] = False
             report["success"] = True
@@ -23224,6 +27648,44 @@ def phase_drive(
             )
             report["failed_child"] = child_id
             break
+
+        # Resolve the child's delivery checkout with the same shared-reader
+        # rule `start`/`parent` use (flag > env > declaration > worklog
+        # checkout). An unresolvable or undeclared cross-repo child is refused
+        # here, before any lock or session is created, and the named verdict
+        # is carried in the drive report.
+        child_item = revalidated_item
+        if not child_item:
+            child_item = next(
+                (
+                    c for c in children
+                    if str(c.get("id", "")) == str(child_id)
+                ),
+                {},
+            )
+        child_resolution = _resolve_code_root_for_item(child_item, code_root)
+        if child_resolution.get("error"):
+            refusal_message = _refuse_cross_repo(
+                report,
+                child_id,
+                child_resolution,
+                str(child_item.get("description") or ""),
+                code_root,
+            )
+            report["parent_advanced"] = False
+            report["children_processed"] = parent_report.get(
+                "children_processed", []
+            )
+            if current_auto_entry is not None:
+                current_auto_entry["outcome"] = "ineligible"
+                release = _release_auto_blocker_claim(child_id)
+                if release.get("released"):
+                    report["claim_release"] = release
+            LOG.error("%s", refusal_message)
+            break
+        resolved_code_root = str(child_resolution["code_root"])
+        report["code_root"] = resolved_code_root
+        report["code_root_source"] = child_resolution.get("source", "")
 
         attempts[child_id] = attempts.get(child_id, 0) + 1
         if attempts[child_id] > max_child_sessions:
@@ -23296,7 +27758,11 @@ def phase_drive(
 
         _set_child_lock(lock)
         try:
-            env = _child_session_env(worktree_path=worktree_path)
+            env = _child_session_env(
+                worktree_path=worktree_path,
+                work_item_id=child_id,
+                code_root=resolved_code_root,
+            )
             # Refresh the session baseline at the spawn boundary so every
             # write this session makes is attributable on the next parent
             # pass, while pre-existing ambient dirt stays exempt
@@ -23331,6 +27797,7 @@ def phase_drive(
         entry = {
             "id": child_id,
             "worktree_path": worktree_path,
+            "code_root": resolved_code_root,
             "attempt": attempts[child_id],
             "result": "finished" if spawn_result.get("success") else "failed",
             "reason": spawn_result.get("reason", ""),
@@ -23360,6 +27827,21 @@ def phase_drive(
             entry["agent_status"] = "blocked"
             report["blocked_child"] = child_id
             report["blocked_pane"] = pane_id
+            if current_auto_entry is not None:
+                # V4 AC7: an auto-started blocker's claim is released on this
+                # terminal outcome too — never a lingering assignee hold.
+                current_auto_entry["outcome"] = "blocked"
+                _record_blocked_auto(
+                    child_id,
+                    "agent-blocked",
+                    "the driven session reported `blocked`; a human "
+                    "decision is needed",
+                )
+                release = _release_auto_blocker_claim(child_id)
+                entry["claim_release"] = release
+                if release.get("released"):
+                    report["claim_release"] = release
+                _comment_auto_blocker_outcome(child_id, "blocked")
             if pane_id:
                 _retain_driven_pane(
                     child_id,
@@ -23400,6 +27882,11 @@ def phase_drive(
             # the child's terminal state, which is the signal to remove it
             # without an extra store fetch on the hot path.
             pending_cleanup[child_id] = worktree_path
+            if current_auto_entry is not None:
+                current_auto_entry["outcome"] = "completed"
+                if worktree_path:
+                    current_auto_entry["worktree_path"] = worktree_path
+                _comment_auto_blocker_outcome(child_id, "completed")
             # The pane follows the same terminality signal: close on the
             # confirmed terminal stage, retain (and report) otherwise (AC3).
             if pane_id:
@@ -23423,6 +27910,9 @@ def phase_drive(
                 entry["result"] = "completed-late"
                 entry["reconciled"] = True
                 report["completed_late"] += 1
+                if current_auto_entry is not None:
+                    current_auto_entry["outcome"] = "completed"
+                    _comment_auto_blocker_outcome(child_id, "completed")
                 LOG.info(
                     "Child %s completed late (%s); continuing the drive loop.",
                     child_id, reconciliation["evidence"],
@@ -23535,21 +28025,27 @@ def phase_drive(
                 # sibling worktree — a false ``_child_main_checkout_violation``
                 # that stops the drive. Mirror the budget-exhausted path
                 # below, recording only a child with no work of its own.
+                #
+                # A child that DOES hold its own WIP died mid-work (a
+                # truncated large slice): record the mid-work death so the
+                # re-run ``parent`` phase resumes it in a fresh session in
+                # the same worktree instead of routing the partial WIP to
+                # ``finish`` → ``reset-for-retry``, which would discard it
+                # (RISE-0MXZYBWG00002MAO AC2).
                 spawn_failure = None
-                if (
-                    _classify_child_worktree(
-                        child_id, worktree_path, parent_branch
-                    )
-                    in (CHILD_CLEAN, CHILD_NO_WORK)
-                ):
+                worktree_verdict = _classify_child_worktree(
+                    child_id, worktree_path, parent_branch
+                )
+                failure_reason = reconciliation["reason"] or str(
+                    spawn_result.get("reason", "") or "session failed"
+                )
+                if worktree_verdict in (CHILD_CLEAN, CHILD_NO_WORK):
                     spawn_failure = record_spawn_failure(
-                        worktree_path,
-                        child_id,
-                        reconciliation["reason"]
-                        or str(
-                            spawn_result.get("reason", "")
-                            or "session failed"
-                        ),
+                        worktree_path, child_id, failure_reason,
+                    )
+                elif worktree_verdict == CHILD_WORK:
+                    record_session_died(
+                        worktree_path, child_id, failure_reason,
                     )
                 entry["spawn_failure_recorded"] = spawn_failure is not None
                 sleeper(backoff)
@@ -23571,6 +28067,26 @@ def phase_drive(
                     f"; the infra-retry budget of {infra_retry_limit} is "
                     f"exhausted. Remedy: {spawn_classification['remedy']}"
                 )
+                # Name the model this run resolved for the child: a reason
+                # that carries no extractable provider (the output-token
+                # truncation signature) still tells the operator which
+                # model's `maxTokens` to raise (RISE-0MXZYBWG00002MAO AC3).
+                if resolved_model:
+                    spawn_failure_note += (
+                        f" Resolved child-session model: {resolved_model}."
+                    )
+
+            if current_auto_entry is not None:
+                # V4 AC5: a failed auto-implemented blocker aborts the drive
+                # effort with its id and failure reason in the machine-
+                # readable vocabulary (parent AC7/AC8).
+                current_auto_entry["outcome"] = "failed"
+                _record_blocked_auto(
+                    child_id, "session-failed", failure_reason_text
+                )
+                _comment_auto_blocker_outcome(
+                    child_id, "failed", failure_reason_text
+                )
 
             # Not terminal: record durable evidence that the child produced
             # nothing (SA-0MWGZ8NWP009QD8G). The placement guard cannot tell a
@@ -23579,17 +28095,24 @@ def phase_drive(
             # attributes unrelated dirt to the child and fails the chain
             # closed. Only a child with no attributable work of its own is
             # recorded, so a session that did produce work never excuses a
-            # later stray.
+            # later stray. A child that DOES hold its own WIP died mid-work:
+            # record that instead, so the next drive resumes it in a fresh
+            # session in the same worktree rather than routing the partial
+            # WIP to ``finish`` → ``reset-for-retry`` (AC2).
             spawn_failure = None
-            if (
-                _classify_child_worktree(child_id, worktree_path, parent_branch)
-                in (CHILD_CLEAN, CHILD_NO_WORK)
-            ):
+            worktree_verdict = _classify_child_worktree(
+                child_id, worktree_path, parent_branch
+            )
+            failure_reason = reconciliation["reason"] or str(
+                spawn_result.get("reason", "") or "session failed"
+            )
+            if worktree_verdict in (CHILD_CLEAN, CHILD_NO_WORK):
                 spawn_failure = record_spawn_failure(
-                    worktree_path,
-                    child_id,
-                    reconciliation["reason"]
-                    or str(spawn_result.get("reason", "") or "session failed"),
+                    worktree_path, child_id, failure_reason,
+                )
+            elif worktree_verdict == CHILD_WORK:
+                record_session_died(
+                    worktree_path, child_id, failure_reason,
                 )
             entry["spawn_failure_recorded"] = spawn_failure is not None
 
@@ -23632,7 +28155,9 @@ def phase_drive(
             # recovery still applies (SA-0MVVF75ZA007XNKB).
             if spawn_classification["kind"] == "infrastructure":
                 release = _release_provider_failed_child(
-                    child_id, spawn_classification,
+                    child_id,
+                    spawn_classification,
+                    session_ran=(worktree_verdict == CHILD_WORK),
                 )
                 entry["child_release"] = release
                 report["child_release"] = release
@@ -23749,6 +28274,18 @@ def phase_drive(
     report["children_driven"] = driven
     report["finish_attempts"] = dict(finish_attempts)
     report["infra_retries"] = dict(infra_retries)
+    # V4: forward the parent recursion's machine-readable auto-implement
+    # vocabulary — ordered blocker ids + outcomes, the blocker that stopped
+    # recursion (id + reason) and the resumed child (parent AC7/AC8).
+    if auto_implemented_entries:
+        report["auto_implemented"] = list(auto_implemented_entries)
+    if blocked_auto_implement_records:
+        report["blocked_auto_implement"] = list(
+            blocked_auto_implement_records
+        )
+    if auto_resumed_item:
+        report["resumed_item"] = auto_resumed_item
+        report["resumed_child"] = auto_resumed_item
     # A drive that ended before the follow-up parent report resolved a child's
     # queued worktree never strands it silently (SA-0MVTE8XAJ002IUDR AC7).
     _retain_pending_worktree_cleanups(pending_cleanup, report)
@@ -25045,13 +29582,24 @@ def _discover_worktree(work_item_id: str) -> str | None:
     """Discover the worktree path for a given work item.
 
     Checks:
-    1. State file in a known worktree path
-    2. Current directory (if inside a matching worktree)
-    3. Scan .worklog/worktrees/ for matching directories
+    1. The current directory, when it is a registered linked worktree
+       (``.git`` is a file) whose ``.implement_state.json`` records this
+       ``work_item_id``. Both the ``cwd/.implement_state.json`` branch and the
+       ``.worklog/worktrees`` cwd branch require the state-file match: a tree
+       owned by another item (or one with no readable state file) never yields
+       its cwd.
+    2. Otherwise scan ``.worklog/worktrees/wl-<id>-*`` **anchored at the main
+       checkout root** (:func:`_get_repo_root`, falling back to ``cwd``). The
+       state-file holder wins; with no holder the lexicographically first
+       match is returned, deterministically across runs.
 
     Safety: will NOT return a path that looks like the main working tree
     (where ``.git`` is a directory).  This prevents catastrophic deletion
     when ``.implement_state.json`` is accidentally present in the repo root.
+
+    Ownership rule: `.implement_state.json`'s `work_item_id` is the single
+    authoritative ownership record — the same rule used by discovery,
+    cleanup resolution and removal.
 
     Args:
         work_item_id: The work item ID.
@@ -25060,43 +29608,64 @@ def _discover_worktree(work_item_id: str) -> str | None:
         Absolute path to the worktree, or None if not found or if the
         candidate path is the main working tree (not a worktree).
     """
-    # Check if state file is in the current directory or a parent
     cwd = Path.cwd().resolve()
+
+    def _owned_by_item(candidate: Path) -> bool:
+        state = read_state(str(candidate))
+        return state is not None and state.work_item_id == work_item_id
+
+    # Check if state file is in the current directory
     state_file = cwd / STATE_FILE_NAME
     if state_file.exists():
         # SAFETY: verify .git is a FILE (worktree), not a directory (main repo)
         if _is_worktree(cwd):
-            return str(cwd)
-        LOG.critical(
-            "Refusing to treat %s as a worktree: .git is a directory, "
-            "indicating the main working tree. .implement_state.json found "
-            "in repo root is likely a stale artifact.",
-            cwd,
-        )
-        return None
-
+            if _owned_by_item(cwd):
+                return str(cwd)
+            LOG.warning(
+                "Skipping cwd worktree %s: state file records another item",
+                cwd,
+            )
+        else:
+            LOG.critical(
+                "Refusing to treat %s as a worktree: .git is a directory, "
+                "indicating the main working tree. .implement_state.json found "
+                "in repo root is likely a stale artifact.",
+                cwd,
+            )
     # Check if we're inside a .worklog/worktrees/ directory
-    if ".worklog/worktrees" in str(cwd):
+    elif ".worklog/worktrees" in str(cwd):
         # SAFETY: also verify .git is a file here
         if _is_worktree(cwd):
-            return str(cwd)
-        LOG.warning(
-            "Inside a .worklog/worktrees path but .git is not a file; "
-            "skipping %s",
-            cwd,
-        )
-        return None
+            if _owned_by_item(cwd):
+                return str(cwd)
+            LOG.warning(
+                "Skipping cwd worktree %s: state file records another item",
+                cwd,
+            )
+        else:
+            LOG.warning(
+                "Inside a .worklog/worktrees path but .git is not a file; "
+                "skipping %s",
+                cwd,
+            )
 
-    # Scan .worklog/worktrees/ for directories matching wl-<work_item_id>-*
-    repo_root = Path.cwd().resolve()
+    # Scan the main checkout's .worklog/worktrees/ for matching directories
+    repo_root_raw = _get_repo_root()
+    repo_root = Path(repo_root_raw).resolve() if repo_root_raw else cwd
     worktrees_dir = repo_root / DEFAULT_WORKTREE_DIR
-    if worktrees_dir.exists():
-        pattern = f"wl-{work_item_id}-*"
-        for match_dir in worktrees_dir.glob(pattern):
-            if match_dir.is_dir():
-                return str(match_dir.resolve())
-
-    return None
+    if not worktrees_dir.exists():
+        return None
+    pattern = f"wl-{work_item_id}-*"
+    matches = sorted(
+        (p.resolve() for p in worktrees_dir.glob(pattern) if p.is_dir()),
+        key=lambda p: str(p),
+    )
+    if not matches:
+        return None
+    for match_dir in matches:
+        if _owned_by_item(match_dir):
+            return str(match_dir)
+    return str(matches[0])
 
 
 # ---------------------------------------------------------------------------
@@ -25119,6 +29688,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "action",
         choices=[
+            "plan",
             "start",
             "finish",
             "abort",
@@ -25204,6 +29774,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--worktree-path",
         default=None,
         help="Override worktree path",
+    )
+    parser.add_argument(
+        "--code-root",
+        default=None,
+        help=(
+            "Explicit delivery-repository root for start/parent/drive. "
+            f"Precedence: --code-root > {CODE_ROOT_ENV} > the work item's "
+            "## Code Root declaration > the worklog checkout. The worktree is "
+            "created under this root and it is recorded as the state "
+            "repo_root."
+        ),
     )
     parser.add_argument(
         "-v", "--verbose",
@@ -25373,7 +29954,15 @@ def _main(argv: list[str] | None = None) -> int:
         format="%(levelname)s: %(message)s",
     )
 
-    if args.action == "start":
+    if args.action == "plan":
+        with Timer("implement") as _root_timer, Timer("phase_plan"):
+            result = phase_plan(
+                work_item_id=args.work_item_id,
+                json_output=args.json,
+                verbose=args.verbose,
+            )
+            _emit_timing(_root_timer)
+    elif args.action == "start":
         with Timer("implement") as _root_timer, Timer("phase_start"):
             result = phase_start(
                 work_item_id=args.work_item_id,
@@ -25385,6 +29974,7 @@ def _main(argv: list[str] | None = None) -> int:
                 verbose=args.verbose,
                 force=args.allow_orphaned_stashes,
                 verification_only=args.verification_only,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     elif args.action == "finish":
@@ -25425,6 +30015,7 @@ def _main(argv: list[str] | None = None) -> int:
                 no_refactor=args.no_refactor,
                 parent_branch=args.parent_branch,
                 verbose=args.verbose,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     elif args.action == "drive":
@@ -25442,6 +30033,7 @@ def _main(argv: list[str] | None = None) -> int:
                 finalise_stranded=args.finalise_stranded,
                 pane_sessions=args.pane_sessions,
                 focus=args.focus,
+                code_root=args.code_root,
             )
             _emit_timing(_root_timer)
     else:

@@ -97,6 +97,57 @@ ERROR test_infra.py::test_needs_service - RuntimeError: boom
 1 failed, 1 error, 1 passed in 0.06s
 """
 
+# A failing test whose captured-log block carries an ERROR record. pytest
+# renders captured log records as ``ERROR    logger:file.py:lineno message``
+# (DEFAULT_LOG_FORMAT pads the level name to 8), and the padded line was
+# parsed as a short-summary failure entry — minting a phantom critical
+# test-failure item for the log message (SA-0MXW8V7FR0046L8A).
+PYTEST_CAPTURED_LOG_ERROR_OUTPUT = """\
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+________________________________ test_logs_error _________________________________
+
+    def test_logs_error():
+>       raise RuntimeError("boom")
+E       RuntimeError: boom
+
+test_demo.py:5: RuntimeError
+------------------------------ Captured log call -------------------------------
+ERROR    implement.scripts.implement:implement.py:15483 Unexpected error during start of SA-SIGSTART: disk full
+=========================== short test summary info ============================
+FAILED test_demo.py::test_logs_error - RuntimeError: boom
+1 failed, 1 passed in 0.03s
+"""
+
+# Truncated output: the summary section never arrived, so the FAILURES
+# section's captured-log block is the only ERROR-prefixed text.
+PYTEST_TRUNCATED_CAPTURED_LOG_OUTPUT = """\
+=================================== FAILURES ===================================
+________________________________ test_logs_error _________________________________
+
+    def test_logs_error():
+>       raise RuntimeError("boom")
+E       RuntimeError: boom
+
+test_demo.py:5: RuntimeError
+------------------------------ Captured log call -------------------------------
+ERROR    implement.scripts.implement:implement.py:15483 Unexpected error during start of SA-SIGSTART: disk full
+"""
+
+# A genuine attribution line kept without the summary header (truncated
+# output): the fallback still attributes it by its node-id shape.
+PYTEST_FAILED_LINE_WITHOUT_SUMMARY_HEADER = """\
+=================================== FAILURES ===================================
+__________________________________ test_fail ___________________________________
+
+    def test_fail():
+>       assert 1 == 2
+E       assert 1 == 2
+
+test_demo.py:5: AssertionError
+FAILED tests/test_demo.py::test_fail - AssertionError: assert 1 == 2
+"""
+
 NODE_FAILURE_OUTPUT = """\
 TAP version 13
 # Subtest: failing test
@@ -328,6 +379,38 @@ def test_parse_pytest_failures_and_errors_together() -> None:
     assert names == ["test_demo.py::test_fail", "test_infra.py::test_needs_service"]
     error_record = records[1]
     assert "RuntimeError: boom" in error_record["stack_trace"]
+
+
+def test_parse_pytest_failures_ignores_captured_log_error_lines() -> None:
+    """A captured-log ERROR record is never a failure attribution.
+
+    Regression guard for SA-0MXW8V7FR0046L8A: the padded captured-log line
+    ``ERROR    implement.scripts.implement:implement.py:15483 Unexpected...``
+    was parsed as a short-summary entry, minting a phantom test-failure item.
+    """
+    records = parse_pytest_failures(PYTEST_CAPTURED_LOG_ERROR_OUTPUT)
+    assert [r["test_name"] for r in records] == ["test_demo.py::test_logs_error"]
+    assert all("SA-SIGSTART" not in r["test_name"] for r in records)
+
+
+def test_parse_pytest_failures_ignores_captured_log_without_summary_header() -> None:
+    """Truncated output without the summary section yields no phantom record."""
+    assert parse_pytest_failures(PYTEST_TRUNCATED_CAPTURED_LOG_OUTPUT) == []
+
+
+def test_parse_pytest_failures_ignores_error_log_line_without_header() -> None:
+    """An ERROR-level log line that is not a node id never mints a record."""
+    output = (
+        "ERROR Unexpected error during start of SA-SIGSTART: disk full\n"
+        "ERROR app.py something went wrong\n"
+    )
+    assert parse_pytest_failures(output) == []
+
+
+def test_parse_pytest_failures_keeps_node_id_line_without_summary_header() -> None:
+    """The genuine-shape fallback still attributes a header-less FAILED line."""
+    records = parse_pytest_failures(PYTEST_FAILED_LINE_WITHOUT_SUMMARY_HEADER)
+    assert [r["test_name"] for r in records] == ["tests/test_demo.py::test_fail"]
 
 
 def test_parse_node_failures_shape() -> None:

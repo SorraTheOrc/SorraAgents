@@ -20,6 +20,8 @@ if str(REPO_ROOT) not in sys.path:
 
 import pytest
 from audit.scripts import audit_runner
+from audit.tests.wl_helpers import audit_content_fingerprint_prefix
+from shared.git_sandbox import commit_all, init_repo
 
 # Capture the real ahead/divergent guard before the conftest autouse fixture
 # neutralises it, so the audit-base-freshness tests can exercise the real
@@ -261,3 +263,226 @@ def _freshness_ctx(owning_root):
     )
     ctx.per_audit_project_root = str(owning_root)
     return ctx
+
+
+# ── Scope-aware probe (WL-0MXMR0ZK800463B6, parent AC5) ──────────────────────
+#
+# The probe reaches the same scope-aware verdict as the auditing path: it
+# accepts --code-root (plus the AUDIT_CODE_ROOT env fallback), derives the
+# auditing path's scope when none is supplied (owning root, launch checkout
+# when it is the same repository), reports the scope-mismatch / not-recorded
+# reason, and swallows every failure mode into a fresh:false JSON contract.
+
+
+def _probe_item() -> dict:
+    return {
+        "id": "SA-1",
+        "title": "Scope-aware freshness probe",
+        "description": "## Acceptance Criteria\n- AC1: scope participates\n",
+        "updatedAt": "2026-12-14T00:00:00.000Z",
+    }
+
+
+def _scope_block(top_level: str | None, *, unavailable: bool = False) -> str:
+    """The ``## Audit Scope`` block a persisted report carries."""
+    if top_level is None and not unavailable:
+        return ""
+    recorded = "<unavailable>" if unavailable else top_level
+    return (
+        "\n## Audit Scope\n\n"
+        f"Code root: {recorded}\n"
+        f"Worklog root: {recorded}\n"
+        f"Actually read root: {recorded}\n"
+        f"Git top-level: {recorded}\n"
+        "Source listing: <empty>\n"
+    )
+
+
+def _scoped_report(top_level: str | None, *, fingerprint: str | None = None,
+                   unavailable: bool = False) -> str:
+    lines = ["Ready to close: Yes", ""]
+    if fingerprint:
+        lines.extend(["", f"{audit_content_fingerprint_prefix(2)}{fingerprint}"])
+    block = _scope_block(top_level, unavailable=unavailable)
+    return ("\n".join(lines) + block) if block else ("\n".join(lines) + "\n")
+
+
+def _probe_runner(stored_report: str | None, item: dict | None = None):
+    item = item or _probe_item()
+
+    def _run(cmd):
+        joined = " ".join(str(c) for c in cmd)
+        if "audit-show" in joined:
+            audit = None if stored_report is None else {
+                "auditedAt": "2026-12-14T00:00:00.000Z",
+                "rawOutput": stored_report,
+            }
+            return _completed(json.dumps({"success": True, "audit": audit}))
+        if " ac show " in f" {joined} ":
+            return _completed(json.dumps({"success": True, "criteria": []}))
+        return _completed(json.dumps({"success": True, "workItem": item}))
+
+    return _run
+
+
+@pytest.fixture()
+def scope_repos(tmp_path):
+    """Two independent git repositories: scope A and scope B."""
+    scope_a = init_repo(tmp_path / "scope-a", sandbox_root=tmp_path)
+    scope_b = init_repo(tmp_path / "scope-b", sandbox_root=tmp_path)
+    for repo, marker in ((scope_a, "a"), (scope_b, "b")):
+        (repo / "file.txt").write_text(f"{marker}\n")
+        commit_all(repo, f"initial {marker}")
+    return scope_a, scope_b
+
+
+def _run_probe(stored_report, *, worklog_dir, code_root=None, runner=None):
+    runner = runner or _probe_runner(stored_report)
+    with mock.patch.object(audit_runner, "_default_runner", runner):
+        return audit_runner.cmd_check_freshness(
+            _probe_item()["id"], worklog_dir=worklog_dir, code_root=code_root,
+        )
+
+
+def _matching_fingerprint(item: dict | None = None) -> str:
+    item = item or _probe_item()
+    fp = audit_runner._compute_content_fingerprint(
+        None, item["id"], work_item=item, schema=2,
+    )
+    assert fp is not None
+    return fp
+
+
+class TestProbeScopeAwareness:
+    def test_subparser_accepts_code_root_flag(self):
+        args = audit_runner.build_parser().parse_args(
+            ["check-freshness", "SA-1", "--code-root", "/repo/a", "--json"]
+        )
+        assert args.command == "check-freshness"
+        assert args.code_root == "/repo/a"
+
+    def test_subparser_help_documents_code_root(self, capsys):
+        with pytest.raises(SystemExit):
+            audit_runner.build_parser().parse_args(["check-freshness", "--help"])
+        assert "--code-root" in capsys.readouterr().out
+
+    def test_matching_derived_scope_is_fresh(self, scope_repos, capsys):
+        """No --code-root: the probe derives the owning root, matches the
+        recorded scope, and an unchanged item stays fresh (AC1/AC3)."""
+        scope_a, _scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is True
+        assert out["hasFingerprint"] is True
+        assert out["reason"] == "content fingerprint unchanged"
+
+    def test_code_root_mismatch_reports_both_repositories(self, scope_repos, capsys):
+        scope_a, scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"),
+                        code_root=str(scope_b))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is False
+        assert out["reason"].startswith(audit_runner.AUDIT_SCOPE_CHANGED_PREFIX)
+        assert str(scope_a) in out["reason"]
+        assert str(scope_b) in out["reason"]
+
+    def test_recorded_scope_at_code_root_matches(self, scope_repos, capsys):
+        """The other direction: the report recorded B and the probe is pointed
+        at B via --code-root, so the scope matches despite owning root A."""
+        scope_a, scope_b = scope_repos
+        report = _scoped_report(str(scope_b), fingerprint=_matching_fingerprint())
+        rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"),
+                        code_root=str(scope_b))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is True
+
+    def test_unrecorded_scope_is_stale_not_recorded(self, scope_repos, capsys):
+        scope_a, _scope_b = scope_repos
+        report = _scoped_report(None, fingerprint=_matching_fingerprint())
+        rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is False
+        assert out["reason"] == audit_runner.AUDIT_SCOPE_NOT_RECORDED_REASON
+
+    def test_unavailable_recorded_scope_is_stale_not_recorded(
+        self, scope_repos, capsys,
+    ):
+        scope_a, _scope_b = scope_repos
+        report = _scoped_report(None, fingerprint=_matching_fingerprint(),
+                                unavailable=True)
+        _run_probe(report, worklog_dir=str(scope_a / ".worklog"))
+        out = json.loads(capsys.readouterr().out)
+        assert out["fresh"] is False
+        assert out["reason"] == audit_runner.AUDIT_SCOPE_NOT_RECORDED_REASON
+
+    def test_audit_code_root_env_selects_scope(self, scope_repos, monkeypatch, capsys):
+        scope_a, scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        monkeypatch.setenv("AUDIT_CODE_ROOT", str(scope_b))
+        _run_probe(report, worklog_dir=str(scope_a / ".worklog"))
+        out = json.loads(capsys.readouterr().out)
+        assert out["fresh"] is False
+        assert str(scope_a) in out["reason"]
+        assert str(scope_b) in out["reason"]
+
+    def test_code_root_flag_wins_over_env(self, scope_repos, monkeypatch, capsys):
+        scope_a, scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        monkeypatch.setenv("AUDIT_CODE_ROOT", str(scope_b))
+        _run_probe(report, worklog_dir=str(scope_a / ".worklog"),
+                   code_root=str(scope_a))
+        out = json.loads(capsys.readouterr().out)
+        assert out["fresh"] is True
+
+    def test_vanished_code_root_fails_stale_without_raising(
+        self, scope_repos, tmp_path, capsys,
+    ):
+        scope_a, _scope_b = scope_repos
+        vanished = tmp_path / "vanished-root"
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"),
+                        code_root=str(vanished))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is False
+        assert str(scope_a) in out["reason"]
+        assert str(vanished) in out["reason"]
+
+    def test_git_failure_is_swallowed_into_fresh_false(self, scope_repos, capsys):
+        """An unexpected git failure inside the scope check never escapes:
+        the probe prints the JSON contract with fresh:false (AC4)."""
+        scope_a, _scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        with mock.patch.object(audit_runner, "_same_git_repository",
+                               side_effect=OSError("git exploded")):
+            rc = _run_probe(report, worklog_dir=str(scope_a / ".worklog"),
+                            code_root=str(scope_a))
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["fresh"] is False
+        assert "freshness check failed" in out["reason"]
+        assert set(out) == {"workItemId", "fresh", "hasFingerprint",
+                            "auditedAt", "reason"}
+
+    def test_bad_json_is_swallowed_into_fresh_false(self, capsys):
+        runner = lambda cmd: _completed("not json at all")
+        _run_probe(None, worklog_dir=_WORKLOG_DIR, runner=runner)
+        out = json.loads(capsys.readouterr().out)
+        assert out["fresh"] is False
+        assert "freshness check failed" in out["reason"]
+
+    def test_undeterminable_scope_fails_stale(self, scope_repos, capsys):
+        scope_a, _scope_b = scope_repos
+        report = _scoped_report(str(scope_a), fingerprint=_matching_fingerprint())
+        with mock.patch.object(audit_runner, "_resolve_owning_project_root",
+                               return_value=None):
+            _run_probe(report, worklog_dir=str(scope_a / ".worklog"))
+        out = json.loads(capsys.readouterr().out)
+        assert out["fresh"] is False
+        assert out["reason"] == audit_runner.AUDIT_SCOPE_UNDETERMINED_REASON

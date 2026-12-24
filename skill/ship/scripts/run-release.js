@@ -163,7 +163,7 @@ export function clearCodeFreezeMarker(projectRoot = resolveProjectRoot()) {
 // Flags consumed by run-release.js itself (e.g. gate bypass) and therefore
 // NEVER forwarded to the canonical merge script, which rejects unknown flags
 // with exit 2 ("Unknown arg: ..."). See SA-0MSKYGAWJ0009M3P.
-const WRAPPER_ONLY_FLAGS = new Set(['--skip-checks', '--refresh-audits', '--skip-audit-remediation']);
+const WRAPPER_ONLY_FLAGS = new Set(['--skip-checks', '--refresh-audits', '--skip-audit-remediation', '--skip-doc-review']);
 
 /**
  * Compute the argument list to forward to the canonical merge script.
@@ -202,6 +202,7 @@ export const WRAPPER_USAGE = [
   '  --work-item-id <id>         Associate the release with a work item',
   '  --bump <patch|minor|major>  Semver part to increment (default: patch)',
   '  --skip-checks               Bypass the pre-merge gating checks',
+  '  --skip-doc-review           Emergency-only: bypass the release documentation gate',
   '  --refresh-audits            Pre-flight only: refresh in_review audits, then exit',
   '  --skip-audit-remediation    Skip in-gate audit remediation (audits still required)',
   '  --finish-release <version>  Recovery: run only the verified post-release tail for',
@@ -213,6 +214,7 @@ const BOOLEAN_FLAGS = {
   '--dry-run': 'dryRun',
   '--force': 'force',
   '--skip-checks': 'skipChecks',
+  '--skip-doc-review': 'skipDocReview',
   '--refresh-audits': 'refreshAudits',
   '--skip-audit-remediation': 'skipAuditRemediation',
 };
@@ -261,6 +263,7 @@ export function parseReleaseArgs(argv = []) {
     dryRun: false,
     force: false,
     skipChecks: false,
+    skipDocReview: false,
     refreshAudits: false,
     skipAuditRemediation: false,
     workItemId: null,
@@ -2149,6 +2152,8 @@ export async function runFinishReleaseAction(flags = {}, projectRoot = null) {
  * 3.5. Check worklog refs (gating, exit code 8)
  * 3.6. Check producer-review status (gating, exit code 9)
  * 3.7. Final validation sweep — ALL in_review items (gating, exit code 12)
+ * 3.8. Documentation gate — per-item documentation validation + doc-review
+ *      editing pass (gating, exit code 15)
  * 4. Find and execute the release script
  * 5. Parse PR URL from release script output
  * 6. Wait for PR merge (if not already merged with --force)
@@ -2221,7 +2226,15 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   rootTimer.start();
   const stepTimers = {};
   const emitTimingReport = () => {
-    if (rootTimer.stop && !rootTimer.elapsedNs) rootTimer.stop();
+    // Stop any started-but-unstopped step timer before rendering: early-return
+    // paths (gate failures, a non-zero release-script exit at Step 5, the
+    // timeout/no-exit-status returns) call finish() without stopping the live
+    // step timer, which left its row at 0.000 (SA-0MX6NR66O002XKV7). `stop()`
+    // is idempotent, so already-stopped timers are untouched.
+    for (const timer of Object.values(stepTimers)) {
+      if (timer.startNs !== null && !timer.stopped) timer.stop();
+    }
+    if (!rootTimer.stopped) rootTimer.stop();
     console.error('\n' + rootTimer.render());
   };
   const startStep = (name) => {
@@ -2391,6 +2404,46 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   }
   stepTimers['Step 3.7: final validation check'].stop();
 
+  // ── Step 3.8: Documentation gate (gating step, exit 15) ────────────────
+  // Per-item validation of the release candidate set against the doc-review
+  // completeness stage, followed by its editing pass, BEFORE the merge so the
+  // docs commit is captured by the release. A surviving missing/partial verdict
+  // exits 15 and suppresses the merge and the whole post-release tail.
+  // `--skip-doc-review` skips ONLY this gate with a loud emergency-only
+  // warning; `--skip-checks` continues to bypass every gate.
+  startStep('Step 3.8: documentation gate');
+  if (!skipChecks) {
+    const skipDocReview = args.includes('--skip-doc-review');
+    // Dynamic import: keeps every early-exit and `--skip-checks` path inert.
+    const { runDocGate } = await import('./release/doc-gate.js');
+    const docGateResult = await runDocGate({
+      projectRoot,
+      skipDocReview,
+      getCandidateItemsFn: getCandidateItems,
+    });
+    if (!docGateResult.ok) {
+      console.error(
+        '⚠️  Documentation gate check failed — shipped items have missing or partial documentation:\n',
+      );
+      if (docGateResult.message) {
+        console.error(docGateResult.message);
+      }
+      for (const verdict of docGateResult.verdicts || []) {
+        if (verdict.blocking) {
+          console.error(
+            `  - ${verdict.id}: ${verdict.verdict}`
+            + (verdict.reason ? ` — ${verdict.reason}` : ''),
+          );
+        }
+      }
+      console.error(
+        '\nEmergency-only bypass: re-run with --skip-doc-review (loud warning; skips only this gate).',
+      );
+      return finish(docGateResult.exitCode || 15);
+    }
+  }
+  stepTimers['Step 3.8: documentation gate'].stop();
+
   // ── Step 5: Execute the release script ─────────────────────────────────
   startStep('Step 5: execute release script');
   console.log('Executing release script...\n');
@@ -2514,10 +2567,20 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
 
   const exitCode = child.status;
   const stdout = child.stdout || '';
+  const stderr = child.stderr || '';
 
   // Print the release script output so the user can see progress
   if (stdout) {
     process.stdout.write(stdout);
+  }
+
+  // Forward the release script's stderr on EVERY exit path (success and
+  // failure): the merge script reports abort reasons on stderr only, so
+  // discarding it hid the real cause of a failed release behind a bare
+  // "Release script exited with code N." (SA-0MX6NR66O002XKV7). Warnings on a
+  // successful release must not be lost either.
+  if (stderr) {
+    process.stderr.write(stderr);
   }
 
   if (exitCode !== 0) {

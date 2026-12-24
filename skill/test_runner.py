@@ -18,6 +18,16 @@ from shared.git_sandbox import (  # noqa: F401  (re-export)
     scrub_repository_overrides,
 )
 
+# Worklog store-pointer scrub (SA-0MXPLVKQA000GLNA): ``WL_WORKLOG_DIR`` is the
+# worklog analogue of ``GIT_DIR`` for a test subprocess — ``wl`` honours it
+# over cwd-based discovery, so a driven child's driver-injected pointer would
+# redirect fresh-repo/temp-project fixtures at the host project's store.
+from shared.store_pointer_env import (  # noqa: F401  (re-export)
+    STORE_POINTER_ENV_VARS,
+    scrub_store_pointers,
+    store_pointer_vars_present,
+)
+
 QUIET_PYTEST_FLAGS = ("-q", "-r", "a", "--disable-warnings")
 QUIET_NPM_FLAGS = ("--silent",)
 
@@ -38,18 +48,30 @@ _SCRUB_DIAGNOSTIC_LOGGED = False
 def log_repository_override_scrub(env: dict[str, str] | None = None) -> tuple[str, ...]:
     """Emit a one-time diagnostic naming scrubbed repository-override vars.
 
+    Also names any scrubbed worklog store-pointer variables (SA-0MXPLVKQA000GLNA).
     Never logs the variable *values* (they may point at sensitive paths).
-    Returns the names present in *env* (defaulting to ``os.environ``) so
-    callers can use the result without a second scan. Silent when none are
-    present and after the first emission.
+    Returns the repository-override names present in *env* (defaulting to
+    ``os.environ``) so callers can use the result without a second scan.
+    Silent when none are present and after the first emission.
     """
     global _SCRUB_DIAGNOSTIC_LOGGED
     present = repository_override_vars_present(env)
-    if present and not _SCRUB_DIAGNOSTIC_LOGGED:
+    pointers = store_pointer_vars_present(env)
+    if (present or pointers) and not _SCRUB_DIAGNOSTIC_LOGGED:
         _SCRUB_DIAGNOSTIC_LOGGED = True
+        parts = []
+        if present:
+            parts.append(
+                "repository-override env var(s) before spawning a test "
+                "subprocess: " + ", ".join(present)
+            )
+        if pointers:
+            parts.append(
+                "worklog store-pointer env var(s) before spawning a test "
+                "subprocess: " + ", ".join(pointers)
+            )
         print(
-            "test-runner: scrubbed repository-override env var(s) before "
-            "spawning a test subprocess: " + ", ".join(present),
+            "test-runner: scrubbed " + "; and ".join(parts),
             file=sys.stderr,
         )
     return present
@@ -403,10 +425,13 @@ def subprocess_env_with_scrubbed_overrides(
 ) -> dict[str, str]:
     """Scrubbed, PATH-augmented environment for spawning test subprocesses.
 
-    Combines the shared repository-override scrub with the ``~/.local/bin``
-    PATH injection the runners rely on (user-installed ``pytest`` is not on
-    PATH in restricted agent/cron shells). Unrelated variables are preserved
-    and the input mapping is never mutated.
+    Combines the shared repository-override scrub with the worklog
+    store-pointer scrub (:func:`shared.store_pointer_env.scrub_store_pointers`,
+    SA-0MXPLVKQA000GLNA: a driven child's driver-injected ``WL_WORKLOG_DIR``
+    must not redirect fresh-repo/temp-project fixtures at the host store) and
+    the ``~/.local/bin`` PATH injection the runners rely on (user-installed
+    ``pytest`` is not on PATH in restricted agent/cron shells). Unrelated
+    variables are preserved and the input mapping is never mutated.
 
     ``~/.local/bin`` is normalised to appear exactly once, at the front of
     PATH: if absent it is prepended, and if present (possibly repeated by a
@@ -414,7 +439,9 @@ def subprocess_env_with_scrubbed_overrides(
     single leading entry. This keeps the spawned PATH canonical regardless of
     ambient duplication.
     """
-    env = scrub_repository_overrides(os.environ if base is None else base)
+    env = scrub_store_pointers(
+        scrub_repository_overrides(os.environ if base is None else base)
+    )
     local_bin = os.path.expanduser("~/.local/bin")
     path_parts = env.get("PATH", "").split(os.pathsep)
     if local_bin in path_parts:

@@ -51,6 +51,21 @@ changed-file list) is narrowed to :data:`PYTHON_SOURCE_EXTENSIONS`, because
 ``--extend-exclude`` alone does not cover explicitly-passed paths.
 Genuine ``.py`` findings are never suppressed (CG-0MSXL2L0T009CA3I,
 SA-0MT2Q10PX0078DEM, SA-0MSTMAPL40019JX5).
+
+Skip reporting
+--------------
+Linter commands are resolved in the probe order project-local
+``node_modules/.bin/<linter>`` → ``PATH`` → unavailable (see
+:mod:`detection`). Each runner entry point (``run_ruff``, ``run_eslint``,
+``run_markdownlint``, ``run_shellcheck``, ``run_dotnet_format``) returns an
+additive ``skip`` key — ``{"reason": <code>}`` — whenever it did not lint
+anything, so a linter that never ran can never be read as a clean scan. The
+reason vocabulary is ``linter_unavailable`` (the probe resolved no binary),
+``no_matching_files`` (no scanned file belongs to a language the linter
+covers) and ``config_missing`` (the linter ran but found no configuration,
+e.g. eslint). ``run_linters_for_project`` collects these into the report's
+``skipped`` section; the refactor layer adds ``linter_disabled`` for a pass
+excluded by ``--no-linter``.
 """
 
 from __future__ import annotations
@@ -123,6 +138,73 @@ ESLINT_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
 #: false-positive ``invalid-syntax`` findings, exactly like a YAML file, so
 #: it belongs on the exclusion side, not here.
 PYTHON_SOURCE_EXTENSIONS = (".py", ".pyi", ".ipynb")
+
+# ---------------------------------------------------------------------------
+# Skip reasons and probe plumbing (SA-0MXAQVN96002M843)
+# ---------------------------------------------------------------------------
+
+#: Machine-readable ``skip`` reasons returned by the runner entry points when a
+#: linter did not run (additive ``skip`` key on the result dict).
+SKIP_LINTER_UNAVAILABLE = "linter_unavailable"
+SKIP_NO_MATCHING_FILES = "no_matching_files"
+SKIP_CONFIG_MISSING = "config_missing"
+
+#: Substrings (case-insensitive) eslint emits when no configuration is found.
+_ESLINT_CONFIG_MISSING_MARKERS = (
+    "couldn't find config",
+    "no configuration file",
+)
+
+
+def _skip(reason: str) -> dict[str, str]:
+    """Build an additive runner ``skip`` payload."""
+    return {"reason": reason}
+
+
+def _probe_linter_at(linter_name: str, root: Path) -> dict[str, Any]:
+    """Probe *linter_name* resolving from the scan root *root*.
+
+    Tolerates legacy one-argument ``probe_linter`` doubles (existing mocks
+    accept only the linter name) so the additive probe contract does not
+    break them.
+    """
+    try:
+        return probe_linter(linter_name, project_root=root)
+    except TypeError:
+        return probe_linter(linter_name)
+
+
+def _resolved_command(linter_name: str, probe: Any) -> str:
+    """Return the executable to invoke from a probe result.
+
+    A project-local binary is invoked by its resolved absolute path (it is not
+    on PATH). A PATH-resolved linter keeps the bare *linter_name* so the
+    command shape for repositories without a project-local linter is
+    unchanged, and probe dicts without a ``command`` key (legacy test doubles)
+    fall back to *linter_name* too.
+    """
+    if isinstance(probe, dict):
+        command = probe.get("command")
+        source = probe.get("source")
+        if (
+            isinstance(command, str)
+            and command
+            and source in (None, "project-local")
+        ):
+            return command
+    return linter_name
+
+
+def _eslint_config_missing(result: Any) -> bool:
+    """True when an eslint invocation failed for want of a configuration file."""
+    stderr = str(getattr(result, "stderr", "") or "").lower()
+    stdout = str(getattr(result, "stdout", "") or "").lower()
+    combined = f"{stderr}\n{stdout}"
+    if any(marker in combined for marker in _ESLINT_CONFIG_MISSING_MARKERS):
+        return True
+    # eslint exits 2 on a fatal error; without a parseable report that is the
+    # configuration-missing failure mode.
+    return getattr(result, "returncode", None) == 2
 
 
 def _python_source_files(files: list[str] | None) -> list[str]:
@@ -421,10 +503,44 @@ def _run_eslint_findings(
     return findings
 
 
+def _run_eslint_check_pass(
+    root: Path,
+    runner: Callable,
+    files: list[str] | None = None,
+    command: str = "eslint",
+) -> tuple[list[dict[str, Any]], bool]:
+    """Run an eslint check pass and report a missing configuration.
+
+    Returns:
+        ``(findings, config_missing)`` — ``config_missing`` is True when the
+        invocation failed because eslint could not find a configuration file.
+    """
+    if files:
+        js_files = [
+            str(f) for f in files
+            if str(f).lower().endswith(ESLINT_EXTENSIONS)
+        ]
+        if not js_files:
+            return [], False
+        cmd = [command, *js_files, "-f", "json", "--quiet"]
+    else:
+        cmd = [command, str(root), "-f", "json", "--quiet"]
+    result = _invoke_pinned(runner, cmd, root)
+
+    if _eslint_config_missing(result):
+        return [], True
+
+    if result.returncode not in (0, 1):
+        return [], False
+
+    return _run_eslint_findings(result), False
+
+
 def _run_eslint_findings_check(
     root: Path,
     runner: Callable,
     files: list[str] | None = None,
+    command: str = "eslint",
 ) -> list[dict[str, Any]]:
     """Run eslint check (without fix) and return structured findings.
 
@@ -437,36 +553,20 @@ def _run_eslint_findings_check(
         root: The project root path.
         runner: Subprocess runner callable.
         files: Optional scoped file list. Empty/absent means whole project.
+        command: The resolved executable to invoke (default: ``eslint``).
 
     Returns:
         A list of finding dicts.
     """
-    if files:
-        # Only JS/TS files are valid eslint targets. A non-empty file scope
-        # that contains no JS/TS files means there is nothing for eslint to
-        # lint — skip the invocation entirely rather than mis-parsing other
-        # languages (SA-0MUA6W7P1007H2AU).
-        js_files = [
-            str(f) for f in files
-            if str(f).lower().endswith(ESLINT_EXTENSIONS)
-        ]
-        if not js_files:
-            return []
-        cmd = ["eslint", *js_files, "-f", "json", "--quiet"]
-    else:
-        cmd = ["eslint", str(root), "-f", "json", "--quiet"]
-    result = _invoke_pinned(runner, cmd, root)
-
-    if result.returncode not in (0, 1):
-        return []
-
-    return _run_eslint_findings(result)
+    findings, _ = _run_eslint_check_pass(root, runner, files, command)
+    return findings
 
 
 def _run_ruff_check(
     root: Path,
     runner: Callable,
     files: list[str] | None = None,
+    command: str = "ruff",
 ) -> list[dict[str, Any]]:
     """Run ruff check (without fix) and return structured findings.
 
@@ -505,12 +605,12 @@ def _run_ruff_check(
         py_files = _python_source_files(files)
         if not py_files:
             return []
-        cmd = ["ruff", "check", *[str(f) for f in py_files],
+        cmd = [command, "check", *[str(f) for f in py_files],
                "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                "--force-exclude",
                "--output-format", "json", "--quiet"]
     else:
-        cmd = ["ruff", "check", str(root),
+        cmd = [command, "check", str(root),
                "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                "--force-exclude",
                "--output-format", "json", "--quiet"]
@@ -791,6 +891,7 @@ def _run_ruff_fix_mode(
     root: Path,
     runner: Callable,
     files: list[str] | None = None,
+    command: str = "ruff",
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run ruff check --fix and return remaining findings.
 
@@ -813,22 +914,22 @@ def _run_ruff_fix_mode(
 
     def fix_cmd(root: Path) -> list[str]:
         if _py_files:
-            return ["ruff", "check", *[str(f) for f in _py_files], "--fix",
+            return [command, "check", *[str(f) for f in _py_files], "--fix",
                     "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                     "--force-exclude",
                     "--output-format", "json", "--quiet"]
-        return ["ruff", "check", str(root), "--fix",
+        return [command, "check", str(root), "--fix",
                 "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                 "--force-exclude",
                 "--output-format", "json", "--quiet"]
 
     def rescan_cmd(root: Path) -> list[str]:
         if _py_files:
-            return ["ruff", "check", *[str(f) for f in _py_files],
+            return [command, "check", *[str(f) for f in _py_files],
                     "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                     "--force-exclude",
                     "--output-format", "json", "--quiet"]
-        return ["ruff", "check", str(root),
+        return [command, "check", str(root),
                 "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                 "--force-exclude",
                 "--output-format", "json", "--quiet"]
@@ -887,6 +988,7 @@ def _run_eslint_fix_mode(
     root: Path,
     runner: Callable,
     files: list[str] | None = None,
+    command: str = "eslint",
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run eslint --fix and return remaining findings.
 
@@ -906,13 +1008,13 @@ def _run_eslint_fix_mode(
 
     def fix_cmd(root: Path) -> list[str]:
         if js_files:
-            return ["eslint", *js_files, "-f", "json", "--fix", "--quiet"]
-        return ["eslint", str(root), "-f", "json", "--fix", "--quiet"]
+            return [command, *js_files, "-f", "json", "--fix", "--quiet"]
+        return [command, str(root), "-f", "json", "--fix", "--quiet"]
 
     def rescan_cmd(root: Path) -> list[str]:
         if js_files:
-            return ["eslint", *js_files, "-f", "json", "--quiet"]
-        return ["eslint", str(root), "-f", "json", "--quiet"]
+            return [command, *js_files, "-f", "json", "--quiet"]
+        return [command, str(root), "-f", "json", "--quiet"]
 
     def fixes_detected(result: Any, output: str) -> bool:
         if result.returncode == 1:
@@ -971,26 +1073,46 @@ def run_ruff(
         A dict with keys:
           - ``findings``: list of finding dicts
           - ``fixes_applied``: bool — True if any fixes were applied
+          - ``skip``: (present only when ruff did not run) ``{"reason": ...}``
+            — ``"linter_unavailable"`` or ``"no_matching_files"``.
         Returns empty findings and ``fixes_applied: False`` if ruff is not
-        available or no Python files exist.
+        resolvable or no Python files exist.
     """
-    probe = probe_linter("ruff")
-    if not probe["available"]:
-        return {"findings": [], "fixes_applied": False}
-
     root = _normalize_paths(project_root)
+    probe = _probe_linter_at("ruff", root)
+    if not probe.get("available"):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_LINTER_UNAVAILABLE),
+        }
+
+    command = _resolved_command("ruff", probe)
     languages = detect_languages(root)
 
     if "python" not in languages:
-        return {"findings": [], "fixes_applied": False}
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
+
+    if files and not _python_source_files(files):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     if runner is None:
         runner = _run_subprocess
 
     if fix:
-        findings, fixes_applied = _run_ruff_fix_mode(root, runner, files=files)
+        findings, fixes_applied = _run_ruff_fix_mode(
+            root, runner, files=files, command=command
+        )
     else:
-        findings = _run_ruff_check(root, runner, files=files)
+        findings = _run_ruff_check(root, runner, files=files, command=command)
         fixes_applied = False
 
     return {"findings": findings, "fixes_applied": fixes_applied}
@@ -1016,27 +1138,59 @@ def run_eslint(
         A dict with keys:
           - ``findings``: list of finding dicts
           - ``fixes_applied``: bool — True if any fixes were applied
+          - ``skip``: (present only when eslint did not run, or failed for
+            want of a configuration) ``{"reason": ...}`` — one of
+            ``"linter_unavailable"``, ``"no_matching_files"`` or
+            ``"config_missing"``.
     """
-    probe = probe_linter("eslint")
-    if not probe["available"]:
-        return {"findings": [], "fixes_applied": False}
-
     root = _normalize_paths(project_root)
+    probe = _probe_linter_at("eslint", root)
+    if not probe.get("available"):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_LINTER_UNAVAILABLE),
+        }
+
+    command = _resolved_command("eslint", probe)
     languages = detect_languages(root)
 
     if "typescript" not in languages and "javascript" not in languages:
-        return {"findings": [], "fixes_applied": False}
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
+
+    if files and not [
+        f for f in files if str(f).lower().endswith(ESLINT_EXTENSIONS)
+    ]:
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     if runner is None:
         runner = _run_subprocess
 
     if fix:
-        findings, fixes_applied = _run_eslint_fix_mode(root, runner, files)
-    else:
-        findings = _run_eslint_findings_check(root, runner, files)
-        fixes_applied = False
+        findings, fixes_applied = _run_eslint_fix_mode(
+            root, runner, files, command=command
+        )
+        return {"findings": findings, "fixes_applied": fixes_applied}
 
-    return {"findings": findings, "fixes_applied": fixes_applied}
+    findings, config_missing = _run_eslint_check_pass(
+        root, runner, files, command
+    )
+    if config_missing:
+        return {
+            "findings": findings,
+            "fixes_applied": False,
+            "skip": _skip(SKIP_CONFIG_MISSING),
+        }
+
+    return {"findings": findings, "fixes_applied": False}
 
 
 # ---------------------------------------------------------------------------
@@ -1064,16 +1218,27 @@ def run_markdownlint(
         A dict with keys:
           - ``findings``: list of finding dicts
           - ``fixes_applied``: bool — True if any fixes were applied
+          - ``skip``: (present only when markdownlint did not run) ``{"reason": ...}``
+            — ``"linter_unavailable"`` or ``"no_matching_files"``.
     """
-    probe = probe_linter("markdownlint")
-    if not probe["available"]:
-        return {"findings": [], "fixes_applied": False}
-
     root = _normalize_paths(project_root)
+    probe = _probe_linter_at("markdownlint", root)
+    if not probe.get("available"):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_LINTER_UNAVAILABLE),
+        }
+
+    command = _resolved_command("markdownlint", probe)
     languages = detect_languages(root)
 
     if "markdown" not in languages:
-        return {"findings": [], "fixes_applied": False}
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     if runner is None:
         runner = _run_subprocess
@@ -1083,9 +1248,9 @@ def run_markdownlint(
     if fix:
         # Run markdownlint with --fix to auto-fix issues
         if files:
-            cmd = ["markdownlint", "--fix", "--json", *[str(f) for f in files]]
+            cmd = [command, "--fix", "--json", *[str(f) for f in files]]
         else:
-            cmd = ["markdownlint", "--fix", "--json", str(root)]
+            cmd = [command, "--fix", "--json", str(root)]
         result = _invoke_pinned(runner, cmd, root)
 
         # markdownlint may exit 0 or 1; check if fixes were applied by
@@ -1095,16 +1260,16 @@ def run_markdownlint(
 
         # Re-scan to get remaining issues
         if files:
-            cmd = ["markdownlint", "--json", *[str(f) for f in files]]
+            cmd = [command, "--json", *[str(f) for f in files]]
         else:
-            cmd = ["markdownlint", "--json", str(root)]
+            cmd = [command, "--json", str(root)]
         result = _invoke_pinned(runner, cmd, root)
     else:
         # Normal check mode
         if files:
-            cmd = ["markdownlint", "--json", *[str(f) for f in files]]
+            cmd = [command, "--json", *[str(f) for f in files]]
         else:
-            cmd = ["markdownlint", "--json", str(root)]
+            cmd = [command, "--json", str(root)]
         result = _invoke_pinned(runner, cmd, root)
 
     findings: list[dict[str, Any]] = []
@@ -1143,28 +1308,40 @@ def run_shellcheck(
     project_root: str | os.PathLike[str] | None = None,
     runner: Any = None,
     files: list[str] | None = None,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """Run shellcheck on the given project root and return structured findings.
 
-    Only runs if shellcheck is available on PATH and Shell files are detected.
+    Only runs if shellcheck is resolvable and Shell files are detected.
 
     Args:
         project_root: Path to the project root (default: cwd).
         runner: Optional injectable runner for testing.
+        files: Optional list of file paths to scope the scan to.
 
     Returns:
-        A list of finding dicts (same format as :func:`run_ruff`).
-        Returns an empty list if shellcheck is not available or no Shell files exist.
+        A dict with keys ``findings`` (list of finding dicts), ``fixes_applied``
+        (always False — shellcheck has no fix mode) and, when shellcheck did
+        not run, ``skip`` (``{"reason": "linter_unavailable" |
+        "no_matching_files"}``).
     """
-    probe = probe_linter("shellcheck")
-    if not probe["available"]:
-        return []
-
     root = _normalize_paths(project_root)
+    probe = _probe_linter_at("shellcheck", root)
+    if not probe.get("available"):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_LINTER_UNAVAILABLE),
+        }
+
+    command = _resolved_command("shellcheck", probe)
     languages = detect_languages(root)
 
     if "shell" not in languages:
-        return []
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     if runner is None:
         runner = _run_subprocess
@@ -1181,17 +1358,25 @@ def run_shellcheck(
                 shell_files.append(Path(dirpath) / filename)
 
     if not shell_files:
-        return []
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     # Scope to the provided file list when given (SA-0MSKB6VWU000RT58).
     if files:
         scoped = {str(Path(f).resolve()) for f in files}
         shell_files = [p for p in shell_files if str(p.resolve()) in scoped]
         if not shell_files:
-            return []
+            return {
+                "findings": [],
+                "fixes_applied": False,
+                "skip": _skip(SKIP_NO_MATCHING_FILES),
+            }
 
     for shell_file in shell_files:
-        cmd = ["shellcheck", "-f", "json", str(shell_file)]
+        cmd = [command, "-f", "json", str(shell_file)]
         result = _invoke_pinned(runner, cmd, root)
 
         if result.returncode not in (0, 1):
@@ -1221,7 +1406,7 @@ def run_shellcheck(
                 "code": str(diag.get("code", "")),
             })
 
-    return findings
+    return {"findings": findings, "fixes_applied": False}
 
 
 def run_dotnet_format(
@@ -1244,16 +1429,27 @@ def run_dotnet_format(
         A dict with keys:
           - ``findings``: list of finding dicts
           - ``fixes_applied``: bool — True if any formatting was applied
+          - ``skip``: (present only when dotnet-format did not run)
+            ``{"reason": ...}`` — ``"linter_unavailable"`` or
+            ``"no_matching_files"``.
     """
-    probe = probe_linter("dotnet-format")
-    if not probe["available"]:
-        return {"findings": [], "fixes_applied": False}
-
     root = _normalize_paths(project_root)
+    probe = _probe_linter_at("dotnet-format", root)
+    if not probe.get("available"):
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_LINTER_UNAVAILABLE),
+        }
+
     languages = detect_languages(root)
 
     if "csharp" not in languages:
-        return {"findings": [], "fixes_applied": False}
+        return {
+            "findings": [],
+            "fixes_applied": False,
+            "skip": _skip(SKIP_NO_MATCHING_FILES),
+        }
 
     if runner is None:
         runner = _run_subprocess
@@ -1338,6 +1534,8 @@ def run_linters_for_project(
           - ``findings_by_severity``: dict of severity → count
           - ``findings``: list of finding dicts
           - ``fixes_applied``: total number of linters that applied fixes
+          - ``skipped``: list of ``{"linter": name, "reason": reason}`` for
+            every available linter whose run was skipped (additive)
     """
     root = _normalize_paths(project_root)
     languages = detect_languages(root)
@@ -1349,11 +1547,16 @@ def run_linters_for_project(
         for linter_name in get_linters_for_language(lang):
             if linter_name not in seen_linters:
                 seen_linters.add(linter_name)
-                linters.append(probe_linter(linter_name))
+                linters.append(_probe_linter_at(linter_name, root))
 
     # Run all available linters
     all_findings: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
     fixes_applied = 0
+
+    def _record_skip(name: str, result: Any) -> None:
+        if isinstance(result, dict) and isinstance(result.get("skip"), dict):
+            skipped.append({"linter": name, "reason": str(result["skip"].get("reason", ""))})
 
     for linter_info in linters:
         if not linter_info.get("available"):
@@ -1361,24 +1564,29 @@ def run_linters_for_project(
         linter_name = linter_info["name"]
         if linter_name == "ruff":
             result = run_ruff(root, runner=runner, fix=fix, files=files)
+            _record_skip(linter_name, result)
             all_findings.extend(result.get("findings", []))
             if result.get("fixes_applied"):
                 fixes_applied += 1
         elif linter_name == "eslint":
             result = run_eslint(root, runner=runner, fix=fix, files=files)
+            _record_skip(linter_name, result)
             all_findings.extend(result.get("findings", []))
             if result.get("fixes_applied"):
                 fixes_applied += 1
         elif linter_name == "markdownlint":
             result = run_markdownlint(root, runner=runner, fix=fix, files=files)
+            _record_skip(linter_name, result)
             all_findings.extend(result.get("findings", []))
             if result.get("fixes_applied"):
                 fixes_applied += 1
         elif linter_name == "shellcheck":
             result = run_shellcheck(root, runner=runner, files=files)
-            all_findings.extend(result)
+            _record_skip(linter_name, result)
+            all_findings.extend(result.get("findings", []))
         elif linter_name == "dotnet-format":
             result = run_dotnet_format(root, runner=runner, fix=fix, files=files)
+            _record_skip(linter_name, result)
             all_findings.extend(result.get("findings", []))
             if result.get("fixes_applied"):
                 fixes_applied += 1
@@ -1397,4 +1605,5 @@ def run_linters_for_project(
         "findings_by_severity": severity_counts,
         "findings": all_findings,
         "fixes_applied": fixes_applied,
+        "skipped": skipped,
     }

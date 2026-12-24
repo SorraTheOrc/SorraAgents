@@ -204,6 +204,10 @@ class TestGreenGate:
         # The gate ran the full suite with the release invocation.
         assert "--scope full" in runner_marker.read_text(), runner_marker.read_text()
         assert "--strict-git-env" in runner_marker.read_text(), runner_marker.read_text()
+        # SA-0MXP8JSPC001AAXQ AC4: the release gate is the named true-full-suite
+        # backstop — it bypasses the per-command cache so every command really
+        # executes on the shipping tree.
+        assert "--no-cache" in runner_marker.read_text(), runner_marker.read_text()
         assert "Release gate: full suite green" in result.stderr, result.stderr
         # A merge commit was created, and the release proceeded to PR creation.
         merge_log = _git("-C", str(repo), "log", "--oneline", "-3").stdout

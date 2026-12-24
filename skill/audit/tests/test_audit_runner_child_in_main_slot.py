@@ -17,9 +17,25 @@ CLI flag (flag wins), default ``true``:
 The pre-existing audit test suite pins ``AUDIT_CHILD_IN_MAIN_SLOT=false``
 in conftest (those tests assert the separate-process behavior). This file
 covers in-main-slot mode explicitly plus the gate-resolution matrix.
+
+Checkpoint-directory isolation (SA-0MXNZPA88004UH20; enforced
+SA-0MXNZPO80001HCWJ): ``cmd_issue`` resolves its checkpoint directory to
+``<owning_root>/.worklog/audit-checkpoints`` when neither ``--checkpoint-dir``
+nor ``AUDIT_CHECKPOINT_DIR`` is given, and the end-to-end tests below drive
+``cmd_issue`` through ``_e2e_runner`` (a resolvable 40-hex HEAD enables
+checkpointing). Every ``cmd_issue`` invocation in this module must therefore
+run against an isolated checkpoint directory; otherwise the first run's
+``TEST-1.pending-screens.json`` leaks into the repository checkout and the
+next run classifies CHILD-1 as unserviced, so the ``Child screens pending``
+gate silently disappears (see ``TestCheckpointDirIsolation``). The module-wide
+autouse fixture ``_isolate_checkpoint_dir`` points ``AUDIT_CHECKPOINT_DIR`` at
+the per-test ``tmp_path``, so the shared ``_run_interactive`` helper and the
+``--force`` end-to-end tests stay hermetic even when they pass no explicit
+``checkpoint_dir``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -32,6 +48,7 @@ if str(REPO_ROOT) not in sys.path:
 import pytest
 from audit.scripts import audit_runner
 from audit.scripts.checkpoint_store import (
+    ENV_CHECKPOINT_DIR,
     PHASE_CHILDREN,
     PHASE_PARENT,
     PHASE_PHASE2,
@@ -57,6 +74,25 @@ def _free_audit_slot():
         audit_runner, "_acquire_audit_slot", return_value=contextlib.nullcontext()
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_checkpoint_dir(tmp_path, monkeypatch):
+    """Isolate every ``cmd_issue`` run from ``<repo>/.worklog/audit-checkpoints``.
+
+    ``cmd_issue`` resolves its checkpoint directory through
+    ``resolve_checkpoint_dir`` — ``--checkpoint-dir`` > ``AUDIT_CHECKPOINT_DIR``
+    > ``<owning_root>/.worklog/audit-checkpoints`` — and persists the
+    ``TEST-1.pending-screens.json`` resume signal there; the stale-signal read
+    of the unserviced-child gate uses the same resolution. Pointing the env
+    override at the per-test ``tmp_path`` keeps every end-to-end test hermetic,
+    including the shared ``_run_interactive`` helper and the ``--force``
+    end-to-end tests that pass no explicit ``checkpoint_dir``. A test that
+    exercises ``--checkpoint-dir`` still wins: the explicit directory takes
+    precedence over the env override (SA-0MXNZPO80001HCWJ).
+    """
+    monkeypatch.setenv(ENV_CHECKPOINT_DIR, str(tmp_path))
+    yield
 
 
 class TestChildInMainSlotGateResolution:
@@ -767,12 +803,14 @@ class TestInteractiveRegressionGuard:
         and is freshly screened in the main slot (the pending case).
         *force* exercises the ``--force`` bypass of child-verdict reuse.
         *checkpoint_dir* enables phase checkpointing (``--checkpoint-dir``)
-        so the composed resume cycle can be exercised end to end, and
-        *parent_audit_raw* seeds the stored parent report the freshness gate
-        sees (a v2-fingerprinted, fresh report leaves the pipeline's
-        pending-screens bypass as the only reason to re-run). *json_mode*
-        makes the run emit the structured JSON payload instead of the
-        markdown report.
+        so the composed resume cycle can be exercised end to end; when it is
+        ``None`` the module-wide ``_isolate_checkpoint_dir`` autouse fixture
+        keeps the run hermetic by pointing ``AUDIT_CHECKPOINT_DIR`` at the
+        per-test ``tmp_path`` (SA-0MXNZPO80001HCWJ). *parent_audit_raw*
+        seeds the stored parent report the freshness gate sees (a
+        v2-fingerprinted, fresh report leaves the pipeline's pending-screens
+        bypass as the only reason to re-run). *json_mode* makes the run emit
+        the structured JSON payload instead of the markdown report.
         """
         context_log: list[str] = []
 
@@ -869,12 +907,14 @@ class TestInteractiveRegressionGuard:
     # Interactive lifecycle, end-to-end through cmd_issue (AC4)
     # ------------------------------------------------------------------
 
-    def test_interactive_service_then_rerun_reports_ready(self, capsys):
+    def test_interactive_service_then_rerun_reports_ready(self, tmp_path, capsys):
         """The full interactive lifecycle is unchanged: the first run emits
         the pending screens and blocks with the execution gate; once the
         agent services them (the child gains a fresh stored audit), the
         re-run reuses the child verdict, reports ready, and emits no
         assessment diagnostic and no fresh screen."""
+        signal = tmp_path / f"TEST-1{audit_runner.PENDING_SCREENS_SIGNAL_SUFFIX}"
+
         rc1, out1, err1, ctx1 = self._run_interactive(capsys)
         assert rc1 == 0
         assert ctx1 == []  # in-main-slot: no child pi subprocess
@@ -882,6 +922,11 @@ class TestInteractiveRegressionGuard:
         assert "Ready to close: No" in out1
         assert "Child screens pending: 1 (main-slot) — CHILD-1" in out1
         assert "Child-audit execution gate:" in out1
+        # The harness passes no explicit checkpoint_dir: the module-wide
+        # isolation fixture must have routed the resume signal into the
+        # per-test tmp_path, never <repo>/.worklog/audit-checkpoints
+        # (SA-0MXNZPO80001HCWJ).
+        assert signal.is_file(), "pending-screens signal not in the isolated dir"
 
         rc2, out2, err2, ctx2 = self._run_interactive(
             capsys, stored_child_audit=self._STORED_READY_CHILD_AUDIT,
@@ -893,15 +938,18 @@ class TestInteractiveRegressionGuard:
         assert "Child screens pending" not in out2
         assert "Child assessment reasons:" not in out2
         assert audit_runner.IN_MAIN_SLOT_WORK_MARKER not in err2
+        assert not signal.exists(), "pending-screens signal not cleared"
 
     # ------------------------------------------------------------------
     # --force still re-audits all children (AC4)
     # ------------------------------------------------------------------
 
-    def test_force_reaudits_children_in_main_slot(self, capsys):
+    def test_force_reaudits_children_in_main_slot(self, tmp_path, capsys):
         """``--force`` still bypasses child-verdict reuse in in-main-slot
         mode: a child with a fresh stored audit is reused by default but
         re-audited when forced (its screen is freshly emitted)."""
+        signal = tmp_path / f"TEST-1{audit_runner.PENDING_SCREENS_SIGNAL_SUFFIX}"
+
         # Baseline (no --force): the fresh stored child audit is reused.
         _, out_reuse, err_reuse, _ = self._run_interactive(
             capsys, stored_child_audit=self._STORED_READY_CHILD_AUDIT,
@@ -920,6 +968,10 @@ class TestInteractiveRegressionGuard:
         assert audit_runner.IN_MAIN_SLOT_WORK_MARKER in err_force
         assert "phase1_child_screen" in err_force
         assert "CHILD-1" in err_force
+        # The forced re-audit leaves the child pending, so the module-wide
+        # isolation fixture must have routed the resume signal into the
+        # per-test tmp_path (SA-0MXNZPO80001HCWJ).
+        assert signal.is_file(), "pending-screens signal not in the isolated dir"
 
 
 #: Title/description of the child whose in-main-slot screens are re-resolved
@@ -1616,4 +1668,118 @@ class TestResumeCycleEndToEnd:
             checkpoint_dir=tmp_path,
             parent_audit_raw=parent_audit_raw,
             json_mode=json_mode,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint-directory isolation (SA-0MXNZPA88004UH20; parent
+# SA-0MXNYPLQG007YPEH; enforced SA-0MXNZPO80001HCWJ).
+#
+# ``cmd_issue`` resolves its checkpoint directory to
+# ``<owning_root>/.worklog/audit-checkpoints`` when neither ``--checkpoint-dir``
+# nor ``AUDIT_CHECKPOINT_DIR`` is given, and persists
+# ``<issue_id>.pending-screens.json`` there. A test that leaves that
+# directory unisolated leaks the signal into the checkout, so the NEXT run of
+# the same scenario classifies the named child as unserviced and the
+# ``Child screens pending`` gate silently disappears from the report.
+#
+# The module-wide ``_isolate_checkpoint_dir`` autouse fixture points
+# ``AUDIT_CHECKPOINT_DIR`` at the per-test ``tmp_path``, so every ``cmd_issue``
+# run in this module — including the shared ``_run_interactive`` helper and
+# the ``--force`` end-to-end tests, which pass no explicit ``checkpoint_dir``
+# — is hermetic. The repo-checkpoint-dir guard below pins that contract; the
+# two-fresh-run determinism test pins run-to-run reproducibility.
+# ---------------------------------------------------------------------------
+
+#: The repository checkpoint directory end-to-end tests must never touch.
+_REPO_CHECKPOINT_DIR = REPO_ROOT / ".worklog" / "audit-checkpoints"
+
+
+def _snapshot_checkpoint_dir(directory: Path) -> dict[str, tuple[int, int, str]]:
+    """Snapshot *directory* as ``relative path -> (size, mtime_ns, sha256)``.
+
+    A missing directory snapshots to ``{}`` so its later creation counts as a
+    mutation; ``mtime_ns`` catches a rewrite with byte-identical content.
+    """
+    if not directory.is_dir():
+        return {}
+    snapshot: dict[str, tuple[int, int, str]] = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        snapshot[str(path.relative_to(directory))] = (
+            len(data),
+            path.stat().st_mtime_ns,
+            hashlib.sha256(data).hexdigest(),
+        )
+    return snapshot
+
+
+class TestCheckpointDirIsolation:
+    """SA-0MXNZPA88004UH20 / SA-0MXNZPO80001HCWJ: in-main-slot end-to-end
+    ``cmd_issue`` runs share no checkpoint state with the repository checkout
+    or with each other — the module-wide ``_isolate_checkpoint_dir`` autouse
+    fixture points ``AUDIT_CHECKPOINT_DIR`` at the per-test ``tmp_path``."""
+
+    def _run(self, capsys, checkpoint_dir=None):
+        """One in-main-slot ``cmd_issue`` run through the module's shared
+        interactive harness, optionally pinned to *checkpoint_dir*."""
+        return TestInteractiveRegressionGuard()._run_interactive(
+            capsys, checkpoint_dir=checkpoint_dir,
+        )
+
+    def test_two_consecutive_fresh_runs_report_identical_pending_gate(
+        self, tmp_path, capsys,
+    ):
+        """AC1: two consecutive fresh runs of the in-main-slot scenario, each
+        in its own isolated checkpoint directory (no state shared between
+        runs), report the pending-child gate identically."""
+        run1_dir = tmp_path / "run-1"
+        run2_dir = tmp_path / "run-2"
+
+        rc1, out1, _err1, ctx1 = self._run(capsys, checkpoint_dir=run1_dir)
+        rc2, out2, _err2, ctx2 = self._run(capsys, checkpoint_dir=run2_dir)
+
+        assert rc1 == 0 and rc2 == 0
+        assert ctx1 == [] and ctx2 == [], "no child pi subprocess expected"
+        gate_line = "Child screens pending: 1 (main-slot) — CHILD-1"
+
+        def _gate_line(output: str) -> str:
+            gates = [
+                line for line in output.splitlines()
+                if line.startswith("Child screens pending")
+            ]
+            assert len(gates) == 1, output
+            return gates[0]
+
+        gates1 = _gate_line(out1)
+        gates2 = _gate_line(out2)
+        assert gates1 == gates2, (gates1, gates2)
+        assert gates1.startswith(gate_line), gates1
+        assert "Ready to close: No" in out1
+        assert "Ready to close: No" in out2
+        # Each run persisted its resumable signal in its OWN isolated
+        # directory, never in the repository checkout or the other run's dir.
+        assert (run1_dir / "TEST-1.pending-screens.json").is_file()
+        assert (run2_dir / "TEST-1.pending-screens.json").is_file()
+
+    def test_end_to_end_cmd_issue_does_not_touch_repo_checkpoint_dir(
+        self, capsys,
+    ):
+        """AC2: the module's end-to-end ``cmd_issue`` runs (exercised through
+        the shared interactive harness with no explicit checkpoint override,
+        exactly as the module's existing tests call it) must not create or
+        mutate any file under ``<repo>/.worklog/audit-checkpoints``."""
+        before = _snapshot_checkpoint_dir(_REPO_CHECKPOINT_DIR)
+
+        rc, out, _err, _ctx = self._run(capsys, checkpoint_dir=None)
+
+        after = _snapshot_checkpoint_dir(_REPO_CHECKPOINT_DIR)
+        assert rc == 0
+        assert "Child screens pending: 1 (main-slot) — CHILD-1" in out
+        assert after == before, (
+            "the module's end-to-end cmd_issue runs created or mutated files "
+            f"under {_REPO_CHECKPOINT_DIR}: before={sorted(before)} "
+            f"after={sorted(after)}"
         )

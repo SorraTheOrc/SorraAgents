@@ -10,14 +10,16 @@ and docs, committed to `dev` and left `in_review`. The work-item id is required
 (validate `<prefix>-<hash>`).
 
 - Deep detail (guard matrices, rationale):
-  [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md).
+  [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md)
+  — never open the whole file; open only the section named in the
+  [reference map](#reference-map-open-only-the-named-section) when its trigger fires.
 - Intake/interview helpers: `intake`, `plan`, `interview`.
 - [Tool output budget](../shared/tool-output-budget.md) — size before you read.
 
 Security note — **protected branches** (`main`/`master`/`HEAD`) and **creating
 PRs** require explicit operator permission; pushing to `dev` (Step 9) is
-**pre-authorized** once build and tests are green (`finish` gates changed scope
-only; the full suite runs at the dev-push gate).
+**pre-authorized** once build and tests are green (`finish` runs the full suite
+once on a gated push, else changed scope).
 
 Privacy note: avoid secrets/tokens/PII in comments or PR bodies.
 
@@ -34,9 +36,46 @@ Privacy note: avoid secrets/tokens/PII in comments or PR bodies.
 One completion-driven wait via `../shared/wait_for_job.py`; never poll with
 `sleep N` ([etiquette](../shared/background-job-etiquette.md)).
 - A red finish gate reports a `reason`; read it first
-  ([reference](../../docs/dev/implement-skill-reference.md)). Keep changes
-  focused on the ACs; never edit `dist/`/`node_modules/`; CLI/API work always
-  provides JSON.
+  (see the [reference map](#reference-map-open-only-the-named-section)). Keep
+  changes focused on the ACs; never edit `dist/`/`node_modules/`; CLI/API work
+  always provides JSON.
+
+## Batching rule (round trips)
+
+Each tool call is a full LLM turn. Batch independent work into one call:
+
+- **One `bash` call for independent probes.** Chain them (`cmd1; echo ---; cmd2`)
+  instead of one call per question; a second call is justified only when its
+  input depends on the first result.
+- **No per-file `read` when one command answers the question.** Use
+  `rg -n '<pattern>' <paths>`, `rg --files -g '<glob>'`, `wc -l`, or
+  `sed -n '<start>,<end>p' <file>`; read a file to edit it or when no command
+  can answer.
+- **One `wl --json` call per question** (`wl ac show <id> --json`,
+  `wl show <id> --json`); never `wl list` without a search term and never
+  several `wl` calls when one JSON answer covers the question.
+- Cap probe output per the [tool output budget](../shared/tool-output-budget.md).
+
+## Reference map (open only the named section)
+
+`docs/dev/implement-skill-reference.md` is a lookup, not a read-through —
+**never open the whole file**. Grep the exact heading
+(`grep -n '^#* <heading>' docs/dev/implement-skill-reference.md`) and read
+only that section's line range, only when its trigger fires:
+
+| Trigger | Open only this section |
+|---|---|
+| `finish` refused a gate (`steps.*.reason`) | `### When \`finish\` refuses` and `## Gate failure diagnosis` |
+| `finish` push race, local-dev advance or ancestry assertion | `### Relocated: Finish lock, verified sync and refusal recovery` |
+| `IMPLEMENT_WORKTREE_PATH` / `confinement-check` refusal | `## Driven-child confinement enforcement (\`IMPLEMENT_WORKTREE_PATH\`) (SA-0MX0G26S4001V4VR)` and `### Pre-edit confinement extension (SA-0MX0G2AL0007WKPX)` |
+| submodule re-sync mismatch comment | `### Worktree submodule re-sync (RISE-0MX62RNN4006XX1M)` |
+| no-op finish refusal (`no_commit_no_signal`) | `### No-commit finalisation: refusal by default, \`--verification-only\` opt-in` |
+| blocked item, auto-implementation ineligible | `## Auto-implementing blocking work items (SA-0MX0JBRKG007ZJ8Z)` |
+| drive failure, child reset or reconciliation | `## Drive failure recovery: bounded finish attempts, reconciliation and reset` |
+| dirty main checkout or orphaned stashes | `## Dirty main-checkout recovery playbook` |
+| worktree cleanup or removal ownership | `## Worktree removal ownership (SA-0MVTE8XAJ002IUDR)` |
+| cross-repo item / `## Code Root` | `## Cross-repo delivery checkout and code-root resolution` |
+| `start` base ref or unpushed dev commits | `## Worktree base-ref resolution (\`start\`)` |
 
 ## Steps
 
@@ -127,6 +166,11 @@ hint, not the completion test.
 > `wl --worklog-dir <main-checkout>/.worklog …`
 > ([docs/dev/worktree-isolation.md](../../docs/dev/worktree-isolation.md)).
 >
+> **Cross-repo item (`## Code Root`)?** The worktree is created in the declared
+> delivering checkout, not the worklog checkout — see
+> [worktree isolation](../../docs/dev/worktree-isolation.md#cross-repo-items-the-code-root-declaration)
+> and the [reference](../../docs/dev/implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
+>
 > **`IMPLEMENT_WORKTREE_PATH` is enforced, not advisory.** Every
 > `implement.py` subcommand passes one chokepoint in `_main` **before any
 > phase runs** (hence before the first mutation): a driven child whose
@@ -181,6 +225,26 @@ hint, not the completion test.
   ([test skill](../test/SKILL.md)); `run_tests.py` is the only runner that
   records the per-repo cache the audit reads. Update docs (not `CHANGELOG.md`).
 
+**Auto-implementing blockers — opt out with `IMPLEMENT_NO_AUTO_BLOCKERS=1`.**
+A blocked item's blocker B in the **same repository** is implemented to a
+terminal stage (depth-first into B's own blockers), then the item resumes **in
+the same invocation** — leaf `start`, `parent`, `drive`; no re-run. The walk
+is **deterministic** (edge order, priority, creation time, id), **bounded**
+(`max_depth` 8 / `max_visits` 32) and **cycle-safe** (`cycle_detected`, reason
+`dependency-cycle`); a non-`plan_complete` blocker is planned first (failure →
+`plan-failed`, `blocked_auto_implement`). Eligible only when non-terminal, not
+soft-deleted, not `needsProducerReview`, not another agent's assignee, Code
+Freeze permissive; an ineligible blocker stops recursion with
+`blocked_auto_implement` (id + reason) — never a silent skip, and a failed
+blocker session (`session-failed` / `blocker-not-terminal`) aborts the run.
+The `--json` reports carry `auto_implemented` (ordered blocker ids with
+outcomes), `blocked_auto_implement`, `cycle_detected`, `resumed_item`
+(attempted item). Set `IMPLEMENT_NO_AUTO_BLOCKERS` (truthy
+`1`/`true`/`yes`/`on`) for manual sequencing; `skip-blocked` /
+`blocked_children` remain for ineligible blockers.
+Contract:
+[reference](../../docs/dev/implement-skill-reference.md#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+
 6.1. Parent recursion (epic/parent items only)
 
 Drive every child in one invocation:
@@ -194,7 +258,9 @@ flags (`--pane-sessions`, `--no-pane-sessions`, `--focus`/`--no-focus`,
 `HERDR_ENV=1` + herdr) and fail-open to the headless `pi -p` spawner — the
 default for the downtime worker, audit dispatch and CI. The report names
 `children_driven`, `transport`, `pane_id`, `retained_panes`, `blocked_child`
-and `blocked_pane`; a non-terminal blocker yields `skip-blocked`. Manual
+and `blocked_pane`; a non-terminal blocker **whose blocker is ineligible for
+auto-implementation** yields `skip-blocked` (an eligible blocker is
+auto-implemented instead — see above). Manual
 fallback: `implement.py parent <parent-id>`;
 `--infra-retry-limit N` (5; 2 s doubling to a 30 s cap) bounds retries. Failure
 recovery:
@@ -215,11 +281,19 @@ session-introduced smells; pre-existing ones become REFACTOR work items
 
 - **Plain leaf flow — run the finish with the deferral flag:**
   `python3 $(skill_path implement)/scripts/implement.py finish <work-item-id> --keep-worktree`.
-  `finish` builds, tests (changed scope), commits, pushes to `dev`, verifies
-  post-push and marks the item `in_review`; the terminal write and assignee release are its
-  **last** lifecycle action. `--keep-worktree` (or `IMPLEMENT_KEEP_WORKTREE=1`)
+  `finish` builds, tests (full once if gated, else changed), commits, pushes
+  to `dev`, verifies post-push and marks it `in_review`; terminal write/assignee
+  release are its **last** lifecycle action. `--keep-worktree` (or `IMPLEMENT_KEEP_WORKTREE=1`)
   defers worktree removal; driven children never pass it
   (`IMPLEMENT_DRIVE_ACTIVE=1` defers).
+
+  **A foreground `finish` outlives the Bash-tool timeout.** The full-suite gate
+  medians ~24 min, so a foreground call cut off at the tool timeout (300–1800 s)
+  leaves the run incomplete and relaunching duplicates it. Start it once in the
+  background (`nohup … > /tmp/finish.log 2>&1 &`), wait once with
+  `wait_for_job.py --pid … --log /tmp/finish.log --timeout …`, and before any
+  relaunch check `pgrep -af 'implement.py finish <id>'` — never start a second
+  `finish` for an item whose first process is still alive.
 
   **One bounded wait — never a retry loop.** `finish` waits **inside the call**
   for the main-checkout lock (default 15 minutes,
@@ -255,7 +329,8 @@ session-introduced smells; pre-existing ones become REFACTOR work items
 
   **Why rebuild?** `dist/` is gitignored.
 - **Close your response with:** `<work-item-id>: <concise-summary>` then
-  `Work committed to dev`. Without `finish`, mark `in_review` via
+  `Work committed to dev`, followed by `</end_session>` on its own line as the
+  very last line — nothing after it. Without `finish`, mark `in_review` via
   `StatusLifecycle.update_status(<work-item-id>, "completed", stage="in_review")`
   — never after `finish` returns.
 
@@ -264,10 +339,7 @@ Full finish contract:
 
 ## Final step: standardized end-of-session report
 
-Render the report from
-[skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report);
-`--ac` records the skill session's own deliverables (not feature acceptance
-criteria) — paste it verbatim into your final response.
+Render the report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature acceptance criteria) — paste it verbatim into your final response, then close with `<work-item-id>: <concise-summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name implement --headline "<1-3 sentence summary>" --ac "Worktree created | implement.py start | met" --ac "Build and tests green | build/test output | met" --ac "Commit pushed to dev | git log | met" [--producer-actions "<blocking, current-stage actions only>"] [--next-action <review|plan|implement|...>]

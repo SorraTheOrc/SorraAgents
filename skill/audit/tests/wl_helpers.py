@@ -73,6 +73,11 @@ def stateful_wl_side_effect(side_effect):
             state["stage"] = cmd[idx + 1]
         except (ValueError, IndexError):
             pass
+        try:
+            idx = cmd.index("--priority")
+            state["priority"] = cmd[idx + 1]
+        except (ValueError, IndexError):
+            pass
 
     def _wrapped(cmd):
         cmd_str = " ".join(cmd)
@@ -83,7 +88,7 @@ def stateful_wl_side_effect(side_effect):
         if (
             item_id
             and "update" in cmd_str
-            and "--status" in cmd_str
+            and ("--status" in cmd_str or "--priority" in cmd_str)
             and getattr(result, "returncode", 1) == 0
         ):
             _apply_update(item_id, cmd)
@@ -109,6 +114,8 @@ def stateful_wl_side_effect(side_effect):
                     state = states[item_id]
                     wi["status"] = state.get("status", wi.get("status"))
                     wi["stage"] = state.get("stage", wi.get("stage") or "")
+                    if "priority" in state:
+                        wi["priority"] = state["priority"]
                     return SimpleNamespace(
                         returncode=0,
                         stdout=json.dumps(data),
@@ -167,6 +174,45 @@ def audit_content_fingerprint_prefix(schema: int = 2) -> str:
 AUDIT_CONTENT_FINGERPRINT_PREFIX = audit_content_fingerprint_prefix(2)
 
 
+#: Sentinel for :func:`audit_show_response`'s ``scope_top_level`` knob: the
+#: default models a persisted report whose recorded scope MATCHES the code
+#: root its session was pinned to.
+_SCOPE_TOP_LEVEL_MATCHING = object()
+
+#: Code root a generated ``## Audit Scope`` block records by default. The
+#: matching sentinel uses the same value as the recorded ``Git top-level:``.
+_DEFAULT_AUDIT_SCOPE_CODE_ROOT = "/repo/root"
+
+
+def _audit_scope_block(scope_top_level, scope_code_root: str | None) -> str:
+    """Render the ``## Audit Scope`` block a real persisted report carries.
+
+    *scope_top_level* is the matching sentinel (a block whose recorded
+    ``Git top-level:`` is the code root), ``None`` (a legacy report with no
+    block), or the exact value to record — a different checkout's path, or
+    the ``<unavailable>`` fail-safe marker. *scope_code_root* overrides the
+    code root the ``Code root:`` / ``Worklog root:`` / ``Actually read
+    root:`` lines name, so the block reads like a real report.
+    """
+    if scope_top_level is None:
+        return ""
+    code_root = scope_code_root or _DEFAULT_AUDIT_SCOPE_CODE_ROOT
+    recorded = (
+        code_root
+        if scope_top_level is _SCOPE_TOP_LEVEL_MATCHING
+        else str(scope_top_level)
+    )
+    return "\n".join([
+        "## Audit Scope",
+        "",
+        f"Code root: {code_root}",
+        f"Worklog root: {code_root}",
+        f"Actually read root: {code_root}",
+        f"Git top-level: {recorded}",
+        "Source listing: <empty>",
+    ])
+
+
 def audit_show_response(*, ready_to_close: bool | None = None,
                         fingerprint: str | None = None,
                         schema: int = 2,
@@ -174,7 +220,9 @@ def audit_show_response(*, ready_to_close: bool | None = None,
                         raw_output: str | None = None,
                         work_item_id: str | None = None,
                         returncode: int = 0,
-                        stderr: str = "") -> SimpleNamespace:
+                        stderr: str = "",
+                        scope_top_level=_SCOPE_TOP_LEVEL_MATCHING,
+                        scope_code_root: str | None = None) -> SimpleNamespace:
     """Build a ``wl audit-show --json`` result for a mock runner.
 
     Pre-audit audit-record knob for the producer-review rule
@@ -189,6 +237,13 @@ def audit_show_response(*, ready_to_close: bool | None = None,
     audited item's id, which the persistence readback identity guard
     requires. *schema* selects the declared marker version (2 or 3) so a test
     can model a stored audit from either side of the transition.
+
+    *scope_top_level* models the ``## Audit Scope`` block's recorded
+    ``Git top-level:`` (WL-0MXMR0W88007BG61 AC1): the default sentinel emits
+    a block whose recorded top-level MATCHES the code root, a path string
+    records that path (a different checkout), ``None`` omits the block (a
+    legacy report), and ``"<unavailable>"`` emits the fail-safe marker.
+    *scope_code_root* sets the code root the block's root lines name.
     """
     audit = None
     if ready_to_close is not None or raw_output is not None:
@@ -202,6 +257,9 @@ def audit_show_response(*, ready_to_close: bool | None = None,
             if fingerprint:
                 prefix = audit_content_fingerprint_prefix(schema)
                 lines.extend(["", f"{prefix}{fingerprint}"])
+            scope_block = _audit_scope_block(scope_top_level, scope_code_root)
+            if scope_block:
+                lines.extend(["", scope_block])
             raw_output = "\n".join(lines)
         audit = {
             "readyToClose": bool(ready_to_close),

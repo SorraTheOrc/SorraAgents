@@ -307,12 +307,17 @@ def test_start_gate_aborts_without_stashing_user_changes(tmp_path: Path) -> None
     run(["git", "config", "user.email", "test@test.com"])
     run(["git", "config", "user.name", "Test"])
     (repo / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    # ``shortcuts.json`` is tracked below so the dirt is a *tracked*
+    # modification. Untracked-only debris now proceeds even without a Key
+    # Files section (SA-0MX61IU0Q002IYIJ); a tracked change keeps the
+    # conservative abort-without-a-Key-Files gate.
+    dirty_file = repo / "shortcuts.json"
+    dirty_file.write_text('{\n  "shortcuts": "default"\n}\n', encoding="utf-8")
     run(["git", "add", "-A"])
     run(["git", "commit", "-m", "init"])
     run(["git", "branch", "dev"])
 
     # The user's uncommitted, user-authored edits (the incident scenario).
-    dirty_file = repo / "shortcuts.json"
     user_content = '{\n  "shortcuts": "c/r/s/u+t"\n}\n'
     dirty_file.write_text(user_content, encoding="utf-8")
 
@@ -511,6 +516,11 @@ def test_start_creates_clean_worktree_when_dirty_files_irrelevant(
     run(["git", "config", "user.email", "test@test.com"])
     run(["git", "config", "user.name", "Test"])
     (repo / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    # The declared Key File exists in the checkout (an in-repo item); the
+    # cross-repo gate would otherwise refuse the undeclared all-absent item.
+    key_file = repo / "skill" / "implement" / "scripts" / "implement.py"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text("# stub\n", encoding="utf-8")
     run(["git", "add", "-A"])
     run(["git", "commit", "-m", "init"])
     run(["git", "branch", "dev"])

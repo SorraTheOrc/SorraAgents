@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MXPNUOEC002Q32V
+# smell: bug_risk
+# severity: medium
+# description: `subprocess.run` without explicit `check` argument
+# -->
+
 # <!-- REFACTOR-SA-0MX2E03FM009GJPR
 # smell: unknown
 # severity: medium
@@ -25,8 +31,17 @@ gap executably:
 * a **known-answer** case pins the fixture's recorded bytes: ContextHub's
   ``canonicalJson`` serialises the fixture-exact payload to the recorded
   ``expected_canonical_json`` (catching a JS-side ``ensure_ascii`` / separator
-  drift) — this run also matches ContextHub's shipped ``(v2)``
-  ``computeContentFingerprint`` for the same title/description.
+  drift); a companion pins ContextHub's shipped **legacy** (v2)
+  ``computeContentFingerprint`` with an explicit ``schema: 2`` — its shipped
+  default schema advanced to 3 when ``WL-0MWXJH6GF004A7KF`` landed, so an
+  unpinned call would silently start comparing schema 3;
+* a second **known-answer** pins ContextHub's **shipped default** entry point:
+  ``computeContentFingerprint`` called with the fixture payload (ordered AC
+  rows) and **no** ``schema`` argument must equal the Python schema-3 digest
+  and the fixture's ``expected_sha256``, and the advertised default-schema
+  constant must be 3 — with a perturbed-row companion so it cannot pass
+  vacuously. A future default bump turns this test red instead of silently
+  comparing a different formula.
 
 Skip-vs-fail discipline (the distinction the work item demands)
 ---------------------------------------------------------------
@@ -45,8 +60,12 @@ image without the sibling repo.
 
 Reconciling a ContextHub payload change
 ---------------------------------------
-When ContextHub's schema-3 landing arrives with a different key set or key
-order, or the two repos disagree on the digest, follow the procedure in
+ContextHub's schema-3 landing (``WL-0MWXJH6GF004A7KF``) is **in** — its shipped
+default schema is 3 and the accepted set is ``[2, 3]``. The two pins are
+separate: the legacy known-answer pins ``schema: 2`` explicitly, and the
+shipped-default known-answer pins the default entry point. When a future
+default bump arrives (or the two repos disagree on the digest, or the key set
+or key order changes), follow the procedure in
 ``docs/dev/audit-skill-reference.md`` § *Cross-repo byte parity* (linked from
 this docstring's module): confirm which file owns the payload contract
 (``skill/audit/tests/fixtures/audit-fingerprint-schema3.json`` for the shared
@@ -55,8 +74,10 @@ for the Python bytes, ContextHub
 ``src/audit-fingerprint.ts::computeContentFingerprint`` for the TypeScript
 bytes), reconcile the key set/order on both sides, then re-record
 ``expected_canonical_json`` and ``expected_sha256`` in the fixture and re-run
-this test. The fixture bytes are the durable contract until ContextHub
-``WL-0MWXJH6GF004A7KF`` lands.
+this test. The fixture bytes are the durable contract; a future default bump
+must also update the shipped-default known-answer (the default-schema constant
+assertion and the recorded bytes) — until then that test is red by design, the
+intended signal that ContextHub's default moved.
 """
 
 from __future__ import annotations
@@ -142,8 +163,8 @@ def _python_schema3_digest(fixture: dict) -> str | None:
 
 # Driver that imports ContextHub's own primitives. ``%s`` is the import
 # specifier (a ``file://`` URL). It hashes the fixture-exact schema-3 payload
-# and, as a bonus known-answer, runs the shipped schema-2
-# ``computeContentFingerprint``.
+# and, as a bonus known-answer, runs ContextHub's `computeContentFingerprint`
+# with an explicit `schema: 2` pin (the legacy v2 formula).
 _MODULE_DRIVER = """
 import { sha256Hex, canonicalJson, computeContentFingerprint } from '%s';
 const fixture = JSON.parse(process.argv[2]);
@@ -173,6 +194,31 @@ import { sha256Hex, canonicalJson } from '%s';
 const entry = JSON.parse(process.argv[2]);
 const canonical = canonicalJson(entry.payload);
 console.log(JSON.stringify({ canonical, digest: sha256Hex(canonical) }));
+"""
+
+# Driver that exercises ContextHub's **shipped default** entry point —
+# ``computeContentFingerprint`` with **no** ``schema`` argument — over the
+# fixture payload including its ordered AC rows (SA-0MX3WIRCL006KIN1), plus a
+# perturbed-row companion so the default pin cannot pass vacuously. Also
+# reports the advertised default-schema constant and accepted set.
+_SHIPPED_DEFAULT_DRIVER = """
+import {
+  computeContentFingerprint,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  AUDIT_CONTENT_FINGERPRINT_SCHEMAS,
+} from '%s';
+const fixture = JSON.parse(process.argv[2]);
+const rows = (fixture.acceptance_criteria || []).map(r => ({ id: r.id, position: r.position, text: r.text, status: r.status }));
+const base = { title: fixture.title || '', description: fixture.description || '' };
+const shippedDefault = computeContentFingerprint({ ...base, acceptanceCriteria: rows });
+const perturbedRows = rows.map((r, i) => (i === 0 ? { ...r, status: r.status + '-perturbed' } : r));
+const perturbedDefault = computeContentFingerprint({ ...base, acceptanceCriteria: perturbedRows });
+console.log(JSON.stringify({
+  defaultSchema: AUDIT_CONTENT_FINGERPRINT_SCHEMA,
+  schemas: Array.from(AUDIT_CONTENT_FINGERPRINT_SCHEMAS),
+  shippedDefault,
+  perturbedDefault,
+}));
 """
 
 
@@ -501,6 +547,78 @@ class TestKnownAnswer:
             schema=2,
         )
         assert result["schema2"] == python_schema2
+
+
+# ===========================================================================
+# Known-answer: ContextHub's SHIPPED DEFAULT entry point (SA-0MX3WIRCL006KIN1)
+# ===========================================================================
+
+
+class TestShippedDefaultKnownAnswer:
+    """Pin ContextHub's *shipped default* fingerprint formula.
+
+    ContextHub's shipped default schema advanced from 2 to 3 when
+    ``WL-0MWXJH6GF004A7KF`` landed. The legacy known-answer above pins
+    ``schema: 2`` explicitly; these tests pin the **default** entry point —
+    ``computeContentFingerprint`` called with no ``schema`` argument — so a
+    future default bump (e.g. to 4) turns this test red, naming both digests,
+    instead of silently comparing a different formula."""
+
+    def test_shipped_default_entry_point_matches_python_schema3(
+        self, context_hub_availability
+    ):
+        """The shipped default entry point over the fixture payload (ordered
+        AC rows, no ``schema`` argument) must equal the Python schema-3
+        digest and the fixture's recorded ``expected_sha256``, and the
+        advertised default-schema constant must be 3."""
+        impl = _require_impl(context_hub_availability)
+        result = _run_driver(
+            impl, _SHIPPED_DEFAULT_DRIVER,
+            json.dumps(FIXTURE, ensure_ascii=False),
+        )
+        assert result["defaultSchema"] == 3, (
+            "ContextHub's advertised default fingerprint schema is no longer "
+            f"3 (got {result['defaultSchema']!r}, accepted set "
+            f"{result['schemas']!r}). A default bump is an intended signal: "
+            "re-record the fixture and update the default pin per "
+            "docs/dev/audit-skill-reference.md § 'Cross-repo byte parity'."
+        )
+        assert result["schemas"] == [2, 3]
+        python_digest = _python_schema3_digest(FIXTURE)
+        assert result["shippedDefault"] == python_digest, (
+            "ContextHub's shipped default computeContentFingerprint disagrees "
+            "with the Python schema-3 digest for the shared fixture.\n"
+            f"  ContextHub ({impl.label()}): {result['shippedDefault']}\n"
+            f"  SorraAgents (python): {python_digest}\n"
+            f"  recorded expected bytes: {FIXTURE['expected_sha256']}\n"
+            "Reconcile per docs/dev/audit-skill-reference.md § 'Cross-repo "
+            "byte parity'."
+        )
+        # And both equal the recorded contract bytes.
+        assert result["shippedDefault"] == FIXTURE["expected_sha256"]
+
+    def test_shipped_default_known_answer_is_non_vacuous(
+        self, context_hub_availability
+    ):
+        """The default pin is proven non-vacuous: perturbing a criterion's
+        ``status`` — a field schema 3 hashes — moves the default entry
+        point's digest away from the recorded bytes, so the equality above
+        cannot pass vacuously."""
+        impl = _require_impl(context_hub_availability)
+        result = _run_driver(
+            impl, _SHIPPED_DEFAULT_DRIVER,
+            json.dumps(FIXTURE, ensure_ascii=False),
+        )
+        # The perturbed row (status suffixed) diverges from the fixture-exact
+        # default digest under ContextHub's own default entry point.
+        assert result["perturbedDefault"] != result["shippedDefault"], (
+            "perturbing an AC row's status did not move the shipped default "
+            "digest — the default known-answer would pass vacuously"
+        )
+        # The in-process Python side agrees the same perturbation is
+        # digest-visible, so the divergence is not a JS-side quirk.
+        perturbed = _perturbed_fixture()
+        assert _python_schema3_digest(perturbed) != FIXTURE["expected_sha256"]
 
 
 # ===========================================================================

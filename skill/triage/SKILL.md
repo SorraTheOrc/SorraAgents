@@ -58,6 +58,12 @@ If multiple candidates, prefer most recently updated.
 - No match: create a new `critical` issue from the template with assignee `Build`
 - Route test execution through the test skill (`/skill:test`) — the Test execution policy in AGENTS_GLOBAL.md prohibits direct test-command invocation by agents
 - Enhance existing issues by adding a comment with new evidence (do not overwrite fields)
+- **Advance-last rule.** On the matched-issue path the evidence comment and the
+  dependency edge are recorded **before** the stage advance to `intake_complete`,
+  so the advance is the flow's **last** `wl` mutation — an item never leaves
+  `idea` without the evidence that motivated the advance
+  (SA-0MXN2QBHJ0095ODO, SA-0MXN5YIFL000KFNW). The create-new-issue path is
+  unaffected.
 
 Telemetry: emits `triage.issue.created` / `triage.issue.enhanced` to stderr.
 
@@ -81,7 +87,7 @@ Output (matched): `{"issueId": "SA-EXISTING", "created": false, "matchedId": "SA
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name triage --headline "<1-3 sentence headline summary>" --ac "Test failures parsed from suite output | parsed failure records | met" --ac "Critical failures triaged into work items | wl search/create results | met" --ac "Existing items linked and duplicates avoided | wl dep links | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

@@ -45,7 +45,8 @@ is `release`. Full inventory:
 Key entry points: `run-release.js` (wrapper + gating + verified tail),
 `release/merge-dev-to-main.sh` (canonical merge), `ship.js` (`pushToDev`),
 `release/worklog-ref-gate.sh`, `check-audit-gate.js`,
-`check-final-validation.js`, `discord-notify.js`, `release/bump-*.js`.
+`check-final-validation.js`, `discord-notify.js`, `release/bump-*.js`,
+`release/preflight-summary.js`.
 
 > **Path resolution:** every `$(skill_path ship)/scripts/...` reference is
 > resolved at runtime by the **`skill_path` shell shim** (`~/.pi/agent/bin/
@@ -69,6 +70,9 @@ node $(skill_path ship)/scripts/run-release.js --finish-release <version>
 
 # Operator override: explicit bump, skipping the bump evaluation
 node $(skill_path ship)/scripts/run-release.js --bump minor
+
+# Emergency-only: bypass the documentation gate (loud warning, no other gate skipped)
+node $(skill_path ship)/scripts/run-release.js --skip-doc-review
 ```
 
 ### `--bump` and the version bump evaluation
@@ -100,7 +104,10 @@ node $(skill_path ship)/scripts/run-release.js --refresh-audits [--dry-run]
 Refreshes `in_review` items (children included) with the same bounded
 remediation, then exits **without merging or setting the Code Freeze marker**.
 Exit 0 when nothing remains; 12 when items still need attention. `--dry-run`
-reports the plan without invoking the runner.
+reports the plan without invoking the runner. Run the [pre-release preflight
+summary](#pre-release-preflight-summary) first to size the backlog: the refresh
+is bounded, so a large backlog is drained outside the release per
+[pre-release remediation](#pre-release-remediation).
 
 ### Narrow audit bypass (`--skip-audit-remediation`)
 
@@ -110,6 +117,36 @@ audit still blocks. It does **not** bypass the unmerged-branches,
 critical-items, worklog-refs, producer-review or final-validation gates, and is
 not forwarded to the merge script. Typical use: `--refresh-audits` first, then
 `--skip-audit-remediation` so no gate spawns an audit.
+
+### Documentation gate (exit 15) and `--skip-doc-review`
+
+After the final-validation sweep and before the merge, the documentation gate
+(`release/doc-gate.js`) validates each release candidate item (`getCandidateItems()`) against the doc-review skill's completeness stage: its shipped
+capability must have a documentation entry reachable from `README.md`.
+A candidate item can declare that entry explicitly with a `## Documentation`
+section in its description — one repo-relative path per list item with an
+optional `#anchor` (e.g. `- docs/BOT_FRAMEWORK.md#the-bot`). A declaration is
+validated against the link graph (reachable within two hops, anchor exists when
+given) and is authoritative: an empty or invalid declaration blocks even when
+incidental prose matches a tooling capability name. This is the documented path
+for gameplay items, whose `src/**` surface the tooling-only capability inventory
+cannot represent. Without a `## Documentation` section the existing capability
+matching applies. A
+`missing` or `partial` verdict blocks with **exit 15** and suppresses the merge
+and the whole post-release tail; obviously exempt items (chore/dependency
+bumps, pure internal refactors) are recorded `not-applicable` with a reason,
+never silently skipped. Blocking gaps feed the doc-review editing pass, which
+runs the doc-review skill in release mode: it records its work on **one
+release-scoped doc-review work item** (`--issue-type task`; the release itself
+stays work-item-exempt), rewrites the documentation, commits it and pushes that
+commit fast-forward to `dev` (never force, never `main`) so the release merge
+captures it; re-validation must still find any remaining gap or the gate exits
+15. The gate runs inside the Code Freeze window
+and the marker is cleared on both success and exit 15.
+
+`--skip-doc-review` is an **emergency-only** escape: it skips this gate only
+(and the editing pass), logs a loud warning, and is stripped before the merge
+script argv. Every other gate, the merge and the tail still run.
 
 ### Partial-release recovery (`--finish-release <version>`)
 
@@ -145,6 +182,68 @@ isBranchBlocked('main');                       // → true
 ```
 
 `<skill-path>` is `$(skill_path ship)` resolved via the tool.
+
+## Pre-release preflight summary
+
+**Agent step — before any gate and any git mutation, alongside the [version
+bump evaluation](#version-bump-evaluation).** Run the read-only preflight
+summary:
+
+```bash
+node $(skill_path ship)/scripts/release/preflight-summary.js          # human-readable
+node $(skill_path ship)/scripts/release/preflight-summary.js --json   # structured
+```
+
+It renders one summary combining the version bump review packet with release
+readiness: the number of `stage: in_review` release candidates, how many have
+a current passing audit, how many still need an audit
+(missing/stale/transient), how many carry a genuine failing verdict, and how
+many top-level candidates have **not yet been producer reviewed**
+(`needsProducerReview` true/unknown). **Present this summary to the producer
+before starting the full release process — together with the proposed
+`patch`/`minor`/`major` bump.** The preflight is read-only, performs no
+judgement and never blocks (exit 0 always; unreadable sources warn and are
+reported as unavailable). If the summary shows outstanding audits, failing
+verdicts or producer-review holds, complete [pre-release
+remediation](#pre-release-remediation) before invoking `run-release.js`.
+
+## Pre-release remediation
+
+A release after a busy cycle usually needs remediation before the gates can
+pass: audits may reject many items (`Ready to close: No` demotes an item to
+`open`/`plan_complete`, priority `critical`, `needsProducerReview=true`), and a
+large audit backlog cannot be drained inside the release gate's bounded
+remediation budget (`--refresh-audits` is bounded). Complete remediation
+**outside** the release so the gates only verify:
+
+- **Drain audits serially** — re-audit missing/stale items one at a time,
+  children before parents (parent epics reuse fresh child verdicts); run long
+  drains in the background via [background job
+  etiquette](../shared/background-job-etiquette.md) (`wait_for_job.py`). Service
+  pending in-main-slot child screens and persist their verdicts before
+  re-auditing the parent. Use `--ship-triggered` for verification re-audits of
+  unchanged work so a passing audit does not re-arm the producer-review flag.
+- **Batch the rework without per-item tests** — fix the rejected items first
+  and defer test execution to one full suite at the end: land code changes via
+  the implement merge queue (`IMPLEMENT_MERGE_QUEUE=1 implement.py finish <id>`
+  per item, then one `merge_queue.py drain` that runs a single full-suite gate
+  on the merged batch). Worklog-only remediation (reworded ACs, Key Files,
+  evidence comments, child screens) needs no commit and no test run; builds
+  still run per change. Verify once with the full suite after the batch, then
+  re-audit each item.
+- **Keep producer review explicit** — remediation is new work. Do not assume an
+  earlier producer review still applies: the audit content fingerprint covers
+  title + description only, so a code change can pass a previously reviewed
+  item through with the flag still `false`. Unless the producer has explicitly
+  delegated clearing a named batch **in this session**, set/keep
+  `needsProducerReview=true` on changed items and report them. When the
+  producer delegates ("clear the holds whose audit is fresh and ready to
+  close"), clear only items whose audit is fresh AND `readyToClose: true`,
+  record the basis in a comment, and list every cleared hold in the summary.
+- **Re-run the preflight and a dry run** — remediation changes the candidate
+  set: re-run `preflight-summary.js`, re-check the bump decision (especially if
+  new items were created), and run `run-release.js --dry-run --bump
+  <approved>` to validate the full gate ordering before the real release.
 
 ## Version bump evaluation
 
@@ -195,7 +294,7 @@ evaluation or its approval gate); `--refresh-audits` exits before any bump.
 
 ## Gating
 
-The `release` action runs six gating checks before merging `dev` to `main`.
+The `release` action runs seven gating checks before merging `dev` to `main`.
 Every gate audit is **strict** (`--strict`); a permissive pass never satisfies it.
 Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.md).
 
@@ -227,6 +326,10 @@ Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.m
    ancestor (which blocks), a covered one is a planned override cleared by the
    close step (step 11) — never authorised by status alone. `--dry-run` reports
    without mutating.
+7. **Documentation gate** — exit 15. Per-item documentation validation +
+   doc-review editing pass over the release candidate set; a surviving
+   `missing`/`partial` verdict blocks before the merge and the tail never runs.
+   `--skip-doc-review` is an emergency-only bypass of this gate alone.
 
 All gates bypass with `--skip-checks`. CI is optional: PR checks must pass if
 present; none → merge proceeds.
@@ -260,6 +363,7 @@ Delete the file to clear a stale marker. Schema:
 | 12 | Final-validation gate failure (top-level/uncovered-child audit or producer-review) |
 | 13 | Invalid argument — usage printed, nothing executed |
 | 14 | No newly-created release tag (pre-existed or snapshot unreadable); all post-release steps refused |
+| 15 | Documentation gate failure — a release item has missing/partial documentation reachable from `README.md` after the doc-review editing pass (also the doc-review failure/unreachable-author-model exit) |
 
 **Missing-script fail-fast:** `run-release.js` resolves the canonical release
 script **before** gating; when none exists it exits 2 immediately and runs no
@@ -281,11 +385,10 @@ item is closed.
 node $(skill_path ship)/scripts/run-release.js
 ```
 
-**Agent step, before the script runs — version bump evaluation.** After any
-`--refresh-audits` pre-flight and *before* invoking the release script, the
-agent runs the read-only preflight, judges the release from the shipped items'
+**Agent step, before the script runs — pre-release preflight summary and version bump evaluation.** After any `--refresh-audits` pre-flight and *before* invoking the release script, the agent runs the read-only preflight (`release/preflight-summary.js`) to present the readiness counts (audits needed, genuine failing verdicts, top-level items not yet producer reviewed) alongside the bump decision, then judges the release from the shipped items'
 content and settles the bump: `patch` proceeds automatically, `minor`/`major`
 need in-session producer approval (see
+[Pre-release preflight summary](#pre-release-preflight-summary) and
 [Version bump evaluation](#version-bump-evaluation)). An explicit `--bump`
 overrides it. No git mutation happens before the choice is settled.
 
@@ -295,6 +398,12 @@ overrides it. No git mutation happens before the choice is settled.
 2. **Pre-flight checks** — verify `gh`, `wl`, clean worktree.
 3. **Critical-priority items** — exit 7 if non-terminal critical items exist.
 4. **Final validation sweep** — exit 12 (see Gating check 6).
+4b. **Documentation gate** — exit 15: per-item documentation validation feeds
+   the doc-review editing pass, which records its work on one release-scoped
+   doc-review work item (the release itself stays work-item-exempt) and pushes
+   its docs commit to `dev` before the merge; a surviving `missing`/`partial`
+   verdict blocks before the merge and the post-release tail never runs.
+   `--skip-doc-review` skips only this gate with a loud emergency-only warning.
 5. **Merge commit** — fetch dev/main, `--no-ff` merge, then regenerate derived
    files: when `scripts.build` exists, build the merged tree and commit the
    regenerated *tracked* files (`git add -u`; submodule pointers/pins restored).
@@ -487,7 +596,7 @@ GitHub PR `release/dev-to-main-<timestamp>` → `main`; worklog audit comment
 Render the canonical report from [skill
 boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report);
 `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with
-`<work-item-id>: <one-line summary>`.
+`<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name ship --headline "<1-3 sentence headline summary>" --ac "Pre-release gates passed | release script output | met" --ac "Dev-to-main merge performed | git log | met" --ac "Audit comment posted and operator notified | wl comment | met" --ac "CHANGELOG updated | release notes | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

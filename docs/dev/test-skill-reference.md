@@ -182,10 +182,11 @@ verdict it exists to prevent). The implement finish gate calls it through its
 temporary index and passes the SHA in as the verdict's fingerprint.
 
 **Provenance kinds.** `FINGERPRINT_KIND_WORKTREE` (`"worktree"`),
-`FINGERPRINT_KIND_TREE` (`"tree"`) and `FINGERPRINT_KIND_CHANGE_SET`
-(`"change_set"`) are recorded as `fingerprint_kind` in each entry's
-`metadata.json`. Entries predating the field read as `"worktree"` —
-the historical default — so existing consumers keep their historical hits.
+`FINGERPRINT_KIND_TREE` (`"tree"`), `FINGERPRINT_KIND_CHANGE_SET`
+(`"change_set"`) and `FINGERPRINT_KIND_COMMAND_CLOSURE` (`"command_closure"`)
+are recorded as `fingerprint_kind` in each entry's `metadata.json`. Entries
+predating the field read as `"worktree"` — the historical default — so
+existing consumers keep their historical hits.
 
 **Explicit-fingerprint override.** `run_cached(..., fingerprint=<sha>)` binds
 a run to a caller-supplied fingerprint (normally a would-be-commit tree SHA):
@@ -238,8 +239,54 @@ when `track_change_set=True` (the default):
   its pre- and post-image object ids, so any content difference — ours or an
   upstream change to a file the patch touches — changes the key and misses.
   An empty change set (target tree == base tree) is never keyed.
+- The reuse proof is fail-closed (`change_set_reuse_refusal()`,
+  SA-0MXP8JWJN002T3XA): on a tree miss the change-set verdict is served only
+  when (a) its recorded `change_set_base_commit` is an **ancestor** of the
+  commit being gated, (b) the pushed tree covers the recorded change set
+  (identical patch fingerprint/paths), and (c) when the pushed tree differs
+  from the measured `change_set_target_tree`, every incoming commit between
+  the recorded base and the current base has a **recorded green full-suite
+  gate verdict measured on its own tree**. An unprovable reuse is a miss and
+  the command executes. The same proof is re-verified when a tree-keyed mirror
+  (`verdict_origin="change_set_reuse"`) is read, and the mirror stores the
+  recorded `change_set_base_commit` alongside the base/target trees.
 - `run_suite()` threads `base_ref` in as `change_set_base_ref`;
   `track_change_set=False` restores the pre-change behaviour byte for byte.
+
+**Per-command input-closure keys (SA-0MXP8JSPC001AAXQ).** A tree-bound
+`run_suite()`/`run_all()`/`guarded_run_all()` run (the finish gate and the
+dev-push gate pass an explicit `fingerprint`) resolves an **input closure per
+resolved command** (`skill/command_closure.py`) instead of keying every
+command on the whole tree:
+
+- The closure is the test files the command selects (pytest collection, or
+  the explicit node `--test` globs), every source file those tests import
+  transitively (Python AST; static TypeScript/JavaScript `import`/`export …
+  from`), and the language-relevant config/lock files (`pytest.ini`,
+  `pyproject.toml`, `conftest.py`, `package.json`, lockfiles,
+  `.pi/test-config.json`), plus a manifest of every directory in the state.
+- Its SHA-256 is the command's cache key with
+  `fingerprint_kind="command_closure"`. A change inside the closure
+  invalidates that command only; a change outside leaves its cached verdict
+  valid and reusable across trees. A fresh execution is stored under the
+  closure key *and* the tree/change-set keys; a closure-served verdict is
+  mirrored under the target tree's key stamped
+  `verdict_origin="command_closure_reuse"` with `measured_tree` (the tree it
+  was actually measured on).
+- A change-set hit is served only when the command's closure at the measured
+  tree equals the target closure; an upstream edit inside the closure
+  invalidates the command even when the patch itself is identical.
+- **Fail closed:** an unrecognised command kind, an unresolvable relative
+  import or explicit test path, an unreadable file, or a failed state listing
+  makes the whole resolution conservative — every command falls back to the
+  historical whole-tree key (so any state change invalidates all of them).
+  Adding or removing a directory changes the global directory manifest and
+  likewise invalidates every command.
+- The release gate in `merge-dev-to-main.sh` is the **named true-full-suite
+  backstop**: it runs `run_tests.py --scope full --no-cache` per release, so
+  every resolved command executes afresh on the shipping tree. The gate's
+  `gate-verdict` line and JSON `gate` object report the per-command split
+  (`commands_executed`, `commands_cached`, their counts, `partial_cache_hit`).
 
 **CLI surface — `run_tests.py --scope full --fingerprint <sha>`**
 (SA-0MW7C6AYO0062GJB). The flag binds a full-suite run to an explicit
@@ -346,7 +393,7 @@ prefixes; the hook echoes them to the pusher):
 ```text
 run_tests: gate-subject pushed=<sha> checkout=<in-place|worktree> fingerprint_kind=tree tree=<tree sha>
 run_tests: gate-root <absolute path of the resolved checkout>
-run_tests: gate-verdict verdict=<cached|executed> sha=<sha> tree=<tree sha> fingerprint_kind=<tree|change_set> cache_hit=<true|false> cache_age_seconds=<age|n/a> entries=<n>[ reused_from_tree=<tree sha>]
+run_tests: gate-verdict verdict=<cached|executed> sha=<sha> tree=<tree sha> fingerprint_kind=<tree|change_set|command_closure> cache_hit=<true|false> cache_age_seconds=<age|n/a> entries=<n> commands_executed=<n> commands_cached=<n> executed_commands=<json array> cached_commands=<json array>[ reused_from_tree=<tree sha>]
 run_tests: gate-refused <actionable message including TEST_SCOPE_SKIP=1>
 ```
 
@@ -357,14 +404,33 @@ means the verdict was recorded for the identical **change set** of a rebased
 commit and measured on that tree, not on the pushed tree
 (SA-0MWFJS9OL001ZTTC). The same facts appear in the JSON report under `gate`
 (`cache_hit`, `cache_age_seconds`, `fingerprint_kind`, `tree`, `pushed`,
-`entries`, `reused_from_tree`) and in each `cache_entries[]` item (`git_state`,
-`cache_age_seconds`, `reused_via_change_set`, `change_set_target_tree`).
+`entries`, `commands_executed`, `commands_cached`, `commands_executed_count`,
+`commands_cached_count`, `partial_cache_hit`, `reused_from_tree`) and in each
+`cache_entries[]` item (`git_state`, `cache_age_seconds`,
+`reused_via_change_set`, `reused_via_command_closure`,
+`change_set_target_tree`, `measured_tree`, `verdict_origin`). Every gate run
+names which commands executed and which were served cached
+(SA-0MXP8JSPC001AAXQ AC3).
 
 Every refusal path fails closed — a pushed-commit guard failure (`HEAD !=
 local_sha` with no clean checkout holding the commit, a dirty checkout) or an
 uncomputable tree SHA — with a non-zero exit, nothing executed, and a message
 naming the commit, the resolved `HEAD`, the remedy and `TEST_SCOPE_SKIP=1`;
 none falls back to a loose worktree key.
+
+**The gate records the full-suite command list it resolved**
+(RISE-0MXZN8I2D00025J1). A `--scope full --gate-commit` run whose resolved
+commands are the repository's canonical full-suite set
+(`full_suite_commands(project_root)`) writes them tree-keyed along with the
+verdict (`test_cache.record_gate_command_list`, under
+`.worklog/cache/gate-command-lists/tree-<sha>.json`), whether the run executed
+or was served from the cache. Post-push verification reads that record so it
+checks exactly the commands the gate measured — a pinned pytest-only full
+profile no longer trips over phantom `node --test` commands the gate never
+ran. A partial run (a named subset suite, a changed scope, a group) records
+nothing, so a subset can never stand in for the full-suite authority; an
+absent record keeps the historical re-resolution and an expired one fails
+closed.
 
 The `gate-root` line is a contract with `.githooks/pre-push`, which mirrors
 that checkout's cache entries (tree-kind included) into the main checkout's
@@ -405,6 +471,24 @@ overrides such as `GIT_DIR`. It is deliberately **not** in
 use a hermetic environment (`shared.git_sandbox.fixture_git_env()`) so they do
 not stage into an inherited index — see
 [test-isolation.md](test-isolation.md#92-prevention-layers-defence-in-depth).
+
+**`WL_WORKLOG_DIR` store-pointer scrub (SA-0MXPLVKQA000GLNA).** `WL_WORKLOG_DIR`
+is the worklog analogue of `GIT_DIR`: `wl` (and `shared.project_name`) honours
+it over cwd-based store discovery. A driven child session exports it for its
+*own* store resolution (`implement.py drive`, SA-0MWROFAG800719G4), so the
+child's dev-push full-suite gate spawned through `run_tests.py` inherited the
+pointer and fresh-repo/temp-project fixtures (e.g.
+`skill/intake/tests/test_intake_fresh_repo_e2e.py`, the shared group's temp
+projects) resolved the host store instead of their own temp store — ~8 false
+failures. `subprocess_env_with_scrubbed_overrides()` now also applies
+`shared.store_pointer_env.scrub_store_pointers()`, which strips
+`STORE_POINTER_ENV_VARS` (`WL_WORKLOG_DIR`) from every test subprocess
+environment while leaving the exporting session's own environment untouched
+(so the child's `wl` calls still reach its owning store). `_suite_command_env()`
+(the single suite-command env builder) inherits that scrub; the one-time scrub
+diagnostic names any scrubbed store-pointer variable (never its value).
+Regression coverage: `tests/test_worklog_store_pointer_isolation.py` and
+`skill/shared/tests/test_store_pointer_env.py`.
 
 Query a cached run without executing anything:
 
@@ -574,7 +658,7 @@ runner and the audit skill can never drift apart:
 
 | Command shape | Parser | Recognised failures |
 | --- | --- | --- |
-| `pytest …` | `parse_pytest_failures` | `FAILED <nodeid> - <message>` and `ERROR <nodeid>` short-summary lines, with the FAILURES/ERRORS section as the stack. |
+| `pytest …` | `parse_pytest_failures` | `FAILED <nodeid> - <message>` and `ERROR <nodeid>` short-summary lines, with the FAILURES/ERRORS section as the stack. Only pytest's `short test summary info` section is scanned when its header is present; without the header a line must carry the genuine node-id shape (single space after the level word, a `.py` node id), so captured application log records (`ERROR    logger:file.py:lineno message` — pytest's `DEFAULT_LOG_FORMAT` pads the level name) never mint phantom failures (SA-0MXW8V7FR0046L8A). |
 | vitest (`vitest`, `npx vitest`, `…/.bin/vitest`) | `parse_vitest_failures` | Vitest's default reporter: the `Failed Tests` block (`FAIL  [\|<project>\|] <file> > <suite> > <test>` plus the error, code frame and stack — the `\|<project>\|` pipe is optional, node-mode runs omit it) **and** the per-file tree (`❯ [\|<project>\|] <file> (N tests \| M failed)` with `× <suite> > <test>` markers and their `→ <message>` lines). A test reported in both places yields one record; `Test Files …`/`Tests …` summary lines never produce one. When neither pass matches — the gate's 1200-char output tail can strip the headers and markers, leaving only the `❯ <file>:<line>:<col>` frames with their source excerpts — the frames themselves are parsed as the failing locations (SA-0MWDLPF320060T0H). **Retry-runner verdicts are honoured** (CG-0MWEHG69O005VM17): a stage ending `status=0` + `retry-clean`/`accepted-transient` has its FAIL records discarded as diagnostics (`discarded_failures`, non-fatal `retry_discarded_failures` notice), while stages with a non-zero status, a non-green outcome, or no verdict line keep every failure. |
 | anything else (TAP) | `parse_node_failures`, then the Vitest parser when TAP yields nothing | `not ok N - <name>` TAP failures. The Vitest fallback covers wrapper commands (`npm --silent test`) whose reporter cannot be inferred from the command line. |
 
@@ -691,6 +775,29 @@ dependency inclusive), so a real regression on a stable checkout is never
 swallowed. `tests/test_triage_phantom_suppression.py` pins the
 suppressed-without-any-wl-call and no-parenting behaviour.
 
+#### Concurrent suite-command execution (SA-0MXP8JG3R002HGQV)
+
+A suite's resolved commands (e.g. the repo's pytest command plus its three
+node suite commands) run **concurrently** under the existing bounded test-slot
+semaphore/lane — the same ceiling that already bounds host-wide suite
+executions, with no new concurrency budget. A full suite therefore pays the
+slowest command's wall time instead of the sum.
+
+Equivalence is preserved by construction: each command records its outcome
+independently and results are aggregated in **resolved command order**, never
+completion order, so exit code, parsed failures (pytest vs node parser chosen
+per command), cache entries, notices and early-return verdicts (timeout,
+command-not-found, slot-busy, moved checkout) are identical to the sequential
+path. The timeout budget stays **per command**: `total_timeout_seconds` is the
+per-command timeout times the number of waves (`ceil(command_count / lane
+ceiling)`), not the sequential sum, and the per-command split is surfaced in
+`command_timings`.
+
+The repo's four full-suite commands share no fixture, port or fixed temp
+directory (each node suite runs in its own directory with per-test temp dirs
+and ephemeral ports; pytest uses its own per-process roots), so no pair needs
+serialising.
+
 #### Diagnostic fact fields
 
 Every `run_suite` result (and therefore every `run_all` per-suite entry)
@@ -699,9 +806,10 @@ to infer what happened from prose:
 
 | Field | Unit / semantics |
 | --- | --- |
-| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. It is deliberately **per command**, never a cumulative cap: a multi-group changed-scope union runs its N command sets sequentially. |
+| `configured_timeout` | Seconds (int) — the per-command `timeoutPerCommand` that was applied. It is deliberately **per command**, never a cumulative cap: a suite's resolved commands run concurrently under the lane's existing test-slot semaphore ceiling (SA-0MXP8JG3R002HGQV), so the worst case is one timeout per wave of commands under that ceiling. |
 | `command_count` | Commands this suite runs (int). A changed-scope group union selects one command set per matched group, so this equals the group count when the selection is group-only. |
-| `total_timeout_seconds` | Seconds (int) — `configured_timeout × command_count`: the sequential worst case for the suite. Reported, never enforced — the repo raises `timeoutPerCommand` rather than capping a legitimate multi-group run (SA-0MWGB3MMZ006HX3D). Non-green CLI output prints `commands=N total_timeout=…` when `N > 1`. |
+| `total_timeout_seconds` | Seconds (int) — `configured_timeout × ceil(command_count / lane ceiling)`: the concurrent worst case (the number of timeout waves the resolved commands take under the existing host-wide semaphore ceiling), never the sequential `configured_timeout × command_count` sum. Reported, never enforced — the repo raises `timeoutPerCommand` rather than capping a legitimate multi-group run (SA-0MWGB3MMZ006HX3D, SA-0MXP8JG3R002HGQV AC4). Non-green CLI output prints `commands=N total_timeout=…` when `N > 1`. |
+| `command_timings` | One mapping per resolved command, in resolved order: `command`, `cached`, `elapsed_seconds` (measured execution wall time, `null` when not executed) and `slot_wait_seconds` (queue wait). Surfaced so the per-command split is measurable instead of collapsed into one suite total (SA-0MXP8JG3R002HGQV AC5). |
 | `elapsed_seconds` | Seconds (float) — wall time of the **command executions only**, queue wait excluded. `null` (never `0`) when nothing executed: a fully cache-served suite, or a slot wait that expired before spawning. On a `suite_timeout` result it is how long the command had been running when it was cut off. |
 | `slot_wait_seconds` | Seconds (float) — time spent queued for a host test slot, measured **once** by the pacer's `on_wait` callback (`paced_runner`) and never folded into `elapsed_seconds`. On a `slot_busy` result it is the elapsed bounded wait (nothing executed, so the whole window was queue wait). `0` when no wait occurred. |
 | `exit_code` | The command's process exit code (int), `null` when no child ran (timeout/slot busy/command not found). Negative means signal-terminated. |

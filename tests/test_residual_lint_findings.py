@@ -26,10 +26,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# (rule, repo-relative file) pairs cleared by SA-0MWRQU7LC008HJBN.
+# (rule, repo-relative file) pairs cleared by SA-0MWRQU7LC008HJBN and
+# SA-0MXYXAQNA004FO5B (RUF059 in test_merge_queue.py).
 GUARDED = (
     ("RUF059", "skill/implement/tests/test_start_base_resolution.py"),
     ("RUF059", "skill/implement/tests/test_drive_sibling_worktree_stray.py"),
+    ("RUF059", "skill/implement/tests/test_merge_queue.py"),
     ("PLW1510", "skill/audit/tests/test_audit_runner_contaminated_launch.py"),
 )
 

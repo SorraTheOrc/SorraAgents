@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from audit.scripts import audit_runner
 from code_review.scripts import code_quality, linter_runner
 
 
@@ -382,6 +383,74 @@ class TestCmdOnlyRunnerStillSupported:
         linter_runner.run_markdownlint(project, runner=cmd_only_runner)
 
         assert calls and calls[0][0] == "markdownlint"
+
+
+class TestAuditWrapperPreservesLinterCwdPin:
+    """AC2 (SA-0MX58U57X007SO0Q): the audit's cwd-aware runner wrapper must
+    forward ``cwd=`` so the pin survives the ``_invoke_pinned`` seam.
+
+    ``_cwd_aware_runner`` returned a wrapper whose ``_run`` accepted only
+    ``cmd``. ``_invoke_pinned`` caught the resulting ``TypeError`` and retried
+    without ``cwd``, so on a cross-repo audit the linter resolved the code
+    root's relative paths against the launch checkout and reported phantom
+    ``E902`` findings.
+    """
+
+    def test_invoke_pinned_cwd_survives_cwd_aware_wrapper(
+        self, tmp_path, monkeypatch
+    ):
+        launch = tmp_path / "launch"
+        code_root = tmp_path / "code"
+        launch.mkdir()
+        (code_root / "pkg").mkdir(parents=True)
+        (code_root / "pkg" / "module.py").write_text(
+            "x = 1\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(launch)
+        monkeypatch.setattr(audit_runner, "TARGET_PROJECT_ROOT", launch)
+
+        recorder = _CwdRecordingRunner(stdout="[]")
+        wrapped = audit_runner._cwd_aware_runner(
+            code_root, base_runner=recorder,
+        )
+
+        linter_runner._invoke_pinned(
+            wrapped, ["ruff", "check", "pkg/module.py"], code_root,
+        )
+
+        assert len(recorder.calls) == 1, (
+            "the pin must be forwarded, never dropped by a no-cwd retry: "
+            f"{recorder.calls}"
+        )
+        assert recorder.calls[0]["cwd"] == str(code_root)
+
+    def test_ruff_scan_through_wrapper_from_foreign_cwd_has_no_ghost_e902(
+        self, tmp_path, monkeypatch
+    ):
+        launch = tmp_path / "launch"
+        code_root = tmp_path / "code"
+        launch.mkdir()
+        (code_root / "pkg").mkdir(parents=True)
+        (code_root / "pkg" / "module.py").write_text(
+            "x = 1\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(launch)
+        monkeypatch.setattr(audit_runner, "TARGET_PROJECT_ROOT", launch)
+
+        emulator = _RuffPathEmulator()
+        wrapped = audit_runner._cwd_aware_runner(
+            code_root, base_runner=emulator,
+        )
+
+        findings = linter_runner._run_ruff_check(
+            code_root, wrapped, files=["pkg/module.py"],
+        )
+
+        assert findings == [], (
+            "a file that exists under the code root produced a phantom "
+            f"finding through the audit wrapper: {findings}"
+        )
+        assert emulator.cwds == [str(code_root)]
 
 
 class TestRunCodeQualityIsCwdIndependent:

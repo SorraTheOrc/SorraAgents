@@ -118,7 +118,7 @@ python3 $(skill_path agent-log-review)/scripts/agent_log_review.py --parent-id S
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name agent-log-review --headline "<1-3 sentence headline summary>" --ac "Recent session logs analysed | analysed logs | met" --ac "Agent-confusion patterns identified | findings list | met" --ac "Skill-improvement work items filed | wl create | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

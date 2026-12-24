@@ -450,3 +450,110 @@ class TestAuditSkillBodyExecutionDirective:
             assert "EXECUTION DIRECTIVE" in first_heading_line, (
                 f"First section after # Audit must be EXECUTION DIRECTIVE, got: {first_heading_line}"
             )
+
+class TestCrossRepoSymlinkScopeDocs:
+    """A symlinked ``skill/**`` makes the default scope silently wrong.
+
+    WL-0MXMR5XSF002KKJF documents the failure mode recorded by
+    WL-0MXMGGFT900783BE: ContextHub's ``skill/shared`` symlinks to
+    ``~/.pi/agent/skills/shared`` (a SorraAgents checkout), so a touched path
+    *exists* in the worklog-owner root through the symlink while being
+    untracked in that repository's git. The existence probe that used to
+    "prove" the scope was correct therefore passed, the merge gate found no
+    commits/branch and fail-opened, and the audit published a fully-cited
+    verdict about a tree the item never touched.
+
+    These assertions pin the guidance an operator or audit agent needs — the
+    failure mode, the detection signal, the scope-evidence abort guard and the
+    ``--code-root`` remedy — while keeping the ``--code-root`` suppression
+    contract (WL-0MWZI6QJ1004FKHI) intact.
+    """
+
+    _SECTION_HEADING = "### Explicit code-repository root for cross-repo items"
+
+    def _code_root_section(self) -> str:
+        """Return the reference's whole cross-repo ``--code-root`` section."""
+        text = _read_text(AUDIT_REFERENCE_MD)
+        start = text.find(self._SECTION_HEADING)
+        assert start != -1, (
+            "audit-skill-reference.md must keep the cross-repo --code-root "
+            "section (WL-0MXMR5XSF002KKJF)"
+        )
+        end = text.find("\n### ", start + len(self._SECTION_HEADING))
+        return text[start:] if end == -1 else text[start:end]
+
+    def _symlink_block(self) -> str:
+        """Return the symlinked-``skill/**`` guidance block."""
+        section = self._code_root_section()
+        start = section.find("Symlinked `skill/**`")
+        assert start != -1, (
+            "the cross-repo section must document the symlinked skill/** "
+            "failure mode (WL-0MXMR5XSF002KKJF)"
+        )
+        return section[start:]
+
+    def test_reference_names_symlink_escape_and_silently_wrong_scope(self):
+        block = self._symlink_block()
+        assert "skill/shared" in block
+        assert "~/.pi/agent/skills" in block
+        assert "symlink" in block.lower()
+        assert "silently" in block.lower() or "silent" in block.lower()
+
+    def test_reference_rejects_existence_as_scope_proof(self):
+        """FAIL criterion: existence in the owning root must not read as proof."""
+        block = self._symlink_block()
+        assert "does not prove" in block
+        assert "untracked" in block
+
+    def test_reference_names_the_detection_signal(self):
+        block = self._symlink_block()
+        assert "git ls-files" in block
+        assert "no commits/branch" in block
+        assert "Scope verification: could not be verified" in block
+
+    def test_reference_names_the_code_root_remedy(self):
+        block = self._symlink_block()
+        assert "--code-root" in block
+        assert "Audit scope error" in block
+
+    def test_reference_documents_scope_evidence_guard_contract(self):
+        section = self._code_root_section()
+        assert "_detect_scope_evidence_error" in section
+        assert "merge_gate_no_evidence" in section
+        assert "AuditScopeError" in section
+        # Trigger shape: fail closed only on positive evidence, fail open
+        # otherwise.
+        assert "fail open" in section.lower()
+        assert "positive evidence" in section.lower()
+        # Zero model calls before the abort.
+        assert "zero" in section.lower()
+
+    def test_reference_guard_evaluates_effective_audited_root(self):
+        """A correct --code-root must suppress the guard (WL-0MWZI6QJ1004FKHI)."""
+        section = self._code_root_section()
+        assert "effective audited root" in section
+        assert "WL-0MWZI6QJ1004FKHI" in section
+        assert "suppress" in section.lower()
+
+    def test_reference_records_guard_beside_cross_repo_preflight(self):
+        """The guard is additive: the existing pre-flight keeps its contract."""
+        section = self._code_root_section()
+        assert "additive" in section.lower()
+        assert "_detect_cross_repo_scope_error" in section
+
+    def test_skill_md_condenses_symlink_failure_mode_guard_and_remedy(self):
+        text = _skill_md_text()
+        assert "skill/**" in text
+        assert "symlink" in text.lower()
+        assert "--code-root" in text
+        assert "Audit scope error" in text
+        # The condensed note stays a model-facing brief: it must not restate
+        # the reference's trigger-shape detail.
+        assert "_detect_scope_evidence_error" not in text
+        assert "merge_gate_no_evidence" not in text
+
+    def test_reference_audit_scope_section_documents_unresolved_statement(self):
+        """The ## Audit Scope report contract carries the unresolved-scope line."""
+        text = _read_text(AUDIT_REFERENCE_MD)
+        assert "Scope verification: could not be verified" in text
+        assert "Unresolved-scope statement" in text

@@ -124,6 +124,7 @@ import contextvars
 import fnmatch
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -133,6 +134,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -181,6 +183,7 @@ from test_cache import (
     is_abort_result,
     is_worktree_clean,
     query_cached,
+    record_gate_command_list,
     run_cached,
     summary_lines,
 )
@@ -435,8 +438,20 @@ def detect_project_root() -> Path:
 # left error-only runs — which exit non-zero with no FAILED line — recorded
 # as a bare ``<suite exited N>: pytest ...`` entry with no named test, which
 # triage cannot act on (SA-0MSRN0Q64005YR5A).
-_RED_SUMMARY_RE = re.compile(
-    r"^(?P<kind>FAILED|ERROR)\s+(?P<name>.+?)(?:\s+-\s+(?P<message>.*))?$",
+#
+# Genuine summary lines carry exactly one space after ``FAILED``/``ERROR``
+# and a node id (a ``.py`` path, optionally ``::test…``). Requiring that
+# shape and scanning only the ``short test summary info`` section keeps
+# captured application log records (pytest's DEFAULT_LOG_FORMAT renders
+# them as ``ERROR    logger.name:file.py:lineno message`` — the level
+# padded to 8) and other ``ERROR``-prefixed lines from minting phantom
+# failures (SA-0MXW8V7FR0046L8A).
+_SUMMARY_HEADER_RE = re.compile(
+    r"^=+\s+short test summary info\s+=+\s*$", re.MULTILINE
+)
+_SUMMARY_LINE_RE = re.compile(
+    r"^(?P<kind>FAILED|ERROR) (?P<name>\S+\.py(?:::.*?)?)"
+    r"(?:\s+-\s+(?P<message>.*))?$",
     re.MULTILINE,
 )
 _SECTION_RE = re.compile(r"^_{5,}\s+(.+?)\s+_{5,}$", re.MULTILINE)
@@ -2553,6 +2568,20 @@ def filter_commands_for_suite(name: str, commands: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _summary_scan_text(output: str) -> str:
+    """Return the text to scan for genuine ``FAILED``/``ERROR`` summary lines.
+
+    Genuine summary lines exist only in pytest's ``short test summary info``
+    section. When its header is present, only the text after it is scanned;
+    otherwise the whole output is returned so a truncated run still gets
+    attributed via the node-id shape guard in :data:`_SUMMARY_LINE_RE`.
+    """
+    header = _SUMMARY_HEADER_RE.search(output)
+    if header is None:
+        return output
+    return output[header.end() :]
+
+
 def parse_pytest_failures(output: str) -> list[dict[str, str]]:
     """Parse pytest ``-r a`` output into per-failure structured records.
 
@@ -2562,11 +2591,19 @@ def parse_pytest_failures(output: str) -> list[dict[str, str]]:
     suite-level failure hid the responsible test from triage
     (SA-0MSRN0Q64005YR5A).
 
+    Genuine summary lines live only in pytest's ``short test summary info``
+    section: when the header is present, only that section is scanned.
+    Without the header (truncated or pre-summary output) the whole output is
+    scanned but only node-id-shaped lines are accepted, so captured
+    application log records — rendered by pytest as ``ERROR    logger:file.py:lineno
+    message`` (the level padded by DEFAULT_LOG_FORMAT) — never mint phantom
+    failures (SA-0MXW8V7FR0046L8A).
+
     Each record contains ``test_name``, ``stdout_excerpt`` and ``stack_trace``
     in the shape expected by triage check_or_create.py.
     """
     records: list[dict[str, str]] = []
-    for match in _RED_SUMMARY_RE.finditer(output):
+    for match in _SUMMARY_LINE_RE.finditer(_summary_scan_text(output)):
         test_name = match.group("name").strip()
         message = (match.group("message") or "").strip()
         # Extract the traceback section for this test from the FAILURES or
@@ -2701,6 +2738,16 @@ _VITEST_FRAME_RE = re.compile(
     r"^\s*(?:❯|>)\s+(?:\S+\s+)?(?P<loc>\S+:\d+:\d+)\s*$",
     re.MULTILINE,
 )
+#: A ``node_modules/`` path segment (SA-0MXH50373003AWD4). Mirrored by
+#: ``gate_reason._NODE_MODULES_SEGMENT_RE`` (pinned by a consistency test): a
+#: dependency frame is never a product code failure, so the frame-only
+#: fallback must never turn a vitest ``node_modules`` frame into a record.
+_NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
+
+
+def _is_dependency_frame(location: str) -> bool:
+    """True when *location*'s file path carries a ``node_modules/`` segment."""
+    return bool(_NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")))
 #: The source-window lines printed under a Vitest frame: ``  104|   }``
 #: (line + code) and ``      |        ^`` (the caret marker).
 _VITEST_EXCERPT_LINE_RE = re.compile(r"^\s*(?:\d+\||\|\s*\^)")
@@ -2897,6 +2944,10 @@ def parse_vitest_failures(output: str) -> list[dict[str, str]]:
             if not frame:
                 continue
             loc = frame.group("loc")
+            if _is_dependency_frame(loc):
+                # A dependency (e.g. vitest's own dist) frame is never a
+                # structured product failure record (SA-0MXH50373003AWD4).
+                continue
             # The frame line itself heads the record's detail so the failing
             # location is visible in both test_name and stack_trace, followed
             # by the source excerpt when one is printed (SA-0MWDLP4SW0099MZM
@@ -3564,13 +3615,19 @@ def _cache_entry_metadata(
         # rebased commit was measured on ``change_set_target_tree``, never on
         # the pushed tree itself — say so rather than implying tree evidence.
         "reused_via_change_set": bool(run.get("reused_via_change_set", False)),
+        "reused_via_command_closure": bool(
+            run.get("reused_via_command_closure", False)
+        ),
         "change_set_target_tree": run.get("change_set_target_tree", ""),
         "change_set_base_tree": run.get("change_set_base_tree", ""),
-        # A tree-kind entry inherited from a change-set hit (so a later gate
-        # run served it under the tree key) states its origin and the tree it
-        # was measured on rather than looking like direct tree evidence.
+        "change_set_base_commit": run.get("change_set_base_commit", ""),
+        # A tree-kind entry inherited from a change-set or command-closure hit
+        # (so a later gate run served it under the tree key) states its origin
+        # and the tree it was measured on rather than looking like direct tree
+        # evidence.
         "verdict_origin": run.get("verdict_origin", ""),
         "measured_tree": run.get("measured_tree", ""),
+        "command_closure": run.get("command_closure", ""),
     }
 
 
@@ -3668,15 +3725,24 @@ def run_suite(
     consumer never infers what happened:
 
     * ``configured_timeout`` — the per-command timeout that was applied
-      (seconds). ``timeoutPerCommand`` is deliberately per command: a
-      changed-scope selection can union several groups' commands and they
-      run sequentially, so the worst-case budget is ``configured_timeout ×
-      command_count``. The report states both rather than a single
-      cumulative cap, which would truncate a legitimate multi-group run
-      (SA-0MWGB3MMZ006HX3D).
+      (seconds). ``timeoutPerCommand`` is deliberately per command: a suite's
+      resolved commands run concurrently under the lane's existing test-slot
+      semaphore ceiling (no new concurrency budget), so the worst-case budget
+      is ``configured_timeout x ceil(command_count / ceiling)`` — the number
+      of timeout waves the command set can take under that ceiling, never the
+      sequential sum ``configured_timeout x command_count``
+      (SA-0MWGB3MMZ006HX3D, SA-0MXP8JG3R002HGQV AC4). The report states both
+      rather than a single cumulative cap, which would truncate a legitimate
+      multi-group run.
     * ``command_count`` — how many commands this suite executed (or would
       have executed); ``total_timeout_seconds`` — the per-command timeout
-      multiplied by that count, i.e. the multi-group worst case.
+      multiplied by those waves, i.e. the concurrent worst case.
+    * ``command_timings`` — one mapping per resolved command, in resolved
+      order: ``command``, ``cached``, ``elapsed_seconds`` (measured
+      execution wall time, ``None`` when not executed) and
+      ``slot_wait_seconds`` (queue wait). Surfaced so the per-command split
+      is measurable rather than truncated to a single suite total
+      (SA-0MXP8JG3R002HGQV AC5).
     * ``elapsed_seconds`` — wall time of the command executions only, queue
       wait excluded; ``None`` (never ``0``) when nothing executed (a fully
       cache-served suite, or a slot wait that expired before spawning).
@@ -3814,6 +3880,9 @@ def run_suite(
     #: exactly what it measured (SA-0MVU8XRBQ000DG9D).
     elapsed_samples: list[float] = []
     slot_waits: list[float] = []
+    #: Per-command measurements in resolved command order
+    #: (SA-0MXP8JG3R002HGQV AC5).
+    command_timings: list[dict[str, Any]] = []
 
     def _result(**overrides: Any) -> dict[str, Any]:
         """Suite result carrying the shared facts and diagnostics.
@@ -3847,15 +3916,21 @@ def run_suite(
                 sorted(changed_files) if resolvable_scope == "changed" else []
             ),
             "configured_timeout": timeout,
-            # Per-command timeout stays per command; the report also states
-            # how many commands the suite runs and the resulting sequential
-            # worst case, so a multi-group changed-scope union (N groups, N
-            # commands) is never mistaken for a single-command budget
-            # (SA-0MWGB3MMZ006HX3D).
+            # Per-command timeout stays per command; commands execute
+            # concurrently under the lane's existing semaphore ceiling, so the
+            # worst case is one timeout per wave of commands under that
+            # ceiling — never the sequential sum (SA-0MWGB3MMZ006HX3D,
+            # SA-0MXP8JG3R002HGQV AC4).
             "command_count": len(commands),
-            "total_timeout_seconds": timeout * len(commands),
+            # The resolved command set itself, in resolved order (additive;
+            # RISE-0MXZR72PZ00117QJ): consumers and the dev-push gate need
+            # exactly which commands this run resolved, not just how many.
+            "resolved_commands": list(commands),
+            "total_timeout_seconds": timeout
+            * _concurrent_command_waves(len(commands), slot_lane),
             "elapsed_seconds": _measured_seconds(elapsed_samples),
             "slot_wait_seconds": sum(slot_waits),
+            "command_timings": list(command_timings),
             "slot_lane": slot_lane,
             "exit_code": None,
             "signal": None,
@@ -3900,19 +3975,63 @@ def run_suite(
             notice_code=NOTICE_NO_SUITES_DETECTED,
         )
 
+    # Per-command cache keys (SA-0MXP8JSPC001AAXQ): when this is a tree-bound
+    # run (the dev-push gate and finish gate always pass an explicit tree),
+    # resolve each command's own input closure so an edit outside a command's
+    # closure leaves its cached verdict valid. Any unresolvable command or
+    # state makes the whole resolution conservative and every command falls
+    # back to the whole-tree key (fail closed).
+    command_closures: dict[str, str] = {}
+    if use_cache and not no_cache and fingerprint is not None and commands:
+        try:
+            from command_closure import resolve_command_closures
+
+            resolution = resolve_command_closures(
+                cwd, commands, target_tree=str(fingerprint)
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            resolution = None
+            LOG.warning(
+                "per-command cache closure resolution failed (%s) — "
+                "invalidating every command with the whole-tree key",
+                exc,
+            )
+        if resolution is not None:
+            if resolution.conservative_reason:
+                LOG.info(
+                    "per-command cache closure is conservative (%s) — "
+                    "invalidating every command with the whole-tree key",
+                    resolution.conservative_reason,
+                )
+            else:
+                command_closures = {
+                    cmd: closure.digest
+                    for cmd, closure in resolution.closures.items()
+                }
+
+    # Commands of a suite run CONCURRENTLY under the existing bounded test-slot
+    # semaphore/lane (SA-0MXP8JG3R002HGQV): the semaphore ceiling stays the
+    # only concurrency budget (no new pool), so a full suite pays the slowest
+    # command's wall time instead of the sequential sum. Each command's
+    # outcome is recorded independently, then aggregated below in RESOLVED
+    # command order — never completion order — so the returned result (exit
+    # code, failures, cache entries, notices) is identical to the sequential
+    # path (AC1-AC3).
+    #
     # Bound before the loop so the post-loop read below is defined even when a
     # future path skips execution entirely (belt-and-braces for the zero-suite
     # guard above — SA-0MWNZLB07007S8QU).
     state_changed_flag: dict[str, Any] | None = None
 
-    for cmd in commands:
+    def _execute_command(cmd: str) -> dict[str, Any]:
+        """Execute one command, returning its outcome without shared mutation.
+
+        Runs on a worker thread, so it only touches its own record: the
+        aggregation below folds records into the suite containers in resolved
+        order on the calling thread.
+        """
         command_waits: list[float] = []
         command_elapsed: list[float] = []
-        # Set when run_cached reports the guarded checkout moved while this
-        # command executed (SA-0MW3FF18I003KGZE). Reset per command; the
-        # pre-loop binding (SA-0MWNZLB07007S8QU) keeps the post-loop read
-        # defined when no command runs at all.
-        state_changed_flag = None
 
         def _record_wait(
             _queued_at: float,
@@ -3924,6 +4043,20 @@ def run_suite(
             # folded into the command's own elapsed time (SA-0MVU8XRBQ000DG9D).
             _sink.append(wait_seconds)
 
+        record: dict[str, Any] = {
+            "command": cmd,
+            "exception": None,
+            "exception_kind": None,
+            "slot_busy_wait": None,
+            "proc": None,
+            "cached": None,
+            "cache_entry": None,
+            "abort_preserved": None,
+            "interpreter": None,
+            "state_changed": None,
+            "elapsed": command_elapsed,
+            "waits": command_waits,
+        }
         paced = paced_runner(
             runner=_timed_suite_runner(command_elapsed),
             on_wait=_record_wait,
@@ -3945,79 +4078,137 @@ def run_suite(
                     fingerprint=fingerprint,
                     change_set_base_ref=base_ref,
                     abort_classifier=_abort_classifier_for(cmd),
+                    command_closure=command_closures.get(cmd),
                 )
-                proc = SimpleNamespace(
+                record["proc"] = SimpleNamespace(
                     stdout=run["stdout"], stderr=run["stderr"], returncode=run["exit_code"]
                 )
-                cached_flags.append(run["cached"])
-                state_changed_flag = run.get("state_changed_during_run")
+                record["cached"] = run["cached"]
+                record["state_changed"] = run.get("state_changed_during_run")
                 if run["cached"]:
-                    cache_entries.append(_cache_entry_metadata(run, cmd))
+                    record["cache_entry"] = _cache_entry_metadata(run, cmd)
                     # A green verdict served after an earlier abort on the same
                     # git state (SA-0MWEURY420040OMD): report it as a non-fatal
                     # notice so the gate never silently accepts an abort as
                     # green.
                     if run.get("abort_observed"):
-                        abort_preserved_flags.append(
-                            {
-                                "command": run.get("command") or cmd,
-                                "abort_exit_code": run.get("abort_exit_code"),
-                                "abort_completed_at": run.get("abort_completed_at"),
-                                "abort_notice": run.get("abort_notice", ""),
-                            }
-                        )
+                        record["abort_preserved"] = {
+                            "command": run.get("command") or cmd,
+                            "abort_exit_code": run.get("abort_exit_code"),
+                            "abort_completed_at": run.get("abort_completed_at"),
+                            "abort_notice": run.get("abort_notice", ""),
+                        }
                 if run.get("interpreter"):
-                    interpreters.add(run["interpreter"])
+                    record["interpreter"] = run["interpreter"]
             else:
-                proc = paced(cmd, str(cwd), timeout)
-                cached_flags.append(False)
+                record["proc"] = paced(cmd, str(cwd), timeout)
+                record["cached"] = False
                 if is_pytest_command(cmd):
-                    interpreters.add(resolve_pytest_executable())
+                    record["interpreter"] = resolve_pytest_executable()
         except FileNotFoundError as exc:
-            slot_waits.extend(command_waits)
-            elapsed_samples.extend(command_elapsed)
-            return _result(
-                command=command,
-                notice=f"command not found: {exc.filename}",
-                notice_code=NOTICE_COMMAND_NOT_FOUND,
-            )
-        except subprocess.TimeoutExpired:
-            slot_waits.extend(command_waits)
-            elapsed_samples.extend(command_elapsed)
-            return _result(
-                notice=f"suite timed out after {timeout}s: {name}",
-                notice_code=NOTICE_SUITE_TIMEOUT,
-            )
+            record["exception"] = exc
+            record["exception_kind"] = "not_found"
+        except subprocess.TimeoutExpired as exc:
+            record["exception"] = exc
+            record["exception_kind"] = "timeout"
         except TestConcurrencyTimeout as exc:
             # Concurrency ceiling stayed saturated past the bounded wait:
             # report a clear failure notice (never a crash, never fail-fast
             # before the bound) — SA-0MTG5U75A001F1RG AC1. Nothing executed,
             # so the whole bounded window was queue wait (SA-0MVU8XRBQ000DG9D).
-            slot_waits.append(time.monotonic() - queued_at)
-            return _result(notice=str(exc), notice_code=NOTICE_SLOT_BUSY)
-        slot_waits.extend(command_waits)
-        elapsed_samples.extend(command_elapsed)
+            record["exception"] = exc
+            record["exception_kind"] = "slot_busy"
+            record["slot_busy_wait"] = time.monotonic() - queued_at
+        return record
 
+    # One worker per resolved command. The shared test-slot semaphore (still
+    # acquired inside ``paced_runner`` for every real execution) remains the
+    # only concurrency budget, so cache hits never consume a slot and host-wide
+    # contention is bounded exactly as on the sequential path.
+    if len(commands) > 1:
+        with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+            command_records = list(pool.map(_execute_command, commands))
+    else:
+        command_records = [_execute_command(commands[0])]
+
+    def _command_timing(record: dict[str, Any]) -> dict[str, Any]:
+        """Per-command measurement in resolved order (AC5)."""
+        waits = list(record["waits"])
+        if record["slot_busy_wait"] is not None:
+            waits.append(record["slot_busy_wait"])
+        return {
+            "command": record["command"],
+            "cached": bool(record["cached"]),
+            "elapsed_seconds": _measured_seconds(record["elapsed"]),
+            "slot_wait_seconds": sum(waits),
+        }
+
+    # Deterministic aggregation in RESOLVED command order (AC2). An exception
+    # record mirrors the sequential early return exactly: only the prefix up
+    # to and including that command contributes measurements, and the result
+    # carries default (empty) failures.
+    early_result: dict[str, Any] | None = None
+    for record in command_records:
+        if record["exception_kind"] is not None:
+            slot_waits.extend(record["waits"])
+            elapsed_samples.extend(record["elapsed"])
+            if record["slot_busy_wait"] is not None:
+                slot_waits.append(record["slot_busy_wait"])
+            command_timings.append(_command_timing(record))
+            if record["exception_kind"] == "not_found":
+                exc = record["exception"]
+                early_result = _result(
+                    command=command,
+                    notice=f"command not found: {exc.filename}",
+                    notice_code=NOTICE_COMMAND_NOT_FOUND,
+                )
+            elif record["exception_kind"] == "timeout":
+                early_result = _result(
+                    notice=f"suite timed out after {timeout}s: {name}",
+                    notice_code=NOTICE_SUITE_TIMEOUT,
+                )
+            else:
+                early_result = _result(
+                    notice=str(record["exception"]),
+                    notice_code=NOTICE_SLOT_BUSY,
+                )
+            break
+        if record["cached"] is not None:
+            cached_flags.append(record["cached"])
+        if record["cache_entry"] is not None:
+            cache_entries.append(record["cache_entry"])
+        if record["abort_preserved"] is not None:
+            abort_preserved_flags.append(record["abort_preserved"])
+        if record["interpreter"]:
+            interpreters.add(record["interpreter"])
+        slot_waits.extend(record["waits"])
+        elapsed_samples.extend(record["elapsed"])
+        proc = record["proc"]
         output = f"{proc.stdout}\n{proc.stderr}"
         stdout_parts.append(proc.stdout or "")
         stderr_parts.append(proc.stderr or "")
+        command_timings.append(_command_timing(record))
         # A checkout that moved mid-run (SA-0MW3FF18I003KGZE) makes this
         # command's output a mixed-tree verdict: its content is evidence for
         # no single commit. No failure is parsed from it (the parser would
         # happily match failures that exist in neither tree), the suite is
         # forced non-green with the distinct STATE_CHANGED_EXIT_CODE, and the
         # detail is carried on the result for consumers.
-        if state_changed_flag:
+        if record["state_changed"]:
             overall_returncode = STATE_CHANGED_EXIT_CODE
-            # One moved command invalidates the whole suite: the remaining
-            # commands would run against the same unstable checkout and
-            # contribute nothing usable.
+            state_changed_flag = record["state_changed"]
+            # One moved command invalidates the whole suite: later commands'
+            # failures are never parsed into the verdict, exactly as the
+            # sequential loop stopped here.
             break
-        failures, discarded = parse_failures_with_retry_verdict(cmd, output)
+        failures, discarded = parse_failures_with_retry_verdict(record["command"], output)
         all_failures.extend(failures)
         all_discarded.extend(discarded)
         if proc.returncode != 0:
             overall_returncode = proc.returncode
+
+    if early_result is not None:
+        return early_result
 
     state_changed_detail = (
         state_changed_flag if state_changed_flag is not None else None
@@ -4120,6 +4311,23 @@ def _render_seconds(value: float | None) -> str:
     return "n/a (not measured)" if value is None else f"{value:.2f}s"
 
 
+def _concurrent_command_waves(command_count: int, lane: str) -> int:
+    """Number of per-command timeout waves a concurrent suite can take.
+
+    A suite's resolved commands run concurrently under the lane's existing
+    test-slot semaphore ceiling (:func:`_lane_semaphore_config`), so the
+    worst-case wall-clock budget is ``per-command timeout x ceil(command_count
+    / ceiling)`` — the number of times the ceiling divides the command set —
+    rather than the sequential sum ``timeout x command_count``
+    (SA-0MXP8JG3R002HGQV AC4). The ceiling is the host-wide concurrency
+    budget already in force, never a new one.
+    """
+    if command_count <= 0:
+        return 0
+    ceiling = max(1, _lane_semaphore_config(lane)[2])
+    return math.ceil(command_count / ceiling)
+
+
 def _render_suite_facts(result: dict[str, Any]) -> str:
     """One-line human rendering of a suite result's diagnostic facts.
 
@@ -4143,8 +4351,8 @@ def _render_suite_facts(result: dict[str, Any]) -> str:
         parts.append(f"configured_timeout={result['configured_timeout']}s")
     command_count = result.get("command_count")
     if command_count and command_count > 1 and result.get("total_timeout_seconds"):
-        # Per-command timeout × command count: the sequential worst case for
-        # a multi-group changed-scope selection (SA-0MWGB3MMZ006HX3D).
+        # Per-command timeout x command waves under the lane ceiling: the
+        # concurrent worst case, not the sequential sum (SA-0MXP8JG3R002HGQV).
         parts.append(
             f"commands={command_count} "
             f"total_timeout={result['total_timeout_seconds']}s"
@@ -4326,6 +4534,13 @@ def run_all(
         # cache-served only when every suite was, and the entries reported are
         # the union of the suites' served entries (one per cached command).
         "cached": bool(results) and all(r.get("cached") for r in results.values()),
+        # The resolved command set across the selected suites, in resolved
+        # order without duplicates (additive; RISE-0MXZR72PZ00117QJ).
+        "resolved_commands": _ordered_unique(
+            command
+            for result in results.values()
+            for command in result.get("resolved_commands") or []
+        ),
         "cache_entries": [
             entry
             for result in results.values()
@@ -4611,6 +4826,27 @@ def _gate_verdict_facts(
     entries = result.get("cache_entries") or []
     kinds = sorted({entry.get("fingerprint_kind") or "" for entry in entries} - {""})
     cache_hit = bool(result.get("cached"))
+    # Per-command executed-vs-cached report (SA-0MXP8JSPC001AAXQ AC3): every
+    # gate run names exactly which resolved commands executed and which were
+    # served from the cache, in resolved order. Read from each suite's
+    # ``command_timings`` (falling back to a single-suite result's own list).
+    timings: list[dict[str, Any]] = []
+    suites = result.get("suites")
+    if isinstance(suites, dict):
+        for suite_result in suites.values():
+            if isinstance(suite_result, dict):
+                timings.extend(suite_result.get("command_timings") or [])
+    timings.extend(result.get("command_timings") or [])
+    executed_commands = [
+        str(timing.get("command") or "")
+        for timing in timings
+        if timing.get("command") and not timing.get("cached")
+    ]
+    cached_commands = [
+        str(timing.get("command") or "")
+        for timing in timings
+        if timing.get("command") and timing.get("cached")
+    ]
     ages = [
         float(entry["cache_age_seconds"])
         for entry in entries
@@ -4633,6 +4869,12 @@ def _gate_verdict_facts(
         "cache_age_seconds": max(ages) if ages else None,
         "fingerprint_kind": ",".join(kinds) or "tree",
         "entries": len(entries),
+        # Per-command executed-vs-cached (SA-0MXP8JSPC001AAXQ AC3).
+        "commands_executed": executed_commands,
+        "commands_cached": cached_commands,
+        "commands_executed_count": len(executed_commands),
+        "commands_cached_count": len(cached_commands),
+        "partial_cache_hit": bool(executed_commands and cached_commands),
         "pushed": evidence["pushed"],
         "tree": evidence["tree"],
         "reused_from_tree": ",".join(reused_trees) or None,
@@ -4670,7 +4912,11 @@ def _emit_gate_verdict(evidence: dict[str, Any], result: dict[str, Any]) -> None
         f"sha={evidence['pushed']} tree={evidence['tree']} "
         f"fingerprint_kind={facts['fingerprint_kind']} "
         f"cache_hit={'true' if facts['cache_hit'] else 'false'} "
-        f"cache_age_seconds={age} entries={facts['entries']}{reused}",
+        f"cache_age_seconds={age} entries={facts['entries']} "
+        f"commands_executed={facts['commands_executed_count']} "
+        f"commands_cached={facts['commands_cached_count']} "
+        f"executed_commands={json.dumps(facts['commands_executed'])} "
+        f"cached_commands={json.dumps(facts['commands_cached'])}{reused}",
         file=sys.stderr,
     )
 
@@ -5241,6 +5487,67 @@ def _prune_stale_roots_before_run() -> None:
         LOG.debug("No stale pytest roots to prune (%s)", reason)
 
 
+def _ordered_unique(values: Any) -> list[str]:
+    """Return *values* in first-seen order with duplicates removed."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for value in values:
+        text = str(value)
+        if text not in seen:
+            seen.add(text)
+            ordered.append(text)
+    return ordered
+
+
+def record_gate_full_suite_commands(
+    evidence: dict[str, Any] | None,
+    result: dict[str, Any],
+    project_root: Path,
+    *,
+    scope: str,
+    test_type: str,
+    group: str | None,
+) -> Path | None:
+    """Record the full-suite command list the dev-push gate resolved.
+
+    Gate command-list authority (RISE-0MXZN8I2D00025J1): a ``--scope full
+    --gate-commit`` run records the command list it resolved, tree-keyed on
+    the pushed commit's tree (:func:`test_cache.record_gate_command_list`), so
+    the read-only post-push verification checks exactly the commands the gate
+    measured instead of re-resolving a set that may have diverged.
+
+    Only a genuine full-suite run records: the resolved list must equal the
+    repository's canonical full-suite set
+    (:func:`full_suite_commands`), so a subset suite, a changed-scope run or a
+    named group can never stand in for the full-suite authority. Fail-open:
+    recording is evidence plumbing and must never alter the gate's verdict.
+    """
+    if evidence is None or scope != "full" or group is not None:
+        return None
+    if test_type != DEFAULT_TEST_TYPE:
+        return None
+    commands = [str(command) for command in result.get("resolved_commands") or []]
+    if not commands:
+        return None
+    try:
+        canonical = full_suite_commands(project_root)
+    except Exception as exc:  # noqa: BLE001 - never break the gate
+        LOG.warning("Gate command-list record: resolution failed (%s)", exc)
+        return None
+    if _ordered_unique(commands) != _ordered_unique(canonical):
+        # A filtered/partial selection (e.g. ``--suite pytest``) is not the
+        # full suite and must not be recorded as its authority.
+        return None
+    tree = str(evidence.get("tree") or "").strip()
+    if not tree:
+        return None
+    try:
+        return record_gate_command_list(commands, tree, cwd=project_root)
+    except Exception as exc:  # noqa: BLE001 - never break the gate
+        LOG.warning("Gate command-list record failed for tree %s (%s)", tree, exc)
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     suites = (args.suite,)
@@ -5496,6 +5803,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if gate_evidence is not None:
+            record_gate_full_suite_commands(
+                gate_evidence,
+                result,
+                project_root,
+                scope=args.scope,
+                test_type=test_type,
+                group=group_name,
+            )
             _emit_gate_verdict(gate_evidence, result)
             # The same provenance is carried in the JSON report under
             # ``gate`` so a served verdict (hit/miss plus the reused entry's

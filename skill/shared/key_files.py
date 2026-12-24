@@ -44,6 +44,11 @@ def extract_key_files_from_description(description: str) -> list[str]:
         stripped = line.strip()
         if not stripped:
             continue
+        # A redundant Key Files heading inside the section does not end it:
+        # real descriptions carry both ``## Key Files`` and the plan
+        # writer's ``**Key Files:**`` marker (WL-0MXN5KT25005APPB).
+        if KEY_FILES_HEADING_RE.match(line):
+            continue
         # A further markdown heading, or a standalone bold section marker,
         # ends the Key Files list.
         if re.match(r"^#{1,6}\s", stripped) or (

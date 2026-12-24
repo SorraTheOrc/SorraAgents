@@ -8,9 +8,11 @@ Provides functions for:
   - Extracting acceptance criteria from work item descriptions (the legacy
     fallback used when the table is unavailable)
   - Computing whether child ACs collectively cover parent ACs
-  - Auto-closing unambiguous coverage gaps
+  - Auto-closing unambiguous coverage gaps with tagged coverage stubs
   - Detecting and reporting unresolvable conflicts
-  - Applying the review: closing gaps, commenting, and advancing/stopping
+  - Applying the review: creating stubs, commenting, and reporting the verdict
+    (a pure gate — callers own the stage advance; generated stubs never count
+    as planned coverage)
 
 The module is designed to be called from both the plan and intake skills,
 allowing them to verify that a parent's acceptance criteria are collectively
@@ -60,7 +62,34 @@ Per-criterion status is advisory but informative: a ``met`` parent criterion is
 never reported as an uncovered gap, and a ``modified`` criterion is surfaced in
 the review result with its ``original_text`` and ``justification``.
 
-Related work item: SA-0MSLRVQIF0040GAM
+Parent-AC coverage marker contract
+----------------------------------
+A planned child may declare which of its parent's acceptance criteria it covers
+with a bold marker line anywhere in its description::
+
+    **Covers parent AC:** 1, 4, 6
+
+Positions are **1-based indices into the parent's reviewed AC order** — the
+same order ``run_coverage_review()`` reports as ``parent_acs`` (``wl ac`` table
+rows when the store is migrated, prose bullets otherwise). The label is
+case-insensitive and accepts an optional plural ``ACs``; tokens are comma or
+whitespace separated, may carry an optional ``AC`` prefix (``AC1`` / ``AC 4``),
+and may be inclusive ranges with a hyphen or en dash (``1-3`` / ``1–3``).
+Marked positions are trusted over prose similarity and pre-seeded as covered
+before :func:`compute_coverage`: a fully marker-covered parent yields
+``recommendation == "proceed"`` and no generated stubs. Out-of-range or
+unparseable tokens are ignored with a ``warnings`` entry while the valid
+siblings in the same marker still apply.
+
+Generated coverage stubs are tagged ``coverage-stub``, reported separately as
+``stub_children``, excluded from the comparison, and never advance the parent.
+:func:`apply_coverage_review` is a pure gate: no path writes a stage (including
+``auto_close``, which no longer advances the parent and returns no ``advanced``
+key). Callers own the stage advance after a ``proceed``.
+
+Full contract and caller notes: ``docs/dev/ac-coverage-marker-contract.md``.
+
+Related work items: SA-0MSLRVQIF0040GAM, WL-0MXMRFD8G000J3NH
 """
 
 from __future__ import annotations
@@ -82,7 +111,7 @@ _parent_dir = os.path.dirname(_skill_dir)  # .../skills/
 if _parent_dir not in sys.path:
     sys.path.insert(0, _parent_dir)
 
-from shared.status_lifecycle import StatusLifecycle, resolve_worklog_flags
+from shared.status_lifecycle import resolve_worklog_flags
 
 logger = logging.getLogger("tree_coverage")
 
@@ -111,6 +140,40 @@ TRIAGE_TAG = "test-failure"
 TRIAGE_EXCLUSION_REASON = (
     "triage-generated (test-failure tag); not a plan decomposition"
 )
+
+#: Tag carried by work items auto-created by the AC coverage review
+#: (``_create_coverage_child``). A child with this tag is a generated
+#: ``Close coverage gap:`` stub, not a planned decomposition of its parent's
+#: acceptance criteria: it is excluded from the AC comparison and from
+#: "all children terminal" progress accounting (WL-0MXMRF3T60011SVX).
+COVERAGE_STUB_TAG = "coverage-stub"
+
+#: Human-readable reason recorded for an excluded coverage-stub child.
+COVERAGE_STUB_EXCLUSION_REASON = (
+    "generated coverage stub (coverage-stub tag); not planned work"
+)
+
+#: Message recorded when coverage depends on generated stubs: they must be
+#: planned or replaced before the parent can advance.
+COVERAGE_STUB_PENDING_MESSAGE = (
+    "generated coverage stubs must be planned or replaced before the "
+    "parent can advance"
+)
+
+#: Bold label a planned child uses to declare which parent acceptance criteria
+#: it covers, e.g. ``**Covers parent AC:** 1, 4, 6``. The label is matched
+#: case-insensitively, accepts an optional plural ``ACs`` and an optional colon
+#: inside or after the bold span; the captured group is the rest of the line.
+_PARENT_AC_MARKER_LABEL_RE = re.compile(
+    r"\*\*\s*covers\s+parent\s+acs?\s*:?\s*\*\*\s*:?[ \t]*([^\n]*)",
+    re.IGNORECASE,
+)
+
+#: Optional ``AC`` prefix on a marker token (``AC1`` / ``AC 1``).
+_MARKER_AC_PREFIX_RE = re.compile(r"\bac\s*(?=\d)", re.IGNORECASE)
+
+#: Numeric range token in a marker (``1-3`` or the en-dash ``1–3``).
+_MARKER_RANGE_RE = re.compile(r"(\d+)\s*[-–]\s*(\d+)")
 
 #: Source marker for criteria read from the worklog ``acceptance_criteria``
 #: table through ``wl ac show <id> --json``.
@@ -484,6 +547,124 @@ def is_triage_generated_child(child: dict) -> bool:
         # Defensive: accept a comma-separated string as well as a list.
         tags = [t.strip() for t in tags.split(",") if t.strip()]
     return TRIAGE_TAG in tags
+
+
+def is_coverage_stub_child(child: dict) -> bool:
+    """Return True when *child* was auto-created by the coverage review.
+
+    Mirrors :func:`is_triage_generated_child`: the marker is the
+    ``coverage-stub`` tag set by :func:`_create_coverage_child` via
+    ``wl create --tags coverage-stub``, never the ``Close coverage gap:``
+    title prefix and never the child's status. A comma-separated tags string
+    is accepted defensively alongside a list.
+    """
+    tags = child.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    return COVERAGE_STUB_TAG in tags
+
+
+def _append_marker_position(
+    position: int,
+    ac_count: int | None,
+    positions: list[int],
+    warnings: list[str],
+) -> None:
+    """Validate and collect one 1-based marker position."""
+    if position < 1:
+        warnings.append(
+            f"parent AC marker position {position} is invalid (must be >= 1)"
+        )
+        return
+    if ac_count is not None and position > ac_count:
+        warnings.append(
+            f"parent AC marker position {position} is out of range "
+            f"(parent has {ac_count} acceptance criteria)"
+        )
+        return
+    positions.append(position)
+
+
+def parse_parent_ac_markers(
+    description: str,
+    ac_count: int | None = None,
+) -> dict[str, Any]:
+    """Parse declared parent-AC coverage from a child description.
+
+    A planned child declares which of its parent's acceptance criteria it
+    covers with a bold marker line anywhere in its description::
+
+        **Covers parent AC:** 1, 4, 6
+
+    The label is case-insensitive and tolerates an optional plural ``ACs`` and
+    an optional colon inside or after the bold span. Tokens may be comma or
+    whitespace separated, carry an optional ``AC`` prefix (``AC1`` / ``AC 4``),
+    or be an inclusive numeric range with a hyphen or en dash (``1-3`` /
+    ``1–3``, including spaced ``1 - 3``). Positions are **1-based indices into
+    the parent's reviewed acceptance-criteria order** — the same order
+    ``run_coverage_review()`` reports as ``parent_acs`` (table rows when the
+    store is migrated, prose bullets otherwise), so one grammar works for
+    both stores. Multiple marker lines are combined and positions are
+    de-duplicated into sorted order.
+
+    Out-of-range positions (``< 1`` or, when supplied, greater than
+    ``ac_count``), invalid ranges and unparseable tokens are ignored with a
+    ``warnings`` entry; valid siblings in the same marker still apply. An
+    absent marker yields empty positions and no warnings, leaving the child on
+    the historical prose-similarity path.
+
+    Arguments:
+        description: The child work item's description text.
+        ac_count: Optional number of parent criteria. When supplied, a
+            position greater than ``ac_count`` is ignored with a warning
+            while valid siblings in the same marker still apply.
+
+    Returns:
+        A dict with ``positions`` (de-duplicated, sorted 1-based ints) and
+        ``warnings`` (diagnostics for out-of-range or unparseable tokens).
+        An absent marker yields empty positions and no warnings.
+    """
+    positions: list[int] = []
+    warnings: list[str] = []
+    if not isinstance(description, str) or not description:
+        return {"positions": [], "warnings": []}
+
+    for match in _PARENT_AC_MARKER_LABEL_RE.finditer(description):
+        value = match.group(1)
+        # Drop an optional ``AC`` prefix so ``AC1`` and ``AC 4`` become plain
+        # numbers, and collapse spaced ranges (``1 - 3``) before tokenising.
+        value = _MARKER_AC_PREFIX_RE.sub("", value)
+        value = _MARKER_RANGE_RE.sub(r"\1-\2", value)
+        for chunk in value.split(","):
+            for raw_token in chunk.split():
+                token = raw_token.strip(".;")
+                if not token:
+                    continue
+                range_match = re.fullmatch(r"(\d+)-(\d+)", token)
+                if range_match:
+                    start, end = (
+                        int(range_match.group(1)),
+                        int(range_match.group(2)),
+                    )
+                    if start > end or start < 1:
+                        warnings.append(
+                            f"invalid parent AC marker range: {raw_token!r}"
+                        )
+                        continue
+                    for position in range(start, end + 1):
+                        _append_marker_position(
+                            position, ac_count, positions, warnings
+                        )
+                elif re.fullmatch(r"\d+", token):
+                    _append_marker_position(
+                        int(token), ac_count, positions, warnings
+                    )
+                else:
+                    warnings.append(
+                        f"unparseable parent AC marker token: {raw_token!r}"
+                    )
+
+    return {"positions": sorted(set(positions)), "warnings": warnings}
 
 
 def extract_acceptance_criteria(description: str) -> list[str]:
@@ -975,6 +1156,7 @@ def compute_coverage(
     parent_acs: Any,
     child_acs_list: Any,
     similarity_threshold: float = 0.4,
+    precovered: dict[int, list[int]] | None = None,
 ) -> dict[str, Any]:
     """Compute whether child ACs collectively cover parent ACs.
 
@@ -996,6 +1178,9 @@ def compute_coverage(
         child_acs_list: One list of criteria (strings or rows) per child.
         similarity_threshold: Minimum Jaccard similarity to consider a prose AC
             covered (0.0–1.0). Defaults to 0.4.
+        precovered: Optional mapping of 0-based parent criterion index to the
+            child AC indices already known to cover it (parent-AC markers
+            pre-seed these entries before the similarity comparison runs).
 
     Returns:
         A dict with:
@@ -1019,12 +1204,15 @@ def compute_coverage(
         }
 
     parent_table = _side_is_table_backed(parent_rows)
+    precovered = precovered or {}
     coverage_map: dict[int, list[int]] = {}
     uncovered: list[str] = []
     met_criteria: list[dict[str, Any]] = []
 
     for p_idx, parent_row in enumerate(parent_rows):
-        covered_by: list[int] = []
+        # Marker-declared coverage is trusted over wording, so pre-seed the
+        # covering child indices before the similarity comparison runs.
+        covered_by: list[int] = list(precovered.get(p_idx, []))
 
         if parent_table and parent_row.get("status") == "met":
             met_criteria.append(
@@ -1038,21 +1226,22 @@ def compute_coverage(
             coverage_map[p_idx] = covered_by
             continue
 
-        for c_idx, child_acs in enumerate(child_acs_list):
-            child_rows = _normalise_criteria(child_acs)
-            child_table = _side_is_table_backed(child_rows)
-            for child_row in child_rows:
-                if parent_table and child_table:
-                    if _rows_share_identity(parent_row, child_row):
-                        covered_by.append(c_idx)
-                        break
-                else:
-                    score = jaccard_similarity(
-                        parent_row["text"], child_row["text"]
-                    )
-                    if score >= similarity_threshold:
-                        covered_by.append(c_idx)
-                        break
+        if not covered_by:
+            for c_idx, child_acs in enumerate(child_acs_list):
+                child_rows = _normalise_criteria(child_acs)
+                child_table = _side_is_table_backed(child_rows)
+                for child_row in child_rows:
+                    if parent_table and child_table:
+                        if _rows_share_identity(parent_row, child_row):
+                            covered_by.append(c_idx)
+                            break
+                    else:
+                        score = jaccard_similarity(
+                            parent_row["text"], child_row["text"]
+                        )
+                        if score >= similarity_threshold:
+                            covered_by.append(c_idx)
+                            break
 
         coverage_map[p_idx] = covered_by
         if not covered_by:
@@ -1268,17 +1457,34 @@ def run_coverage_review(
           - ``excluded_children``: triage-generated children left out of the
             AC comparison (``id``/``title``/``reason``), kept for the audit
             trail
+          - ``stub_children``: generated ``coverage-stub`` children, reported
+            separately from real children (``id``/``title``/``reason``); they
+            are excluded from the AC comparison and never advance the parent
           - ``coverage``: result from ``compute_coverage``
           - ``resolved_gaps``: list of gap resolutions (from ``resolve_coverage_gaps``)
           - ``unresolvable_conflicts``: list of conflict descriptions
           - ``modified_criteria``: every ``modified`` parent/child criterion
             with its ``original_text`` and ``justification``
+          - ``marker_coverage``: per-child parent-AC marker mappings
+            (``child_id``, 1-based ``positions``, ``warnings``) for the audit
+            trail; positions are pre-seeded as covered before comparison
           - ``warnings``: non-fatal diagnostics (e.g. an unparseable AC section)
           - ``recommendation``: one of ``"proceed"``, ``"auto_close"``, or ``"stop"``
 
     Criteria are read through :func:`fetch_acceptance_criteria`, so a migrated
     store is compared by row identity and an un-migrated one keeps the prose
     similarity behaviour (see :func:`compute_coverage`).
+
+    **Parent-AC coverage markers.** Each evaluated child description is parsed
+    with :func:`parse_parent_ac_markers` for the ``**Covers parent AC:**``
+    contract: positions are 1-based indices into the ``parent_acs`` order this
+    review reports (table rows when migrated, prose bullets otherwise), and
+    marked positions are pre-seeded as covered before :func:`compute_coverage`
+    regardless of prose similarity. Per-child mappings and marker warnings are
+    reported in ``marker_coverage``; warnings are also appended to
+    ``warnings`` prefixed with the child id. Generated ``coverage-stub``
+    children are excluded from the comparison, reported separately in
+    ``stub_children``, and never advance the parent.
 
     Fails closed: when the parent has an ``## Acceptance Criteria`` section but
     no AC entries could be parsed, the recommendation is ``"stop"`` (with a
@@ -1326,6 +1532,7 @@ def run_coverage_review(
             "parent_acs": parent_acs,
             "child_summary": [],
             "excluded_children": [],
+            "stub_children": [],
             "coverage": {
                 "coverage_map": {},
                 "uncovered": [],
@@ -1335,6 +1542,7 @@ def run_coverage_review(
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
             "modified_criteria": modified_criteria,
+            "marker_coverage": [],
             "warnings": warnings,
             "recommendation": "proceed",
         }
@@ -1349,10 +1557,13 @@ def run_coverage_review(
     # closed tag-less feature child still takes part and cannot weaken the
     # gate.
     excluded_children: list[dict] = []
+    stub_children_raw: list[dict] = []
     evaluated_children: list[dict] = []
     for child in ordered_children:
         if is_triage_generated_child(child):
             excluded_children.append(child)
+        elif is_coverage_stub_child(child):
+            stub_children_raw.append(child)
         else:
             evaluated_children.append(child)
 
@@ -1361,17 +1572,35 @@ def run_coverage_review(
     child_acs_flat: list[dict[str, Any]] = []
     child_acs_list: list[list[dict[str, Any]]] = []
     child_summary: list[dict] = []
+    marker_coverage: list[dict[str, Any]] = []
+    #: 0-based parent index -> child AC indices pre-seeded as covering it.
+    precovered: dict[int, list[int]] = {}
 
     evaluated_ids = {c["id"] for c in evaluated_children}
     for child in ordered_children:
         cid = child["id"]
         if cid in evaluated_ids:
+            c_idx = len(child_acs_list)
             c_acs = fetch_acceptance_criteria(cid, runner=runner)
             child_acs_list.append(c_acs)
             child_acs_flat.extend(c_acs)
             modified_criteria.extend(
                 _modified_criteria_entries([("child", cid, c_acs)])
             )
+            child_description = _fetch_item_description(cid, runner=runner)
+            marker_result = parse_parent_ac_markers(
+                child_description or "", ac_count=len(parent_rows)
+            )
+            if marker_result["positions"] or marker_result["warnings"]:
+                marker_coverage.append({
+                    "child_id": cid,
+                    "positions": marker_result["positions"],
+                    "warnings": marker_result["warnings"],
+                })
+                for position in marker_result["positions"]:
+                    precovered.setdefault(position - 1, []).append(c_idx)
+                for warning in marker_result["warnings"]:
+                    warnings.append(f"{cid}: {warning}")
             child_summary.append({
                 "id": cid,
                 "title": child.get("title", ""),
@@ -1379,12 +1608,17 @@ def run_coverage_review(
                 "excluded": False,
             })
         else:
+            exclusion_reason = (
+                COVERAGE_STUB_EXCLUSION_REASON
+                if is_coverage_stub_child(child)
+                else TRIAGE_EXCLUSION_REASON
+            )
             child_summary.append({
                 "id": cid,
                 "title": child.get("title", ""),
                 "ac_count": 0,
                 "excluded": True,
-                "exclusion_reason": TRIAGE_EXCLUSION_REASON,
+                "exclusion_reason": exclusion_reason,
             })
 
     excluded_summary = [
@@ -1396,6 +1630,15 @@ def run_coverage_review(
         for child in excluded_children
     ]
 
+    stub_summary = [
+        {
+            "id": child["id"],
+            "title": child.get("title", ""),
+            "reason": COVERAGE_STUB_EXCLUSION_REASON,
+        }
+        for child in stub_children_raw
+    ]
+
     if ac_section_unparseable:
         result = _fail_closed_review(
             work_item_id,
@@ -1403,20 +1646,40 @@ def run_coverage_review(
             warnings,
             AC_SECTION_UNPARSEABLE_MESSAGE,
             excluded_children=excluded_summary,
+            stub_children=stub_summary,
             modified_criteria=modified_criteria,
+            marker_coverage=marker_coverage,
         )
         return result
 
     # When every direct child is exempt there is no decomposition left to
     # check, so coverage is vacuously complete — the same outcome as a parent
     # with no children. This is what lets a parent whose only children are
-    # reparented triage items reach ``plan_complete`` (AC1).
+    # reparented triage items reach ``plan_complete`` (AC1). A stub-only child
+    # set is NOT vacuously complete: generated stubs are not planned work, so
+    # the review reports them and stops instead of proceeding.
     if not evaluated_children:
+        if stub_summary:
+            return {
+                "work_item_id": work_item_id,
+                "parent_acs": parent_acs,
+                "child_summary": child_summary,
+                "excluded_children": excluded_summary,
+                "stub_children": stub_summary,
+                "coverage": compute_coverage(parent_rows, []),
+                "resolved_gaps": [],
+                "unresolvable_conflicts": [COVERAGE_STUB_PENDING_MESSAGE],
+                "modified_criteria": modified_criteria,
+                "marker_coverage": marker_coverage,
+                "warnings": warnings,
+                "recommendation": "stop",
+            }
         return {
             "work_item_id": work_item_id,
             "parent_acs": parent_acs,
             "child_summary": child_summary,
             "excluded_children": excluded_summary,
+            "stub_children": stub_summary,
             "coverage": {
                 "coverage_map": {},
                 "uncovered": [],
@@ -1426,12 +1689,16 @@ def run_coverage_review(
             "resolved_gaps": [],
             "unresolvable_conflicts": [],
             "modified_criteria": modified_criteria,
+            "marker_coverage": marker_coverage,
             "warnings": warnings,
             "recommendation": "proceed",
         }
 
-    # Compute coverage
-    coverage = compute_coverage(parent_rows, child_acs_list)
+    # Compute coverage. Marker-declared coverage is pre-seeded so a marked
+    # parent AC counts as covered independent of the child's wording.
+    coverage = compute_coverage(
+        parent_rows, child_acs_list, precovered=precovered
+    )
 
     # Resolve gaps. ``compute_coverage`` already treats ``met`` parent criteria
     # as satisfied and id-matched table rows as covered; only the remaining
@@ -1469,9 +1736,15 @@ def run_coverage_review(
                 f"No match found for parent AC: '{parent_ac}'"
             )
 
-    # Determine recommendation
+    # Determine recommendation. Existing generated stubs do not count as
+    # planned coverage: when coverage is incomplete and stubs are present, stop
+    # instead of creating duplicate stubs on a re-run (idempotence) or
+    # proceeding on generated work alone.
     if coverage["fully_covered"]:
         recommendation = "proceed"
+    elif stub_summary:
+        unresolvable_conflicts.append(COVERAGE_STUB_PENDING_MESSAGE)
+        recommendation = "stop"
     elif resolved_gaps and not unresolvable_conflicts:
         recommendation = "auto_close"
     else:
@@ -1482,10 +1755,12 @@ def run_coverage_review(
         "parent_acs": parent_acs,
         "child_summary": child_summary,
         "excluded_children": excluded_summary,
+        "stub_children": stub_summary,
         "coverage": coverage,
         "resolved_gaps": resolved_gaps,
         "unresolvable_conflicts": unresolvable_conflicts,
         "modified_criteria": modified_criteria,
+        "marker_coverage": marker_coverage,
         "warnings": warnings,
         "recommendation": recommendation,
     }
@@ -1497,7 +1772,9 @@ def _fail_closed_review(
     warnings: list[str],
     message: str,
     excluded_children: list[dict] | None = None,
+    stub_children: list[dict] | None = None,
     modified_criteria: list[dict[str, Any]] | None = None,
+    marker_coverage: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a fail-closed coverage-review result.
 
@@ -1511,6 +1788,7 @@ def _fail_closed_review(
         "parent_acs": [],
         "child_summary": child_summary,
         "excluded_children": excluded_children or [],
+        "stub_children": stub_children or [],
         "coverage": {
             "coverage_map": {},
             "uncovered": [],
@@ -1520,6 +1798,7 @@ def _fail_closed_review(
         "resolved_gaps": [],
         "unresolvable_conflicts": [message],
         "modified_criteria": modified_criteria or [],
+        "marker_coverage": marker_coverage or [],
         "warnings": warnings,
         "recommendation": "stop",
     }
@@ -1612,12 +1891,12 @@ def _create_coverage_child(
     """Create a child work item whose AC directly covers *parent_ac*.
 
     The child restates the uncovered parent AC verbatim, so it is a direct
-    mapping rather than an invented requirement. Returns the new child ID, or
-    ``None`` on failure.
+    mapping rather than an invented requirement. It carries the
+    ``coverage-stub`` tag so later reviews and progress accounting treat it as
+    generated work, never a planned decomposition. Returns the new child ID,
+    or ``None`` on failure.
     """
-    title = f"Close coverage gap: {parent_ac}"
-    if len(title) > 120:
-        title = title[:117] + "..."
+    title = _coverage_child_title(parent_ac)
     description = (
         "Auto-created by the plan/intake AC coverage review to close an "
         "uncovered parent acceptance criterion.\n\n"
@@ -1632,6 +1911,7 @@ def _create_coverage_child(
             "--parent", parent_id,
             "--issue-type", "task",
             "--priority", "medium",
+            "--tags", COVERAGE_STUB_TAG,
             "--json",
         ],
         runner=runner,
@@ -1642,22 +1922,25 @@ def _create_coverage_child(
     return item.get("id") if isinstance(item, dict) else None
 
 
-def _advance_stage(
-    work_item_id: str,
-    target_stage: str | None,
-    runner: Any | None = None,
-) -> bool:
-    """Advance *work_item_id* to *target_stage* (status ``open``).
+def _coverage_child_title(parent_ac: str) -> str:
+    """Return the ``Close coverage gap:`` title for a generated stub child."""
+    title = f"Close coverage gap: {parent_ac}"
+    if len(title) > 120:
+        title = title[:117] + "..."
+    return title
 
-    Returns True when a stage was set. Uses :class:`StatusLifecycle` so the
-    transition follows the shared lifecycle rules.
-    """
-    if not target_stage:
-        return False
-    StatusLifecycle.update_status(
-        work_item_id, "open", stage=target_stage, runner=runner
-    )
-    return True
+
+def _stub_children_note(review: dict[str, Any]) -> str:
+    """Render generated coverage stubs separately from real children."""
+    entries = review.get("stub_children") or []
+    rendered = [
+        f"\n- {entry.get('id')}: {entry.get('title') or 'generated coverage stub'}"
+        for entry in entries
+        if entry.get("id")
+    ]
+    if not rendered:
+        return ""
+    return "\nGenerated coverage stubs (not planned work):" + "".join(rendered)
 
 
 def _modified_criteria_note(review: dict[str, Any]) -> str:
@@ -1682,23 +1965,56 @@ def _modified_criteria_note(review: dict[str, Any]) -> str:
     return "\nModified criteria:" + "".join(rendered)
 
 
+def _marker_coverage_note(review: dict[str, Any]) -> str:
+    """Render marker-declared coverage for the review comment.
+
+    Returns an empty string when no child declared a marker, so prose-only
+    comment bodies stay unchanged.
+    """
+    entries = review.get("marker_coverage") or []
+    rendered: list[str] = []
+    for entry in entries:
+        positions = entry.get("positions") or []
+        if not positions:
+            continue
+        joined = ", ".join(str(position) for position in positions)
+        rendered.append(f"\n- {entry.get('child_id')}: parent AC {joined}")
+    if not rendered:
+        return ""
+    return "\nMarker coverage:" + "".join(rendered)
+
+
 def apply_coverage_review(
     work_item_id: str,
-    target_stage: str | None = None,
     runner: Any | None = None,
 ) -> dict[str, Any]:
-    """Apply the AC coverage review, mutating the worklog where needed.
+    """Apply the AC coverage review: record the verdict, mutate no stage.
 
     Deterministic implementation of the plan/intake skills' "final AC coverage
-    review" step:
+    review" step. It is a **pure gate**: every verdict path records its outcome
+    in the returned dict and the coverage comment and performs **no stage
+    write**, so the calling skill advances the stage itself as the session's
+    last work-item mutation (after its children, estimates and plan comment
+    exist).
 
-      - ``proceed``    — coverage is complete; when *target_stage* is given the
-        item is advanced to that stage (status ``open``).
+      - ``proceed``    — coverage is complete; nothing is mutated.
       - ``auto_close`` — unambiguous gaps are closed by creating a child whose
-        AC restates the uncovered parent AC; a comment records the closure and
-        the item is advanced to *target_stage*.
-      - ``stop``       — unresolvable conflicts are recorded in a comment and
-        the item is **not** advanced (left ``open``).
+        AC restates the uncovered parent AC (tagged ``coverage-stub``); a
+        comment records the closure and states the generated stubs must be
+        planned or replaced before the parent can advance. Because the review
+        is a pure gate there is no stage write on this path either: the parent
+        is left at its current stage (``auto_close`` does not advance).
+      - ``stop``       — unresolvable conflicts (including a child set that is
+        only or partly generated coverage stubs) are recorded in a comment; the
+        item is left untouched.
+
+    **Caller contract (behaviour change).** No path writes a stage: callers own
+    the stage advance, and may advance only after a ``proceed`` (never on
+    ``auto_close`` until the generated stubs have been planned or replaced).
+    The returned dict has ``action``, ``created_children``, ``conflicts`` and
+    the raw ``review``; there is **no ``advanced`` key** — the earlier
+    ``advanced: False`` outcome for ``auto_close`` is observed as the parent's
+    stage being unchanged (no ``wl update``), not as a result field.
 
     Idempotent: re-running does not create duplicate children or comments, and
     a fully covered tree reports ``proceed``. ``modified`` criteria found in the
@@ -1707,24 +2023,21 @@ def apply_coverage_review(
 
     Arguments:
         work_item_id: The reviewed work item (parent node).
-        target_stage: Stage to set on success (``plan_complete`` for the plan
-            skill, ``intake_complete`` for intake). ``None`` sets no stage.
         runner: Optional test runner.
 
     Returns:
         A dict with ``action`` (``proceed``/``auto_close``/``stop``),
-        ``advanced`` (bool), ``created_children`` (IDs), ``conflicts``, and the
-        raw ``review``.
+        ``created_children`` (IDs), ``conflicts``, and the raw ``review``. The
+        verdict is reported, never applied: there is no stage write and no
+        ``advanced`` key.
     """
     review = run_coverage_review(work_item_id, runner=runner)
     recommendation = review["recommendation"]
 
     if recommendation == "proceed":
-        advanced = _advance_stage(work_item_id, target_stage, runner=runner)
         return {
             "work_item_id": work_item_id,
             "action": "proceed",
-            "advanced": advanced,
             "created_children": [],
             "conflicts": [],
             "review": review,
@@ -1738,18 +2051,25 @@ def apply_coverage_review(
             )
             if child_id:
                 created_children.append(child_id)
+                review.setdefault("stub_children", []).append({
+                    "id": child_id,
+                    "title": _coverage_child_title(gap["parent_ac"]),
+                    "reason": COVERAGE_STUB_EXCLUSION_REASON,
+                })
         gaps = "; ".join(f"'{g['parent_ac']}'" for g in review["resolved_gaps"])
         body = (
             f"{COVERAGE_COMMENT_MARKER} AC coverage review auto-closed "
-            f"{len(created_children)} gap(s): {gaps}"
+            f"{len(created_children)} gap(s) with generated coverage stubs: "
+            f"{gaps}. Generated coverage stubs must be planned or replaced "
+            "before the parent can advance."
         )
         body += _modified_criteria_note(review)
+        body += _marker_coverage_note(review)
+        body += _stub_children_note(review)
         _add_comment_if_absent(work_item_id, body, runner=runner)
-        advanced = _advance_stage(work_item_id, target_stage, runner=runner)
         return {
             "work_item_id": work_item_id,
             "action": "auto_close",
-            "advanced": advanced,
             "created_children": created_children,
             "conflicts": [],
             "review": review,
@@ -1761,11 +2081,12 @@ def apply_coverage_review(
         f"{len(conflicts)} unresolved conflict(s): " + "; ".join(conflicts)
     )
     body += _modified_criteria_note(review)
+    body += _marker_coverage_note(review)
+    body += _stub_children_note(review)
     _add_comment_if_absent(work_item_id, body, runner=runner)
     return {
         "work_item_id": work_item_id,
         "action": "stop",
-        "advanced": False,
         "created_children": [],
         "conflicts": conflicts,
         "review": review,

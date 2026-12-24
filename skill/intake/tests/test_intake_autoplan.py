@@ -12,6 +12,9 @@ criteria of SA-0MWXJWZ3T0062HBI:
         regressed and the decision comment is not duplicated.
   AC5 — single-sourced thresholds: intake consumes the canonical
         ``plan.plan_helpers.plan_if_needed`` rather than reimplementing it.
+  AC1/AC2 (SA-0MXN5YBS900141B0) — advance last: the autoplan decision comment
+        is posted *before* the terminal stage advance, and the advance is the
+        flow's final ``wl`` mutation (no comment/estimate may follow it).
 
 All tests use ``replace``-style mocks on the shared ``wl`` subprocess call and
 on the canonical helper, so no live worklog store is required.
@@ -340,6 +343,96 @@ class TestIdempotence:
 
 
 # ---------------------------------------------------------------------------
+# AC1/AC2 — advance last: comment first, stage advance is the final mutation
+# ---------------------------------------------------------------------------
+
+
+def _mutation_positions(fake: FakeWl) -> tuple[list[int], list[int]]:
+    """Indexes of comment-add and item-update commands in call order."""
+    comments = [
+        i for i, cmd in enumerate(fake.commands)
+        if "comment" in cmd and "add" in cmd
+    ]
+    updates = [i for i, cmd in enumerate(fake.commands) if "update" in cmd]
+    return comments, updates
+
+
+class TestAdvanceLastOrdering:
+    def test_skip_posts_the_decision_comment_before_the_stage_advance(self, decision):
+        fake = FakeWl(stage="intake_complete")
+        decision.return_value = {"decision": "skip", "effort": "Small", "risk": "Low"}
+
+        with fake_wl(fake):
+            intake.cmd_autoplan(ITEM_ID)
+
+        comment_idx, update_idx = _mutation_positions(fake)
+        assert len(comment_idx) == 1, f"expected one decision comment, got {fake.commands}"
+        assert len(update_idx) == 1, f"expected one stage advance, got {fake.commands}"
+        assert comment_idx[0] < update_idx[0], (
+            "the autoplan decision comment must be posted before the stage advance, "
+            f"got comment at {comment_idx[0]} after advance at {update_idx[0]}"
+        )
+
+    def test_skip_stage_advance_is_the_last_wl_mutation(self, decision):
+        fake = FakeWl(stage="intake_complete")
+        decision.return_value = {"decision": "skip", "effort": "Small", "risk": "Low"}
+
+        with fake_wl(fake):
+            intake.cmd_autoplan(ITEM_ID)
+
+        comment_idx, update_idx = _mutation_positions(fake)
+        assert update_idx, f"expected the stage advance, got {fake.commands}"
+        assert update_idx[0] == max(comment_idx + update_idx), (
+            "a wl mutation followed the stage advance: "
+            f"{fake.commands[update_idx[0] + 1:]}"
+        )
+
+    def test_skip_rerun_after_failed_advance_does_not_duplicate_the_comment(
+        self, decision
+    ):
+        """Comment-first ordering makes a failed advance retryable."""
+        fake = FakeWl(stage="intake_complete")
+        decision.return_value = {"decision": "skip", "effort": "Small", "risk": "Low"}
+        fail_advance = True
+
+        def flaky_advance(cmd, *args, **kwargs):
+            if "update" in cmd and fail_advance:
+                fake.commands.append(list(cmd))
+                return _proc(cmd, {"success": False, "error": "boom"}, returncode=1)
+            return fake(cmd)
+
+        with (
+            mock.patch("shared.status_lifecycle.subprocess.run", side_effect=flaky_advance),
+            mock.patch("shared.status_lifecycle.worklog_dir_flag", return_value=[]),
+            mock.patch(
+                "shared.status_lifecycle._find_worklog_dir_by_prefix", return_value=None
+            ),
+        ):
+            with pytest.raises(RuntimeError):
+                intake.cmd_autoplan(ITEM_ID)
+            fail_advance = False
+            result = intake.cmd_autoplan(ITEM_ID)
+
+        assert result["action"] == "advanced"
+        assert fake.stage == "plan_complete"
+        assert len(fake.comment_adds()) == 1
+
+    @pytest.mark.parametrize("outcome", ["plan", "error"])
+    def test_fail_safe_paths_post_the_comment_and_never_advance(
+        self, decision, outcome
+    ):
+        fake = FakeWl(stage="intake_complete")
+        decision.return_value = {"decision": outcome, "effort": "Small", "risk": "Medium"}
+
+        with fake_wl(fake):
+            intake.cmd_autoplan(ITEM_ID)
+
+        comment_idx, update_idx = _mutation_positions(fake)
+        assert len(comment_idx) == 1
+        assert update_idx == []
+
+
+# ---------------------------------------------------------------------------
 # AC5 — single-sourced threshold logic
 # ---------------------------------------------------------------------------
 
@@ -404,6 +497,15 @@ class TestDocumentation:
         content = INTAKE_MD.read_text()
         assert "autoplan" in content.lower()
         assert "plan_complete" in content
+
+    def test_skill_md_documents_advance_last_and_brief_complete_semantics(self):
+        content = INTAKE_MD.read_text()
+        lowered = content.lower()
+        # Advance-last rule for the autoplan/finishing ordering.
+        assert "advance last" in lowered or "advance is the last" in lowered
+        # ``intake_complete`` means "brief complete" — the estimator precondition.
+        assert "brief complete" in lowered
+        assert "estimator precondition" in lowered or "precondition for" in lowered
 
     def test_reference_documents_fail_safe_and_idempotence(self):
         content = INTAKE_REF.read_text().lower()

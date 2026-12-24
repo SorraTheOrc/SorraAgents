@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MXS8HID3007JDG6
+# smell: simplification
+# severity: medium
+# description: Return the condition `not (origin and measured != tree)` directly
+# -->
 """Per-repo cache for full test-suite runs.
 
 The test skill, ship release gates, and implement loops repeatedly execute the
@@ -194,6 +200,13 @@ class GitStateUnavailable(RuntimeError):
 FINGERPRINT_KIND_WORKTREE = "worktree"
 FINGERPRINT_KIND_TREE = "tree"
 FINGERPRINT_KIND_CHANGE_SET = "change_set"
+#: Per-command input-closure key (SA-0MXP8JSPC001AAXQ): the digest of one
+#: resolved command's input closure (its tests, imported sources and
+#: config/lock files plus the directory manifest), so an edit outside that
+#: closure leaves the command's cached verdict valid while an edit inside it
+#: invalidates it. Mirrored under the tree key with ``verdict_origin`` so
+#: tree-keyed read-only consumers still find the command's evidence.
+FINGERPRINT_KIND_COMMAND_CLOSURE = "command_closure"
 
 #: Domain separator mixed into the change-set hash so a patch hash can never
 #: be confused with any other SHA-256 this module computes. Bump the version
@@ -653,10 +666,14 @@ def compute_change_set_state(
 
     Returns:
         ``{"fingerprint", "base_commit", "base_tree", "target_tree",
-        "paths"}`` or ``None`` when there is nothing to key on: an unusable
-        or missing tree, git cannot answer, or the change set is empty (base
-        tree == target tree) — an empty patch must never become a cache key,
-        because every empty change set would then share one verdict.
+        "head_commit", "paths"}`` or ``None`` when there is nothing to key on:
+        an unusable or missing tree, git cannot answer, or the change set is
+        empty (base tree == target tree) — an empty patch must never become a
+        cache key, because every empty change set would then share one verdict.
+        ``head_commit`` is the resolved commit the state was measured in (the
+        pushed commit when the tree is checked out, otherwise the checkout's
+        tip); :func:`change_set_reuse_refusal` anchors its ancestry proof on
+        it.
     """
     cwd_str = str(Path(cwd or os.getcwd()).resolve())
     tree = (target_tree or "").strip().lower()
@@ -745,8 +762,151 @@ def compute_change_set_state(
         "base_commit": base_commit,
         "base_tree": base_tree,
         "target_tree": tree,
+        "head_commit": head,
         "paths": [line for line in (paths or "").splitlines() if line],
     }
+
+
+def _commit_tree_of(cwd: str, commit: str) -> str | None:
+    """Tree SHA of *commit* in *cwd*, or ``None`` when it does not resolve."""
+    commit = (commit or "").strip().lower()
+    if not _OBJECT_NAME_RE.fullmatch(commit):
+        return None
+    tree = (
+        _run_git(cwd, "rev-parse", "--verify", f"{commit}^{{tree}}") or ""
+    ).strip()
+    return tree or None
+
+
+def _is_ancestor_commit(cwd: str, ancestor: str, descendant: str) -> bool:
+    """Whether *ancestor* is an ancestor of *descendant* (fail closed)."""
+    ancestor = (ancestor or "").strip().lower()
+    descendant = (descendant or "").strip().lower()
+    if not _OBJECT_NAME_RE.fullmatch(ancestor):
+        return False
+    if not _OBJECT_NAME_RE.fullmatch(descendant):
+        return False
+    return (
+        _run_git(cwd, "merge-base", "--is-ancestor", ancestor, descendant)
+        is not None
+    )
+
+
+def _entry_is_direct_green_verdict(
+    entry: dict[str, Any] | None, tree: str
+) -> bool:
+    """Whether *entry* is a recorded green full-suite verdict for *tree*.
+
+    Fail closed: a missing entry, a non-full scope, a non-zero exit code, or a
+    verdict whose measured tree differs from *tree* (a reuse mirror) never
+    counts as that tree having been gated green on dev (SA-0MXP8JWJN002T3XA
+    AC3).
+    """
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("scope", "full") != "full":
+        return False
+    try:
+        if int(entry.get("exit_code")) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    origin = str(entry.get("verdict_origin") or "")
+    measured = str(entry.get("measured_tree") or tree)
+    return not (origin and measured != tree)
+
+
+def change_set_reuse_refusal(
+    cwd: str | Path,
+    state: dict[str, Any] | None,
+    entry: dict[str, Any] | None,
+    *,
+    command: str,
+    ttl: float = DEFAULT_TTL_SECONDS,
+    test_type: str = "full",
+) -> str | None:
+    """Return why a change-set verdict may NOT be reused for *state*, else ``None``.
+
+    *state* is the current :func:`compute_change_set_state` for the tree being
+    gated or verified; *entry* is the cache entry that would be served (a
+    change-set-keyed verdict, or its tree-keyed mirror).
+
+    Fail closed (SA-0MXP8JWJN002T3XA): every precondition must be provable, or
+    the caller executes the suite instead of serving the verdict:
+
+    * the entry must carry its recorded change-set provenance (base commit,
+      measured tree and patch fingerprint);
+    * the verdict's **recorded base** must be an **ancestor** of the commit
+      being gated — a rewritten or unrelated history never inherits a verdict
+      (AC2);
+    * the pushed tree must cover the **same change set** the verdict measured
+      (identical patch fingerprint and paths) — a pushed tree that differs from
+      the measured change set is refused (AC2);
+    * when the pushed tree **differs from the measured tree** (the rebased
+      case), every incoming commit between the recorded base and the current
+      base must itself carry a recorded **green gate verdict measured on its
+      own tree** — only commits gated green on dev count as already-verified
+      (AC3).
+    """
+    cwd_str = str(Path(cwd or os.getcwd()).resolve())
+    if not isinstance(state, dict) or not isinstance(entry, dict):
+        return "missing_change_set_state"
+    target_tree = str(state.get("target_tree") or "").strip().lower()
+    base_commit = str(state.get("base_commit") or "").strip().lower()
+    head_commit = str(state.get("head_commit") or "").strip().lower()
+    fingerprint = str(state.get("fingerprint") or "")
+    if not target_tree or not base_commit or not head_commit or not fingerprint:
+        return "incomplete_change_set_state"
+    recorded_base = (
+        str(entry.get("change_set_base_commit") or "").strip().lower()
+    )
+    measured_tree = (
+        str(
+            entry.get("change_set_target_tree")
+            or entry.get("measured_tree")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    if not recorded_base or not measured_tree:
+        return "missing_change_set_provenance"
+    recorded_fingerprint = str(entry.get("change_set_fingerprint") or "")
+    if not recorded_fingerprint and (
+        entry.get("fingerprint_kind") == FINGERPRINT_KIND_CHANGE_SET
+    ):
+        recorded_fingerprint = str(entry.get("git_state") or "")
+    if not recorded_fingerprint:
+        return "missing_change_set_provenance"
+    if not _is_ancestor_commit(cwd_str, recorded_base, head_commit):
+        return "base_not_ancestor"
+    if recorded_fingerprint != fingerprint:
+        return "pushed_tree_differs_from_measured"
+    recorded_paths = list(entry.get("change_set_paths") or [])
+    state_paths = list(state.get("paths") or [])
+    if recorded_paths and state_paths and recorded_paths != state_paths:
+        return "pushed_tree_differs_from_measured"
+    if target_tree != measured_tree:
+        incoming = _run_git(
+            cwd_str, "rev-list", f"{recorded_base}..{base_commit}"
+        )
+        if incoming is None:
+            return "incoming_unverified"
+        for commit in incoming.split():
+            commit_tree = _commit_tree_of(cwd_str, commit)
+            if not commit_tree:
+                return f"incoming_unverified:{commit}"
+            verdict = lookup(
+                command,
+                commit_tree,
+                cwd=cwd_str,
+                ttl=ttl,
+                test_type=test_type,
+                fingerprint_kind=FINGERPRINT_KIND_TREE,
+            )
+            if not _entry_is_direct_green_verdict(verdict, commit_tree):
+                return f"incoming_not_verified:{commit}"
+    return None
 
 
 def _status_entries(cwd: str, *, strict: bool = False) -> list[tuple[str, str]]:
@@ -1319,11 +1479,14 @@ def lookup(
         # (``"change_set_reuse"``, with ``measured_tree`` naming the tree the
         # suite really ran against) so it is never read as directly executed
         # tree evidence.
+        "change_set_base_commit": meta.get("change_set_base_commit", ""),
+        "change_set_fingerprint": meta.get("change_set_fingerprint", ""),
         "change_set_base_tree": meta.get("change_set_base_tree", ""),
         "change_set_target_tree": meta.get("change_set_target_tree", ""),
         "change_set_paths": list(meta.get("change_set_paths") or []),
         "verdict_origin": meta.get("verdict_origin", ""),
         "measured_tree": meta.get("measured_tree", ""),
+        "command_closure": meta.get("command_closure", ""),
         # Abort observation (SA-0MWEURY420040OMD): a green entry preserved
         # across a hang/abort carries the aborted run's exit code and time, so
         # the served green verdict is never silent about the abort.
@@ -1598,6 +1761,7 @@ def run_cached(
     track_change_set: bool = True,
     change_set_base_ref: str = "origin/dev",
     abort_classifier: Callable[[int, str, str], bool] | None = None,
+    command_closure: str | None = None,
 ) -> dict[str, Any]:
     """Run *command* through the cache.
 
@@ -1643,18 +1807,32 @@ def run_cached(
     that same patch (SA-0MWFJS9OL001ZTTC). A pure rebase onto a concurrently
     advanced parent rewrites the commit and its tree but not the patch, so
     the verification a lost push race used to pay for again is served instead
-    of re-executed. The reuse is provable rather than heuristic: the patch
-    records every changed path plus its pre- and post-image object ids, so a
-    change in this work *or* an upstream change to a file the patch touches
-    yields a different key and misses. A change set identical to its base has
-    an empty patch and is never keyed (an empty key would be shared by every
-    empty change set). *change_set_base_ref* names the parent ref the patch is
-    computed against (default ``origin/dev``), falling back to ``HEAD`` /
-    ``HEAD^`` when it does not resolve.
+    of re-executed — but only when the reuse proof holds
+    (:func:`change_set_reuse_refusal`, SA-0MXP8JWJN002T3XA): the verdict's
+    recorded base must be an ancestor of the pushed commit, the pushed tree
+    must cover the recorded change set, and every incoming dev commit between
+    the recorded and the current base must carry its own recorded green gate
+    verdict. An unprovable reuse is a miss and the suite executes (fail
+    closed). The same proof is re-verified when a tree-keyed mirror of a
+    change-set verdict is served or a tree has to be verified.
 
     On a change-set hit the result carries ``reused_via_change_set: True`` and
     ``change_set_target_tree`` — the tree the reused verdict was actually
     measured on — while ``fingerprint_kind`` reports ``"change_set"``.
+
+    *command_closure* (default ``None``, only with *fingerprint*) is the
+    command's input-closure digest (see :mod:`command_closure`). When supplied
+    the exact tree key and a closure-safe change-set hit are consulted first;
+    on a tree miss a verdict recorded under the same closure on an earlier
+    tree is served (``reused_via_command_closure: True``, with the same
+    provenance mirror under the target tree key and ``verdict_origin=
+    "command_closure_reuse"``). A fresh execution stores the verdict under
+    the closure key as well as the existing tree and change-set keys, so a
+    later tree with the same closure is served without executing. A change-set
+    hit is served only when the command's closure at the measured tree equals
+    the target closure — an upstream edit inside the closure must invalidate
+    the command even when the patch is identical. Callers that pass nothing
+    keep the historical whole-tree behaviour byte for byte.
 
     *abort_classifier* (default ``None``) classifies an executed result as a
     **hang/abort** rather than a verdict: it is called once, only when the
@@ -1689,6 +1867,7 @@ def run_cached(
     cwd_path = Path(cwd or os.getcwd()).resolve()
     cwd_str = str(cwd_path)
     normalized = normalize_test_command(command)
+    closure_active = bool(command_closure) and fingerprint is not None and not no_cache
 
     # ``no_cache`` never reads or writes the cache, so it needs no fingerprint
     # (and must not fail when the tree cannot be fingerprinted).
@@ -1727,7 +1906,28 @@ def run_cached(
         # command+state, so this only matters if command sets ever converge —
         # never serve a partial run as a full-suite result and vice versa).
         if hit is not None and hit.get("scope", "full") == scope:
-            return {**hit, "state_changed_during_run": None}
+            if hit.get("verdict_origin") == "change_set_reuse":
+                # A tree-keyed mirror is inherited evidence, not a direct
+                # measurement: re-verify its change-set proof before serving it
+                # (SA-0MXP8JWJN002T3XA AC2).
+                refusal = change_set_reuse_refusal(
+                    cwd_str,
+                    change_set,
+                    hit,
+                    command=normalized,
+                    ttl=ttl,
+                    test_type=test_type,
+                )
+                if refusal is not None:
+                    LOG.info(
+                        "test cache: refusing change-set mirror for tree %s "
+                        "(%s)",
+                        git_state_before,
+                        refusal,
+                    )
+                    hit = None
+            if hit is not None:
+                return {**hit, "state_changed_during_run": None}
         # Tree-keyed miss: the exact tree has no verdict, but a verdict exists
         # for the identical *change set* (a rebase rewrote the tree, not the
         # patch). Serving it is what makes a lost push race cheap.
@@ -1740,6 +1940,50 @@ def run_cached(
                 test_type=test_type,
                 fingerprint_kind=FINGERPRINT_KIND_CHANGE_SET,
             )
+            if change_hit is not None and change_hit.get("scope", "full") == scope:
+                # Fail closed on the base proof (SA-0MXP8JWJN002T3XA): the
+                # recorded base must be an ancestor of the pushed commit, the
+                # pushed tree must be the recorded change set, and every
+                # incoming dev commit must carry a recorded green verdict.
+                refusal = change_set_reuse_refusal(
+                    cwd_str,
+                    change_set,
+                    change_hit,
+                    command=normalized,
+                    ttl=ttl,
+                    test_type=test_type,
+                )
+                if refusal is not None:
+                    LOG.info(
+                        "test cache: refusing change-set verdict for tree %s "
+                        "(%s)",
+                        git_state_before,
+                        refusal,
+                    )
+                    change_hit = None
+            if (
+                change_hit is not None
+                and change_hit.get("scope", "full") == scope
+                and closure_active
+            ):
+                # Per-command closure guard: the change-set key proves the
+                # patch is identical, but an upstream change to a file in
+                # this command's closure must still invalidate it.
+                measured_tree = str(change_hit.get("change_set_target_tree") or "")
+                measured_closure: str | None = None
+                if measured_tree:
+                    try:
+                        from command_closure import (
+                            compute_command_closure_digest,
+                        )
+
+                        measured_closure = compute_command_closure_digest(
+                            cwd_str, command, target_tree=measured_tree
+                        )
+                    except Exception:  # noqa: BLE001 - fail closed
+                        measured_closure = None
+                if measured_closure != command_closure:
+                    change_hit = None
             if change_hit is not None and change_hit.get("scope", "full") == scope:
                 # Mirror the inherited verdict under the pushed tree's key so
                 # consumers that look for tree-kind evidence (post-push
@@ -1768,12 +2012,64 @@ def run_cached(
                             )
                             or "",
                             "change_set_fingerprint": change_set["fingerprint"],
+                            "change_set_base_commit": change_hit.get(
+                                "change_set_base_commit"
+                            )
+                            or "",
+                            "change_set_base_tree": change_hit.get(
+                                "change_set_base_tree"
+                            )
+                            or "",
+                            "change_set_target_tree": change_hit.get(
+                                "change_set_target_tree"
+                            )
+                            or "",
+                            "change_set_paths": list(
+                                change_hit.get("change_set_paths") or []
+                            ),
                         },
                     )
                 return {
                     **change_hit,
                     "state_changed_during_run": None,
                     "reused_via_change_set": True,
+                    "primary_fingerprint_missed": str(fingerprint),
+                }
+        if closure_active:
+            closure_hit = lookup(
+                command,
+                str(command_closure),
+                cwd=cwd_str,
+                ttl=ttl,
+                test_type=test_type,
+                fingerprint_kind=FINGERPRINT_KIND_COMMAND_CLOSURE,
+            )
+            if closure_hit is not None and closure_hit.get("scope", "full") == scope:
+                measured_tree = str(closure_hit.get("measured_tree") or "")
+                if fingerprint is not None and not no_cache:
+                    store(
+                        normalized,
+                        str(fingerprint),
+                        cwd=cwd_str,
+                        stdout=closure_hit.get("stdout", ""),
+                        stderr=closure_hit.get("stderr", ""),
+                        exit_code=closure_hit.get("exit_code", 0),
+                        completed_at=closure_hit.get("completed_at"),
+                        scope=closure_hit.get("scope", scope),
+                        test_type=test_type,
+                        interpreter=closure_hit.get("interpreter", ""),
+                        git_state_at_start=str(fingerprint),
+                        fingerprint_kind=FINGERPRINT_KIND_TREE,
+                        extra_metadata={
+                            "verdict_origin": "command_closure_reuse",
+                            "measured_tree": measured_tree,
+                            "command_closure": str(command_closure),
+                        },
+                    )
+                return {
+                    **closure_hit,
+                    "state_changed_during_run": None,
+                    "reused_via_command_closure": True,
                     "primary_fingerprint_missed": str(fingerprint),
                 }
 
@@ -1883,6 +2179,35 @@ def run_cached(
             green_preserved = _abort_preserved_after_store(
                 tree_entry, abort_result, completed_at
             )
+            if closure_active:
+                # Key the freshly measured verdict on this command's input
+                # closure too, recording the tree it was actually measured on
+                # so a later tree with an unchanged closure can be served with
+                # honest provenance.
+                closure_entry = store(
+                    normalized,
+                    str(command_closure),
+                    cwd=cwd_str,
+                    stdout=proc.stdout or "",
+                    stderr=proc.stderr or "",
+                    exit_code=proc.returncode,
+                    completed_at=completed_at,
+                    scope=scope,
+                    test_type=test_type,
+                    interpreter=interpreter,
+                    git_state_at_start=str(fingerprint),
+                    fingerprint_kind=FINGERPRINT_KIND_COMMAND_CLOSURE,
+                    extra_metadata={
+                        "measured_tree": str(fingerprint),
+                        "command_closure": str(command_closure),
+                    },
+                    abort=abort_result,
+                    ttl=ttl,
+                )
+                if not green_preserved:
+                    green_preserved = _abort_preserved_after_store(
+                        closure_entry, abort_result, completed_at
+                    )
             # Mirror the same verdict under the change-set key so a later
             # rebase of the identical patch is served instead of re-executed
             # (SA-0MWFJS9OL001ZTTC). The entry records both trees, so a
@@ -2006,6 +2331,125 @@ def query_cached(
 
 
 # ---------------------------------------------------------------------------
+# Gate command-list record (RISE-0MXZN8I2D00025J1)
+# ---------------------------------------------------------------------------
+
+#: Schema version of the gate command-list record. Bumped only when the
+#: on-disk shape changes incompatibly; an older/corrupt record degrades to
+#: "absent" (callers fall back to command re-resolution) rather than raising.
+_GATE_COMMAND_LIST_VERSION = 1
+
+#: Directory under the per-repo cache holding one JSON record per fingerprint
+#: the dev-push gate bound its verdict to.
+GATE_COMMAND_LIST_DIRNAME = "gate-command-lists"
+
+
+def _gate_command_list_path(
+    fingerprint: str, fingerprint_kind: str, cwd: str | Path | None
+) -> Path:
+    """The record file for *fingerprint* of *fingerprint_kind* in *cwd*'s cache."""
+    return (
+        cache_dir(cwd)
+        / GATE_COMMAND_LIST_DIRNAME
+        / f"{fingerprint_kind}-{fingerprint}.json"
+    )
+
+
+def record_gate_command_list(
+    commands: list[str],
+    fingerprint: str,
+    *,
+    cwd: str | Path | None = None,
+    fingerprint_kind: str = FINGERPRINT_KIND_TREE,
+    completed_at: float | None = None,
+) -> Path:
+    """Record the full-suite command list the gate resolved for *fingerprint*.
+
+    The dev-push gate (``run_tests.py --scope full --gate-commit``) resolves
+    the full-suite command set from the repository's authority and then caches
+    one verdict per resolved command. This records the resolved list itself,
+    keyed on the same fingerprint the verdicts are keyed on, so a read-only
+    consumer (``implement.py finish``'s post-push verification) verifies
+    exactly the command list the gate measured instead of re-resolving a set
+    that may have diverged since (a pinned profile that resolves differently
+    from convention detection — RISE-0MXZN8I2D00025J1).
+
+    The record is informational evidence, never a verdict: it carries no
+    ``exit_code`` and is never consulted as a pass/fail. An absent or corrupt
+    record leaves consumers falling back to their own resolution — it can
+    never fabricate a green verdict.
+
+    Args:
+        commands: The resolved full-suite commands, in resolved order.
+        fingerprint: The tree SHA (or change-set fingerprint) the verdicts
+            are bound to.
+        cwd: Checkout whose cache namespace holds the record (default the
+            process cwd).
+        fingerprint_kind: ``"tree"`` (default) or ``"change_set"``.
+        completed_at: Recording epoch (default ``time.time()``); consumers
+            apply their own TTL against it.
+
+    Returns:
+        The record file path.
+    """
+    path = _gate_command_list_path(fingerprint, fingerprint_kind, cwd)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "version": _GATE_COMMAND_LIST_VERSION,
+        "fingerprint": str(fingerprint),
+        "fingerprint_kind": fingerprint_kind,
+        "commands": [str(command) for command in commands],
+        "completed_at": time.time() if completed_at is None else float(completed_at),
+    }
+    _atomic_write(path, json.dumps(record, indent=2))
+    return path
+
+
+def query_gate_command_list(
+    fingerprint: str,
+    *,
+    cwd: str | Path | None = None,
+    fingerprint_kind: str = FINGERPRINT_KIND_TREE,
+    ttl: float = DEFAULT_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    """Return the gate command list recorded for *fingerprint*, or None.
+
+    Read-only: never executes anything. Returns ``{"commands": [...],
+    "completed_at": float, "expired": bool}`` when a record exists for the
+    named fingerprint and kind — **including when it is expired** (``expired``
+    True once it is older than *ttl*): an expired recording must stay visible
+    so a fail-closed consumer can refuse instead of mistaking it for an
+    absent record and silently falling back. Only a genuinely absent, corrupt
+    or mismatched record returns None.
+    """
+    path = _gate_command_list_path(fingerprint, fingerprint_kind, cwd)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != _GATE_COMMAND_LIST_VERSION:
+        return None
+    if data.get("fingerprint_kind") != fingerprint_kind:
+        return None
+    if str(data.get("fingerprint") or "") != str(fingerprint):
+        return None
+    commands = data.get("commands")
+    if not isinstance(commands, list):
+        return None
+    try:
+        completed_at = float(data.get("completed_at", 0))
+    except (TypeError, ValueError):
+        return None
+    return {
+        "commands": [str(command) for command in commands],
+        "completed_at": completed_at,
+        "expired": (time.time() - completed_at) > ttl,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Cache grafting (isolated-worktree run -> main checkout)
 # ---------------------------------------------------------------------------
 
@@ -2124,6 +2568,7 @@ __all__ = [
     "DEFAULT_TTL_SECONDS",
     "FAILED_RUN_TTL_SECONDS",
     "FINGERPRINT_KIND_CHANGE_SET",
+    "FINGERPRINT_KIND_COMMAND_CLOSURE",
     "FINGERPRINT_KIND_TREE",
     "FINGERPRINT_KIND_WORKTREE",
     "STATE_CHANGED_EXIT_CODE",
@@ -2140,6 +2585,8 @@ __all__ = [
     "newest_build_artefact_mtime",
     "normalize_test_command",
     "query_cached",
+    "query_gate_command_list",
+    "record_gate_command_list",
     "run_cached",
     "store",
     "summary_lines",

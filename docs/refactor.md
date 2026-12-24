@@ -240,6 +240,22 @@ python3 skill/refactor/scripts/refactor.py --verbose
 | `--verbose` | Enable verbose logging | False |
 | `--no-sync` | Skip the initial `wl sync` (offline/deterministic runs) | False |
 
+### Report shape and skipped linters
+
+A zero-finding report names the linters that ran, so the output never implies
+an unqualified clean scan. The `--json` report carries a `linters` section
+(every linter probed, with `status`, `reason`, `source`, `command`, `families`,
+`files` and `phase`), a `skipped` section (only the linters that did not run,
+with their `reason`) and the two summary counters `summary.linters_ran` /
+`summary.linters_skipped`; the human-readable output prints the same as
+`Linters ran:`, `Linters probed:` and `Skipped:`.
+
+Linters are resolved in the order project-local
+`node_modules/.bin/<linter>` → `PATH` → unavailable, and the skip reasons are
+`linter_unavailable`, `no_matching_files`, `config_missing` and
+`linter_disabled`. Full contract:
+[refactor SKILL.md](../skill/refactor/SKILL.md#linter-probe-order-and-skip-reporting).
+
 ## Configuration
 
 ### Skipping the Refactor Step
@@ -370,8 +386,12 @@ The following code smells are currently detected:
 
 ### Linter not found
 
-- Install the required linter (e.g., `pip install ruff` for Python).
-- The step logs a warning and continues with available linters.
+- Install the required linter (e.g., `pip install ruff` for Python), or pin
+  it project-locally in `node_modules/.bin/<linter>` — the project-local
+  binary wins over anything on `PATH`.
+- The step logs a warning and continues with available linters, and the report
+  names the skipped linter and its reason (see
+  [Report shape and skipped linters](#report-shape-and-skipped-linters)).
 - Check linter availability with `skill/code_review/scripts/linter_runner.py`.
 
 ### Duplicate work items created

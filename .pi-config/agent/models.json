@@ -8,9 +8,21 @@
         "sendSessionAffinityHeaders": true
       },
       "models": [
-        { "id": "plan" },
-        { "id": "code" },
-        { "id": "author" }
+        {
+          "id": "plan",
+          "contextWindow": 256000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "code",
+          "contextWindow": 256000,
+          "maxTokens": 65536
+        },
+        {
+          "id": "author",
+          "contextWindow": 256000,
+          "maxTokens": 65536
+        }
       ]
     },
     "deepseek": {

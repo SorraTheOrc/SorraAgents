@@ -1077,6 +1077,72 @@ isolated store and **not** in the live worklog store.
 - `tests/test_implement_child_lock_isolation.py` — asserts the store resolves
 to the isolated directory and that a real acquisition writes only there.
 
+### 9.9 Ambient `WL_WORKLOG_DIR` guard (SA-0MXP7ITI5002RVVH)
+
+`implement.py` exports `WL_WORKLOG_DIR` into each driven child session so `wl`
+resolves the child's owning store (SA-0MWROFAG800719G4). The `wl` CLI gives the
+variable precedence over cwd, so a fresh-worklog integration test
+(`skill/intake/tests/test_intake_fresh_repo_e2e.py`,
+`skill/shared/tests/test_plan_intake_integration.py`) that creates a throwaway
+store under `tmp_path` and drives `wl`/skill scripts resolved the SorraAgents
+store instead and failed with `Work item not found`.
+
+#### The rule
+
+The repo-root `conftest.py` drops `WL_WORKLOG_DIR` for every test (autouse
+`_no_ambient_worklog_dir` fixture), mirroring the existing
+`IMPLEMENT_WORKTREE_PATH` guard. Because the monkeypatched `os.environ` is
+inherited by the subprocesses a test spawns, the fresh-store subprocesses see
+no leaked pointer. A test that exercises worklog-dir resolution sets the
+variable itself inside the test body (pytest sets autouse fixtures up before
+the test body, so an in-test `setenv` wins).
+
+This keeps the suite hermetic under **direct** `pytest` as well as via
+`run_tests.py`; it is complementary to any runner-side scrub of the
+suite-command environment.
+
+#### Regression coverage
+
+`tests/test_worklog_dir_env_isolation.py` runs a nested pytest with
+`WL_WORKLOG_DIR` exported (simulating a driven child session) and asserts the
+probe test still observes the variable absent; the probe test also asserts its
+absence in the outer session.
+
+### 9.10 Ambient `IMPLEMENT_CODE_ROOT` guard (WL-0MXWFE4IP003WF8X)
+
+`implement.py` exports `IMPLEMENT_CODE_ROOT` into each driven child session
+(WL-0MXN5KOS4003B0N6) so descendant phases resolve the same delivery
+repository. Code-root resolution gives the environment variable precedence over
+the item's `## Code Root` declaration and the checkout, so a `phase_start` test
+that builds a throwaway fixture repository resolved the real SorraAgents
+repository instead and failed with `Cross-repo refusal ... cannot resolve the
+delivery repository (reason=not_a_git_root)` — 15 `phase_start` tests across
+`skill/implement/tests/test_phase_start_base_ref.py`,
+`test_finish_plain_flow_keep_worktree.py::test_phase_start_resumes_on_the_retained_worktree`,
+`test_implement_submodule_resync.py` and
+`test_node_modules_link_farm.py::test_start_report_includes_shared_resolution_on_fresh_start_and_refresh`
+— when the full suite gate ran inside a driven child session.
+
+#### The rule
+
+The repo-root `conftest.py` drops `IMPLEMENT_CODE_ROOT` for every test (autouse
+`_no_ambient_code_root` fixture), mirroring the existing
+`IMPLEMENT_WORKTREE_PATH` and `WL_WORKLOG_DIR` guards. Because the monkeypatched
+`os.environ` is inherited by the subprocesses a test spawns, the `phase_start`
+fixture scripts see no leaked code root. A test that exercises code-root
+resolution sets the variable itself inside the test body (pytest sets autouse
+fixtures up before the test body, so an in-test `setenv` wins).
+
+This keeps the suite hermetic under **direct** `pytest` as well as via
+`run_tests.py`; the export into driven children is unchanged.
+
+#### Regression coverage
+
+`tests/test_code_root_env_isolation.py` runs a nested pytest with
+`IMPLEMENT_CODE_ROOT` exported (simulating a driven child session) and asserts
+the probe test still observes the variable absent; the probe test also asserts
+its absence in the outer session.
+
 ## 10. Tests never emit real release notifications (WL-0MUYA98Z8003HU8X / SA-0MU3VIW8C0035KKL)
 
 A test run must be side-effect free with respect to external services. The

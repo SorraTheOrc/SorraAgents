@@ -171,6 +171,7 @@ def _run_wl(
             text=True,
             timeout=timeout,
             cwd=str(repo_root),
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise WorklogUnavailable(f"cannot run wl: {exc}") from exc

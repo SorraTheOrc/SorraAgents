@@ -83,6 +83,7 @@ def _run_cli(repo: Path, *extra: str) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
         env=gs.sanitized_git_env(),
+        check=False,  # callers assert returncode; the CLI exits non-zero on refusal
     )
 
 

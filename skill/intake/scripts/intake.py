@@ -24,8 +24,9 @@ effort/risk estimate and *before* the finishing step. It consumes the
 canonical decision logic from ``skill/plan/plan_helpers.py`` (no duplicated
 threshold constants) and applies the fail-safe rules:
 
-* decision ``skip`` → advance the stage to ``plan_complete`` with status
-  ``open`` and the assignee released (no separate ``/plan`` session needed);
+* decision ``skip`` → record the decision comment, then advance the stage to
+  ``plan_complete`` with status ``open`` and the assignee released (no
+  separate ``/plan`` session needed); the advance is the flow's last mutation;
 * decision ``plan``/``error``/unknown estimate → leave the stage untouched so
   planning still runs (never skip silently);
 * the item is already at ``plan_complete`` or later → no-op (never regress).
@@ -68,6 +69,17 @@ try:
     from shared.timing import Timer
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
+
+# The delivery-checkout declaration (WL-0MXN5KT25005APPB): the interview asks
+# one question when the item's Key Files cannot exist in the worklog checkout
+# and records the answer as the `## Code Root` section. Extraction, validation
+# and the markdown form all live in the shared modules — intake holds no
+# parser of its own.
+from shared.code_root_declaration import (
+    CODE_ROOT_QUESTION,
+    render_code_root_section,
+    should_ask_for_code_root,
+)
 
 # Canonical autoplan decision logic, single-sourced with the plan skill
 # (SA-0MWXJWZ3T0062HBI): the thresholds
@@ -257,8 +269,10 @@ def cmd_autoplan(item_id: str) -> dict:
 
     Behaviour (fail-safe by design):
 
-    * ``skip`` → advance ``stage=plan_complete`` with ``status=open`` and the
-      assignee released, and record the decision as a comment (AC2);
+    * ``skip`` → record the decision as a comment, then advance
+      ``stage=plan_complete`` with ``status=open`` and the assignee released;
+      the comment precedes the advance, so the advance is the flow's last
+      mutation (AC2, SA-0MXN5YBS900141B0);
     * ``plan`` / ``error`` / unknown effort-risk → leave the stage untouched so
       planning still runs (AC3);
     * the item is already at ``plan_complete`` or later → no-op, never regress
@@ -333,12 +347,15 @@ def cmd_autoplan(item_id: str) -> dict:
         }
 
     # Decision ``skip``: planning is not required, so advance past it.
+    # Post the decision comment FIRST: the stage advance is the flow's last
+    # mutation ("advance last", SA-0MXN5YBS900141B0), and a failed advance is
+    # then retryable on re-run — the comment marker keeps it from duplicating.
+    _append_autoplan_comment(item_id, outcome, effort, risk)
     # Direct durable write (not a StatusLifecycle exit): the explicit
     # ``assignee=""`` releases the claim per the assignee-release invariant.
     StatusLifecycle.update_status(
         item_id, "open", stage="plan_complete", assignee=""
     )
-    _append_autoplan_comment(item_id, outcome, effort, risk)
     LOG.info(
         "Intake autoplan pre-check advanced %s to plan_complete (effort=%s risk=%s)",
         item_id, effort, risk,
@@ -352,6 +369,102 @@ def cmd_autoplan(item_id: str) -> dict:
         "risk": risk,
         "stage": "plan_complete",
         "reason": "effort and risk below the planning threshold",
+    }
+
+
+def _fetch_description(item_id: str, runner=None) -> str:
+    """Read the work item's description through the shared ``wl`` helper.
+
+    Args:
+        item_id: The work item ID.
+        runner: Optional injectable runner (tests); defaults to ``run_wl``.
+
+    Returns:
+        The description text (empty when the item carries none).
+
+    Raises:
+        RuntimeError: If the item cannot be read — a missing description must
+            never be mistaken for "no declaration" and written back.
+    """
+    payload = run_wl(["wl", "show", item_id, "--json"], runner=runner)
+    item = payload.get("workItem") if isinstance(payload, dict) else None
+    if item is None:
+        raise RuntimeError(f"could not read work item {item_id}")
+    return str(item.get("description") or "")
+
+
+def cmd_code_root(
+    item_id: str,
+    code_root: str | None = None,
+    worklog_checkout: str | None = None,
+    runner=None,
+) -> dict:
+    """Answer (or ask) the delivery-checkout question for a work item.
+
+    Without ``code_root`` the command is a **verdict**: it reports whether the
+    interview must ask the delivery-checkout question (the item's Key Files
+    cannot exist in ``worklog_checkout``) and never writes. With ``code_root``
+    the answer is recorded as the ``## Code Root`` section — appended when the
+    item declares nothing, rewritten in place when it declares another checkout
+    and left untouched when the same checkout is declared again (no duplicate
+    section on a re-run).
+
+    Args:
+        item_id: The work item ID.
+        code_root: The answered delivery checkout (absolute path).
+        worklog_checkout: The worklog's checkout, for the cross-repo verdict.
+        runner: Optional injectable ``wl`` runner (tests).
+
+    Returns:
+        A JSON-serialisable dict (``success`` plus the verdict or write report).
+    """
+    description = _fetch_description(item_id, runner=runner)
+
+    if code_root is None:
+        verdict = should_ask_for_code_root(description, worklog_checkout)
+        return {
+            "success": True,
+            "item_id": item_id,
+            "action": "verdict",
+            "ask": verdict["ask"],
+            "reason": verdict["reason"],
+            "key_files": verdict["key_files"],
+            "outside": verdict["outside"],
+            "question": (
+                CODE_ROOT_QUESTION.format(
+                    checkout=worklog_checkout or "<worklog checkout>"
+                )
+                if verdict["ask"]
+                else None
+            ),
+        }
+
+    try:
+        rendered = render_code_root_section(description, code_root)
+    except ValueError as exc:
+        return {"success": False, "item_id": item_id, "action": "invalid", "error": str(exc)}
+
+    if not rendered["changed"]:
+        LOG.info("Code Root already declared for %s: %s", item_id, rendered["declared"])
+        return {
+            "success": True,
+            "item_id": item_id,
+            "action": rendered["action"],
+            "changed": False,
+            "declared": rendered["declared"],
+        }
+
+    run_wl(
+        ["wl", "update", item_id, "-d", rendered["description"], "--json"],
+        runner=runner,
+    )
+    LOG.info("Code Root %s for %s: %s", rendered["action"], item_id, rendered["declared"])
+    return {
+        "success": True,
+        "item_id": item_id,
+        "action": rendered["action"],
+        "changed": True,
+        "declared": rendered["declared"],
     }
 
 
@@ -469,7 +582,9 @@ def _append_autoplan_comment(
     A deterministic hash marker derived from the decision values is embedded in
     the comment; a comment carrying the same marker means the record already
     exists and nothing is posted. Comment failures are logged and swallowed —
-    the stage transition is the primary effect and must not be lost.
+    the stage transition is the primary effect and must not be lost. Callers
+    post this **before** the stage advance so the advance stays the flow's
+    last mutation.
 
     Args:
         item_id: The work item ID.
@@ -592,6 +707,30 @@ def build_parser() -> argparse.ArgumentParser:
     abort_parser = subparsers.add_parser("abort", help="Abort intake")
     abort_parser.add_argument("item_id", help="Work item ID")
 
+    # code-root (delivery-checkout declaration for cross-repo items)
+    code_root_parser = subparsers.add_parser(
+        "code-root",
+        help=(
+            "Report whether the delivery-checkout question is needed, or "
+            "record the answer as the ## Code Root section"
+        ),
+    )
+    code_root_parser.add_argument("item_id", help="Work item ID")
+    code_root_parser.add_argument(
+        "--path",
+        dest="code_root",
+        default=None,
+        help=(
+            "The answered delivery checkout (absolute path); omit it to only "
+            "report the verdict"
+        ),
+    )
+    code_root_parser.add_argument(
+        "--worklog-checkout",
+        default=None,
+        help="The worklog's checkout, used to judge whether the item is cross-repo",
+    )
+
     return parser
 
 
@@ -620,6 +759,12 @@ def main(argv: list[str] | None = None) -> int:
                     result = cmd_autoplan(args.item_id)
                 elif args.command == "abort":
                     result = cmd_abort(args.item_id)
+                elif args.command == "code-root":
+                    result = cmd_code_root(
+                        args.item_id,
+                        code_root=args.code_root,
+                        worklog_checkout=args.worklog_checkout,
+                    )
                 else:
                     print(json.dumps({"success": False, "error": f"Unknown command: {args.command}"}))
                     return 1

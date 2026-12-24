@@ -14,6 +14,7 @@ remain in any skill doc (AC3).
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +73,12 @@ class TestSharedEtiquetteDoc:
         text = _text(SHARED_DOC)
         assert "SA-0MVCX570P003VLBK" in text
         assert "SA-0MVDP5JTK009HWOT" in text
+
+    def test_doc_states_log_pairing_rule(self):
+        """The etiquette doc states --log needs --pattern or another completion marker."""
+        text = _text(SHARED_DOC)
+        assert "--log" in text and "--pattern" in text
+        assert "only tails output" in text
 
 
 class TestRolloutReferences:
@@ -132,3 +139,139 @@ class TestNoLegacySleepPolling:
             "skill docs recommend bare fixed-length sleep polling:\n"
             + "\n".join(offenders)
         )
+
+
+# ---------------------------------------------------------------------------
+# Docs lint: documented wait_for_job.py invocations must satisfy the CLI
+# ---------------------------------------------------------------------------
+
+#: Flag tokens recognised inside a documented helper invocation.
+_FLAG_RE = re.compile(r"--[a-z][a-z-]*")
+
+
+def _flags_in(invocation: str) -> set[str]:
+    return set(_FLAG_RE.findall(invocation))
+
+
+def _documented_invocations(text: str) -> list[str]:
+    """Extract ``wait_for_job.py`` invocations from markdown *text*.
+
+    Handles fenced code blocks (blockquote-prefixed lines and backslash line
+    continuations) and inline code spans (which may soft-wrap across lines).
+    Extraction starts at ``wait_for_job.py`` so only the command flags matter.
+    """
+    invocations: list[str] = []
+
+    def add_block(block: str) -> None:
+        block = re.sub(r"(?m)^[ \t]*>[ \t]?", "", block)
+        block = re.sub(r"\\\s*\n\s*", " ", block)
+        for line in block.splitlines():
+            idx = line.find("wait_for_job.py")
+            if idx != -1:
+                invocations.append(line[idx:])
+
+    def add_inline(span: str) -> None:
+        joined = re.sub(r"\s+", " ", span).strip()
+        idx = joined.find("wait_for_job.py")
+        if idx != -1:
+            invocations.append(joined[idx:])
+
+    def take_fence(match: re.Match) -> str:
+        add_block(match.group(1))
+        return " "
+
+    def take_inline(match: re.Match) -> str:
+        span = match.group(2)
+        if "wait_for_job.py" in span:
+            add_inline(span)
+        return " "
+
+    without_fences = re.sub(r"```[^\n]*\n(.*?)```", take_fence, text, flags=re.DOTALL)
+    without_code = re.sub(
+        r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", take_inline, without_fences, flags=re.DOTALL
+    )
+    # Plain (unformatted) lines: only a real command, not a prose mention.
+    for line in re.sub(r"\\\s*\n\s*", " ", without_code).splitlines():
+        idx = line.find("wait_for_job.py")
+        if idx != -1 and re.match(r"wait_for_job\.py\s+--", line[idx:]):
+            invocations.append(line[idx:])
+    return invocations
+
+
+def _contract_violations(invocation: str) -> list[str]:
+    """Return CLI-contract violations for a documented invocation's flags."""
+    flags = _flags_in(invocation)
+    problems: list[str] = []
+    if "--pattern" in flags and "--log" not in flags:
+        problems.append("--pattern without --log")
+    if "--log" in flags and "--pattern" not in flags and not (
+        "--pid" in flags or "--marker" in flags
+    ):
+        problems.append("bare --log without --pattern or --pid/--marker")
+    if not (
+        "--pid" in flags
+        or "--marker" in flags
+        or ("--log" in flags and "--pattern" in flags)
+    ):
+        problems.append("no completion marker")
+    return problems
+
+
+class TestDocumentedWaitInvocations:
+    """Docs lint: every documented wait_for_job.py invocation satisfies the CLI."""
+
+    def _doc_paths(self) -> list[Path]:
+        paths = {
+            *REPO_ROOT.glob("skill/**/SKILL.md"),
+            *REPO_ROOT.glob("docs/dev/*.md"),
+            SHARED_DOC,
+        }
+        return sorted(paths)
+
+    def test_documented_invocations_satisfy_cli_contract(self):
+        offenders = []
+        count = 0
+        for path in self._doc_paths():
+            for invocation in _documented_invocations(_text(path)):
+                if not _flags_in(invocation):
+                    continue  # prose mention, not an invocation
+                count += 1
+                problems = _contract_violations(invocation)
+                if problems:
+                    offenders.append(
+                        f"{path.relative_to(REPO_ROOT)}: {', '.join(problems)} "
+                        f"in {invocation!r}"
+                    )
+        assert count >= 4, f"expected documented invocations, found {count}"
+        assert not offenders, (
+            "documented wait_for_job.py invocations violate the CLI contract:\n"
+            + "\n".join(offenders)
+        )
+
+    def test_bare_log_invocation_is_flagged(self):
+        doc = "Run `wait_for_job.py --log /tmp/job.log --timeout 60` to wait.\n"
+        invocations = [i for i in _documented_invocations(doc) if _flags_in(i)]
+        assert invocations, "extractor found no invocation"
+        assert any(_contract_violations(i) for i in invocations)
+
+    def test_bare_log_in_fenced_block_is_flagged(self):
+        doc = (
+            "```bash\n"
+            "python3 skill/shared/wait_for_job.py \\\n"
+            "  --log /tmp/job.log --timeout 60\n"
+            "```\n"
+        )
+        invocations = [i for i in _documented_invocations(doc) if _flags_in(i)]
+        assert invocations, "extractor found no invocation"
+        assert any(_contract_violations(i) for i in invocations)
+
+    def test_valid_invocations_are_not_flagged(self):
+        doc = (
+            "```bash\n"
+            "python3 wait_for_job.py --pid $PID --log /tmp/job.log --timeout 60\n"
+            "python3 wait_for_job.py --log /tmp/job.log --pattern done --timeout 60\n"
+            "```\n"
+        )
+        invocations = [i for i in _documented_invocations(doc) if _flags_in(i)]
+        assert len(invocations) == 2, invocations
+        assert not any(_contract_violations(i) for i in invocations)

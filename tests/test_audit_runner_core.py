@@ -3011,3 +3011,161 @@ class TestPhase2BudgetAndDiagnostic:
         assert _STALL_TIMEOUT_DEFAULT == 600
         assert _resolve_stall_timeout() == 600
 
+
+
+# ---------------------------------------------------------------------------
+# Headless-safe extension allow-list (SA-0MXXZNOOZ008QT6A — red-first)
+# ---------------------------------------------------------------------------
+#
+# Parent epic SA-0MXXYFQ2A005MPIS: every audit ``pi`` call must load the
+# curated headless-safe extension allow-list via an explicit ``-e`` flag
+# under ``--no-extensions`` — ContextHub's ``local-preference`` extension
+# (``X-Local-Preference`` header injection + admission deferral; registers no
+# ``turn_end`` hook). The audit allow-list carries ONLY that extension: the
+# worktree confinement extension is driven-children-only (parent "Desired
+# change" 1), so the audit ``-e`` set is exactly one pair.
+#
+# These tests were authored BEFORE the implementation (expected-red) and are
+# now live: the ``xfail(strict=True)`` marker was removed when
+# SA-0MXXZO5Y200553MX landed the allow-list (house red-first convention).
+#
+# Resolution contract (mirrors tests/test_implement_drive.py): the
+# ``HERDR_CONTEXTHUB_ROOT`` environment variable names the ContextHub
+# checkout; the extension is
+# ``<root>/packages/tui/extensions/local-preference/index.ts``. When the
+# declared checkout lacks the file, the ``-e`` flag is skipped (logged,
+# fail-open) — the existing isolation flags are preserved either way.
+#
+# Hermetic: ``subprocess.Popen`` is faked, so no live Pi or proxy is ever
+# called; the extension file's existence is all resolution checks.
+
+from unittest import mock as _mock
+
+from audit.scripts import audit_runner as _audit_runner_mod
+
+CONTEXTHUB_ROOT_ENV = "HERDR_CONTEXTHUB_ROOT"
+LOCAL_PREFERENCE_RELATIVE = Path(
+    "packages/tui/extensions/local-preference/index.ts"
+)
+FORBIDDEN_EXTENSION_MARKERS = (
+    "Worklog",
+    "proxy-sse-signals",
+    "leaked-tool-call",
+)
+
+
+def _valid_pi_stream() -> str:
+    """A minimal, valid ``pi --mode json`` response stream."""
+    return json.dumps({
+        "type": "agent_end",
+        "messages": [{"role": "assistant",
+                      "content": '{"verdict": "met", "evidence": "all good"}'}],
+    })
+
+
+def _fake_contexthub_checkout(tmp_path: Path) -> Path:
+    """A fake ContextHub checkout containing the local-preference extension."""
+    root = tmp_path / "ContextHub"
+    extension = root / LOCAL_PREFERENCE_RELATIVE
+    extension.parent.mkdir(parents=True)
+    extension.write_text(
+        "// fake local-preference extension (test fixture)\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _local_preference_path(root: Path) -> Path:
+    """The allow-list extension path resolved under checkout *root*."""
+    return root / LOCAL_PREFERENCE_RELATIVE
+
+
+def _capture_call_pi_cmd(tmp_path: Path) -> list[str]:
+    """Capture the exact argv ``_call_pi`` hands to ``subprocess.Popen``.
+
+    The process is faked (immediate valid JSON stream), so the call returns
+    promptly and nothing is spawned.
+    """
+    process = _mock.MagicMock()
+    process.communicate.return_value = (_valid_pi_stream(), "")
+    with _mock.patch.object(
+        _audit_runner_mod.subprocess, "Popen", return_value=process,
+    ) as popen:
+        result = _audit_runner_mod._call_pi(
+            "test prompt", model="test-model",
+        )
+    assert popen.call_count == 1
+    assert result["verdict"] == "met", result
+    return list(popen.call_args.args[0])
+
+
+def _extension_flag_values(cmd: list[str]) -> list[str]:
+    """The values of every explicit ``-e <path>`` flag pair in *cmd*."""
+    return [
+        cmd[index + 1]
+        for index, token in enumerate(cmd)
+        if token == "-e" and index + 1 < len(cmd)
+    ]
+
+
+class TestHeadlessSafeExtensionAllowlist:
+    """The audit ``pi`` argv carries the allow-list (parent AC1/AC4)."""
+
+    def test_call_pi_loads_the_local_preference_extension(
+        self, tmp_path, monkeypatch,
+    ):
+        """Under ``--no-extensions``, exactly one explicit ``-e`` flag pairs
+        with the resolved local-preference extension path — and no other
+        extension path."""
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        cmd = _capture_call_pi_cmd(tmp_path)
+
+        assert "--no-extensions" in cmd
+        assert _extension_flag_values(cmd) == [
+            str(_local_preference_path(root)),
+        ]
+
+    def test_call_pi_fail_open_without_the_extension(
+        self, tmp_path, monkeypatch,
+    ):
+        """A declared checkout without the extension file skips the ``-e``
+        flag (logged, fail-open) — never a hard failure, and the isolation
+        flags are preserved.
+
+        Live (green today and after the implementation).
+        """
+        empty_root = tmp_path / "no-such-checkout"
+        empty_root.mkdir()
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(empty_root))
+
+        cmd = _capture_call_pi_cmd(tmp_path)
+
+        assert _extension_flag_values(cmd) == []
+        for flag in ("--no-context-files", "--no-skills", "--no-extensions"):
+            assert flag in cmd
+
+    def test_call_pi_keeps_isolation_flags_and_no_forbidden_modules(
+        self, tmp_path, monkeypatch,
+    ):
+        """Regression guard (parent AC2): the context-reduction/isolation
+        flags survive the allow-list work, and no ``turn_end``-registering
+        module (ContextHub ``Worklog`` recovery/leaked-tool-call,
+        ``proxy-sse-signals``) ever appears in the audit command.
+
+        Live (green today and after the implementation).
+        """
+        root = _fake_contexthub_checkout(tmp_path)
+        monkeypatch.setenv(CONTEXTHUB_ROOT_ENV, str(root))
+
+        cmd = _capture_call_pi_cmd(tmp_path)
+
+        for flag in ("--no-context-files", "--no-skills", "--no-extensions"):
+            assert flag in cmd
+        for arg in cmd:
+            for marker in FORBIDDEN_EXTENSION_MARKERS:
+                assert marker not in str(arg), (
+                    f"turn_end-registering module marker {marker!r} must "
+                    f"never ride an audit pi command, found in {arg!r}"
+                )

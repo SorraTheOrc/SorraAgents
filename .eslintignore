@@ -1,0 +1,35 @@
+# Ignore patterns for ESLint < 9 (SA-0MXZNYLAK002R1CF).
+#
+# `eslint.config.js` (the ESLint v9+ flat config) carries the same ignores,
+# but ESLint v6–v8 never reads a flat config — it reads this file. Without
+# these patterns a JavaScript-only ESLint parses TypeScript (and Python,
+# Markdown, YAML, ...) as JavaScript and reports fatal `Parsing error`
+# findings, which the code-quality review files as high-severity defects:
+#   - skill/implement/extensions/worktree_confinement.ts:19 — Unexpected token {
+#   - skill/audit/tests/test_audit_runner_freshness.py:1 — Unexpected token __future__
+#
+# Keep in sync with the `ignores` entry in `eslint.config.js`. TypeScript
+# stays ignored until a TypeScript parser (@typescript-eslint/parser) is
+# installed.
+
+**/*.py
+**/*.pyi
+**/*.md
+**/*.markdown
+**/*.txt
+**/*.json
+**/*.yaml
+**/*.yml
+**/*.sh
+**/*.bash
+**/*.ini
+**/*.cfg
+**/*.toml
+**/*.ts
+**/*.tsx
+node_modules/
+.worklog/
+.git/
+.ruff_cache/
+dist/
+coverage/

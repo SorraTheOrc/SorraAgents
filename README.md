@@ -27,10 +27,14 @@ Criteria are read **table-first** from the worklog `acceptance_criteria` table (
   - [skill/agent-log-review/SKILL.md](skill/agent-log-review/SKILL.md): the **agent-log-review** skill — analyse the latest pi session logs for repeated agent-confusion patterns and auto-file skill-improvement recommendations as work items (hybrid heuristics + one LLM call; see [docs/dev/agent-log-review-skill-reference.md](docs/dev/agent-log-review-skill-reference.md)).
   - [skill/skill-linter/SKILL.md](skill/skill-linter/SKILL.md): the **skill-linter** skill — scan `SKILL.md` and `AGENTS` documents for duplicated content and traceability noise, apply only safe fixes, and schedule a weekly read-only report (see [docs/dev/skill-linter-reference.md](docs/dev/skill-linter-reference.md)).
   - [skill/refactor/SKILL.md](skill/refactor/SKILL.md): the **refactor** skill — automated code-smell detection and remediation with identity-based dedupe, re-verification and twin suppression (see [docs/dev/refactor-skill-reference.md](docs/dev/refactor-skill-reference.md)).
+  - [skill/doc-review/SKILL.md](skill/doc-review/SKILL.md): the **doc-review** skill — staged review of `README.md` and every linked document, rewriting documentation in place or reporting proposed edits (see [docs/dev/doc-review-skill-reference.md](docs/dev/doc-review-skill-reference.md)).
   - [skill/find-related/SKILL.md](skill/find-related/SKILL.md): the **find-related** skill — discover related work for a work item via Worklog search and file inspection, generating an auditable, compact related-work report (see [docs/dev/find-related-skill-reference.md](docs/dev/find-related-skill-reference.md)).
   - [skill/standup/SKILL.md](skill/standup/SKILL.md): the **standup** skill — agent-authored, TTS-friendly standup reports from the Herdr selection list (see [docs/dev/standup-skill-reference.md](docs/dev/standup-skill-reference.md)).
   - [skill/machine-hygiene/SKILL.md](skill/machine-hygiene/SKILL.md): the **machine-hygiene** skill — read-only host pressure diagnosis with approval-gated remediations (see [docs/dev/machine-hygiene-reference.md](docs/dev/machine-hygiene-reference.md)).
+  - [skill/author-command/SKILL.md](skill/author-command/SKILL.md): the **author-command** skill — author a new agent-framework command per project conventions.
+  - [skill/resolve-pr-comments/SKILL.md](skill/resolve-pr-comments/SKILL.md): the **resolve-pr-comments** skill — fetch GitHub PR review comments, propose fixes, and resolve threads after approval.
 - plugins/: local agent framework plugins used by this repository.
+- scripts/: repository maintenance and measurement helpers — [measure_agent_round_trips.py](scripts/measure_agent_round_trips.py) (per-session bash-call and non-bash time measure), [measure_finish_contention.py](scripts/measure_finish_contention.py) (finish lock-contention measure), [merge_pi_agent_config.py](scripts/merge_pi_agent_config.py) (non-destructive tracked pi config merge used by `install_pi.sh`), and other hygiene/install scripts.
 - docs/dev/: development and release process documentation ([release-process.md](docs/dev/release-process.md), [release-tests.md](docs/dev/release-tests.md), [worktree-isolation.md](docs/dev/worktree-isolation.md)). The skill-linter's rule set, report schema, exit codes and cron contract are documented in [skill-linter-reference.md](docs/dev/skill-linter-reference.md); the remaining-SKILL.md reduction (per-file sizes and evidence) is recorded in [skill-md-reduction-remaining-report.md](docs/dev/skill-md-reduction-remaining-report.md). For setting up a new project: [skills-script-paths.md](docs/dev/skills-script-paths.md#initializing-a-new-project-global-install) (global skills install via `scripts/install_pi.sh` — project repos need no `skill/` and must not receive copies of skill scripts). New projects get a project-local `AGENTS.md` reference structure (never a copy of the global file) via `scripts/init_project_agents.py` — see [project-agents-md.md](docs/dev/project-agents-md.md).
 - Workflow.md: high-level workflow for using this repository.
 - package.json: basic metadata used by tooling.
@@ -72,6 +76,20 @@ while only `--type full` (the default) populates the audit-accepted full-suite
 cache entry. See [`skill/test/SKILL.md`](skill/test/SKILL.md),
 [`skill/test_cache.py`](skill/test_cache.py) and
 [`docs/dev/release-tests.md`](docs/dev/release-tests.md).
+
+The full-scope suite runs its resolved commands **concurrently** under the
+existing bounded test-slot semaphore, and the gate cache is keyed **per
+command** by that command's input closure (fail-closed to the whole-tree key
+when a closure cannot be resolved); changes outside a command's closure leave
+its cached verdict reusable while every changed input still re-runs the tests
+that select it. The release gate runs a `--no-cache` true-full-suite backstop
+per release, and identical `packages/shared/dist` builds are reused across
+worktrees through a content-addressed build cache. The dev-push gate can also
+be batched into an opt-in serialised merge queue (`IMPLEMENT_MERGE_QUEUE=1`) so
+one full-suite run lands a whole batch of finished branches; see
+[`docs/dev/merge-queue.md`](docs/dev/merge-queue.md),
+[`docs/dev/test-skill-reference.md`](docs/dev/test-skill-reference.md) and
+[`docs/dev/implement-skill-reference.md`](docs/dev/implement-skill-reference.md).
 
 Suite and build subprocesses run on a **disk-backed `TMPDIR`** (resolved in
 the precedence order documented in
@@ -145,10 +163,12 @@ cleanup and sync `dev` — idempotently for the closure. See
 [docs/dev/release-process.md](docs/dev/release-process.md#partial-release-recovery---finish-release).
 
 Before merging, the release process runs local gates (worklog refs, audit
-readiness, critical items, producer review). Tests are run locally before
-release; there is no CI pipeline. After the gates pass, the script merges
-`dev` into `main`, pushes the result, and records an audit comment in the
-worklog.
+readiness, critical items, producer review, and the documentation gate —
+exit 15, which blocks the merge when a release candidate item's shipped
+capability has no documentation reachable from `README.md`; `--skip-doc-review`
+is an emergency-only bypass). Tests are run locally before release; there is
+no CI pipeline. After the gates pass, the script merges `dev` into `main`,
+pushes the result, and records an audit comment in the worklog.
 
 While a release runs, the ship skill sets a **Code Freeze marker** at
 `.worklog/code-freeze.json` (contract WL-0MSBU4KMA004PKSR). The marker is
@@ -186,7 +206,7 @@ The audit helper supports PR mode in addition to work-item mode:
 
 ## License
 
-See individual files for licenses. Some folders include a LICENSE.txt (for example: [skill/skill-creator/LICENSE.txt](skill/skill-creator/LICENSE.txt)).
+See individual files for licenses. Some folders include a Licence.txt (for example: [skill/skill-creator/LICENSE.txt](skill/skill-creator/LICENSE.txt)).
 
 ---
 If you'd like, I can commit this file, add a short changelog entry, or expand any section into more detailed docs.

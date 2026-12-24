@@ -382,16 +382,22 @@ elif [[ "$DRY_RUN" == "true" ]]; then
   echo "Dry-run: build gate would run the repository build on the merged tree"
 fi
 
-# ── Full-suite gate on the merged dev→main tree (SA-0MVECQUGF0064U81) ──
+# ── Release full-suite backstop on the merged dev→main tree (SA-0MVECQUGF0064U81) ──
 # The dev→main merge is the integration point: assert the merged tree is
 # full green BEFORE the release is made (tag created, branch pushed, PR
 # opened/merged). The release branch push is a feature-branch push, so the
 # pre-push hook skips its test gate — this gate is the only full-suite
 # assertion for the release. It runs AFTER the tree-modifying steps above
 # (version bump, CHANGELOG, derived files) so the asserted tree is exactly
-# the tree that lands on main. Mirrors the pre-push hook's invocation
-# (`--scope full --strict-git-env`); the cached runner makes repeat
-# verification cheap. SHIP_TEST_SKIP=1 bypasses (not recommended).
+# the tree that lands on main.
+#
+# NAMED BACKSTOP (SA-0MXP8JSPC001AAXQ AC4): the per-command cache may serve a
+# command whose input closure is unchanged, so this release gate deliberately
+# runs the **true** full suite with `--no-cache` — every resolved command
+# executes afresh, nothing is served or stored. It runs per release (the
+# release cadence is at least daily) and is the fail-closed backstop proving
+# the unchanged full test set still passes on the shipping dev tip.
+# SHIP_TEST_SKIP=1 bypasses (not recommended).
 #
 # Hang-abort resume (SA-0MWEURY420040OMD): the cached runner keys on
 # command + git state with a 2-hour TTL. A unit-stage hang/abort (exit 124, a
@@ -415,8 +421,8 @@ if [[ "$DRY_RUN" != "true" && "${SHIP_TEST_SKIP:-}" != "1" ]]; then
     echo "  Set SHIP_TEST_SKIP=1 to bypass (not recommended)." >&2
     exit 1
   fi
-  echo "Release gate: running the full suite on the merged dev→main tree (--scope full --strict-git-env)..." >&2
-  if python3 "$TEST_RUNNER" --scope full --strict-git-env 2>&1; then
+  echo "Release gate: running the true full suite (release backstop) on the merged dev→main tree (--scope full --no-cache --strict-git-env)..." >&2
+  if python3 "$TEST_RUNNER" --scope full --strict-git-env --no-cache 2>&1; then
     echo "Release gate: full suite green on the merged tree." >&2
   else
     echo "ERROR: Full test suite failed on the merged dev→main tree — the release is blocked." >&2
@@ -424,7 +430,7 @@ if [[ "$DRY_RUN" != "true" && "${SHIP_TEST_SKIP:-}" != "1" ]]; then
     exit 1
   fi
 elif [[ "$DRY_RUN" == "true" ]]; then
-  echo "Dry-run: full-suite gate would run on the merged tree (--scope full --strict-git-env)"
+  echo "Dry-run: full-suite gate would run on the merged tree (release backstop, --scope full --no-cache --strict-git-env)"
 fi
 
 # ── Create git tag (only on actual release) ───────────────────────

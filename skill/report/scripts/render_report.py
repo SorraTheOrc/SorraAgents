@@ -484,6 +484,42 @@ def _effective_status(skill_name, acceptance_criteria, audit_verdict=None):
 
 # ─── Report rendering ──────────────────────────────────────────────────
 
+#: Level-2 ``## Impact`` heading (the description-level convention required
+#: before ``in_review``). Only an exact level-2 heading matches: a level-3
+#: ``### Impact`` (e.g. in a triage template) or a different heading such as
+#: ``## Impactful changes`` is never extracted.
+_IMPACT_HEADING_RE = re.compile(r"^##\s+Impact\b", re.IGNORECASE)
+#: Any markdown heading — ends the extracted section body.
+_ANY_HEADING_RE = re.compile(r"^#{1,6}\s")
+
+
+def extract_impact_section(description) -> str:
+    """Extract the work item's ``## Impact`` section body from *description*.
+
+    The section runs from the level-2 ``## Impact`` heading to the next
+    heading of any level (or the end of the description). Returns the stripped
+    body text, or ``""`` when the description is missing, carries no level-2
+    ``## Impact`` heading, or the section is empty. Fail-open: any non-string
+    input yields ``""`` without raising, so the report still renders.
+    """
+    if not isinstance(description, str) or not description.strip():
+        return ""
+    lines = description.split("\n")
+    start = None
+    for index, line in enumerate(lines):
+        if _IMPACT_HEADING_RE.match(line.strip()):
+            start = index + 1
+            break
+    if start is None:
+        return ""
+    body = []
+    for line in lines[start:]:
+        if _ANY_HEADING_RE.match(line.strip()):
+            break
+        body.append(line)
+    return "\n".join(body).strip()
+
+
 #: The rendered ``## Producer Actions`` placeholder when nothing is required.
 NONE_NEEDED = "None needed"
 
@@ -671,6 +707,7 @@ def render_report(
     colour: bool | None = None,
     audit_verdict: str | None = None,
     work_item_acceptance_criteria=None,
+    user_facing_changes=None,
 ) -> str:
     """Render the full canonical end-of-session report.
 
@@ -725,6 +762,13 @@ def render_report(
         (SA-0MWY748UW002KTPK). Status is rendered verbatim and is advisory:
         it never affects the session AC table, the pane status or the
         Conclusion. ``None``/empty omits the section entirely.
+    user_facing_changes : str or None
+        Optional text describing what the end user will see (and why) after
+        the work, rendered in a ``## User Facing Changes`` section between the
+        headline and ``## Acceptance Criteria``
+        (SA-0MXHXDBQL009914F). Advisory only: it never affects the session AC
+        table, the pane status or the Conclusion. ``None``/blank omits the
+        section entirely (no empty heading).
 
     Returns
     -------
@@ -761,6 +805,17 @@ def render_report(
     # Headline
     if headline:
         lines.append(headline)
+        lines.append("")
+
+    # User Facing Changes (optional — between headline and AC table)
+    user_facing_text = (
+        "" if user_facing_changes is None
+        else str(user_facing_changes).strip()
+    )
+    if user_facing_text:
+        lines.append("## User Facing Changes")
+        lines.append("")
+        lines.append(user_facing_text)
         lines.append("")
 
     # Acceptance Criteria
@@ -853,6 +908,7 @@ def render_report_from_workitem(
     use_cases=None,
     colour: bool | None = None,
     work_item_acceptance_criteria=None,
+    user_facing_changes=None,
 ) -> str:
     """Convenience wrapper: read metadata from a work-item dict and render.
 
@@ -864,7 +920,16 @@ def render_report_from_workitem(
 
     ``work_item_acceptance_criteria`` is forwarded to :func:`render_report`
     for the advisory work-item AC section (SA-0MWY748UW002KTPK).
+
+    ``user_facing_changes`` is forwarded to :func:`render_report`
+    (SA-0MXHXDBQL009914F). When it is ``None`` the renderer falls back to the
+    work item's level-2 ``## Impact`` section from its description; when
+    neither exists the section is omitted.
     """
+    if user_facing_changes is None:
+        user_facing_changes = extract_impact_section(
+            work_item.get("description")
+        )
     metadata = render_metadata(
         work_item, children=children, audit_result=audit_result,
     )
@@ -886,6 +951,7 @@ def render_report_from_workitem(
         colour=colour,
         audit_verdict=audit_verdict,
         work_item_acceptance_criteria=work_item_acceptance_criteria,
+        user_facing_changes=user_facing_changes,
     )
 
 
@@ -926,6 +992,7 @@ def render_from_wl(
     use_cases=None,
     colour: bool | None = None,
     include_ac_table: bool = False,
+    user_facing_changes=None,
 ) -> str:
     """Fetch work-item data via ``wl show`` and render a report.
 
@@ -936,6 +1003,11 @@ def render_from_wl(
     the advisory ``## Work-Item Acceptance Criteria`` section
     (SA-0MWY748UW002KTPK). The read is fail-open: a reader failure renders no
     section (with a stderr diagnostic) and never breaks the report.
+
+    ``user_facing_changes`` is forwarded to
+    :func:`render_report_from_workitem`; when omitted the fetched work item's
+    ``## Impact`` description section supplies the
+    ``## User Facing Changes`` section (SA-0MXHXDBQL009914F).
     """
     cmd = ["wl", "show", work_item_id, "--json", "--children"]
     try:
@@ -971,6 +1043,7 @@ def render_from_wl(
         use_cases=use_cases,
         colour=colour,
         work_item_acceptance_criteria=work_item_acs,
+        user_facing_changes=user_facing_changes,
     )
 
 
@@ -1125,6 +1198,17 @@ def main():
         ),
     )
     parser.add_argument(
+        "--user-facing-changes",
+        default=None,
+        help=(
+            "What the end user will see (and why) after the work, rendered "
+            "as the advisory '## User Facing Changes' section between the "
+            "headline and the AC table. Omit to fall back to the work "
+            "item's '## Impact' description section; when neither exists "
+            "the section is omitted entirely."
+        ),
+    )
+    parser.add_argument(
         "--no-release-claim",
         action="store_true",
         help=(
@@ -1167,6 +1251,7 @@ def main():
             audit_result=audit_result,
             colour=args.colour,
             work_item_acceptance_criteria=work_item_acs,
+            user_facing_changes=args.user_facing_changes,
         )
         apply_pane_status(
             ac_rows, args.producer_actions, args.notes, no_icons=args.no_icons,
@@ -1189,6 +1274,7 @@ def main():
         use_cases=args.use_cases,
         colour=args.colour,
         include_ac_table=args.ac_table,
+        user_facing_changes=args.user_facing_changes,
     )
     apply_pane_status(
         ac_rows, args.producer_actions, args.notes, no_icons=args.no_icons,

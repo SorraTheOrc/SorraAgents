@@ -45,6 +45,28 @@ def test_extracts_heading_and_bold_section_forms():
     assert extract_key_files_from_description(bold) == ["a/b.py"]
 
 
+def test_bold_marker_under_a_heading_does_not_end_the_list():
+    """A description carrying both heading forms still yields its key files.
+
+    Real work items (e.g. WL-0MXN5KT25005APPB) write ``## Key Files`` followed
+    by the plan writer's ``**Key Files:**`` marker. Treating that marker as a
+    section terminator produced an empty list — "relevance cannot be judged" —
+    for exactly the items whose Key Files matter.
+    """
+    description = (
+        "## Key Files\n\n"
+        "**Key Files:**\n\n"
+        "- `skill/audit/scripts/audit_runner.py` — record the root.\n"
+        "- `skill/audit/tests/test_audit_runner_freshness.py` — cover it.\n"
+        "\n## Deliverables\n- not-a-file.txt\n"
+    )
+
+    assert extract_key_files_from_description(description) == [
+        "skill/audit/scripts/audit_runner.py",
+        "skill/audit/tests/test_audit_runner_freshness.py",
+    ]
+
+
 def test_absent_section_returns_empty_list():
     assert extract_key_files_from_description("") == []
     assert extract_key_files_from_description("## Problem\nnothing here\n") == []

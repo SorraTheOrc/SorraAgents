@@ -81,11 +81,19 @@ the description's Key Files section.
 - When the checkout is dirty and **no** dirty file is relevant, `phase_start`
   proceeds, creates the worktree from `HEAD`, leaves the dirty files untouched,
   records the decision and the exact paths in a work-item comment, and reports
-  `dirty_worktree: false` plus `dirty_worktree_left_behind`.
-- When any dirty file is relevant — or the description has **no** Key Files
-  section, so relevance cannot be judged — the gate keeps the original
-  abort-and-ask behaviour (`dirty_worktree: true`, exit code 2, status reset to
-  `open`).
+  `dirty_worktree: false` plus `dirty_worktree_left_behind` and
+  `left_behind_kind` (`untracked`, `tracked`, `mixed` or `clean`), with a
+  WARNING naming each left-behind path.
+- **Untracked-only** debris (every dirty path is `??`) always proceeds, with or
+  without a `## Key Files` section: an untracked path is never carried into the
+  worktree created from `HEAD`, so it is not an isolation risk
+  (`untracked_only: true`, `left_behind_kind: "untracked"`). Tracked
+  modifications — or a mix containing a tracked modification — keep the
+  conservative gate below.
+- When any **tracked** dirty file is relevant — or the description has **no**
+  Key Files section and the dirt is not untracked-only, so relevance cannot be
+  judged — the gate keeps the original abort-and-ask behaviour
+  (`dirty_worktree: true`, exit code 2, status reset to `open`).
 - The gate is **skipped entirely** when `phase_start` is invoked from inside a
   linked worktree (detected by `_current_checkout_is_linked_worktree()`), e.g.
   resuming a driven child: the dirty files there are the agent's own
@@ -260,6 +268,104 @@ The harness is deterministic: an injected spawner fails ``k`` times with
 ``k + 1`` spawns in the same worktree with ``k`` ``infra-retry`` entries. A
 genuine defect in the same harness costs exactly one spawn and never touches
 the infra budget.
+
+## Headless-safe extension allow-list and local preference (SA-0MXXZO5Y200553MX; docs SA-0MXXZOL01007K5BL)
+
+``--no-extensions`` disables extension *discovery* only — a repeatable
+``-e <path>`` still loads a named extension explicitly. The headless runners
+therefore carry a small, curated **allow-list** of headless-safe extensions
+instead of running bare, so a driven child or audit call can transmit its
+local preference without re-enabling discovery (and without reintroducing
+the ``turn_end`` boundary crash documented above). The single shared
+definition lives in ``skill/shared/headless_extensions.py``; the
+ContextHub-side contract and the rollout notes are in
+[docs/dev/local-preference-rollout.md](local-preference-rollout.md).
+
+### What loads where
+
+| Runner | Explicit ``-e`` flags |
+|---|---|
+| Driven child (``_default_session_spawner``, ``_pane_session_spawner``, the plan child) | the bundled worktree-confinement extension (driven children only) **plus** the resolved ContextHub ``local-preference`` extension |
+| Audit calls (``audit_runner.py::_call_pi``) | the resolved ContextHub ``local-preference`` extension only |
+
+The allow-list entry resolves through ``HERDR_CONTEXTHUB_ROOT`` — the
+environment variable naming the ContextHub checkout that carries
+``packages/tui/extensions/local-preference/index.ts`` (the ``HERDR_BIN_PATH``
+precedent: an env override, never a host-dependent sibling-checkout guess).
+Everything is **fail-open**: when the variable is unset, or the declared
+checkout lacks the extension file, the ``-e`` pair is skipped (logged) and
+the caller's ``--no-extensions`` isolation flags are preserved either way —
+a missing checkout is never a hard failure.
+
+**Forbidden modules:** a module that registers a ``turn_end`` handler (the
+ContextHub ``Worklog`` recovery/leaked-tool-call extensions,
+``proxy-sse-signals``) must never ride a headless child's ``-e`` flags;
+``FORBIDDEN_HEADLESS_EXTENSION_MARKERS`` names them for regression guards.
+
+### HERDR_LOCAL_PREFERENCE propagation
+
+The ContextHub ``local-preference`` extension reads
+``HERDR_LOCAL_PREFERENCE`` (``local-preferred`` | ``remote-ok``) on every
+provider request and injects ``X-Local-Preference`` accordingly. The knob
+reaches children through the deliberate paths only:
+
+- **Pane children:** ``HERDR_LOCAL_PREFERENCE`` is one of
+  ``PANE_CHILD_ENV_KEYS`` — without it ``pane split --env`` could never
+  forward the preference and the allow-list extension would send no header.
+- **Headless children:** ``_child_session_env`` inherits the driving
+  environment (only ``PI_SESSION_ID``/``PI_SESSION_FILE`` are scrubbed), so
+  the knob rides through unchanged.
+- **Audit calls:** ``_call_pi`` inherits the runner's environment.
+
+An unset knob stays unset (fail-open: no header, proxy default
+``remote-ok``); an empty value is never injected; the retired
+``local-only`` value is treated exactly like an absent knob (ContextHub
+contract — no header, no route-log line).
+
+### Expected behaviour: local-preferred versus remote-ok runs
+
+- **``HERDR_LOCAL_PREFERENCE=local-preferred``** — every proxied request
+  carries ``X-Local-Preference: local-preferred``; the proxy logs
+  ``local_preference_resolved preference=local-preferred ... session=<pi
+  session id>`` per request, and the extension appends the route line
+  (``{ at, sessionId, preference, route, ... }``) to
+  ``<cwd>/.worklog/local-route.log``. On local slot contention the bounded
+  admission wait (below) defers the request instead of letting the turn fail
+  with a 429.
+- **Unset (or ``remote-ok``)** — no header (or ``remote-ok``), the proxy
+  treats the session as ``remote-ok``/default, no admission wait occurs and
+  the request path is byte-identical to a headerless session.
+
+### Admission-wait budget accounting
+
+The extension's per-request ``before_provider_request`` admission wait is
+bounded by ``HERDR_LOCAL_ADMISSION_MAX_WAIT_S`` (default **300 s**;
+``resolve_admission_max_wait_seconds`` mirrors the ContextHub knob and
+falls back to the default, with a warning, on an unset/invalid/
+non-positive value). Runners keep their stall/timeout budgets above that
+bound so an admission wait is never misdiagnosed as a stall:
+
+- **Driven children:** the default child budget
+  (``DEFAULT_CHILD_SESSION_TIMEOUT``, 3,600 s) subsumes the bound many times
+  over, so no extra slack is added. A custom ``IMPLEMENT_DRIVE_CHILD_TIMEOUT``
+  **below** the admission bound logs a warning (never clamped) — such a child
+  may be killed while deferring a local refusal.
+- **Audit calls:** when the allow-list extension is actually loaded, the
+  stall-abort threshold is floored to the admission bound; the per-call
+  budgets (1,080 s parent/child screens, 2,400 s deep calls) already subsume
+  it. With no extension loaded the operator's stall threshold is honoured
+  untouched. The wait also removes the 429 provider error the retry budget
+  would otherwise consume attempts on.
+
+### Tests
+
+``tests/test_headless_extensions.py`` (resolution, fail-open on every miss,
+the ``-e`` argv pair, the admission bound), ``tests/test_implement_drive.py``
+(the knob in the pane allow-list, headless propagation, every child env
+path) and ``tests/test_audit_runner_core.py`` (the audit ``-e`` pair, the
+stall floor) pin the contract hermetically;
+``skill/implement/tests/test_drive_child_session.py`` covers the spawner
+argv including the allow-list pair. No live Herdr or proxy is needed.
 
 ## Drive model resolution and fast fail (SA-0MWOVCA0Z006RPIP)
 
@@ -532,6 +638,77 @@ child (read-only `wl show`) immediately before the spawn and classifies it:
   `skip-blocked` path. The human rendering prints
   `⏭ <id> (skipped, no session): <reason>` instead of a session result.
 
+> **Scope note (SA-0MX0JBRKG007ZJ8Z).** The `skip-blocked` verdicts above
+> apply to **ineligible blockers only**. A blocked child whose blocker passes
+> the eligibility gate is auto-implemented instead — for an
+> auto-implemented blocker the pre-spawn re-validation re-confirms eligibility
+> with the `blocked-auto-implement` verdict. See
+> [Auto-implementing blocking work items](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
+
+## Structured operator-action stop on a refused child start (SA-0MX61IYLP007ULP3)
+
+A child `start` that is refused by the dirty-main-checkout guard needs a human
+operator, not a code fix. It is therefore reported as a **structured,
+machine-readable stop** rather than collapsed into a generic `start_failed` or
+`failed_child`, so an automated dispatcher can retry the right thing and a
+producer can see what debris to clear.
+
+**Start report (AC1).** Both the pre-claim guard (`_main_checkout_pre_check`)
+and the deferred post-claim dirty-tree gate add these fields to a refused
+`phase_start` report (`success: false`, `dirty_worktree: true`):
+
+```jsonc
+{
+  "stop_reason": "operator-action-required",
+  "operator_action": {
+    "reason": "no Key Files section in the work item description — cannot judge dirty-file relevance",
+    "paths": ["src/dirty-main-checkout.ts"],
+    "remediation": "Ask the operator how to proceed: commit, stash, revert or abort. Never stash, commit or revert uncommitted changes without explicit permission."
+  }
+}
+```
+
+`paths` carries the offending dirty paths the classifier named
+(`relevant_files` when a `## Key Files` section exists, otherwise all
+`dirty_files`). `remediation` names the operator's choices — commit, stash,
+revert or abort — without performing any of them: the guard stays read-only.
+
+**Parent/drive mapping (AC2/AC3/AC4).** `phase_parent` invokes the child
+`start` subprocess with `parse_on_failure=True`, so a non-zero exit whose
+stdout is a JSON report (the pre-claim refusal exits `2`) returns the parsed
+report instead of the `None` sentinel:
+
+- a parsed report carrying `stop_reason: "operator-action-required"` is
+  forwarded as the top-level `stop_reason` / `operator_action` on the parent
+  report (and then on the `drive` report). `phase_parent` also records a
+  comment on the **parent** epic naming the child, the reason and the
+  offending paths, so the reason survives the background log;
+- `phase_drive` forwards the structured stop and stops the chain without
+  spawning a session or setting `failed_child`;
+- a genuine child failure (no parseable report, or a non-operator refusal)
+  keeps the existing `start_failed` (parent report) / `failed_child` (drive
+  report) shape, so the two are distinguishable in `--json`. All new fields
+  are additive; existing consumers that read `success`, `start_failed` or
+  `failed_child` keep working.
+
+**Continuation past a non-dependency refusal (SA-0MX61J2I200314BB).** One
+refused child `start` does not end the whole chain by itself:
+
+- A refusal whose child gates a (non-terminal) **dependant** stops the chain
+  with `stop_reason: "operator-action-required"` and names the dependants in
+  `blocking_dependants` — never a silent skip. The dependant check reuses the
+  outbound `wl dep list` edges already fetched into `blockers_map`; no new
+  dependency-graph code path is added.
+- A refusal that is **not** attributable to a dependency edge is recorded as
+  a `start-refused` entry (in `children_processed`; also surfaced as
+  `refused_children` on the parent and drive reports) and the parent
+  continues with the next startable sibling. The refusal is only skipped
+  while another child can start: once nothing else is startable the chain
+  stops with the structured `stop_reason` / `operator_action`, so the
+  refusal is never silently dropped.
+- The continuation is bounded: if the same child is refused again in the same
+  invocation the chain stops rather than spinning on it.
+
 ## Spawn-failure evidence: a child that produced nothing is startable again (SA-0MWGZ8NWP009QD8G)
 
 A child whose session died **before writing anything** (spawn error, provider
@@ -565,6 +742,25 @@ excuses a later stray. `phase_start` clears the record (`clear_spawn_failure`)
 when the next session begins, because the evidence describes the *previous*
 session; recording and clearing are both fail-open — the record is diagnostic
 evidence, never a gate.
+
+### Mid-work session deaths (`session-died.json`) (RISE-0MXZYBWG00002MAO)
+
+A session that died **after** producing its own uncommitted WIP — a model
+output-token truncation mid-slice — must never earn the no-work exemption
+above, because it did write. Instead the drive's spawn-time infrastructure
+retry records the mid-work death in the child's worktree as
+`<worktree>/.worklog/session-died.json` (`record_session_died`, written
+instead of the no-work record, never for a `CHILD_CLEAN`/`CHILD_NO_WORK`
+child) and the next `phase_start` clears it
+(`clear_session_died`). `phase_parent` reads that record
+(`read_session_died`) in both the `skip-in-progress` and `implement` branches
+and reports the child on the **implement-next** path instead of routing its
+partial WIP to `finish` — whose red gate would reach `reset-for-retry` and
+discard exactly the work the retry exists to preserve. The record also
+keeps a budget-exhausted child resumable on the next `drive` (its release to
+`open` leaves the WIP in the worktree). Like `spawn-failure.json` it lives
+under `.worklog/`, so it never counts as work, and it is fail-open: a
+missing/unreadable record simply leaves the normal routing unchanged.
 
 ### How the guard reads it
 
@@ -889,8 +1085,7 @@ explicit durable write:
 **Direct terminal writes release too.** `StatusLifecycle.update_status` — the
 shared choke point every skill status write uses — releases any claim whenever
 the transition leaves the active-work status (`in-progress`). A prose-only
-skill (`plan`), the AC-coverage stage advance
-(`tree_coverage._advance_stage`) and a captured-status restore
+skill (`plan`), the intake autoplan advance and a captured-status restore
 (`effort-and-risk`) therefore cannot reintroduce the hold by omitting an
 explicit `assignee=""`. Every non-empty assignee — including the producer
 identity `Map` — is released; `needsProducerReview` is the sole persistent
@@ -1019,7 +1214,8 @@ is preserved: a finished item is never left on a hold.
 `phase_finish` performs, in order (all inside the `StatusLifecycle` window
 until the terminal write):
 
-1. build → changed-scope test gate → commit → dev push (pre-existing)
+1. build → test gate (full scope on a gated dev/main push, changed scope
+   otherwise) → commit → dev push (pre-existing)
 
    The changed-scope gate's node/vitest selection order (group → convention
    mapping → full fallback) and its real-gate proof are documented in
@@ -1027,12 +1223,19 @@ until the terminal write):
    (SA-0MW0LNT970057DM9); the union of every matched group that the gate runs
    is documented in
    [Changed-scope group union in the finish gate](#changed-scope-group-union-in-the-finish-gate-sa-0mvejihig003wth9).
+   A gated push runs the full suite at the gate itself and Step 3b reuses
+   that tree-bound verdict — one suite execution per finish
+   (SA-0MXP8JKL6006U6W8).
 2. local `dev` fast-forward and post-push ancestry assertion (pre-existing)
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
    `not_applicable` permit the transition; `red` / `missing` **refuse** it —
    the item is released to `open`, the failure is routed to triage, and the
-   pushed commit is retained, never reverted (SA-0MVXUSJ2P009T97H AC4)
+   pushed commit is retained, never reverted (SA-0MVXUSJ2P009T97H AC4).
+   Triage classification is decided on the verification **entries** (a `red`
+   entry ⇒ critical blocking `test-failure`; no `red` entry ⇒ high-priority
+   `gate-artefact` attached `discovered-from`), see
+   [triage-routing.md](triage-routing.md)
 4. worktree removal (deferred when the tree is a driven child's cwd or
    `--keep-worktree` was passed — ownership passes to the driver/caller, so
    the deferred cleanup is **not** a remaining lifecycle step)
@@ -1127,6 +1330,41 @@ retained-state comment (nothing was published; the existing start-phase and
 abort records cover it). A `SIGKILL` with no surviving supervisor still cannot
 write: that window is bounded by the stale-claim reaper (above).
 
+## Worktree discovery ownership (SA-0MX3DNVAQ0094JCB)
+
+`_discover_worktree(work_item_id)` returns the requested item's own linked
+worktree or `None` — never another item's tree. `.implement_state.json`'s
+`work_item_id` is the single authoritative ownership record: the directory
+name is not authoritative, the state file is.
+
+- **Owner-checked candidate.** A `cwd` candidate — in either the
+  `cwd/.implement_state.json` branch or the `.worklog/worktrees` cwd branch —
+  is accepted only when it is a registered linked worktree (`.git` is a file)
+  **and** its state file records `work_item_id == <id>`. A mismatched or
+  unreadable state file, or a missing one in the `.worklog/worktrees` branch,
+  is skipped, never returned.
+- **Main-root scan.** After rejecting the `cwd` candidate, discovery scans
+  `.worklog/worktrees/wl-<id>-*` anchored at the **main checkout**
+  (`_get_repo_root()`, falling back to `cwd` for non-git/legacy callers), so a
+  command run from inside a foreign worktree still finds the requested item's
+  own tree in the main checkout.
+- **Deterministic multi-match.** Among several `wl-<id>-*` matches the tree
+  whose state file records `<id>` wins; with no state-file holder the
+  lexicographically first path is returned, deterministically across runs.
+
+The same ownership rule is the single predicate behind cleanup resolution and
+removal: `_resolve_cleanup_worktree` disqualifies a candidate whose state file
+records a different item, and `_remove_finished_worktree` refuses such a tree
+(`retained_other_item: true`, remedy naming the actual owner — the token and
+semantics `phase_cleanup` already uses). When ownership cannot be established
+discovery returns `None` so the caller starts a fresh tree; forward progress
+is never bought at the cost of touching a foreign tree.
+
+Regression coverage (real temporary git repositories and linked worktrees, no
+mocking of `_discover_worktree`, `_get_repo_root`, `read_state` or
+`_is_worktree`):
+`skill/implement/tests/test_implement_worktree_discovery_ownership.py`.
+
 ## Worktree removal ownership (SA-0MVTE8XAJ002IUDR)
 
 Exactly one owner removes a worktree, decided by context. `finish` used to
@@ -1208,9 +1446,14 @@ below) — every deferred caller:
 
 1. the path is known and exists — an absent tree is a reported no-op
    (`already_absent: true`, `removed: false`), so a repeat run is idempotent;
-2. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
+2. a readable `.implement_state.json` must not record a *different* work item
+   — a foreign-owned tree belongs to that item's session, so it is retained
+   (`retained_other_item: true`) with a remedy naming the owner; an absent or
+   unreadable state file is not evidence of a foreign owner and keeps today's
+   behaviour;
+3. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
    never discarded and the tree is retained (`retained_dirty: true`);
-3. `cleanup_worktree_processes` runs first (self-exclusion contract
+4. `cleanup_worktree_processes` runs first (self-exclusion contract
    SA-0MVJC5KNT0044L2B), then `_remove_worktree` with its own repo-root and
    `.git/`-directory safety gates; `remove_state` runs last.
 
@@ -1354,10 +1597,16 @@ and fast fail*.)
    `_reconcile_spawn_failure` proves the child non-terminal and
    `classify_spawn_failure` classifies the spawn reason `infrastructure`
    (`SPAWN_INFRA_REASONS` matches the spawner reason, case-insensitively,
-   against exactly three signatures — `No models match pattern` (an
+   against exactly four signatures — `No models match pattern` (an
    unservable `enabledModels` pattern), `No API key found for` (a missing
-   provider credential) and `finish_reason: error` (a transient
-   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ); a reason
+   provider credential), `finish_reason: error` (a transient
+   `Provider finish_reason: error` — WL-0MWTZEDWG008YMGQ) and
+   `the model reached its output token limit` (a model output-token
+   truncation — Pi's reply was cut off mid-stream because the resolved
+   model's `maxTokens` budget ran out, which a large multi-file slice can
+   hit: raise `maxTokens` for the resolved child-session model in
+   `~/.pi/agent/models.json` or the repo-tracked
+   `.pi-config/agent/models.json` — RISE-0MXZYBWG00002MAO); a reason
    containing `timed out` is deliberately never reclassified, and every
    other reason is the fail-safe `unknown`), the driver
    re-spawns the **same** child in its **same** worktree after the same
@@ -1365,15 +1614,35 @@ and fast fail*.)
    does not re-run `drive` to obtain the retry. That retry records
    `result: "infra-retry"` with `step: "spawn"`,
    the spawner `reason`, the `attempt` number, the extracted `provider`
-   (absent for the provider-stream signature, which names no provider) and
-   a `message` naming the provider and model; it never creates a second
-   worktree, never re-records spawn-failure evidence for an attempt that
-   produced no work, and is charged to the infra budget rather than the
-   `--max-child-sessions` bound. A child reconciled `completed-late` is
-   never retried, and an unclassified spawn failure still hard-stops with
-   `failed_child`. When the budget is spent the stopping message names the
-   provider/model and spells out the remedy (`classify_spawn_failure`
-   carries it).
+   (absent for the provider-stream and truncation signatures, which name no
+   provider) and a `message` naming the provider and model; it never
+   creates a second worktree, never re-records spawn-failure evidence for an
+   attempt that produced no work, and is charged to the infra budget rather
+   than the `--max-child-sessions` bound. A truncation retry re-spawns in
+   place, so the WIP the truncated attempt left in the worktree is preserved
+   (the WIP-discarding reset-for-retry tier below is only reached from a
+   `finishing_failed` path, never from a spawn retry). For a child whose
+   worktree already holds its own WIP the retry records the **mid-work session
+   death** in the worktree (`.worklog/session-died.json`, cleared by the next
+   session's `phase_start`) and the re-run `parent` phase resumes the child on
+   the implement-next path instead of routing the partial WIP to `finish`;
+   without that, `finish` would run its gate on incomplete work and
+   reset-for-retry would discard exactly the WIP the retry preserves. The same
+   record keeps a budget-exhausted child resumable on the next drive. A child
+   reconciled `completed-late` is never retried, and an unclassified spawn
+   failure still hard-stops with `failed_child`. When the budget is spent the
+   stopping message names the resolved child-session model and spells out
+   the remedy (`classify_spawn_failure` carries it).
+
+   **Large slices need a larger output budget.** The truncation signature
+   above is retryable infrastructure, but retrying cannot enlarge a model's
+   budget: if the resolved child-session model declares no `maxTokens`, Pi
+   applies its 16384-token output default and a large multi-file slice can
+   truncate on every attempt until the `--infra-retry-limit` budget is spent.
+   Give the model a larger `maxTokens` in `~/.pi/agent/models.json` (or the
+   repo-tracked `.pi-config/agent/models.json`) before driving a large
+   slice; the budget-exhausted stopping message and the child's retry
+   comment both name the `maxTokens` remedy and the resolved model.
 2. **Bounded retry — `--finish-attempt-limit N`** (default: the
    `--max-child-sessions` value, so the default is one attempt and behaviour
    is unchanged from before this feature). Genuine failing finish executions
@@ -1721,13 +1990,14 @@ configured runner):
 - `IMPLEMENT_TEST_COMMAND` overrides detection entirely (per-repo test
   command, e.g. a Unity test runner invoked via a repo-local script).
 - **Paced execution (SA-0MUKHCO02009EQFG):** every real suite execution
-  triggered by `implement.py` (changed-scope by the finish workflow;
-  full-scope remains supported by the library for fallbacks and direct
-  callers) acquires the shared `"test"` semaphore from the test skill via
-  `paced_runner`, before spawning. Cache hits never invoke the runner and so
-  never consume a slot (parity with `run_tests.py`). The finish workflow
-  itself runs changed-scope only — the full suite is deferred to the
-  dev-push integration gate (SA-0MVECQUGF0064U81). The ceiling and bounded
+  triggered by `implement.py` (changed-scope on an ungated finish, full-scope
+  on a gated dev/main finish — SA-0MXP8JKL6006U6W8; full-scope also remains
+  supported by the library for fallbacks and direct callers) acquires the
+  shared `"test"` semaphore from the test skill via `paced_runner`, before
+  spawning. Cache hits never invoke the runner and so never consume a slot
+  (parity with `run_tests.py`). A gated push's full-suite gate IS the finish
+  gate (Step 3), resolved outside the lock and reused by Step 3b rather than
+  executed twice (SA-0MVECQUGF0064U81, SA-0MXP8JKL6006U6W8). The ceiling and bounded
   wait come from `TEST_MAX_CONCURRENCY` / `TEST_LOCK_TIMEOUT`; on saturation
   the gate returns a clear failed result (logged with an actionable retry
   hint) and stores no cache entry, so a saturated host cannot be
@@ -1928,11 +2198,33 @@ meaningful together, and both are pinned by regression tests.
   `index_unchanged`; `report["steps"]["would_be_commit_assertion"]` records
   the real-index verification (`success`, `tree`, `expected`, `verified`).
 
-**Scope stays changed-only at finish.** The gate runs `scope="changed"` as the
-development-time (pre-commit) gate; the **full** suite is deferred to the
-dev-push integration gate — the pre-push hook's `run_tests.py --scope full`
-and the ship release gate (SA-0MVECQUGF0064U81). The tree-binding contract
-applies to whichever scope the gate runs.
+**Finish gate scope — one suite execution per finish (SA-0MXP8JKL6006U6W8).**
+The gate's scope is selected before it runs (`gate_scope` in
+`phase_finish`, decided by `_prelock_full_suite_expected`):
+
+- A push that will resolve the dev-push full-suite verdict in Step 3b
+  (parent branch in `FULL_SUITE_GATE_BRANCHES`, no `TEST_SCOPE_SKIP` bypass,
+  inside a git work tree — the same conditions as
+  `_prelock_full_suite_skip_reason`) runs the gate with **`scope="full"`**.
+  The full suite is a strict superset of any changed-scope subset and runs on
+  the same would-be-commit tree, so Step 3b then **reuses** that verdict
+  (`reuse_result`) instead of running every command again: each full-suite
+  command executes at most once. `report["suite_execution"]` records the
+  assertion (`each_full_suite_command_executed_at_most_once`), the counted
+  `suite_runs`, the `gate_scope` and whether the pre-lock verdict was reused.
+  Reuse is fail-closed: `_gate_result_bound_to_tree()` accepts a result only
+  when it is a full-scope verdict whose `git_fingerprint` is this tree and
+  whose `tree` is this worktree — and never a `skipped` interactive
+  attempt; otherwise the resolver runs the suite as before.
+- Every other finish (ungated parent branch, explicit bypass, no git work
+  tree) keeps the fast **`scope="changed"`** gate and skips Step 3b — so an
+  ungated finish never runs zero tests.
+
+The **full** suite is still the dev-push integration gate's verdict — the
+pre-push hook's `run_tests.py --scope full` serves the tree-bound cache entry
+the finish gate wrote, and the ship release gate re-runs it on the merged
+dev→main tree (SA-0MVECQUGF0064U81). The tree-binding contract applies to
+either scope.
 
 **Repeat finish (no diff, already pushed) and the full-scope fallback
 (SA-0MW0V9PEP004EJYV).** Re-running `finish` on a clean, fully-committed
@@ -1978,7 +2270,7 @@ Every finish-gate verdict is self-describing. Each entry of
 | `failures` | Structured failures reported by the suite (empty on green). |
 | `skipped` | `true` only when a human chose `skip` in the interactive fix loop. |
 | `tooling` | Suite tooling that ran (`"suite"`, a legacy runner name, or `null`). |
-| `scope` | `"changed"` for the finish gate (the full suite runs at the dev-push gate). |
+| `scope` | `"full"` on a gated dev/main finish (the single execution — Step 3b reuses the verdict) and `"changed"` on an ungated / bypassed finish (SA-0MXP8JKL6006U6W8). |
 | `tree` | Absolute path of the worktree the suite ran in (`.resolve()`d). |
 | `git_fingerprint` | The **would-be-commit tree** SHA (`git write-tree` of the staged temporary index) the verdict is bound to — not the loose working-tree state. `null` outside a git work tree. |
 | `cached` | `true` only when the whole verdict was served from the per-repo test cache. |
@@ -2033,16 +2325,21 @@ the gate found it:
 The work item is reset to `open` on a failed gate (`StatusLifecycle` abort
 semantics), so a red gate never leaves a stranded `in_progress` item.
 
-#### Single-execution guarantee (SA-0MVL2NH1G0094FA2 AC5)
+#### Single-execution guarantee (SA-0MVL2NH1G0094FA2 AC5, SA-0MXP8JKL6006U6W8)
 
 A clean change set costs exactly **one** suite execution per gate verdict:
 
 - `phase_finish` calls `run_gate_suite()` once, then `stage_tested_tree()`, then
-  commits. There is no second, duplicate run of the changed-scope suite. The
-  only **full**-scope run in `finish` is the dev-push gate's verdict, resolved
-  **once** before the main-checkout lock and bound to the would-be-commit tree
-  (SA-0MWFJS3820032YB4) — the push then serves it and does not execute it
-  again.
+  commits. There is no second, duplicate run. On a gated push the gate itself
+  runs `scope="full"` and the pre-lock dev-push verdict (Step 3b) **reuses**
+  that tree-bound result (`reused: true`) instead of running the suite a
+  second time; the pre-push hook then serves the cache entry the gate wrote.
+  `report["suite_execution"]` asserts the invariant
+  (`each_full_suite_command_executed_at_most_once`, `suite_runs`, `gate_scope`,
+  `prelock_reused_gate_verdict`). On an ungated path the changed-scope gate is
+  the single execution. Either way the verdict is bound to the would-be-commit
+  tree and resolved before the main-checkout lock
+  (SA-0MWFJS3820032YB4).
 - A **cache-served** verdict is served, not produced: the suite does not run a
   second time, and the attempt is recorded with `cached: true` plus the served
   entry's metadata so the reuse is visible rather than implicit.
@@ -2326,6 +2623,45 @@ Recovery from the manual-push comment:
 git push origin <branch>:refs/heads/dev
 ```
 
+### Dev-push child lifetime (SA-0MX4SKIZG003082B)
+
+`start_new_session=True` keeps the push tree killable on timeout, but a
+detached child must never outlive its `finish`. On 2026-11-20 a `finish` that
+exited left its `git push origin <branch>:refs/heads/dev` child orphaned to
+PID 1, running the pre-push `run_tests.py --scope full` against the worktree
+and contributing a false `reason: infrastructure` red gate.
+
+`git_push_to_dev()` therefore registers the push child in
+`_live_push_children` for the window in which it is in flight;
+`_terminate_push_child()` / `_terminate_live_push_children()` kill the child's
+process group (SIGKILL) and reap it, always unregistering the handle. The
+sweep runs on every exit path:
+
+- in `git_push_to_dev()` when `communicate()` returns (the child has exited
+  and been reaped), on a timeout (`PushTimeoutError`), and on any other
+  exception raised while the child is in flight;
+- in `phase_finish()`'s `finally`, covering success, classified aborts and
+  unexpected exceptions;
+- in `_handle_signal_cleanup()` (SIGINT/SIGTERM), before any worktree
+  teardown;
+- at interpreter exit (`atexit`).
+
+Python-level sweeps cannot run when `finish` is killed with SIGKILL, so the
+push child is additionally bound to its parent at the kernel level: its
+`preexec_fn` arms `PR_SET_PDEATHSIG(SIGKILL)` (Linux; a parent-death signal is
+cleared across `fork`) and forks a small guardian into the push child's
+session. When `git push` dies — including via that parent-death signal — the
+guardian kills the push's process group, so the pre-push hook's `run_tests.py`
+tree cannot keep running the full suite against a `finish` that is gone. A
+`finish` that dies before the signal is armed is caught by an explicit
+`getppid()` check, and the guardian polls `getppid()` as a portable fallback.
+
+Everything else about the push is unchanged: the pre-push full-suite gate,
+the push timeout, post-push verification and the lost-race
+rebuild-before-retry path behave as before, and the pre-push hook itself is
+not modified. Pinned by
+`skill/implement/tests/test_finish_push_child_lifetime.py`.
+
 ### Push transport retry (SA-0MVSJX5HS002DJHI AC4, SA-0MW22SEMV00230O5 AC1)
 
 A transient transport close — `Connection to <host> closed by remote host`,
@@ -2385,6 +2721,22 @@ by `phase_drive`; the leaf was not):
   with an actionable message and never forces or silently mutates the worktree.
   Exhaustion records `reason: non_fast_forward` with `retries`/`budget` on the
   push step and posts a comment with the manual recovery commands.
+- **The rebased hash propagates through repeated advances (SA-0MX3CWNY70067LC4,
+  fix SA-0MX3CWJ90001KH2O).** A repeated concurrent `dev` advance during
+  rebase-and-retry never aborts the loop as `subject_mismatch`: when a
+  *recovery retry* push is itself rejected as non-fast-forward, the rebase has
+  already rewritten the worktree's `HEAD`, so the stale pre-rebase hash would
+  fail the next round's subject guard. Instead,
+  `_recover_non_fast_forward_push` re-raises `PushNonFastForwardError` carrying
+  the rebased HEAD in `rebased_commit`, and `phase_finish` advances its
+  `commit_hash` to that hash (falling back to the worktree `HEAD`) before the
+  next round's subject guard, push and report. `subject_mismatch` therefore
+  remains reserved for a worktree that genuinely does not hold the pushed
+  commit (missing, detached, or holding a different commit) — never for a
+  legitimate rebase round. Regression tests:
+  `test_recovery_rejection_carries_the_rebased_commit_on_the_raised_error` and
+  `test_phase_finish_advances_commit_hash_from_a_recovery_rejection` in
+  `skill/implement/tests/test_finish_push_robustness.py`.
 - **Already-landed short-circuit (AC3/AC5).** Before the push, `finish` asks
   `_commit_is_on_origin_dev` — a **remote-verified** ancestry query that
   fetches `origin` first, never trusting a stale remote-tracking ref. When
@@ -2612,6 +2964,7 @@ attributable to the item (SA-0MW98UNVB0085LFA AC1):
 | a commit was created | — | Fast-forward, push, ancestry assertions, terminal write (unchanged) |
 | clean tree, no new commit, an **attributable commit ahead of `origin/<parent_branch>`** | — | **Prior-run attribution**: the existing commit is named in the report, the completion comment and the retained-state interruption record, then fast-forwarded, pushed and finalised exactly like a fresh commit |
 | clean tree, no commit | `--verification-only` **or** `verification_only` in the state file | Verification-only finalisation: no-op push, terminal write; report and completion comment say “no changes / no commit” and never name a hash |
+| clean tree, no new commit, an **attributable commit already on `origin/<parent_branch>`** whose tree carries a green tree-keyed full-suite verdict | — | **Post-rebase convergence** (`already_pushed_rebase_recovery`, WL-0MXWTSNRC000TWB6): the published commit is named in the report and completion comment, the push step short-circuits `already_pushed` (no re-push) and the item is finalised |
 | clean tree, no commit, no attributable commit | neither | **Refused**: `success: false`, `steps.commit.reason = "no_commit_no_signal"`, no push, no terminal write, no completion comment; the item is released to `open` and the retained worktree is named with the exact opt-in |
 
 **Interrupted-push re-run (SA-0MW98UNVB0085LFA).** A finish interrupted during
@@ -2627,6 +2980,29 @@ another item is not attributed and a genuinely work-less worktree is still
 refused (`no_commit_no_signal`). The refusal wording states that no commit is
 attributable to the item — it never falsely claims “nothing was committed or
 pushed”.
+
+**Already-pushed re-run (WL-0MXWTSNRC000TWB6).** When a dev-push is rejected as
+non-fast-forward, `finish` rebases and retries; the post-push verification is
+keyed on the pushed commit's tree, so a rebased tree has no cached verdict and
+the run refuses `push_landed_but_unverified` while the commit stays on
+`origin/dev`. Once the pushed tree has a green tree-keyed full-suite cache
+entry (`run_tests.py --scope full --type full --gate-commit <sha>`), re-running
+`finish` converges instead of refusing `no_commit_no_signal`: the commit is no
+longer *ahead* of `origin/<parent_branch>`, so
+`_already_pushed_commit_convergence` finds the newest commit reachable from
+`HEAD` whose message references the item, remote-verifies it as an ancestor of
+`origin/<parent_branch>` and requires a **green tree-keyed** full-suite verdict
+for its tree (`_pushed_tree_green_verdict_present`). The lookup is over the
+worktree's branch history, so the attributable commit may be the tip of
+`origin/<parent_branch>` **or an ancestor behind a tip that has since
+advanced** — both converge as `already_pushed` naming the commit hash. It is
+evidence-gated: a published commit with no green tree-keyed entry still
+refuses, and a worktree with no attributable commit anywhere is still refused.
+
+Regression pin: `skill/implement/tests/test_finish_already_pushed_convergence.py`
+covers the tip-of-origin case and the behind-the-tip case (dev advanced past
+the item's published commit), the missing-verdict refusal and the work-less
+refusal.
 
 `start <id> --verification-only` records the flag in
 `.implement_state.json` (the single source of truth `drive` also reads);
@@ -3112,12 +3488,29 @@ covered by one guard, not six. A refusal is JSON when `--json` is passed
 error otherwise, and it returns non-zero without claiming an assignee, writing
 a worktree or commenting on the item.
 
-One path-classification rule (`_confinement_verdict`): a path is allowed **iff**
-the git working-tree root containing it (`git rev-parse --show-toplevel`
-through `_checkout_root_for`) is exactly the declared worktree. That single
-comparison covers the main checkout, a sibling item's linked worktree and an
-unrelated repository — there is no second classification scheme, and it reuses
-`_get_repo_root` / `_is_worktree` / the linked-worktree helpers.
+One path-classification rule (`_confinement_verdict`): a path is allowed when
+**either**
+
+1. the git working-tree root containing it (`git rev-parse --show-toplevel`
+   through `_checkout_root_for`) is exactly the declared worktree — that single
+   comparison covers the main checkout, a sibling item's linked worktree and an
+   unrelated repository — **or**
+2. the path lies under `<declared>/<submodule-path>` for a submodule declared
+   in the **declared worktree's** `.gitmodules`
+   (`iter_declared_submodule_paths` + `enclosing_submodule_path` from
+   `shared.worktree_deps`) **and** that inner root is a real submodule checkout:
+   its git dir resolves inside the worktree's git dir
+   (`_is_worktree_submodule_checkout`). The worktree's own `.gitmodules` is
+   read (a worktree carries its own checked-out copy), so a branch that
+   introduces a submodule is honoured; the allowance fails closed — an
+   undeclared nested checkout, a missing/unreadable `.gitmodules` and an inner
+   git dir outside the worktree's git dir all refuse.
+
+There is no second classification scheme: the submodule allowance extends the
+same verdict, and it is the only place a nested checkout is accepted. A refusal
+classifies `is_main_checkout` by comparing against the **true main checkout
+root** (`_get_repo_root(declared)` via `--git-common-dir`), never the nearest
+toplevel, so a nested submodule is never mislabelled "the main checkout".
 
 ### The declaration (`_declared_worktree`)
 
@@ -3140,8 +3533,11 @@ with an actionable message instead of silently disabling the guard:
 python3 skill/implement/scripts/implement.py confinement-check [--path <target>]
 ```
 
-Always prints JSON `{allowed, worktree, cwd, checkout_root, repo_root, reason}`
-and exits `1` when the resolved path is outside the declared worktree. It is
+Always prints JSON `{allowed, worktree, code_root, cwd, checkout_root, repo_root, submodule_path, reason}`
+(`code_root` echoes `IMPLEMENT_CODE_ROOT`, or `null` when unset; `repo_root` is
+the true main checkout root derived from the declared worktree; `submodule_path`
+is the enclosing declared submodule path, or `null` when none matched) and
+exits `1` when the resolved path is outside the declared worktree. It is
 exempt from the chokepoint (it *is* the policy query, so it must be able to
 report a refusal) and is the entry point a follow-on pre-edit extension calls
 to judge a write target **before** the write: a not-yet-created path resolves
@@ -3699,6 +4095,26 @@ template) still copies any entries the fresh worktree cache holds that the
 main checkout's cache lacks; with the unified namespace that copy is a no-op
 for linked worktrees but remains harmless for other layouts.
 
+## Batched dev-push gate: opt-in merge queue (SA-0MXP8JZKW001CBSW)
+
+The default dev-push gate runs one full-suite verification per pushed item. An
+opt-in serialised merge queue
+([`docs/dev/merge-queue.md`](merge-queue.md)) batches the gate instead: with
+`IMPLEMENT_MERGE_QUEUE=1`, `finish` commits the item and enqueues its branch in
+`.worklog/merge-queue.json` instead of pushing to `dev`, and the lander
+(`skill/implement/scripts/merge_queue.py drain`) merges the queued commits onto
+`origin/dev` in deterministic order (arrival time, then item id), runs the full
+suite **once** against the merged result, asserts the gated tree hash equals
+the landed tree hash, pushes the merged commit, and then marks every landed
+item `in_review` with a comment recording the batch id, gated/landed tree and
+gate-run count. On a red batch the failing item is identified by deterministic
+prefix replay/bisect and only that item is reset to `open`; the remaining items
+are re-merged, re-gated and landed. A tree mismatch fails closed: nothing is
+marked `in_review` and the entries stay queued. The same full-suite commands,
+assertions and gate verdict apply — only the number of gate runs per landing
+batch changes. Regression pins: `skill/implement/tests/test_merge_queue.py`;
+design and operator decision: `docs/dev/merge-queue.md`.
+
 ## A lost push race does not re-run the full suite (SA-0MWFJS9OL001ZTTC)
 
 `dev` is a shared ref, so concurrent finishes lose the non-fast-forward race
@@ -3745,6 +4161,35 @@ What makes the reuse *evidence* rather than a guess:
   `_resolve_post_push_verification` (which refuses the terminal transition on
   `missing`) and `_full_suite_cache_present` (executed-vs-cached
   classification) accept a change-set-served push instead of misreporting it.
+  The push's `gate_evidence` also carries the entry's provenance —
+  `fingerprint_kind`, `verdict_origin`, `measured_tree` and the recorded
+  `change_set_base_commit` / `change_set_base_tree` / `change_set_target_tree`
+  — so a recovered rebase records which trees its reused verdict was measured
+  between (SA-0MXP8JWJN002T3XA AC1).
+
+**The reuse proof is fail-closed (SA-0MXP8JWJN002T3XA).** A matching patch
+key is necessary but not sufficient; before serving the change-set verdict (or
+its tree mirror) `test_cache.change_set_reuse_refusal()` proves:
+
+- the verdict's **recorded base commit** (`change_set_base_commit`) is an
+  **ancestor of the pushed commit** (`git merge-base --is-ancestor`) — a
+  rewritten or unrelated history never inherits a verdict;
+- the **pushed tree covers the recorded change set** (identical patch
+  fingerprint and paths) — a pushed tree that differs from the measured change
+  set is refused;
+- when the pushed tree **differs from the measured tree** (the rebased case),
+  every incoming commit between the recorded base and the current base has a
+  **recorded green full-suite gate verdict measured on its own tree** — only
+  commits gated green on dev count as already-verified. A missing verdict, a
+  red verdict, or a reuse mirror measured on another tree does not count.
+
+Anything unprovable is a miss and the suite executes. A tree-keyed mirror
+(`verdict_origin="change_set_reuse"`) is inherited evidence, not a direct
+measurement: it is re-verified by the same proof on every read, and
+`_resolve_post_push_verification` refuses a mirror whose proof no longer
+holds (reported as `missing`, never green). Per-command closure reuse
+(`fingerprint_kind="command_closure"`) is a separate, content-addressed proof
+for one command's inputs and is not gated on the incoming-commit range.
 
 Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `test_run_cached_serves_a_change_set_verdict_after_a_rebase`,
@@ -3753,7 +4198,14 @@ Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `tests/test_pre_push_gate_reuse.py`
 (`test_rebased_push_is_served_from_the_change_set_verdict`,
 `test_rebased_push_with_a_content_change_still_executes`,
-`test_post_push_verification_accepts_a_change_set_served_push`).
+`test_post_push_verification_accepts_a_change_set_served_push`,
+`test_change_set_reuse_refused_when_recorded_base_is_not_an_ancestor`,
+`test_change_set_reuse_refusal_names_every_fail_closed_reason`,
+`test_tree_mirror_is_reverified_and_refused_when_its_base_is_not_ancestor`,
+`test_unverified_incoming_dev_commit_refuses_change_set_reuse`,
+`test_red_incoming_verdict_does_not_count_as_gated_green`,
+`test_incoming_verdict_measured_on_another_tree_does_not_count`,
+`test_post_push_verification_refuses_a_change_set_verdict_whose_base_is_not_ancestor`).
 
 **The change-set reuse only hides the *cost*, never the *build staleness***
 (SA-0MWMRHW01009Q22Q). When the change-set fingerprint **also** differs — the
@@ -4416,8 +4868,15 @@ remedy, so an operator running `drive` in a terminal sees the same facts a
 ### Environment isolation
 
 The pane child receives the environment built by `_child_session_env`:
-`IMPLEMENT_DRIVE_ACTIVE=1`, `IMPLEMENT_WORKTREE_PATH` and — when present — the
-per-child lock token. Only those markers are forwarded through `pane split
+`IMPLEMENT_DRIVE_ACTIVE=1`, `IMPLEMENT_WORKTREE_PATH`, `WL_WORKLOG_DIR` (the
+child's resolved owning store — see
+[worktree-isolation](worktree-isolation.md#store-resolution-for-a-driven-child))
+and — when present — the per-child lock token. `HERDR_LOCAL_PREFERENCE` is
+also on the allow-list (`PANE_CHILD_ENV_KEYS`), so a local-preferred driving
+pane forwards its preference to the pane child and the allow-list extension
+sends the header (see *Headless-safe extension allow-list and local
+preference*). Only those markers are
+forwarded through `pane split
 --env` (an allow-list: the whole inherited environment never enters the
 recorded argv, so secrets cannot leak there). `PI_SESSION_ID` and
 `PI_SESSION_FILE` are removed by `_child_session_env` and never re-injected.
@@ -4425,6 +4884,18 @@ Because `herdr agent start` has no unset-environment option, the same scrubbed
 environment is handed to the herdr CLI process itself — the `env -u
 PI_SESSION_ID -u PI_SESSION_FILE` equivalent — so the launched TUI cannot
 inherit the driving session's identity from this process either.
+
+`WL_WORKLOG_DIR` is session-scoped: the driven child keeps the pointer for its
+own `wl` store resolution, but the test subprocesses its dev-push full-suite
+gate spawns do **not** inherit it. `wl` honours the pointer over cwd-based
+discovery, so the inherited value would redirect fresh-repo/temp-project
+fixtures (e.g. `skill/intake/tests/test_intake_fresh_repo_e2e.py`) at the host
+project's store and false-red the gate (~8 failures, SA-0MXPLVKQA000GLNA).
+The runner's `subprocess_env_with_scrubbed_overrides()` (behind
+`_suite_command_env()`) therefore scrubs `WL_WORKLOG_DIR` through
+`shared.store_pointer_env.scrub_store_pointers()` — the scrub touches only the
+test subprocess environment; the child session's own environment keeps the
+variable.
 
 ### Focus
 
@@ -4631,7 +5102,9 @@ release, batch job), follow this pattern:
    heartbeat at least once per poll interval (tailable in a herdr pane), and
    returns **as soon as** the job's completion marker appears (process exit /
    checkpoint ``--marker`` / ``--log``+``--pattern``), never after a fixed
-   sleep. With ``HERDR_SOCKET_PATH``/``HERDR_PANE_ID`` set it reports
+   sleep. ``--log`` without a paired ``--pattern`` only tails output and needs
+   ``--pid`` or ``--marker`` for completion; a bare ``--log`` is a usage error.
+   With ``HERDR_SOCKET_PATH``/``HERDR_PANE_ID`` set it reports
    ``working``/``blocked`` to the herdr sidebar (silently optional). A
    ``herdr_status`` startup line shows whether sidebar reporting is enabled
    (and for which pane), so an operator can see at a glance why a sidebar is
@@ -5127,6 +5600,30 @@ actionable diagnostic naming `npm run build:shared` and the resolved
 `shared_build`) — never a cascade of import errors. Regression pins:
 `skill/implement/tests/test_worktree_shared_build.py`.
 
+**Content-addressed build cache shared across worktrees (SA-0MXP8JP250008CSV).**
+Because every worktree rebuilds its own gitignored `packages/shared/dist` at
+`start`, at `finish` and again after a recovery rebase, identical trees paid
+for the same cold build repeatedly. `skill/build_cache.py` stores that output
+under a key hashed from the package **inputs** — `packages/shared/src/**`
+contents, the repository lockfile(s), the build config (root and shared
+`package.json` plus every `tsconfig*.json`), and the toolchain version (`node`,
+`npm`, installed `typescript`) — in the repository's shared namespace
+(`<main>/.worklog/build-cache` for linked worktrees, else
+`<git-common-dir>/build-cache`, else a checkout-local `.build-cache`), mirroring
+`test_cache.cache_dir`. Both `run_build` and `_ensure_shared_build` consult it:
+a hit restores `packages/shared/dist` into the worktree and returns
+`skipped: true` with `reason: "build_cache_hit"` and `cache_key` (start reports
+action `cache_hit`), and the `build` timing phase is entered only when a real
+build runs, so a cache hit leaves the finish Timing Report's build phase
+absent. A hit is served only when the recomputed key equals the entry's key and
+the entry passes full manifest validation (no missing/extra/tampered file);
+missing, partial, corrupt or unresolvable inputs (including an unavailable
+toolchain) fall back to a real build — fail-closed. Writers assemble entries
+in a private `.publish.*` temp directory and publish atomically, so concurrent
+same-key writers never corrupt an entry. The `built_tree`/`churn` reporting and
+the post-rebase/freshness-guard rebuild path are unchanged. Regression pins:
+`skill/implement/tests/test_build_cache_reuse.py`.
+
 See [AGENTS_GLOBAL](../../AGENTS_GLOBAL.md#implement-the-work-item).
 
 ### Relocated: Submodule bootstrap ordering (SA-0MVTOR53E003IIEQ)
@@ -5424,7 +5921,10 @@ Scope of the gate: **same-project** edges (the same id prefix, e.g. `SA-` on
 — that is the SA-0MSQBM2FK005NW1T assumption, clarified here: it covers
 *cross-project* edges only, **not** same-project edges recorded on the invoked
 parent itself. A child blocked by a same-project item outside the epic is
-reported as `blocked` (in `blocked_children`) and is not started; `phase_start`
+reported as `blocked` (in `blocked_children`) and is not started — **unless
+the outside blocker is eligible for auto-implementation**, in which case it is
+auto-implemented first
+([below](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z)); `phase_start`
 refuses the equivalent leaf case with the blocker list, before the claim, so no
 orphaned `in_progress` item and no worktree are left behind. A child whose own
 `status` is `blocked` is additionally re-validated against its `Blocked by …`
@@ -5479,6 +5979,12 @@ instead of being treated as startable or honoured forever.
   the report-level fields above, and its message names the blocking ids. If a
   parent report ever offered a `skip-blocked` child as `next_child`, the drive
   loop refuses to spawn it (no lock, no session) and stops.
+
+> **Ineligible blockers only (SA-0MX0JBRKG007ZJ8Z).** The `skip-blocked` /
+> `blocked_children` vocabulary above is retained for genuinely **ineligible**
+> blockers (and for the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out); an eligible
+> outside blocker is auto-implemented before the child. See
+> [Auto-implementing blocking work items](#auto-implementing-blocking-work-items-sa-0mx0jbrkg007zj8z).
 
 **Single-pass, subprocess-isolated orchestration.** Every child's start and
 finish runs through `_invoke_implement` — a **separate `implement.py`
@@ -5664,7 +6170,171 @@ parent itself gets no worktree.
   - External constraints prevent complete tests → harnesses/mocks/placeholders,
     documented; follow project style; comment on significant decisions.
   - Discovered additional work → `wl create "<title>" --deps discovered-from:<work-item-id> --json`
-- Once all ACs are met: **build** (no errors); **validate via the [test skill](../../skill/test/SKILL.md) — the loop is scope-aware (SA-0MT6BYQHB008DOGC)**: `implement.py finish` runs a **changed-scope** validation (only the tests affected by this change — fast iteration). No full suite runs here: it is **deferred to the dev-push integration gate**, where the **pre-push hook enforces the full suite** (`--scope full`) on the push to `dev`, and the **ship release gate** re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81). The changed-scope execution delegates to the test skill's canonical `guarded_run_all` (the single source of truth for the outer live-repo guard, SA-0MUH1MJL6003767Q), so a green gate always implies the checkout was verified for mutation regardless of which entry point ran it. `run_tests.py` execution must go through the test-skill runner (`/skill:test`, `run_tests.py --scope full`): only the test-skill runner records runs in the per-repo test cache (keyed by git state + scope, 2h TTL) that the audit skill reads read-only via `query_cached()` to auto-verify execution-dependent ACs — an ad-hoc run (`npx vitest run`, `pytest`, …) is invisible to the audit, so the audit either auto-executes the suite itself on a cache miss (F3, SA-0MSTN5KRF0097TVP) or the operator attests with `--green-run HEAD` (it never hard-blocks — F4, SA-0MSTN8CWM003AAU9). If a gate reports full-suite failures: triage helper (`python3 $(skill_path triage)/scripts/check_or_create.py '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...", "parent_work_item_id":"<this-work-item-id>"}'`); implement returned critical issues, re-run until green. Update docs (except `CHANGELOG.md`); summarize changes.
+- Once all ACs are met: **build** (no errors); **validate via the [test skill](../../skill/test/SKILL.md) — the loop is scope-aware (SA-0MT6BYQHB008DOGC)**: `implement.py finish`'s test gate runs **full scope** on a gated `dev`/`main` push — the single suite execution for the finish, whose tree-bound verdict Step 3b reuses (SA-0MXP8JKL6006U6W8) — and **changed scope** otherwise (ungated parent branch or explicit bypass; fast iteration). The **pre-push hook enforces the full suite** (`--scope full`) on the push to `dev` (serving the finish gate's cached tree-bound verdict), and the **ship release gate** re-runs it on the merged dev→main tree (SA-0MVECQUGF0064U81). The suite execution delegates to the test skill's canonical `guarded_run_all` (the single source of truth for the outer live-repo guard, SA-0MUH1MJL6003767Q), so a green gate always implies the checkout was verified for mutation regardless of which entry point ran it. `run_tests.py` execution must go through the test-skill runner (`/skill:test`, `run_tests.py --scope full`): only the test-skill runner records runs in the per-repo test cache (keyed by git state + scope, 2h TTL) that the audit skill reads read-only via `query_cached()` to auto-verify execution-dependent ACs — an ad-hoc run (`npx vitest run`, `pytest`, …) is invisible to the audit, so the audit either auto-executes the suite itself on a cache miss (F3, SA-0MSTN5KRF0097TVP) or the operator attests with `--green-run HEAD` (it never hard-blocks — F4, SA-0MSTN8CWM003AAU9). If a gate reports full-suite failures: triage helper (`python3 $(skill_path triage)/scripts/check_or_create.py '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...", "parent_work_item_id":"<this-work-item-id>"}'`); implement returned critical issues, re-run until green. Update docs (except `CHANGELOG.md`); summarize changes.
+
+## Auto-implementing blocking work items (SA-0MX0JBRKG007ZJ8Z)
+
+When an implement effort is asked to implement item X and X is blocked by a
+non-terminal item B in the **same repository**, the orchestration implements B
+first — recursively applying the same rule to B's own blockers — and then
+resumes X, with no separate operator command. The behaviour is identical at
+every entry point (plain leaf `implement.py start`, `implement.py parent`,
+`implement.py drive`, including driven child sessions), because every entry
+point inherits one shared, read-only engine: `auto_implement_eligible()` (the
+eligibility gate) plus `build_auto_implement_plan()` (the recursion driver).
+
+### Recursion rule
+
+- **Depth-first, then inline resume (V5, parent AC1).** The target's live,
+  non-terminal blockers are walked depth-first along dependency edges
+  (blockers before dependants); the innermost eligible blocker is implemented
+  **to a terminal stage** in the same invocation — plan gate when needed,
+  `start` subprocess, then its own implementer session
+  (`_complete_auto_blocker` → `_run_auto_blocker_session`, the drive transport)
+  — and the walked item then resumes with **no separate operator command**.
+  A leaf `start <target>` re-validates the outbound gate and claims/sets up the
+  target in the same call; `implement.py parent` re-runs its pass so the held
+  child starts (or the parent advances) in the same call.
+- **Deterministic order.** Siblings are ordered by **dependency-edge order
+  first** (the order the blockers are declared — `wl dep list` order, then the
+  prose `Blocked by` ids), then **priority** (critical → high → medium → low),
+  then creation time, then id (`_auto_blocker_order_key`). The declaration
+  order is the primary key: a sibling declared first is walked first even when
+  a later sibling has a higher priority; the remaining keys break ties and keep
+  the order total, so the same effort replays identically.
+- **Bounded.** The walk stops with a machine-readable limit error beyond
+  `DEFAULT_MAX_AUTO_BLOCKER_DEPTH` (`max_depth`, default 8) and
+  `DEFAULT_MAX_AUTO_BLOCKER_VISITS` (`max_visits`, default 32) — exceeding a
+  bound is `blocked_auto_implement` (`max-depth` / `max-visits`), never a loop.
+- **Cycle-safe.** A dependency cycle stops the walk with `cycle_detected` (the
+  cycle path) and `blocked_auto_implement` reason `dependency-cycle`.
+- **Ineligible blockers stop the walk.** A blocker that fails the eligibility
+  gate — a scheduling hold, a producer-review flag, a soft-deleted item
+  (`status: deleted` or `deletedBy` set), a cross-repo `Blocked by …` prose
+  blocker, a Code Freeze, an unresolvable id — is never silently skipped: the
+  walk stops with `blocked_auto_implement` (`id` + `reason`). Only a genuinely
+  finished blocker (`completed`/`done`/`in_review`) is skipped, because it is
+  no longer work to do. Cross-project **dependency edges** stay coordination
+  notes (reported, never auto-implemented and never gating).
+- **Plan gate.** A blocker whose `stage` is not `plan_complete` runs the plan
+  skill first; a planning failure stops the recursion with a machine-readable
+  `blocked_auto_implement` (`plan-failed`) rather than guessing.
+- **Read-only engine.** `build_auto_implement_plan` never claims, creates a
+  worktree or changes a status — it returns ordered decisions that the entry
+  points execute through `StatusLifecycle`, the per-child lock and worktree
+  isolation.
+
+### Eligibility gate
+
+A blocker is auto-implemented only when it is **eligible**
+(`auto_implement_eligible`):
+
+- **non-terminal** — not `completed`/`done`/`in_review`, and not soft-deleted;
+- not flagged `needsProducerReview` (a producer-review hold);
+- not held by a non-empty **assignee** belonging to another agent (a
+  scheduling hold — the acting agent's own claim is not a hold);
+- in the **same repository** as the target (same work-item id prefix;
+  cross-project dependency edges are coordination notes, never
+  auto-implemented, while cross-repo `Blocked by …` prose fails closed);
+- permitted by the Code Freeze marker.
+
+Anything undeterminable fails closed with a machine-readable reason. An
+ineligible blocker is never a silent skip: the leaf report carries
+`blocked_auto_implement` naming the blocker id and the reason, and
+`parent`/`drive` fall back to the retained `skip-blocked` /
+`blocked_children` vocabulary for it (see *Blocked-child re-validation* and
+*Verdict rules* above).
+
+### Machine-readable vocabulary
+
+The `--json` reports of every entry point share the same result vocabulary:
+
+| Token | Meaning |
+|---|---|
+| `auto_implemented` | The ordered list of blockers the recursion planned/started, each with its `outcome` (`started` / `planned` / `pending` / `failed`), `action`, `stage` and `planned` flag. |
+| `blocked_auto_implement` | The blocker that stopped the recursion (`id`, `reason`, `detail`) or `null` when the walk completed. |
+| `cycle_detected` | The dependency cycle that stopped the walk (`cycle` id list, `path` string) or `null`. |
+| `resumed_item` | The originally-attempted item the effort resumes once the blocker is terminal (`resumed_child` mirrors it in the parent/drive reports). |
+| `opt_out` | `true` when the `IMPLEMENT_NO_AUTO_BLOCKERS` opt-out disabled the feature for this plan. |
+
+Entry-point specifics:
+
+- **Leaf (`phase_start`).** A blocked leaf whose same-repo blocker is eligible
+  implements the innermost blocker through the standard per-item workflow
+  (plan subprocess for a non-`plan_complete` blocker, then the `start`
+  subprocess — claim, per-child lock, worktree — then its implementer session
+  to a terminal stage), re-validates the outbound gate against the live store
+  and resumes the target in the **same invocation**: the target is claimed and
+  its worktree created, and the report carries `auto_implemented` (the
+  completed blocker entries) beside `resumed_item` (the target). The loop
+  repeats for the next eligible blocker, bounded by `max_visits`. A failed
+  blocker start aborts with `blocked_auto_implement` (`start-failed`), and a
+  failed or non-terminal blocker session with `session-failed` /
+  `blocker-not-terminal`; both release any claim.
+- **Parent (`phase_parent`).** A child held by an eligible blocker **outside**
+  the parent's child set has that blocker implemented to a terminal stage
+  depth-first and then re-runs the parent pass against the live store in the
+  same invocation, so the held child is started (or the parent advances) with
+  no second `implement.py parent` call; the report carries the completed
+  blocker in `auto_implemented`, `resumed_item` / `resumed_child` naming the
+  child, and the recursion is bounded by `max_visits` (`_auto_resume_depth`).
+  A hard stop (cycle, bound, `plan-failed`, `start-failed`, `session-failed`,
+  `blocker-not-terminal`) aborts the parent effort with the blocker id and
+  reason, while an ineligible blocker keeps the existing `skip-blocked` /
+  `blocked` vocabulary and lets other startable siblings proceed. In-chain
+  blockers keep the normal parent dependency ordering untouched.
+- **Drive (`phase_drive`).** The parent pass run by drive completes the
+  eligible blocker inline (above), so drive spawns the resumed child as
+  `next_child`; the parent report's `auto_implemented` / `blocked_auto_implement`
+  / `resumed_item` fields are forwarded into the drive report. The pre-spawn
+  re-validation (`_revalidate_child_startable`, with `auto_implement_owner`
+  set) still re-confirms the eligibility ruling at the last possible moment for
+  an auto-implemented blocker handed to it — a hold or claim conflict stops the
+  spawn with action `blocked-auto-implement` and the machine-readable reason
+  (`eligibility`), so a stale parent report can never burn a session slot on an
+  ineligible blocker.
+
+### `blocked_auto_implement` reasons
+
+| `reason` | Meaning |
+|----------|---------|
+| `terminal` | The blocker's status is already terminal — nothing to implement. |
+| `deleted` | The blocker is soft-deleted. |
+| `needs-producer-review` | The blocker carries a producer-review hold. |
+| `assignee-hold` | The blocker is held by another agent's assignee (a scheduling hold). |
+| `cross-repository` | The blocker's project differs from the target's — a coordination note, not auto-implemented work. |
+| `unknown-repository` | The repository cannot be determined from the work-item id prefixes. |
+| `code-freeze` | The Code Freeze marker is active. |
+| `unresolved` | The blocker could not be resolved (or its id does not match). |
+| `dependency-cycle` | A dependency cycle was detected (`cycle_detected` carries the path). |
+| `max-depth` | The recursion exceeded the `max_depth` bound. |
+| `max-visits` | The walk exceeded the `max_visits` bound. |
+| `plan-failed` | The plan gate failed for the blocker — planning is reported, never guessed. |
+| `start-failed` | The blocker's `start` subprocess failed — the effort aborts and the claim is released. |
+| `session-failed` | The blocker's implementer session failed (or reported `blocked`) and the blocker never reached a terminal stage — the effort aborts and the claim is released. |
+| `blocker-not-terminal` | The blocker's session returned but the blocker is still not terminal — fail closed, the effort aborts and the claim is released. |
+
+### Provenance and claim safety
+
+Each auto-implemented blocker records provenance: the originally-attempted
+item gets a worklog comment linking the blocker id and its outcome, and the
+blocker itself carries the normal implementation artefacts (session-id
+comment, commit hash, stage/status transitions). The original blocking edge is
+re-validated after the blocker reaches a terminal stage. The assignee release
+invariant holds for every auto-started blocker on every terminal outcome,
+including abort and failure — a failed auto-implemented blocker aborts the
+parent effort instead of continuing, and no orphaned claim is ever left
+behind.
+
+### Opt-out (`IMPLEMENT_NO_AUTO_BLOCKERS`)
+
+Set `IMPLEMENT_NO_AUTO_BLOCKERS=1` (truthy values: `1`, `true`, `yes`, `on`)
+to disable the feature everywhere. The variable is read once per plan and
+applied to the whole plan, so every entry point inherits the same decision;
+the plan reports `opt_out: true` and the manual `skip-blocked` sequencing is
+retained unchanged. The existing `skip-blocked` / `blocked_children` vocabulary
+in this document therefore always applies to **ineligible blockers** (and to
+the opt-out), never to blockers the engine could have auto-implemented.
 
 ### Relocated: Step 9 — Commit, Push to dev and mark in_review
 
@@ -5853,6 +6523,22 @@ parent itself gets no worktree.
     successful push and auto-file a spurious
     `[test-failure] post-push full-suite verification` item.
 
+  - **Gate command-list authority (RISE-0MXZN8I2D00025J1).** The checked
+    command list resolves from the dev-push gate's own authority: the gate
+    records the full-suite command list it resolved, tree-keyed on the pushed
+    commit's tree (and cache-served gate runs record it too), and verification
+    checks exactly that list via `_resolve_gate_command_record` /
+    `query_gate_command_list`. A repository pinned to a pytest-only full
+    profile (`suiteCommands`) therefore verifies `green` on the commands the
+    gate actually ran instead of refusing for entries a divergent
+    re-resolution invented. Fail-closed is preserved: a recorded or resolved
+    command without a valid tree- or change-set-keyed entry still yields
+    `missing`, an **expired** recording yields `missing` (it is never
+    silently replaced by a re-resolution), an absent recording keeps the
+    historical resolution, and the read-only contract is unchanged (nothing
+    executes). The verdict vocabulary (`green` / `red` / `missing` /
+    `not_applicable`) is unchanged.
+
   - **No moving-checkout execution (WL-0MVSPZ1FH000RWET).** Verification is
     purely read-only: the verdict comes from the per-repo cache, so a sibling
     `finish` fast-forwarding the main checkout's `dev` mid-run can never swap
@@ -5994,8 +6680,11 @@ Re-running `finish` retries the same way — no manual work needed.
 **A non-fast-forward rejection (AC2).** `finish` rebases onto `origin/dev`
 and re-attempts within the bounded budget; only a dev that *keeps* advancing
 past the budget refuses (the push step records `retries`/`budget`), and a
-rebase conflict stops with an actionable message. The recovery is otherwise
-manual only in the exhausted/conflicted case:
+rebase conflict stops with an actionable message. A repeated advance never
+aborts as `subject_mismatch` — the rebased commit hash propagates to the next
+round (see
+[Bounded leaf push loop](#bounded-leaf-push-loop-already-landed-short-circuit-and-push-outcomes-sa-0mw22semv00230o5-ac2ac3ac4ac5ac6ac7)).
+The recovery is otherwise manual only in the exhausted/conflicted case:
 
 ```bash
 cd <retained worktree>
@@ -6073,24 +6762,132 @@ Pre-push blocking check
 The dev-push pre-push hook enforces the full suite **deterministically** at
 push time — a push to `dev`/`main` with a red full tree is refused (see
 `.githooks/pre-push`). You therefore do **not** pre-run the full suite during
-implementation: `implement.py finish`'s changed-scope validation is the
-development-time gate, and the full suite first runs at the push (integration)
-(SA-0MVECQUGF0064U81). If the hook reports failures on your push: (1) create
+implementation: `implement.py finish`'s test gate is the development-time gate
+(`scope="full"` on a gated dev/main push — the single execution for the
+finish, reused by Step 3b — and `scope="changed"` otherwise), and the full
+suite is enforced at the push (integration) (SA-0MVECQUGF0064U81,
+SA-0MXP8JKL6006U6W8). If the hook reports failures on your push: (1) create
 a critical `test-failure` work item with
 `python3 $(skill_path triage)/scripts/check_or_create.py
 '{"test_name":"<name>", "stdout_excerpt":"...", "stack_trace":"...",
 "parent_work_item_id":"<this-work-item-id>"}'`; (2) fix the failures in the
 worktree; (3) re-run `implement.py finish` until the push succeeds.
 
+## Cross-repo delivery checkout and code-root resolution
+
+`implement.py start`, `parent` and `drive` resolve the item's delivery
+repository **before** creating a worktree or branch or spawning a session
+(`phase_start` Step 6.02, after fetching the work item and before the dirty-tree
+gate; `_resolve_code_root_for_item` in `phase_parent`/`phase_drive` for every
+child). Resolution lives in the shared reader `skill/shared/code_root.py`;
+there is no second parser.
+
+**Option and environment.** `--code-root <path>` is accepted by `start`,
+`parent` and `drive` (and accepted by `confinement-check` consumers through the
+exported environment). `IMPLEMENT_CODE_ROOT` is the environment form; both are
+documented in the module help. Driven children receive `--code-root <path>` in
+their argv and `IMPLEMENT_CODE_ROOT` in their environment, alongside
+`IMPLEMENT_WORKTREE_PATH` (the worktree under the code root), so descendant
+phases and `confinement-check` resolve the same checkout without re-parsing the
+declaration.
+
+**Resolution steps (shared reader).**
+
+1. Explicit `--code-root <path>` (non-empty) — validated.
+2. Else non-empty `IMPLEMENT_CODE_ROOT` — validated.
+3. Else the item description's `## Code Root` declaration (or `**Code Root:**`
+   form; exactly one path) — validated.
+4. Else the **worklog checkout** — normalised by implement to its main checkout
+   root even when `start` is resumed from inside a linked worktree.
+
+Empty values fall through to the next rung; a non-empty unusable value is
+**rejected** with a named reason and never downgraded to a fallback. The
+reader returns `{code_root, source, error, reason}` where `source` is `flag`,
+`environment`, `declaration` or `worklog-checkout`. Validation requires an
+absolute path that exists, is a directory and is a git working-tree root
+(`git -C <path> rev-parse --show-toplevel` resolves to the path itself).
+
+**Undeclared cross-repo detection.** Only when resolution falls through to
+`worklog-checkout`: if the description has a `## Key Files` section and none of
+its paths exist in the worklog checkout, resolution fails with reason
+`key_files_absent_from_worklog_checkout` and records `missing_key_files`. An
+item with no `## Key Files` section, or whose Key Files exist in the worklog
+checkout, is unchanged. The code root is never auto-derived (no sibling scan,
+no Key-Files guessing); derivation is tracked by `WL-0MXWTXN3P0021E6S`.
+
+**Successful start report keys.** `report["code_root"]` is the resolved
+absolute root, `report["code_root_source"]` is the source vocabulary above,
+and `report["code_root_flag"]` is present when the flag was supplied. The
+worktree is created at `<code-root>/.worklog/worktrees/wl-<id>-<slug>` and
+`.implement_state.json` records that root as `repo_root` — the *delivering*
+repository's main checkout, which `finish`'s dev fast-forward, push,
+parent-branch sync and worktree removal all act on. No confinement, placement
+or removal gate is relaxed.
+
+**Refusal verdict and report shape.** On an unresolvable delivery root
+`_refuse_cross_repo` sets:
+
+```json
+{
+  "success": false,
+  "message": "Cross-repo refusal for <id>: cannot resolve the delivery repository (reason=<reason>). Declared code root: <declared>. Key Files absent from the worklog checkout <worklog checkout>: <missing>. Remedy: declare the delivering checkout in the work item's `## Code Root` section, or pass `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of the git working-tree root that holds the item's Key Files, then re-run.",
+  "cross_repo_refusal": {
+    "reason": "<named reason>",
+    "work_item_id": "<id>",
+    "declared": "<--code-root <value> | IMPLEMENT_CODE_ROOT=<value> | ## Code Root <declare> | absent (no ## Code Root declaration) | empty ## Code Root declaration>",
+    "missing_key_files": [],
+    "worklog_checkout": "<main checkout>",
+    "source": "<source>",
+    "error": "<reader error>",
+    "remedy": "declare the delivering checkout in the work item's `## Code Root` section, or pass `--code-root <path>` (or set IMPLEMENT_CODE_ROOT) to the absolute path of the git working-tree root that holds the item's Key Files, then re-run"
+  },
+  "code_root": null,
+  "code_root_source": "<source>",
+  "code_root_flag": "<flag>"
+}
+```
+
+(`code_root_flag` is present only when `--code-root` was passed.)
+`cross_repo_refusal.reason` is one of:
+
+| Reason | Meaning |
+|---|---|
+| `empty_declaration` | the `## Code Root` section is empty |
+| `multiple_paths` | the section names several paths |
+| `relative_path` | the declared path is not absolute |
+| `path_not_found` | the declared path does not exist |
+| `not_a_git_root` | the path is not a git working-tree root |
+| `key_files_absent_from_worklog_checkout` | no declaration and the Key Files are absent from the worklog checkout |
+| `unresolved_code_root` | fallback when the reader supplies no specific reason |
+
+**No-side-effect guarantee.** The refusal happens before any worktree, branch
+or child session is created: `phase_start` refuses at Step 6.02 and the claim is
+released back to `open` with the assignee cleared; `phase_parent` and
+`phase_drive` resolve each child before `_invoke_implement start`, lock
+acquisition or `spawn_session`, report the same `cross_repo_refusal` verdict and
+spawn zero sessions. No worktree, branch, lingering claim or session is left
+behind. Recovery is the exact remedy in the message: add the `## Code Root`
+declaration, pass `--code-root <path>`, or set `IMPLEMENT_CODE_ROOT`, then
+re-run. The isolation-page walkthrough (declaration form, placement, worked
+`WL-`/SorraAgents example and bootstrap note) is in
+[docs/dev/worktree-isolation.md](worktree-isolation.md#cross-repo-items-the-code-root-declaration).
+
+Regression coverage: `skill/implement/tests/test_cross_repo_worktree.py`
+(behaviour) and `skill/implement/tests/test_cross_repo_docs.py` (these docs
+against the shipped constants and report shape).
+
 ### Relocated: Implement state file — `repo_root` is always the main checkout
 
 ## Implement state file: `repo_root` is always the main checkout
 
 `<worktree>/.implement_state.json` carries `repo_root`, and it always means the
-**main checkout root** — never the worktree, never a path inside it. Every
-consumer acts on the main checkout: the `dev` fast-forward in `finish`, the
-parent-branch sync, the signal handler's `_restore_repo_state`,
-and `_remove_worktree(..., repo_root=…)`, whose safety gate refuses a path that
+**delivering repository's main checkout root** — never the worktree, never a
+path inside it. For an in-repo item the delivering repository is the worklog
+checkout; for a cross-repo item it is the resolved code root declared by
+`## Code Root`, never the worklog checkout. Every consumer acts on that
+delivering checkout: the `dev` fast-forward in `finish`, the parent-branch
+sync, the signal handler's `_restore_repo_state`, and
+`_remove_worktree(..., repo_root=…)`, whose safety gate refuses a path that
 resolves to `repo_root`. A worktree recorded as `repo_root` therefore makes
 `finish` raise `REFUSE to remove the repository root` *after* a successful push
 and leaves the item `open` (MS-0MVM7NJF70037YU4).
@@ -6450,8 +7247,12 @@ For plain leaf sessions the report render is followed by the
 
 The script prints the rendered report to stdout — **paste it verbatim into
 your final response**, so the operator sees the report itself (not just the
-tool call), then close with: `<work-item-id>: <one-line summary>`. Do NOT
-re-summarize the report in a different format — the report is the summary. When the session ends in a terminal state with no open questions for the operator, end your final response with `</end_session>` on its own line as the very last line after the summary; if the session ends with questions for the operator, do not emit the marker.
+tool call), then close with: `<work-item-id>: <one-line summary>`, followed by
+`</end_session>` on its own line as the very last line — nothing after it. Do
+NOT re-summarize the report in a different format — the report is the summary.
+When the session ends in a terminal state with no open questions for the
+operator, emit the marker; if the session ends with questions for the operator,
+do not emit the marker.
 
 ### Relocated: Final cleanup step — remove the retained worktree (plain leaf sessions)
 
@@ -6493,6 +7294,76 @@ See [Worktree removal
 ownership](#worktree-removal-ownership-sa-0mvte8xaj002iudr) in Step 9 and
 [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md#the-session-side-removal-action-implementpy-cleanup-id)
 for the full contract.
+
+## Agent round trips and skill-read overhead (SA-0MXP8K3O80070YAN)
+
+The implement leaf brief (`skill/implement/SKILL.md`) carries the concrete
+batching rule and a reference map so a leaf run does not open the whole
+reference:
+
+- **Batching rule.** One `bash` call for independent probes; no per-file
+  `read` when one command (`rg -n`, `rg --files`, `wc -l`, `sed -n`) answers
+  the question; one `wl --json` call per question; capped probe output.
+- **Reference map.** `docs/dev/implement-skill-reference.md` is a lookup:
+  grep the named heading and read only that section's line range, only when
+  its trigger fires (finish refusal, push race, confinement refusal, submodule
+  re-sync, no-op finish, auto-blocker refusal, drive recovery, dirty main
+  checkout, worktree removal, `start` base ref).
+
+### Tracked measure: `scripts/measure_agent_round_trips.py`
+
+The tracked metric is the per-session median of the agent's round trips and
+non-bash time, computed identically before and after:
+
+| Metric | Definition |
+|---|---|
+| implement session | first record in `[since, until)` under a matching project path whose bash calls invoke the implement skill (`implement.py start\|finish\|drive\|parent\|cleanup\|clean` or `skill:implement`) — the same selection as `measure_finish_contention.py` |
+| `read_search_calls` | paired `bash` calls whose first executable (after an optional `cd … &&` prefix) is a file read/search utility (`rg`, `grep`, `find`, `cat`, `sed`, `head`, `tail`, `ls`, `wc`, `stat`, `file`, `tree`, `du`, `jq`, `awk`, `less`, `nl`, `cut`, `sort`, `uniq`, `diff`, `readlink`, `realpath`), excluding `implement.py`/`run_tests.py` commands |
+| `non_bash_minutes` | `(session span − summed paired bash call duration) / 60`: the LLM turns' wall-clock time |
+| `evaluable` | `sessions >= --min-sessions` (default 20) — the cohort size the tracked measure requires |
+
+```bash
+# Re-derive the recorded baseline (2026-11-25 to 2026-12-15).
+python3 scripts/measure_agent_round_trips.py --project SorraAgents \
+    --since 2026-11-25T00:00:00Z --until 2026-12-16T00:00:00Z --json
+
+# After >=20 implement sessions have run on the landed guidance:
+python3 scripts/measure_agent_round_trips.py --project SorraAgents \
+    --since <landing ISO timestamp> --baseline before.json --json
+```
+
+**Recorded baseline window (2026-11-25T00:00Z to 2026-12-16T00:00Z, 222
+implement sessions):** median read/search rounds **19** per session (5,301
+total), median bash calls **59**, median non-bash minutes **13.1** (matching
+the 13 min non-bash baseline in the epic evidence), median session span
+**61.5 min**. The evidence's 31 read/search calls/session came from a narrower
+worktree-only selection; the tool's selection and definition are the
+comparable before/after pair. The **after** window is measured on the first
+`>=20` implement sessions that start after the guidance lands and recorded on
+the work item.
+
+### Finish retry rate (1.7×) — cause recorded
+
+Measured over the same window (222 implement sessions, 155 of which launched
+`finish`): **261 `finish` launches** = 155 first launches + **106 relaunches**
+(1.68 launches per finishing session — the recorded ~1.7×). Broadcast
+classification of the relaunches:
+
+| Cause preceding a relaunch | Relaunches | Share |
+|---|---|---|
+| previous launch was backgrounded (outcome arrived via `wait_for_job.py`; agent relaunched) | 50 | 47% |
+| foreground Bash-tool timeout (`Command timed out after 300–1800 s`, shorter than the 1,449 s median gate) | 32 | 30% |
+| documented refusal (`test_failure` 4, `no_commit_no_signal` 2, `full_suite_red` 2, `no_client` 2, `no_refactor_flag` 1, `placement_violation` 1, unknown 3) | 13 | 12% |
+| interrupted mid-run (SIGTERM/SIGINT) | 7 | 7% |
+| rerun after a completed run | 3 | 3% |
+
+So ~77% of relaunches are orchestration timeouts/relaunches, not genuine
+fix-and-retry loops: the full-suite gate (median 24 min) outlives a foreground
+Bash-tool call, and a backgrounded launch leaves the agent to relaunch.
+`SKILL.md` Step 9 now states the fix — launch `finish` once in the background,
+wait once with `wait_for_job.py`, and `pgrep` before any relaunch; never start
+a second `finish` while the first is alive. The 13 refusal-driven relaunches
+are legitimate: each names a documented gate reason and is fixed before retry.
 
 ## Appendix — pre-condensation implement brief (SA-0MWY541XK002SV8V)
 
@@ -6542,10 +7413,11 @@ PRs** require explicit operator permission: never push to them or open PRs
 automatically. Pushing the feature branch into `dev` (Step 9) is
 **pre-authorized by this workflow** — the pre-push hook blocks
 `main`/`master`/`HEAD` only — and needs no further approval when the build
-passes and the test gate is green. `implement.py finish` validates with
-**changed scope only**; the **full suite first runs at the dev-push
-integration gate** (`run_tests.py --scope full` in the pre-push hook), and the
-ship release gate re-runs it on the merged dev→main tree.
+passes and the test gate is green. `implement.py finish` validates with the
+**full suite on a gated dev/main push** (once — the pre-lock verdict reuses
+the gate's tree-bound result) or **changed scope otherwise**; the **dev-push
+integration gate** (`run_tests.py --scope full` in the pre-push hook) serves
+that verdict and the ship release gate re-runs it on the merged dev→main tree.
 
 Privacy note: avoid secrets/tokens/PII in comments or PR bodies; mask/redact
 sensitive values.
@@ -6806,8 +7678,9 @@ audit dispatch and CI).
 
 **Blocked children are re-validated.** A `blocked`
 child is re-checked against its `wl dep` edges and `Blocked by …` line: a
-non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`);
-all terminal ⇒ the block is stale and the child starts. A future `startOn`
+non-terminal/unresolvable blocker ⇒ `skip-blocked` (with `blocking_ids`) —
+for **ineligible blockers only**; an eligible blocker is auto-implemented
+instead; all terminal ⇒ the block is stale and the child starts. A future `startOn`
 is a `skip-not-before` soft wait (`not_before_children`). Precedence:
 `skip-terminal` → `skipped-held` → `skip-in-progress` → `skip-not-before` →
 `skip-blocked` → `implement`. Vocabulary (`blocking_ids`, `blocker_details`,
@@ -6852,9 +7725,10 @@ Worklog items with REFACTOR comments. Skip with `--no-refactor`. See
   python3 $(skill_path implement)/scripts/implement.py finish <work-item-id> --keep-worktree
   ```
 
-  `finish` builds, tests (changed scope), commits, pushes to `dev`, verifies
-  post-push and marks the item `in_review`; the terminal write and assignee
-  release are its **last lifecycle action** — nothing
+  `finish` builds, tests (the full suite once on a gated dev/main push, the
+  changed-scope gate otherwise), commits, pushes to `dev`, verifies post-push
+  and marks the item `in_review`; the terminal write and assignee release are
+  its **last lifecycle action** — nothing
   lifecycle-relevant runs after it. A commit-less finish is refused unless the
   verification-only opt-in is present — see
   [No-op finish](#no-op-finish-refusal-by-default---verification-only-opt-in).
@@ -6929,7 +7803,7 @@ No single orchestrator; use project-local build/test/linters
 
 ## Final step: standardized end-of-session report
 
-Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`.
+Render the canonical report from [skill boilerplate](../shared/skill-boilerplate.md#standardized-end-of-session-report); `--ac` records the skill session's own deliverables (not feature ACs) — paste it verbatim into your final response, then close with `<work-item-id>: <one-line summary>`, followed by `</end_session>` on its own line as the very last line — nothing after it.
 
 ```bash
 python3 $(skill_path report)/scripts/render_report.py <work-item-id> --skill-name implement --headline "<1-3 sentence summary>" --ac "Worktree created | implement.py start | met" --ac "Build and tests green | build/test output | met" --ac "Commit pushed to dev | git log | met" [--producer-actions "<blocking, current-stage actions only; omit for 'None needed'>"] [--notes "<freeform context/caveats/assumptions>"] [--next-action <review|plan|implement|...>]

@@ -96,11 +96,13 @@ class _RaceRunner:
     """
 
     def __init__(self, *, status="completed", stage="in_review",
-                 assignee="agent", needs_producer_review=False):
+                 assignee="agent", needs_producer_review=False,
+                 priority="high"):
         self.status = status
         self.stage = stage
         self.assignee = assignee
         self.needs_producer_review = needs_producer_review
+        self.priority = priority
         self.commands: list[list[str]] = []
         self.updates: list[list[str]] = []
         self.item_shows = 0
@@ -195,6 +197,8 @@ class _RaceRunner:
                 self.needs_producer_review = (
                     self._flag(cmd, "--needs-producer-review") == "yes"
                 )
+            if "--priority" in cmd:
+                self.priority = self._flag(cmd, "--priority")
             result = SimpleNamespace(
                 returncode=0, stdout=json.dumps({"success": True}), stderr="",
             )
@@ -249,6 +253,7 @@ class _RaceRunner:
                         "stage": self.stage,
                         "assignee": self.assignee,
                         "needsProducerReview": self.needs_producer_review,
+                        "priority": self.priority,
                         "parentId": None,
                     },
                 }),
@@ -467,6 +472,7 @@ class TestRestoreCasGuards:
         first = restore_writes[0]
         assert self._cas(first, "--if-status") == "in_progress", first
         assert self._cas(first, "--if-stage") == "in_progress", first
+        assert self._cas(first, "--priority") is None, first
 
     def test_redundant_restore_write_is_skipped(self):
         """AC5: nothing to do when the item already carries the target state."""
@@ -518,6 +524,68 @@ class TestRestoreCasGuards:
         # The retry is grounded on the refreshed read, not the stale one.
         assert self._cas(runner.updates[1], "--if-status") == "in_progress"
         assert self._cas(runner.updates[1], "--if-stage") == "plan_complete"
+
+    def test_no_demotion_escalates_priority_on_the_single_cas_write(self):
+        """AC6 (SA-0MX3B6NEU0000HIK): the critical escalation rides the single
+        CAS-guarded, readback-verified demotion write — one CAS read, one
+        write, one readback, ``--json`` last."""
+        runner = _RaceRunner(
+            status="completed", stage="in_review", priority="medium",
+        )
+        ctx = _lifecycle_ctx(runner, verdict="no", completed=True)
+
+        rc = audit_runner._apply_terminal_lifecycle(ctx)
+
+        assert rc == 0
+        assert (runner.status, runner.stage) == ("open", "plan_complete")
+        assert runner.priority == "critical"
+        demotions = runner.restore_updates(status="open")
+        assert len(demotions) == 1, runner.updates
+        cmd = demotions[0]
+        assert self._cas(cmd, "--priority") == "critical", cmd
+        assert self._cas(cmd, "--if-status") == "completed", cmd
+        assert self._cas(cmd, "--if-stage") == "in_review", cmd
+        assert cmd[-1] == "--json", cmd
+        # One CAS read + one readback: the escalation adds no wl round-trip.
+        assert runner.item_shows == 2, runner.item_shows
+
+    def test_no_demotion_escalation_lands_when_lifecycle_already_matches(self):
+        """AC7: an explicit 'No' on an item already at open/plan_complete is
+        never skipped as redundant — the priority escalation still lands."""
+        runner = _RaceRunner(
+            status="open", stage="plan_complete", assignee="", priority="high",
+        )
+        ctx = _lifecycle_ctx(
+            runner, verdict="no", completed=True,
+            original_status="open", original_stage="plan_complete",
+        )
+
+        rc = audit_runner._apply_terminal_lifecycle(ctx)
+
+        assert rc == 0
+        assert runner.priority == "critical"
+        assert runner.updates, "the priority escalation must not be skipped"
+        cmd = runner.updates[-1]
+        assert self._cas(cmd, "--priority") == "critical", cmd
+        assert self._cas(cmd, "--if-status") == "open", cmd
+        assert self._cas(cmd, "--if-stage") == "plan_complete", cmd
+        assert cmd[-1] == "--json", cmd
+
+    def test_restore_does_not_escalate_priority(self):
+        """AC5: the infra-failure restore path never touches priority."""
+        runner = _RaceRunner(
+            status="in_progress", stage="in_progress", priority="medium",
+        )
+        ctx = _lifecycle_ctx(
+            runner, verdict=None, completed=False,
+            script_failure={"script": "x", "error": "boom"},
+        )
+
+        rc = audit_runner._apply_terminal_lifecycle(ctx)
+
+        assert rc == 0
+        assert runner.priority == "medium"
+        assert all("--priority" not in u for u in runner.updates), runner.updates
 
     def test_happy_path_advance_is_not_cas_guarded(self):
         """AC6: the 'Yes' advance keeps one write and one readback, no CAS read."""

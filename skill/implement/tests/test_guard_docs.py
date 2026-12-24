@@ -304,7 +304,6 @@ def _section_under(path: Path, heading: str) -> str:
     """The markdown from *heading* to the next heading of the same or level."""
     lines = _read(path).splitlines()
     level = len(heading) - len(heading.lstrip("#"))
-    prefix = "#" * level
     start = next(
         (i for i, line in enumerate(lines) if line.startswith(heading)),
         None,

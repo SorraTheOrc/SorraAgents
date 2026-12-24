@@ -54,8 +54,9 @@ class TestDescriptionTemplate:
         # (SA-0MV28WS5G004YNNS); 21 after adding agent-log-review
         # (SA-0MUEKTJRD0010CGC); 22 after adding the mutation-test skill
         # (SA-0MV28WY5Q003N54O); 23 after adding the skill-linter skill
-        # (SA-0MWGAZTX1008LZI4).
-        assert len(prose) == 23, f"expected 23 skills, got {len(prose)}"
+        # (SA-0MWGAZTX1008LZI4); the doc-review skill (SA-0MXKA2863000NP9S)
+        # adds a further ≤140 B one.
+        assert len(prose) == 24, f"expected 23 skills, got {len(prose)}"
 
     def test_each_description_within_140_chars(self):
         for name, desc in _prose().items():

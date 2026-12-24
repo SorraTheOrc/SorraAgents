@@ -1,3 +1,15 @@
+
+# <!-- REFACTOR-SA-0MXNNABKQ000SZ9F
+# smell: bug_risk
+# severity: medium
+# description: Function definition does not bind loop variable `body_start`
+# -->
+
+# <!-- REFACTOR-SA-0MXNNA9ZO002ADX6
+# smell: ruff_specific
+# severity: medium
+# description: Unpacked variable `start_a` is never used
+# -->
 """Deterministic detector core for the skill-linter skill.
 
 Work item: SA-0MWGAYPMX002Z0VC (child of SA-0MWFP1E9P0027EOE). This module is
@@ -70,6 +82,20 @@ KIND_DUPLICATE = "duplicate"
 KIND_NEAR_DUPLICATE = "near_duplicate"
 KIND_NONESSENTIAL_ID = "nonessential_id"
 KIND_WORKFLOW_COMMENT = "workflow_comment"
+KIND_DOCUMENTED_ELSEWHERE = "documented_elsewhere"
+KIND_TEMPLATE_SECTION = "template_section"
+KIND_OVERSIZED_CODE_BLOCK = "oversized_code_block"
+KIND_COMMENTED_OUT_CODE = "commented_out_code"
+KIND_BODY_DESCRIPTION_DUPLICATE = "body_description_duplicate"
+KIND_REFERENCE_DOC_CREEP = "reference_doc_creep"
+
+#: Fixed, dependency-free tokenisation heuristic: characters / 4, matching
+#: ``skill/context-audit/scripts/measure_context.py``.
+CHARS_PER_TOKEN = 4
+
+#: Defaults for the size-oriented detectors.
+DEFAULT_MAX_CODE_LINES = 20
+DEFAULT_TEMPLATE_MIN_SKILLS = 3
 
 #: Duplicate-detection floor: consecutive non-blank lines and characters.
 MIN_DUPLICATE_LINES = 3
@@ -153,6 +179,19 @@ class Span:
         }
 
 
+def estimate_tokens(chars: int) -> int:
+    """Rough token estimate for a character count (``chars / 4``)."""
+    if chars <= 0:
+        return 0
+    return max(1, round(chars / CHARS_PER_TOKEN))
+
+
+def token_savings_for(current_text: str, proposed_text: str) -> int:
+    """Estimated tokens saved by replacing *current_text* with *proposed_text*."""
+    saved = estimate_tokens(len(current_text)) - estimate_tokens(len(proposed_text))
+    return max(0, saved)
+
+
 @dataclass(frozen=True)
 class Finding:
     """A single detectable issue with its fix class and full context."""
@@ -162,6 +201,8 @@ class Finding:
     text: str
     spans: tuple[Span, ...]
     rationale: str
+    token_savings: int = 0
+    proposed_text: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -170,6 +211,7 @@ class Finding:
             "text": self.text,
             "spans": [span.to_dict() for span in self.spans],
             "rationale": self.rationale,
+            "token_savings": self.token_savings,
         }
 
 
@@ -291,6 +333,9 @@ def find_duplicates(
                     "exact duplicate block (identical after whitespace "
                     "normalisation) — removing extra copies cannot lose meaning"
                 ),
+                token_savings=sum(
+                    estimate_tokens(len(span.text)) for span in spans[1:]
+                ),
             )
         )
 
@@ -375,6 +420,7 @@ def _find_near_duplicates(
                     "blocks are not identical — removing or merging a copy "
                     "needs operator judgement"
                 ),
+                token_savings=estimate_tokens(len(text_b)),
             )
         )
     findings.sort(
@@ -405,6 +451,7 @@ def find_nonessential_ids(
                 work_item_id = match.group(0)
                 if work_item_id in allowed:
                     continue
+                cleaned_line, _ = strip_nonessential_ids(line, allow_ids=allowed)
                 findings.append(
                     Finding(
                         kind=KIND_NONESSENTIAL_ID,
@@ -415,6 +462,8 @@ def find_nonessential_ids(
                             "work-item ID is workflow traceability, not an "
                             "instruction; allow-list it to keep it"
                         ),
+                        token_savings=token_savings_for(line, cleaned_line),
+                        proposed_text=cleaned_line,
                     )
                 )
     return findings
@@ -434,9 +483,747 @@ def find_workflow_comments(documents: Mapping[str, str]) -> list[Finding]:
                     text=line,
                     spans=(Span(path, index, index, line),),
                     rationale="workflow-traceability comment line, not instruction",
+                    token_savings=estimate_tokens(len(line)),
+                    proposed_text="",
                 )
             )
     return findings
+
+
+# ── Size-oriented detectors (context-size focus) ───────────────────────────
+
+
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _skill_name_for_path(path: str) -> str | None:
+    """Return ``<name>`` when *path* is a ``skill/<name>/SKILL.md`` document."""
+    parts = Path(path).parts
+    if len(parts) >= 3 and parts[-1] == "SKILL.md" and parts[-3] == "skill":
+        return parts[-2]
+    return None
+
+
+def _pointer_line(target_path: str, target_text: str, target_line: int) -> str:
+    """A short pointer to the canonical section a block already lives in."""
+    heading = section_for_line(target_text, target_line).lstrip("#").strip()
+    heading = heading or "(document top)"
+    return f"> See {target_path} §{heading}"
+
+
+def _canonical_rank(path: str) -> int | None:
+    """Priority of a document as a documented-elsewhere target, or ``None``."""
+    if path == "AGENTS_GLOBAL.md":
+        return 0
+    if path == "AGENTS.md":
+        return 1
+    if _skill_name_for_path(path) is not None:
+        return 2
+    return None
+
+
+def find_documented_elsewhere(
+    documents: Mapping[str, str],
+    *,
+    min_lines: int = MIN_DUPLICATE_LINES,
+    min_chars: int = MIN_DUPLICATE_CHARS,
+    near_ratio: float = NEAR_DUPLICATE_RATIO,
+) -> list[Finding]:
+    """Report cross-document blocks that belong in one canonical section.
+
+    A block shared verbatim (after whitespace normalisation) with
+    ``AGENTS_GLOBAL.md``, ``AGENTS.md`` or another skill's body is ``FIX_SAFE``:
+    the referenced section is unchanged, so the copy becomes
+    ``> See <target> §<section>``. A near-verbatim match is
+    ``FIX_RECOMMENDATION`` because the target may have been edited.
+    """
+    if min_lines < 2:
+        raise ValueError("min_lines must be at least 2")
+
+    docs = _lines_by_path(documents)
+    ranks = {path: _canonical_rank(path) for path in docs}
+    eligible = sorted(path for path, rank in ranks.items() if rank is not None)
+    if len(eligible) < 2:
+        return []
+
+    findings: list[Finding] = []
+    covered: dict[str, set[int]] = {path: set() for path in docs}
+
+    # Exact shared blocks: longest runs first, as in find_duplicates.
+    windows: dict[tuple[str, ...], list[tuple[str, int]]] = {}
+    for path in eligible:
+        lines = docs[path]
+        for start in range(len(lines) - min_lines + 1):
+            window = lines[start : start + min_lines]
+            if any(not line.strip() for line in window):
+                continue
+            key = tuple(line.strip() for line in window)
+            windows.setdefault(key, []).append((path, start))
+
+    candidates = []
+    for key, occurrences in windows.items():
+        if len({path for path, _ in occurrences}) < 2:
+            continue
+        occurrences = sorted(set(occurrences))
+        extension = _window_extension(docs, occurrences, min_lines)
+        candidates.append((-extension, occurrences[0], key, occurrences))
+    candidates.sort()
+
+    claimed: set[tuple[str, int]] = set()
+    for _, _, _, occurrences in candidates:
+        live = [
+            (path, start)
+            for path, start in occurrences
+            if (path, start) not in claimed
+            and not covered[path].intersection(range(start, start + min_lines))
+        ]
+        if len({path for path, _ in live}) < 2:
+            continue
+        live = sorted(set(live))
+        length = _window_extension(docs, live, min_lines)
+        live.sort(key=lambda item: (ranks[item[0]], item[0], item[1]))
+        target_path, target_start = live[0]
+        first_path, first_start = live[0]
+        first_text = "\n".join(
+            docs[first_path][first_start : first_start + length]
+        )
+        if len(first_text) < min_chars:
+            continue
+        for path, start in live:
+            consumed = range(start, start + length)
+            covered[path].update(consumed)
+            claimed.update((path, offset) for offset in consumed)
+        pointer = _pointer_line(
+            target_path, documents[target_path], target_start + 1
+        )
+        heading = pointer.split("§", 1)[-1]
+        for path, start in live:
+            if path == target_path:
+                continue
+            source_text = "\n".join(docs[path][start : start + length])
+            findings.append(
+                Finding(
+                    kind=KIND_DOCUMENTED_ELSEWHERE,
+                    fix_class=FIX_SAFE,
+                    text=source_text,
+                    spans=(Span(path, start + 1, start + length, source_text),),
+                    rationale=(
+                        f"same block already lives in {target_path} §{heading} "
+                        "(unchanged) — replace this copy with a reference"
+                    ),
+                    token_savings=token_savings_for(source_text, pointer),
+                    proposed_text=pointer,
+                )
+            )
+
+    # Near-verbatim cross-document blocks (recommendation only).
+    window_list: list[tuple[str, int, str]] = []
+    for path in eligible:
+        lines = docs[path]
+        for start in range(len(lines) - min_lines + 1):
+            span = range(start, start + min_lines)
+            if any(not lines[index].strip() for index in span):
+                continue
+            if any(index in covered[path] for index in span):
+                continue
+            text = "\n".join(lines[start : start + min_lines])
+            if len(text) < min_chars:
+                continue
+            window_list.append((path, start, text))
+
+    line_index: dict[str, list[int]] = {}
+    for position, (_, _, text) in enumerate(window_list):
+        for line in {raw.strip() for raw in text.splitlines()}:
+            line_index.setdefault(line, []).append(position)
+
+    pairs: set[tuple[int, int]] = set()
+    for members in line_index.values():
+        for left in range(len(members)):
+            for right in range(left + 1, len(members)):
+                first, second = sorted((members[left], members[right]))
+                path_a, _, text_a = window_list[first]
+                path_b, _, text_b = window_list[second]
+                if path_a == path_b or text_a == text_b:
+                    continue
+                pairs.add((first, second))
+
+    best_for_source: dict[tuple[str, int], tuple[float, str, int, str]] = {}
+    for first, second in sorted(pairs):
+        for source_pos, target_pos in ((first, second), (second, first)):
+            source_path, source_start, source_text = window_list[source_pos]
+            target_path, target_start, target_text = window_list[target_pos]
+            key = (ranks[source_path], source_path)
+            other = (ranks[target_path], target_path)
+            if key < other:
+                continue  # the lower-ranked path is the canonical target
+            ratio = SequenceMatcher(None, source_text, target_text).ratio()
+            if ratio < near_ratio:
+                continue
+            existing = best_for_source.get((source_path, source_start))
+            candidate = (ratio, target_path, target_start, target_text)
+            if existing is None or candidate[:3] > existing[:3]:
+                best_for_source[(source_path, source_start)] = candidate
+
+    reported_ranges: dict[str, set[int]] = {path: set() for path in docs}
+    for (source_path, source_start), (
+        ratio,
+        target_path,
+        target_start,
+        _,
+    ) in sorted(best_for_source.items()):
+        span_lines = range(source_start, source_start + min_lines)
+        if any(index in reported_ranges[source_path] for index in span_lines):
+            continue
+        reported_ranges[source_path].update(span_lines)
+        source_text = "\n".join(
+            docs[source_path][source_start : source_start + min_lines]
+        )
+        pointer = _pointer_line(
+            target_path, documents[target_path], target_start + 1
+        )
+        heading = pointer.split("§", 1)[-1]
+        findings.append(
+            Finding(
+                kind=KIND_DOCUMENTED_ELSEWHERE,
+                fix_class=FIX_RECOMMENDATION,
+                text=source_text,
+                spans=(
+                    Span(
+                        source_path,
+                        source_start + 1,
+                        source_start + min_lines,
+                        source_text,
+                    ),
+                ),
+                rationale=(
+                    f"nearly identical (similarity {ratio:.2f}) to "
+                    f"{target_path} §{heading} — confirm the reference before "
+                    "replacing this copy"
+                ),
+                token_savings=token_savings_for(source_text, pointer),
+                proposed_text=pointer,
+            )
+        )
+
+    findings.sort(
+        key=lambda finding: (finding.spans[0].path, finding.spans[0].start_line)
+    )
+    return findings
+
+
+@dataclass(frozen=True)
+class _Section:
+    heading: str
+    level: int
+    start_line: int
+    end_line: int
+    text: str
+    body_normalised: str
+
+
+def _parse_sections(text: str) -> list[_Section]:
+    """Split a Markdown document into heading-delimited sections."""
+    lines = text.splitlines()
+    headings = [
+        (index, len(match.group(1)), match.group(2).strip())
+        for index, line in enumerate(lines)
+        if (match := _HEADING_LINE_RE.match(line))
+    ]
+    sections: list[_Section] = []
+    for position, (index, level, heading) in enumerate(headings):
+        end_index = len(lines)
+        for later_index, later_level, _ in headings[position + 1 :]:
+            if later_level <= level:
+                end_index = later_index
+                break
+        body_lines = [
+            line.strip() for line in lines[index + 1 : end_index] if line.strip()
+        ]
+        sections.append(
+            _Section(
+                heading=heading,
+                level=level,
+                start_line=index + 1,
+                end_line=end_index,
+                text="\n".join(lines[index:end_index]).rstrip("\n"),
+                body_normalised="\n".join(body_lines),
+            )
+        )
+    return sections
+
+
+def find_template_sections(
+    documents: Mapping[str, str],
+    *,
+    template_min_skills: int = DEFAULT_TEMPLATE_MIN_SKILLS,
+    near_ratio: float = NEAR_DUPLICATE_RATIO,
+) -> list[Finding]:
+    """Report sections that repeat under the same heading across skills."""
+    groups: dict[str, list[tuple[str, str, _Section]]] = {}
+    for path in sorted(documents):
+        name = _skill_name_for_path(path)
+        if name is None:
+            continue
+        seen: set[str] = set()
+        for section in _parse_sections(documents[path]):
+            if "skill/shared/" in section.text or "skill-boilerplate.md" in section.text:
+                continue  # already a pointer to a shared reference
+            if len(section.body_normalised.splitlines()) < MIN_DUPLICATE_LINES:
+                continue
+            if len(section.body_normalised) < MIN_DUPLICATE_CHARS:
+                continue
+            key = re.sub(r"\s+", " ", section.heading).strip().lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            groups.setdefault(key, []).append((name, path, section))
+
+    findings: list[Finding] = []
+    for key in sorted(groups):
+        entries = sorted(groups[key], key=lambda item: (item[1], item[2].start_line))
+        if len({name for name, _, _ in entries}) < template_min_skills:
+            continue
+        clusters: list[list[tuple[str, str, _Section]]] = []
+        for entry in entries:
+            body = entry[2].body_normalised
+            for cluster in clusters:
+                if (
+                    SequenceMatcher(
+                        None, cluster[0][2].body_normalised, body
+                    ).ratio()
+                    >= near_ratio
+                ):
+                    cluster.append(entry)
+                    break
+            else:
+                clusters.append([entry])
+        for cluster in clusters:
+            skills = {name for name, _, _ in cluster}
+            if len(skills) < template_min_skills:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "-", key).strip("-") or "section"
+            for _, path, section in cluster:
+                pointer = f"> See skill/shared/{slug}.md §{section.heading}"
+                findings.append(
+                    Finding(
+                        kind=KIND_TEMPLATE_SECTION,
+                        fix_class=FIX_RECOMMENDATION,
+                        text=section.text,
+                        spans=(
+                            Span(
+                                path,
+                                section.start_line,
+                                section.end_line,
+                                section.text,
+                            ),
+                        ),
+                        rationale=(
+                            f"section {section.heading!r} repeats near-identically "
+                            f"under the same heading across {len(skills)} skills — "
+                            "collapse it into a shared reference doc and leave a "
+                            "pointer"
+                        ),
+                        token_savings=token_savings_for(section.text, pointer),
+                        proposed_text=pointer,
+                    )
+                )
+    findings.sort(
+        key=lambda finding: (finding.spans[0].path, finding.spans[0].start_line)
+    )
+    return findings
+
+
+_FENCE_OPEN_RE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
+
+
+def _iter_code_blocks(lines: Sequence[str]) -> Iterator[tuple[int, int, str, str]]:
+    """Yield ``(start, end, info, text)`` per fenced block (1-based, inclusive)."""
+    index = 0
+    while index < len(lines):
+        match = _FENCE_OPEN_RE.match(lines[index])
+        if not match or (match.group(2)[0] == "`" and "`" in match.group(3)):
+            index += 1
+            continue
+        fence = match.group(2)
+        info = match.group(3).strip()
+        start = index
+        close_re = re.compile(rf"^\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$")
+        end = len(lines) - 1
+        for cursor in range(index + 1, len(lines)):
+            if close_re.match(lines[cursor]):
+                end = cursor
+                break
+        yield start + 1, end + 1, info, "\n".join(lines[start : end + 1])
+        index = end + 1
+
+
+def find_oversized_code_blocks(
+    documents: Mapping[str, str],
+    *,
+    max_code_lines: int = DEFAULT_MAX_CODE_LINES,
+) -> list[Finding]:
+    """Report fenced code blocks longer than *max_code_lines* lines."""
+    findings: list[Finding] = []
+    for path in sorted(documents):
+        lines = documents[path].splitlines()
+        for start, end, info, text in _iter_code_blocks(lines):
+            content_lines = end - start - 1
+            if content_lines <= max_code_lines:
+                continue
+            language = info.split()[0] if info.split() else ""
+            label = f"{language} block" if language else "code block"
+            placeholder = (
+                f"> See scripts/ or the skill reference for this {label}."
+            )
+            findings.append(
+                Finding(
+                    kind=KIND_OVERSIZED_CODE_BLOCK,
+                    fix_class=FIX_RECOMMENDATION,
+                    text=text,
+                    spans=(Span(path, start, end, text),),
+                    rationale=(
+                        f"fenced {label} of {content_lines} lines exceeds "
+                        f"--max-code-lines={max_code_lines} — extract it to "
+                        "scripts/ or a reference doc and leave a short placeholder"
+                    ),
+                    token_savings=token_savings_for(text, placeholder),
+                    proposed_text=placeholder,
+                )
+            )
+    return findings
+
+
+_COMMENT_PREFIX_RE = re.compile(r"^\s*(?://|/\*|<!--|#)(.*)$")
+_CODE_SIGNATURE_RE = re.compile(
+    r"(\w+\(|(?<![=<>!+\-*/])=(?!=)|[{}]|\[\s*['\"\w]|==|!=|<=|>=|=>|->"
+    r"|&&|\|\||\$\w|\$\{|;\s*$"
+    r"|\b(?:def|class)\s+\w+\s*[\(:]"
+    r"|\b(?:const|let|var|function)\s+\w+\s*[=(]"
+    r"|\bexport\s+(?:default|const|function|class)\b"
+    r"|^\s*(?:import\s+[\w.{]|from\s+[\w.]+\s+import\s)"
+    r"|\b(?:if|elif|else|for|while|try|except|with)\b[^\n]*[:{(=]"
+    r"|(?:^|[\s;|&])(?:git|python3?|node|npm|pip|curl|mkdir|rm|cp|mv|sudo|"
+    r"docker|pytest|echo|cd)\s+(?:-\w|['\"$/.~]))"
+)
+
+
+def _looks_like_commented_code(line: str) -> bool:
+    """True when *line* is a comment whose remainder looks like code.
+
+    A bare comment keyword in prose (``# Workflow for agents``) is not enough:
+    the remainder must carry a code signature such as a call, assignment,
+    bracket, operator or shell command.
+    """
+    match = _COMMENT_PREFIX_RE.match(line)
+    if not match:
+        return False
+    rest = re.sub(r"(?:-->|\*/)\s*$", "", match.group(1)).strip()
+    if len(rest) < 4:
+        return False
+    return bool(_CODE_SIGNATURE_RE.search(rest))
+
+
+def _commented_run_finding(
+    path: str, lines: Sequence[str], start_index: int, end_index: int
+) -> Finding:
+    text = "\n".join(lines[start_index : end_index + 1])
+    return Finding(
+        kind=KIND_COMMENTED_OUT_CODE,
+        fix_class=FIX_RECOMMENDATION,
+        text=text,
+        spans=(Span(path, start_index + 1, end_index + 1, text),),
+        rationale="commented-out code carries no instruction — delete it",
+        token_savings=estimate_tokens(len(text)),
+        proposed_text="",
+    )
+
+
+def find_commented_out_code(documents: Mapping[str, str]) -> list[Finding]:
+    """Report runs of commented-out code outside fenced code blocks."""
+    findings: list[Finding] = []
+    for path in sorted(documents):
+        lines = documents[path].splitlines()
+        fenced: set[int] = set()
+        for start, end, _info, _text in _iter_code_blocks(lines):
+            fenced.update(range(start - 1, end))
+        run_start: int | None = None
+        for index, line in enumerate(lines):
+            if index in fenced or not _looks_like_commented_code(line):
+                if run_start is not None:
+                    findings.append(
+                        _commented_run_finding(path, lines, run_start, index - 1)
+                    )
+                    run_start = None
+                continue
+            if run_start is None:
+                run_start = index
+        if run_start is not None:
+            findings.append(
+                _commented_run_finding(path, lines, run_start, len(lines) - 1)
+            )
+    return findings
+
+
+def _frontmatter(lines: Sequence[str]) -> tuple[int, str | None]:
+    """Return ``(body_start_index, description)`` for a frontmatter document."""
+    if not lines or lines[0].strip() != "---":
+        return 0, None
+    closing = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            closing = index
+            break
+    if closing is None:
+        return 0, None
+    description: str | None = None
+    for line in lines[1:closing]:
+        match = re.match(r"^description:\s*(.*?)\s*$", line)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            quote = value[0]
+            value = value[1:-1]
+            if quote == '"':
+                value = value.replace('\\"', '"')
+        description = value
+        break
+    return closing + 1, description
+
+
+def _first_paragraph(
+    lines: Sequence[str], body_start: int
+) -> tuple[int, int, str] | None:
+    """Return ``(start_line, end_line, text)`` of the body's first paragraph."""
+    index = body_start
+    while index < len(lines) and (
+        not lines[index].strip() or _HEADING_LINE_RE.match(lines[index])
+    ):
+        index += 1
+    if index >= len(lines):
+        return None
+    start = index
+    while (
+        index < len(lines)
+        and lines[index].strip()
+        and not _HEADING_LINE_RE.match(lines[index])
+    ):
+        index += 1
+    return start + 1, index, "\n".join(lines[start:index])
+
+
+def find_body_description_duplicates(
+    documents: Mapping[str, str],
+) -> list[Finding]:
+    """Report a frontmatter description restated in the body's first paragraph."""
+    findings: list[Finding] = []
+    for path in sorted(documents):
+        lines = documents[path].splitlines()
+        body_start, description = _frontmatter(lines)
+        if not description:
+            continue
+        paragraph = _first_paragraph(lines, body_start)
+        if paragraph is None:
+            continue
+        start, end, text = paragraph
+        description_norm = re.sub(r"\s+", " ", description).strip()
+        paragraph_norm = re.sub(r"\s+", " ", text).strip()
+        if not paragraph_norm:
+            continue
+        if paragraph_norm == description_norm:
+            rationale = (
+                "the frontmatter description is restated verbatim in the body's "
+                "first paragraph — the frontmatter is what presents the skill"
+            )
+        else:
+            if (
+                len(paragraph_norm) < MIN_DUPLICATE_CHARS
+                or len(description_norm) < MIN_DUPLICATE_CHARS
+            ):
+                continue
+            ratio = SequenceMatcher(
+                None, description_norm, paragraph_norm
+            ).ratio()
+            if ratio < NEAR_DUPLICATE_RATIO:
+                continue
+            rationale = (
+                "the frontmatter description is restated near-verbatim "
+                f"(similarity {ratio:.2f}) in the body's first paragraph — the "
+                "frontmatter is what presents the skill"
+            )
+        findings.append(
+            Finding(
+                kind=KIND_BODY_DESCRIPTION_DUPLICATE,
+                fix_class=FIX_SAFE,
+                text=text,
+                spans=(Span(path, start, end, text),),
+                rationale=rationale,
+                token_savings=estimate_tokens(len(text)),
+                proposed_text="",
+            )
+        )
+    return findings
+
+
+def find_reference_doc_creep(
+    documents: Mapping[str, str],
+    reference_docs: Mapping[str, str] | None = None,
+    *,
+    min_lines: int = MIN_DUPLICATE_LINES,
+    min_chars: int = MIN_DUPLICATE_CHARS,
+    near_ratio: float = NEAR_DUPLICATE_RATIO,
+) -> list[Finding]:
+    """Report body blocks already held by the skill's reference doc.
+
+    *reference_docs* maps a scanned skill document path to the text of its
+    side-read ``docs/dev/<name>-skill-reference.md``; the reference is never a
+    scanned document, so scan scope is unchanged.
+    """
+    refs = reference_docs or {}
+    findings: list[Finding] = []
+    for path in sorted(documents):
+        reference = refs.get(path)
+        if not reference:
+            continue
+        name = _skill_name_for_path(path) or Path(path).parent.name
+        all_lines = documents[path].splitlines()
+        body_start, _description = _frontmatter(all_lines)
+        doc_lines = all_lines[body_start:]
+        ref_lines = reference.splitlines()
+        consumed: set[int] = set()
+
+        def _creep(
+            text: str,
+            start_index: int,
+            length: int,
+            *,
+            body_start: int = body_start,
+            path: str = path,
+            name: str = name,
+        ) -> Finding:
+            first_line = body_start + start_index + 1
+            return Finding(
+                kind=KIND_REFERENCE_DOC_CREEP,
+                fix_class=FIX_RECOMMENDATION,
+                text=text,
+                spans=(
+                    Span(path, first_line, first_line + length - 1, text),
+                ),
+                rationale=(
+                    f"already documented in docs/dev/{name}-skill-reference.md — "
+                    "remove the duplicated block from the body"
+                ),
+                token_savings=estimate_tokens(len(text)),
+                proposed_text="",
+            )
+
+        ref_windows: dict[tuple[str, ...], list[int]] = {}
+        for start in range(len(ref_lines) - min_lines + 1):
+            window = ref_lines[start : start + min_lines]
+            if any(not line.strip() for line in window):
+                continue
+            key = tuple(line.strip() for line in window)
+            ref_windows.setdefault(key, []).append(start)
+
+        exact_candidates: list[tuple[int, int, int]] = []
+        for start in range(len(doc_lines) - min_lines + 1):
+            window = doc_lines[start : start + min_lines]
+            if any(not line.strip() for line in window):
+                continue
+            key = tuple(line.strip() for line in window)
+            positions = ref_windows.get(key)
+            if not positions:
+                continue
+            text = "\n".join(window)
+            if len(text) < min_chars:
+                continue
+            best = min_lines
+            for pos in positions:
+                length = min_lines
+                while (
+                    start + length < len(doc_lines)
+                    and pos + length < len(ref_lines)
+                ):
+                    line = doc_lines[start + length].strip()
+                    if not line or line != ref_lines[pos + length].strip():
+                        break
+                    length += 1
+                best = max(best, length)
+            exact_candidates.append((-best, start, best))
+        exact_candidates.sort()
+        for _, start, length in exact_candidates:
+            span_lines = range(start, start + length)
+            if any(index in consumed for index in span_lines):
+                continue
+            text = "\n".join(doc_lines[start : start + length])
+            if len(text) < min_chars:
+                continue
+            consumed.update(span_lines)
+            findings.append(_creep(text, start, length))
+
+        ref_window_list: list[tuple[int, str]] = []
+        for start in range(len(ref_lines) - min_lines + 1):
+            window = ref_lines[start : start + min_lines]
+            if any(not line.strip() for line in window):
+                continue
+            text = "\n".join(window)
+            if len(text) < min_chars:
+                continue
+            ref_window_list.append((start, text))
+        line_index: dict[str, list[int]] = {}
+        for position, (_, text) in enumerate(ref_window_list):
+            for line in {raw.strip() for raw in text.splitlines()}:
+                line_index.setdefault(line, []).append(position)
+        for start in range(len(doc_lines) - min_lines + 1):
+            span_lines = range(start, start + min_lines)
+            if any(not doc_lines[index].strip() for index in span_lines):
+                continue
+            if any(index in consumed for index in span_lines):
+                continue
+            text = "\n".join(doc_lines[start : start + min_lines])
+            if len(text) < min_chars:
+                continue
+            candidate_positions: set[int] = set()
+            for line in {raw.strip() for raw in text.splitlines()}:
+                candidate_positions.update(line_index.get(line, ()))
+            best_ratio = 0.0
+            for position in sorted(candidate_positions):
+                other = ref_window_list[position][1]
+                if other == text:
+                    continue
+                best_ratio = max(
+                    best_ratio, SequenceMatcher(None, text, other).ratio()
+                )
+            if best_ratio < near_ratio:
+                continue
+            consumed.update(span_lines)
+            findings.append(_creep(text, start, min_lines))
+
+    findings.sort(
+        key=lambda finding: (
+            finding.spans[0].path,
+            finding.spans[0].start_line,
+            finding.kind,
+        )
+    )
+    return findings
+
+
+def _overlaps_documented_elsewhere(
+    finding: Finding, documented: Sequence[Finding]
+) -> bool:
+    """True when a duplicate finding is explained by a documented_elsewhere one."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for item in documented:
+        for span in item.spans:
+            ranges.setdefault(span.path, []).append(
+                (span.start_line, span.end_line)
+            )
+    for span in finding.spans:
+        for start, end in ranges.get(span.path, ()):
+            if span.start_line <= end and start <= span.end_line:
+                return True
+    return False
 
 
 def scan_documents(
@@ -447,18 +1234,49 @@ def scan_documents(
     min_lines: int = MIN_DUPLICATE_LINES,
     min_chars: int = MIN_DUPLICATE_CHARS,
     near_ratio: float = NEAR_DUPLICATE_RATIO,
+    max_code_lines: int = DEFAULT_MAX_CODE_LINES,
+    template_min_skills: int = DEFAULT_TEMPLATE_MIN_SKILLS,
+    reference_docs: Mapping[str, str] | None = None,
 ) -> list[Finding]:
     """Run every detector and return findings in a stable order."""
-    findings = (
-        find_duplicates(
+    documented = find_documented_elsewhere(
+        documents,
+        min_lines=min_lines,
+        min_chars=min_chars,
+        near_ratio=near_ratio,
+    )
+    duplicate_findings = [
+        finding
+        for finding in find_duplicates(
             documents,
             min_lines=min_lines,
             min_chars=min_chars,
             include_near=include_near,
             near_ratio=near_ratio,
         )
+        if len({span.path for span in finding.spans}) < 2
+        or not _overlaps_documented_elsewhere(finding, documented)
+    ]
+    findings = (
+        duplicate_findings
         + find_nonessential_ids(documents, allow_ids=allow_ids)
         + find_workflow_comments(documents)
+        + documented
+        + find_template_sections(
+            documents,
+            template_min_skills=template_min_skills,
+            near_ratio=near_ratio,
+        )
+        + find_oversized_code_blocks(documents, max_code_lines=max_code_lines)
+        + find_commented_out_code(documents)
+        + find_body_description_duplicates(documents)
+        + find_reference_doc_creep(
+            documents,
+            reference_docs,
+            min_lines=min_lines,
+            min_chars=min_chars,
+            near_ratio=near_ratio,
+        )
     )
     findings.sort(
         key=lambda finding: (
@@ -485,6 +1303,8 @@ class ScanConfig:
     include_near: bool = False
     near_ratio: float = NEAR_DUPLICATE_RATIO
     allow_ids: tuple[str, ...] = DEFAULT_ALLOW_IDS
+    max_code_lines: int = DEFAULT_MAX_CODE_LINES
+    template_min_skills: int = DEFAULT_TEMPLATE_MIN_SKILLS
 
     def __post_init__(self) -> None:
         if self.min_lines < 2:
@@ -496,6 +1316,15 @@ class ScanConfig:
             raise ValueError(f"min_chars must be non-negative, got {self.min_chars}")
         if not 0.0 < self.near_ratio <= 1.0:
             raise ValueError(f"near_ratio must be in (0, 1], got {self.near_ratio}")
+        if self.max_code_lines < 1:
+            raise ValueError(
+                f"max_code_lines must be at least 1, got {self.max_code_lines}"
+            )
+        if self.template_min_skills < 2:
+            raise ValueError(
+                "template_min_skills must be at least 2, got "
+                f"{self.template_min_skills}"
+            )
         if isinstance(self.allow_ids, str):
             raise TypeError(
                 "allow_ids must be an iterable of work-item IDs, not a single "
@@ -506,7 +1335,12 @@ class ScanConfig:
             raise ValueError(f"allow_ids must contain strings, got {allow_ids!r}")
         object.__setattr__(self, "allow_ids", allow_ids)
 
-    def scan(self, documents: Mapping[str, str]) -> list[Finding]:
+    def scan(
+        self,
+        documents: Mapping[str, str],
+        *,
+        reference_docs: Mapping[str, str] | None = None,
+    ) -> list[Finding]:
         """Report findings for *documents* using this configuration."""
         return scan_documents(
             documents,
@@ -515,6 +1349,9 @@ class ScanConfig:
             min_lines=self.min_lines,
             min_chars=self.min_chars,
             near_ratio=self.near_ratio,
+            max_code_lines=self.max_code_lines,
+            template_min_skills=self.template_min_skills,
+            reference_docs=reference_docs,
         )
 
 
@@ -622,6 +1459,33 @@ def discover_documents(
     return dict(sorted(documents.items()))
 
 
+def discover_reference_docs(
+    root: str | Path,
+    documents: Mapping[str, str],
+) -> dict[str, str]:
+    """Side-read ``docs/dev/<name>-skill-reference.md`` for scanned skills.
+
+    The reference is read-only context for ``reference_doc_creep`` detection;
+    it is never added to the scanned document set, so ``--target`` semantics
+    and the default scan scope are unchanged. Missing or undecodable side
+    references are skipped (fail-open).
+    """
+    root_path = Path(root).expanduser()
+    references: dict[str, str] = {}
+    for path in sorted(documents):
+        name = _skill_name_for_path(path)
+        if name is None:
+            continue
+        candidate = root_path / "docs" / "dev" / f"{name}-skill-reference.md"
+        if not candidate.is_file():
+            continue
+        try:
+            references[path] = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    return references
+
+
 def scan_paths(
     root: str | Path,
     *,
@@ -632,9 +1496,12 @@ def scan_paths(
 
     The end-to-end entry point the CLI wraps: ``targets`` is its ``--target``
     override and ``config`` carries the thresholds and allow-list defaults.
+    Reference docs for scanned skills are side-read (never added to scope).
     """
     effective = ScanConfig() if config is None else config
-    return effective.scan(discover_documents(root, targets=targets))
+    documents = discover_documents(root, targets=targets)
+    references = discover_reference_docs(root, documents)
+    return effective.scan(documents, reference_docs=references)
 
 
 #: Markdown structure that can wrap a traceability-only line: list bullets,
@@ -748,6 +1615,8 @@ def section_for_line(text: str, line_number: int) -> str:
 
 def _proposed_text(finding: Finding) -> str:
     """The text a safe fix would leave behind (recommendations: first copy)."""
+    if finding.proposed_text is not None:
+        return finding.proposed_text
     if finding.kind == KIND_WORKFLOW_COMMENT:
         return ""
     if finding.kind == KIND_NONESSENTIAL_ID:
@@ -769,6 +1638,27 @@ def _action_text(finding: Finding) -> str:
         return f"would strip work-item ID {finding.text}"
     if finding.kind == KIND_WORKFLOW_COMMENT:
         return "would remove the workflow-comment line"
+    if finding.kind == KIND_DOCUMENTED_ELSEWHERE:
+        return (
+            "would replace the duplicated block with a pointer to the "
+            "canonical section"
+        )
+    if finding.kind == KIND_TEMPLATE_SECTION:
+        return (
+            "would collapse the repeated section into a shared reference doc, "
+            "leaving a pointer"
+        )
+    if finding.kind == KIND_OVERSIZED_CODE_BLOCK:
+        return (
+            "would extract the code block to scripts/ or a reference doc, "
+            "leaving a short placeholder"
+        )
+    if finding.kind == KIND_COMMENTED_OUT_CODE:
+        return "would delete the commented-out code"
+    if finding.kind == KIND_BODY_DESCRIPTION_DUPLICATE:
+        return "would remove the description restated from the frontmatter"
+    if finding.kind == KIND_REFERENCE_DOC_CREEP:
+        return "would remove the section already documented in the skill reference"
     return "would fix the finding"
 
 
@@ -785,6 +1675,7 @@ def _finding_entry(finding: Finding, documents: Mapping[str, str]) -> dict:
         "text": finding.text,
         "proposed_text": _proposed_text(finding),
         "rationale": finding.rationale,
+        "token_savings": finding.token_savings,
         "requires_approval": finding.fix_class == FIX_RECOMMENDATION,
         "action": _action_text(finding),
         "spans": [span.to_dict() for span in finding.spans],
@@ -816,6 +1707,9 @@ def build_report(
             "recommendation": recommendation,
             "applied": applied,
             "remaining": len(entries),
+            "total_token_savings": sum(
+                entry["token_savings"] for entry in entries
+            ),
         },
     }
 
@@ -832,7 +1726,17 @@ def render_text_report(report: Mapping) -> str:
     if not entries:
         lines.append("")
         lines.append("no findings — clean")
-    for entry in entries:
+    # Highest-yield cleanups first; ties stay deterministic by path/line/kind.
+    ordered = sorted(
+        entries,
+        key=lambda entry: (
+            -entry["token_savings"],
+            entry["path"],
+            entry["start_line"],
+            entry["kind"],
+        ),
+    )
+    for entry in ordered:
         lines.append("")
         lines.append(
             f"{entry['path']}:{entry['start_line']}-{entry['end_line']}  "
@@ -850,6 +1754,9 @@ def render_text_report(report: Mapping) -> str:
             lines.append("    (line removed)")
         lines.append(f"  action: {entry['action']}")
         lines.append(f"  rationale: {entry['rationale']}")
+        lines.append(
+            f"  token savings: ~{entry['token_savings']} tokens (chars/4)"
+        )
         if entry["requires_approval"]:
             lines.append(
                 "  approval: required — operator must approve; never auto-applied"
@@ -859,7 +1766,8 @@ def render_text_report(report: Mapping) -> str:
     lines.append(
         f"summary: {summary['total']} finding(s) — {summary['safe']} safe, "
         f"{summary['recommendation']} recommendation, {summary['applied']} "
-        f"applied, {summary['remaining']} remaining"
+        f"applied, {summary['remaining']} remaining, "
+        f"~{summary['total_token_savings']} tokens saved"
     )
     return "\n".join(lines)
 
@@ -886,21 +1794,48 @@ def apply_safe_fixes(
     Nothing is written to disk here — the CLI writes the returned mapping.
     """
     remove_lines: dict[str, set[int]] = {}
+    replacements: dict[tuple[str, int], tuple[int, str]] = {}
     for finding in findings:
-        if finding.fix_class != FIX_SAFE or finding.kind != KIND_DUPLICATE:
+        if finding.fix_class != FIX_SAFE:
             continue
-        for span in finding.spans[1:]:
-            remove_lines.setdefault(span.path, set()).update(
-                range(span.start_line, span.end_line + 1)
+        if finding.kind == KIND_DUPLICATE:
+            for span in finding.spans[1:]:
+                remove_lines.setdefault(span.path, set()).update(
+                    range(span.start_line, span.end_line + 1)
+                )
+        elif finding.kind in (
+            KIND_DOCUMENTED_ELSEWHERE,
+            KIND_BODY_DESCRIPTION_DUPLICATE,
+        ):
+            span = finding.spans[0]
+            proposed = finding.proposed_text or ""
+            replacements[(span.path, span.start_line)] = (
+                span.end_line,
+                proposed,
             )
 
     changed: dict[str, str] = {}
     for path, text in documents.items():
         lines = text.splitlines()
         dropped = remove_lines.get(path, set())
-        kept = "\n".join(
-            line for index, line in enumerate(lines, start=1) if index not in dropped
-        )
+        path_replacements = {
+            start: (end, proposed)
+            for (target_path, start), (end, proposed) in replacements.items()
+            if target_path == path
+        }
+        kept_lines: list[str] = []
+        index = 1
+        while index <= len(lines):
+            if index in path_replacements:
+                end, proposed = path_replacements[index]
+                if proposed:
+                    kept_lines.append(proposed)
+                index = end + 1
+                continue
+            if index not in dropped:
+                kept_lines.append(lines[index - 1])
+            index += 1
+        kept = "\n".join(kept_lines)
         if text.endswith("\n") and kept:
             kept += "\n"
         cleaned, _ = strip_nonessential_ids(kept, allow_ids=allow_ids)
@@ -996,6 +1931,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=MIN_DUPLICATE_CHARS,
         help="minimum characters in a duplicate block",
     )
+    parser.add_argument(
+        "--max-code-lines",
+        type=int,
+        default=DEFAULT_MAX_CODE_LINES,
+        help="maximum lines in a fenced code block before it is flagged",
+    )
+    parser.add_argument(
+        "--template-min-skills",
+        type=int,
+        default=DEFAULT_TEMPLATE_MIN_SKILLS,
+        help="minimum skills sharing a heading section before it is flagged",
+    )
     return parser
 
 
@@ -1028,6 +1975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_chars=args.min_chars,
             include_near=True,
             allow_ids=tuple(args.allow_id),
+            max_code_lines=args.max_code_lines,
+            template_min_skills=args.template_min_skills,
         )
     except (TypeError, ValueError) as exc:
         print(f"lint_skills: error: {exc}", file=sys.stderr)
@@ -1040,7 +1989,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"lint_skills: error: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
-    findings = config.scan(documents)
+    references = discover_reference_docs(root, documents)
+    findings = config.scan(documents, reference_docs=references)
     apply_requested = args.apply and not args.dry_run
     applied = 0
     if apply_requested:
@@ -1052,7 +2002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target = root / target
             target.write_text(text, encoding="utf-8")
         documents.update(changed)
-        findings = config.scan(documents)
+        findings = config.scan(documents, reference_docs=references)
 
     report = build_report(
         findings,

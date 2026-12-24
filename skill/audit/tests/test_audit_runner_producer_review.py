@@ -227,7 +227,9 @@ def _flag_written(cmd) -> bool:
 # Pure predicate (AC1/AC2/AC4)
 # ---------------------------------------------------------------------------
 
-def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
+def _assert_cas_lifecycle_write(
+    updates, *, status, stage, producer_flag=None, priority=None,
+):
     """Assert the terminal lifecycle write's contract, CAS guard included.
 
     AC5 (SA-0MWFMV31W00532T3): restore/demotion writes carry
@@ -237,6 +239,9 @@ def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
     ``test_audit_runner_restore_race.py::TestRestoreCasGuards``, which drives a
     harness with full control of the observed lifecycle; here the guard's
     presence and the unchanged lifecycle contract are what matter.
+
+    *priority* (SA-0MX3B6NEU0000HIK): ``None`` (default) asserts the write
+    carries no ``--priority`` flag; a string asserts that priority was set.
     """
     assert updates, "expected at least one wl update command"
     cmd = updates[-1]
@@ -254,6 +259,10 @@ def _assert_cas_lifecycle_write(updates, *, status, stage, producer_flag=None):
         assert "--needs-producer-review" not in cmd, cmd
     else:
         assert value(cmd, "--needs-producer-review") == producer_flag, cmd
+    if priority is None:
+        assert "--priority" not in cmd, cmd
+    else:
+        assert value(cmd, "--priority") == priority, cmd
     assert value(cmd, "--if-status"), cmd
     assert value(cmd, "--if-stage"), cmd
     assert cmd[-1] == "--json", cmd
