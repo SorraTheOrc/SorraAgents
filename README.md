@@ -31,7 +31,10 @@ Criteria are read **table-first** from the worklog `acceptance_criteria` table (
   - [skill/find-related/SKILL.md](skill/find-related/SKILL.md): the **find-related** skill — discover related work for a work item via Worklog search and file inspection, generating an auditable, compact related-work report (see [docs/dev/find-related-skill-reference.md](docs/dev/find-related-skill-reference.md)).
   - [skill/standup/SKILL.md](skill/standup/SKILL.md): the **standup** skill — agent-authored, TTS-friendly standup reports from the Herdr selection list (see [docs/dev/standup-skill-reference.md](docs/dev/standup-skill-reference.md)).
   - [skill/machine-hygiene/SKILL.md](skill/machine-hygiene/SKILL.md): the **machine-hygiene** skill — read-only host pressure diagnosis with approval-gated remediations (see [docs/dev/machine-hygiene-reference.md](docs/dev/machine-hygiene-reference.md)).
+  - [skill/author-command/SKILL.md](skill/author-command/SKILL.md): the **author-command** skill — author a new agent-framework command per project conventions.
+  - [skill/resolve-pr-comments/SKILL.md](skill/resolve-pr-comments/SKILL.md): the **resolve-pr-comments** skill — fetch GitHub PR review comments, propose fixes, and resolve threads after approval.
 - plugins/: local agent framework plugins used by this repository.
+- scripts/: repository maintenance and measurement helpers — [measure_agent_round_trips.py](scripts/measure_agent_round_trips.py) (per-session bash-call and non-bash time measure), [measure_finish_contention.py](scripts/measure_finish_contention.py) (finish lock-contention measure), [merge_pi_agent_config.py](scripts/merge_pi_agent_config.py) (non-destructive tracked pi config merge used by `install_pi.sh`), and other hygiene/install scripts.
 - docs/dev/: development and release process documentation ([release-process.md](docs/dev/release-process.md), [release-tests.md](docs/dev/release-tests.md), [worktree-isolation.md](docs/dev/worktree-isolation.md)). The skill-linter's rule set, report schema, exit codes and cron contract are documented in [skill-linter-reference.md](docs/dev/skill-linter-reference.md); the remaining-SKILL.md reduction (per-file sizes and evidence) is recorded in [skill-md-reduction-remaining-report.md](docs/dev/skill-md-reduction-remaining-report.md). For setting up a new project: [skills-script-paths.md](docs/dev/skills-script-paths.md#initializing-a-new-project-global-install) (global skills install via `scripts/install_pi.sh` — project repos need no `skill/` and must not receive copies of skill scripts). New projects get a project-local `AGENTS.md` reference structure (never a copy of the global file) via `scripts/init_project_agents.py` — see [project-agents-md.md](docs/dev/project-agents-md.md).
 - Workflow.md: high-level workflow for using this repository.
 - package.json: basic metadata used by tooling.
@@ -203,7 +206,7 @@ The audit helper supports PR mode in addition to work-item mode:
 
 ## License
 
-See individual files for licenses. Some folders include a Licence.txt (for example: [skill/skill-creator/Licence.txt](skill/skill-creator/Licence.txt)).
+See individual files for licenses. Some folders include a Licence.txt (for example: [skill/skill-creator/LICENSE.txt](skill/skill-creator/LICENSE.txt)).
 
 ---
 If you'd like, I can commit this file, add a short changelog entry, or expand any section into more detailed docs.
