@@ -86,6 +86,39 @@ def test_complete_sends_author_wire_model_and_returns_content() -> None:
     assert seen["payload"]["messages"][0]["role"] == "system"
 
 
+def test_empty_content_is_retried_before_failing() -> None:
+    responses = [
+        {"choices": [{"message": {"content": "", "reasoning_content": "thinking"}}]},
+        {"choices": [{"message": {"content": '{"edits": []}'}}]},
+    ]
+    calls = []
+
+    def transport(url, payload, timeout):
+        calls.append(payload)
+        return responses[len(calls) - 1]
+
+    client = llm_author.AuthorClient(
+        base_url="http://proxy:8000/v1", env={}, transport=transport
+    )
+    assert client.complete("Go") == '{"edits": []}'
+    assert len(calls) == 2
+
+
+def test_persistent_empty_content_raises_after_bounded_retries() -> None:
+    calls = []
+
+    def transport(url, payload, timeout):
+        calls.append(payload)
+        return {"choices": [{"message": {"content": "   "}}]}
+
+    client = llm_author.AuthorClient(
+        base_url="http://proxy:8000/v1", env={}, transport=transport
+    )
+    with pytest.raises(llm_author.AuthorError):
+        client.complete("Go")
+    assert len(calls) == llm_author.MAX_EMPTY_CONTENT_ATTEMPTS
+
+
 def test_unreachable_author_raises_no_fallback() -> None:
     def failing(url, payload, timeout):
         raise OSError("connection refused")

@@ -37,6 +37,8 @@ FALLBACK_BASE_URL_ENV = "LLM_BASE_URL"
 DEFAULT_BASE_URL = "http://192.168.0.199:8000/v1"
 TIMEOUT_ENV = "DOC_REVIEW_TIMEOUT"
 DEFAULT_TIMEOUT = 900.0
+#: Total attempts when the model returns empty (reasoning-only) content.
+MAX_EMPTY_CONTENT_ATTEMPTS = 3
 
 PROXY_PROVIDER_PREFIX = "Local Proxy/"
 
@@ -171,32 +173,38 @@ class AuthorClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        self.calls.append({"endpoint": self.endpoint, "payload": payload})
-        try:
-            response = self._transport(self.endpoint, payload, self.timeout)
-        except AuthorError:
-            raise
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise AuthorUnreachableError(
-                f"Author model {self.model!r} is unreachable at "
-                f"{self.endpoint}: {exc}"
-            ) from exc
-        if not isinstance(response, Mapping):
-            raise AuthorError(
-                f"Author model {self.model!r} returned a non-object response"
-            )
-        try:
-            content = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise AuthorError(
-                f"Author model {self.model!r} returned a malformed response "
-                "without choices[0].message.content"
-            ) from exc
-        if not isinstance(content, str):
-            raise AuthorError(
-                f"Author model {self.model!r} returned non-string content"
-            )
-        return content
+        for _attempt in range(MAX_EMPTY_CONTENT_ATTEMPTS):
+            self.calls.append({"endpoint": self.endpoint, "payload": payload})
+            try:
+                response = self._transport(self.endpoint, payload, self.timeout)
+            except AuthorError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                raise AuthorUnreachableError(
+                    f"Author model {self.model!r} is unreachable at "
+                    f"{self.endpoint}: {exc}"
+                ) from exc
+            if not isinstance(response, Mapping):
+                raise AuthorError(
+                    f"Author model {self.model!r} returned a non-object response"
+                )
+            try:
+                content = response["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise AuthorError(
+                    f"Author model {self.model!r} returned a malformed response "
+                    "without choices[0].message.content"
+                ) from exc
+            if not isinstance(content, str):
+                raise AuthorError(
+                    f"Author model {self.model!r} returned non-string content"
+                )
+            if content.strip():
+                return content
+        raise AuthorError(
+            f"Author model {self.model!r} returned empty content after "
+            f"{MAX_EMPTY_CONTENT_ATTEMPTS} attempt(s)"
+        )
 
 
 def spawn_pi_author(
