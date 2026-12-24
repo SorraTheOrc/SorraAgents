@@ -70,7 +70,7 @@ operator. Full semantics: [reference](../../docs/dev/plan-skill-reference.md#sta
 ## Seed context
 
 - Read `docs/` (excluding `docs/dev`), `README.md`, and other high-level files.
-- `wl show <work-item-id> --json` — description and referenced artefacts are authoritative seed intent.
+- `wl show <work-item-id> --json` — description and referenced artifacts are authoritative seed intent.
 - Read any PRD referenced here or in parent items; if `wl` is unavailable, fail fast and ask for a valid id.
 - Prepend a short "Seed Context" block (title, type, tags, description) to the interview.
 

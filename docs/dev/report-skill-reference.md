@@ -83,9 +83,9 @@ The exact section order is normative: do not reorder, do not rename.
 1. An explicit argument — `render_report(..., colour=True|False)` / CLI
    `--colour` / `--no-colour` — is the most specific instruction and always
    wins (a deliberate per-invocation override).
-2. `NO_Colour` (any non-empty value — <https://no-colour.org>) — never colour;
-   an env-level opt-out is not overridden by `FORCE_Colour`.
-3. `FORCE_Colour` (`1`/`true`/`yes`/`on`) — colour even when stdout is not a
+2. `NO_COLOR` (any non-empty value — <https://no-color.org>) — never colour;
+   an env-level opt-out is not overridden by `FORCE_COLOR`.
+3. `FORCE_COLOR` (`1`/`true`/`yes`/`on`) — colour even when stdout is not a
    terminal (tests, CI, log viewers that render ANSI).
 4. `TERM=dumb` — never colour.
 5. `sys.stdout.isatty()` — colour only for a terminal.

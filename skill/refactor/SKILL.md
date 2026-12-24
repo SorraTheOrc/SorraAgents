@@ -84,7 +84,7 @@ A `<work-item-id>` without `--dry-run` manages status via `StatusLifecycle`; oth
 
 ## Output
 
-Report titled `=== <project_name> Refactor Report ===` (`<project_name>` from `.worklog/config.yaml`'s `projectName`, falling back to the project directory name); includes files analysed, smells detected, smells fixed, work items created, REFACTOR comments injected. `--json` emits a structured dict instead; `--dry-run` renders the same heading without making changes.
+Report titled `=== <project_name> Refactor Report ===` (`<project_name>` from `.worklog/config.yaml`'s `projectName`, falling back to the project directory name); includes files analyzed, smells detected, smells fixed, work items created, REFACTOR comments injected. `--json` emits a structured dict instead; `--dry-run` renders the same heading without making changes.
 
 ### A zero-smell report says which detectors ran
 

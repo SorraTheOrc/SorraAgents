@@ -100,7 +100,7 @@ hit the same entries because both resolve the same project root.
   byte-for-byte unchanged.
 - **Pipeline normalization**: output-filtering pipelines (e.g.
   `npm test 2>&1 | grep -E "Test Files|failed"`, `| tail -30`, `| head`,
-  `| tee`) normalise to the underlying run and share one cache entry.
+  `| tee`) normalize to the underlying run and share one cache entry.
 - **Visibility**: non-JSON output marks cache hits with `[cached]` and names
   the pytest interpreter used (`[pytest interpreter: <path>]`). The concrete
   interpreter/executable is also stored in `metadata.json` (`interpreter`)

@@ -7212,7 +7212,7 @@ Before exiting at any point, `wl show <work-item-id> --json`; if `status: in_pro
 This skill does not ship a single orchestrator script — implementation follows
 the steps above and invokes project-local build/test and linters. When a
 repository provides an "implement" helper script, prefer it for deterministic
-behaviour.
+behavior.
 
 Build/test steps for repos without build/test tooling:
 [docs/dev/implement-skill-reference.md](../../docs/dev/implement-skill-reference.md).
