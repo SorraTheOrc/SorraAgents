@@ -316,7 +316,7 @@ gh pr create --base main --head "$(git rev-parse --abbrev-ref HEAD)" --title "Re
    - Pushes the tag to `origin`.
    - With `--force`, verifies after merging that the release branch is an
      ancestor of `origin/main` (defense in depth, exit 1 otherwise).
-5. Customize the bump type with the `--bump` flag:
+5. Customise the bump type with the `--bump` flag:
 
    ```bash
    bash skill/ship/scripts/release/merge-dev-to-main.sh --bump minor

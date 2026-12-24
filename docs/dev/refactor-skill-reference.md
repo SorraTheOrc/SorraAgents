@@ -102,7 +102,7 @@ never left in `in_progress` when the script exits.
 A human-readable report titled `=== <project_name> Refactor Report ===`,
 where `<project_name>` is resolved from `.worklog/config.yaml`'s
 `projectName` key (falling back to the project directory name). The report
-includes: files analyzed, smells detected, smells fixed, work items created,
+includes: files analysed, smells detected, smells fixed, work items created,
 REFACTOR comments injected.
 
 The `--json` flag outputs a structured JSON dict instead of the
@@ -391,7 +391,7 @@ Comment delimiters vary by file type — `#` for Python, `//` for JS/TS,
 
 ## Error handling
 
-- **Missing git repo**: Returns empty session (no files to analyze)
+- **Missing git repo**: Returns empty session (no files to analyse)
 - **No linter**: Falls back to LLM-only detection
 - **No LLM client**: Falls back to linter-only detection
 - **File permission errors**: Skips file, logs warning

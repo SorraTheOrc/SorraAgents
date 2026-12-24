@@ -1,6 +1,6 @@
-# Worklog sync (`wl sync`) behavior notes
+# Worklog sync (`wl sync`) behaviour notes
 
-This document covers `wl sync` behavior that skill scripts and agents should
+This document covers `wl sync` behaviour that skill scripts and agents should
 know, especially failure modes on unusual repositories.
 
 ## Author-identity gate
@@ -220,7 +220,7 @@ Regression coverage: `tests/test_githooks_portability.py`
 `HEAD`. A repository with **no commits yet** has an unborn `HEAD`, so git
 cannot create the worktree and `wl sync` fails with a cryptic git error.
 
-**Failure mode (documented behavior):** `wl sync` (with push) fails with an
+**Failure mode (documented behaviour):** `wl sync` (with push) fails with an
 actionable message naming the cause and remedy:
 
 ```
@@ -243,12 +243,12 @@ Normal sync behavior on repos with commits is unchanged.
 ### Implementation notes
 
 - The guard lives in `withTempWorktree` in the worklog package
-  (`src/sync.ts` / the compiled `dist/sync.js` runtime artifact), which
+  (`src/sync.ts` / the compiled `dist/sync.js` runtime artefact), which
   translates the unborn-HEAD `git worktree add` failure into the actionable
   message above. It only fires when the worktree would be built from local
   `HEAD` (no remote worklog ref to build from).
 - **Fragility on npm upgrades:** the patch is applied directly to the
-  installed runtime artifact (`dist/sync.js`) with a parity edit to the
+  installed runtime artefact (`dist/sync.js`) with a parity edit to the
   source (`src/sync.ts`). A future `npm install -g worklog` upgrade will
   overwrite `dist/sync.js` and silently drop the guard. After upgrading the
   worklog package, re-apply the patch (or verify the source change is

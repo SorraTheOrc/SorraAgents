@@ -203,7 +203,7 @@ The audit helper supports PR mode in addition to work-item mode:
 
 ## License
 
-See individual files for licenses. Some folders include a LICENSE.txt (for example: [skill/skill-creator/LICENSE.txt](skill/skill-creator/LICENSE.txt)).
+See individual files for licenses. Some folders include a Licence.txt (for example: [skill/skill-creator/Licence.txt](skill/skill-creator/Licence.txt)).
 
 ---
 If you'd like, I can commit this file, add a short changelog entry, or expand any section into more detailed docs.

@@ -135,8 +135,8 @@ This completes the <skill_name> process for <id> (<title>).
   and the marker).
 
 **Colour** (`colour_enabled()`), highest precedence first: explicit argument
-(`colour=…` / `--colour` / `--no-colour`) > `NO_COLOR` (never colour; not overridden
-by `FORCE_COLOR`) > `FORCE_COLOR` (`1`/`true`/`yes`/`on`; colour even into a
+(`colour=…` / `--colour` / `--no-colour`) > `NO_Colour` (never colour; not overridden
+by `FORCE_Colour`) > `FORCE_Colour` (`1`/`true`/`yes`/`on`; colour even into a
 non-terminal) > `TERM=dumb` > `sys.stdout.isatty()`. The default (`None`)
 auto-detects, keeping agent-pasted reports escape-free. Detail:
 [reference](../../docs/dev/report-skill-reference.md#colour-capability).

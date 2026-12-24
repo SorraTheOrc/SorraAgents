@@ -289,9 +289,9 @@ Required per entry:
 - Question text exactly as asked.
 - Answer provided, the answering party, and supporting evidence (work-item id, file path, PR link).
 - If the answer changed, record prior answers and mark the final accepted answer.
-- If the question led to discussion/research, include a concise summary (1-6 sentences) with links to artifacts.
+- If the question led to discussion/research, include a concise summary (1-6 sentences) with links to artefacts.
 
-Behavior:
+Behaviour:
 
 - Append the complete Appendix to any temporary draft file and include it in the parent work item.
 - Idempotence: re-running must not create duplicate entries — append revision notes instead.

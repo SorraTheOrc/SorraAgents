@@ -69,7 +69,7 @@ After the Producer sets stage to `intake_complete` or `plan_complete`. Estimates
 
    The script gates, computes, updates issue metadata, and posts a comment. Returns JSON with `human_text` and `comment_result`.
 
-   > **Important:** Always redirect output to `/tmp/` — never to a repo-relative path. Transient artifacts in tracked directories dirty the working tree and block `implement.py start`.
+   > **Important:** Always redirect output to `/tmp/` — never to a repo-relative path. Transient artefacts in tracked directories dirty the working tree and block `implement.py start`.
 
 4. Verify: `wl show <issue-id> --format full`
 

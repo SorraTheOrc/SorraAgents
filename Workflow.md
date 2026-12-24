@@ -26,7 +26,7 @@ It is important to understand that unlike traditional workflows where work is of
 
 The workflow focuses on clarity where it is needed to enable agents to deliver value autonomously, while keeping forward planning and coordination manageable for human collaborators. The breakdown below is deliberately modeled against traditional software development concepts to make it easier for human collaborators to understand and manage. However, despite how it may look at first glance, this is not a traditional waterfall approach. Instead, it is a flexible framework that allows for rapid iteration and adaptation as new information emerges during development.
 
-The goal is to create a clear mapping from high-level intent (the PRD) to low-level implementation (code) through a series of well-defined steps and artifacts. That allow for ambiguities at the higher, mostly human-led levels to be resolved through rapid iteration and feedback at the lower, mostly agent-led levels.
+The goal is to create a clear mapping from high-level intent (the PRD) to low-level implementation (code) through a series of well-defined steps and artefacts. That allow for ambiguities at the higher, mostly human-led levels to be resolved through rapid iteration and feedback at the lower, mostly agent-led levels.
 
 - A **Project** is the overall initiative, defined by a PRD that captures scope, success metrics, constraints, and risks. A project consistes of one or more epics.
 - An **Epic** is a large body of work that can be broken down into one or more new features or feature enhancements. Epics represent a significant user outcome within an project and are often cross-functional.

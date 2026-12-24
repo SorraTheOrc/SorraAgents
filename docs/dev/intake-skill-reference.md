@@ -38,7 +38,7 @@ order and `wl sync` failure modes.
 
 | Type     | Use when… | Do NOT use when… | Examples |
 |----------|-----------|-------------------|----------|
-| `bug`    | Something is currently **incorrect or broken** and needs fixing. The change corrects existing wrong behavior. | The work adds new behavior or capability. | Fixing a crash, correcting a wrong calculation, patching a security vulnerability, handling an edge case that causes incorrect output. |
+| `bug`    | Something is currently **incorrect or broken** and needs fixing. The change corrects existing wrong behaviour. | The work adds new behaviour or capability. | Fixing a crash, correcting a wrong calculation, patching a security vulnerability, handling an edge case that causes incorrect output. |
 | `feature` | The work **adds new capability or functionality** that did not exist before. It introduces net-new behavior. | The work only fixes something that is already broken. | New API endpoint, new UI component, new integration, new command/flag. |
 | `chore`  | The work **does not change code behavior** — it is maintenance or housekeeping. This includes changes to configuration, CI, documentation, dependencies, or formatting. | The work changes how the application behaves. | Dependency updates, CI configuration changes, documentation updates, code formatting, license files, build script tweaks. |
 | `task`   | The work is general-purpose and does not fit cleanly into the other categories. | The work clearly fixes a bug, adds a feature, or is pure maintenance. | Writing tests, refactoring, performance profiling, investigation, benchmarking. |
