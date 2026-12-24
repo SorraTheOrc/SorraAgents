@@ -1096,7 +1096,19 @@ def commit_edits(
         raise DocReviewError(
             f"git add failed: {(getattr(add, 'stderr', '') or '')[:300]}"
         )
-    commit = run(["git", "commit", "-m", message])
+    commit_argv = ["git", "commit", "-m", message]
+    if release and git_runner is None:
+        # The release doc-gate commits in the main checkout on dev and
+        # immediately fast-forwards that commit to dev (pushToDev). That
+        # deliberate flow is the operator override the published-tip guard
+        # documents (ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1).
+        commit = _default_runner(
+            commit_argv,
+            cwd=str(root),
+            env={**os.environ, "ALLOW_MAIN_CHECKOUT_DEV_COMMIT": "1"},
+        )
+    else:
+        commit = run(commit_argv)
     if getattr(commit, "returncode", 0) != 0:
         stderr = getattr(commit, "stderr", "") or ""
         stdout = getattr(commit, "stdout", "") or ""

@@ -171,6 +171,42 @@ def test_non_release_edit_requires_a_worktree(tmp_path: Path, capsys) -> None:
     )
 
 
+def test_release_commit_passes_main_checkout_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured: list[tuple[list[str], dict]] = []
+
+    def fake_default_runner(argv, **kwargs):
+        captured.append((list(argv), dict(kwargs)))
+        return _proc("abc123\n")
+
+    monkeypatch.setattr(doc_review, "_default_runner", fake_default_runner)
+    result = doc_review.commit_edits(
+        tmp_path, ["README.md"], "SA-0REVIEW001", release=True
+    )
+    assert result["hash"] == "abc123"
+    commit_calls = [c for c in captured if c[0][:2] == ["git", "commit"]]
+    assert commit_calls, captured
+    assert commit_calls[0][1]["env"]["ALLOW_MAIN_CHECKOUT_DEV_COMMIT"] == "1"
+
+
+def test_non_release_commit_does_not_set_the_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured: list[tuple[list[str], dict]] = []
+
+    def fake_default_runner(argv, **kwargs):
+        captured.append((list(argv), dict(kwargs)))
+        return _proc("abc123\n")
+
+    monkeypatch.setattr(doc_review, "_default_runner", fake_default_runner)
+    doc_review.commit_edits(tmp_path, ["README.md"], "SA-0REVIEW002", release=False)
+    commit_calls = [c for c in captured if c[0][:2] == ["git", "commit"]]
+    assert commit_calls, captured
+    env = commit_calls[0][1].get("env") or {}
+    assert "ALLOW_MAIN_CHECKOUT_DEV_COMMIT" not in env
+
+
 def test_release_no_op_makes_no_commit(tmp_path: Path, capsys) -> None:
     write(tmp_path, "README.md", "# Hub\n\nAll text is fine.\n")
     git_calls: list[list[str]] = []
