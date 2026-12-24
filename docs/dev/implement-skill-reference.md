@@ -6523,6 +6523,22 @@ the opt-out), never to blockers the engine could have auto-implemented.
     successful push and auto-file a spurious
     `[test-failure] post-push full-suite verification` item.
 
+  - **Gate command-list authority (RISE-0MXZN8I2D00025J1).** The checked
+    command list resolves from the dev-push gate's own authority: the gate
+    records the full-suite command list it resolved, tree-keyed on the pushed
+    commit's tree (and cache-served gate runs record it too), and verification
+    checks exactly that list via `_resolve_gate_command_record` /
+    `query_gate_command_list`. A repository pinned to a pytest-only full
+    profile (`suiteCommands`) therefore verifies `green` on the commands the
+    gate actually ran instead of refusing for entries a divergent
+    re-resolution invented. Fail-closed is preserved: a recorded or resolved
+    command without a valid tree- or change-set-keyed entry still yields
+    `missing`, an **expired** recording yields `missing` (it is never
+    silently replaced by a re-resolution), an absent recording keeps the
+    historical resolution, and the read-only contract is unchanged (nothing
+    executes). The verdict vocabulary (`green` / `red` / `missing` /
+    `not_applicable`) is unchanged.
+
   - **No moving-checkout execution (WL-0MVSPZ1FH000RWET).** Verification is
     purely read-only: the verdict comes from the per-repo cache, so a sibling
     `finish` fast-forwarding the main checkout's `dev` mid-run can never swap

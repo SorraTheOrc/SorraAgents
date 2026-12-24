@@ -183,6 +183,7 @@ from test_cache import (
     is_abort_result,
     is_worktree_clean,
     query_cached,
+    record_gate_command_list,
     run_cached,
     summary_lines,
 )
@@ -3921,6 +3922,10 @@ def run_suite(
             # ceiling — never the sequential sum (SA-0MWGB3MMZ006HX3D,
             # SA-0MXP8JG3R002HGQV AC4).
             "command_count": len(commands),
+            # The resolved command set itself, in resolved order (additive;
+            # RISE-0MXZR72PZ00117QJ): consumers and the dev-push gate need
+            # exactly which commands this run resolved, not just how many.
+            "resolved_commands": list(commands),
             "total_timeout_seconds": timeout
             * _concurrent_command_waves(len(commands), slot_lane),
             "elapsed_seconds": _measured_seconds(elapsed_samples),
@@ -4529,6 +4534,13 @@ def run_all(
         # cache-served only when every suite was, and the entries reported are
         # the union of the suites' served entries (one per cached command).
         "cached": bool(results) and all(r.get("cached") for r in results.values()),
+        # The resolved command set across the selected suites, in resolved
+        # order without duplicates (additive; RISE-0MXZR72PZ00117QJ).
+        "resolved_commands": _ordered_unique(
+            command
+            for result in results.values()
+            for command in result.get("resolved_commands") or []
+        ),
         "cache_entries": [
             entry
             for result in results.values()
@@ -5475,6 +5487,67 @@ def _prune_stale_roots_before_run() -> None:
         LOG.debug("No stale pytest roots to prune (%s)", reason)
 
 
+def _ordered_unique(values: Any) -> list[str]:
+    """Return *values* in first-seen order with duplicates removed."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for value in values:
+        text = str(value)
+        if text not in seen:
+            seen.add(text)
+            ordered.append(text)
+    return ordered
+
+
+def record_gate_full_suite_commands(
+    evidence: dict[str, Any] | None,
+    result: dict[str, Any],
+    project_root: Path,
+    *,
+    scope: str,
+    test_type: str,
+    group: str | None,
+) -> Path | None:
+    """Record the full-suite command list the dev-push gate resolved.
+
+    Gate command-list authority (RISE-0MXZN8I2D00025J1): a ``--scope full
+    --gate-commit`` run records the command list it resolved, tree-keyed on
+    the pushed commit's tree (:func:`test_cache.record_gate_command_list`), so
+    the read-only post-push verification checks exactly the commands the gate
+    measured instead of re-resolving a set that may have diverged.
+
+    Only a genuine full-suite run records: the resolved list must equal the
+    repository's canonical full-suite set
+    (:func:`full_suite_commands`), so a subset suite, a changed-scope run or a
+    named group can never stand in for the full-suite authority. Fail-open:
+    recording is evidence plumbing and must never alter the gate's verdict.
+    """
+    if evidence is None or scope != "full" or group is not None:
+        return None
+    if test_type != DEFAULT_TEST_TYPE:
+        return None
+    commands = [str(command) for command in result.get("resolved_commands") or []]
+    if not commands:
+        return None
+    try:
+        canonical = full_suite_commands(project_root)
+    except Exception as exc:  # noqa: BLE001 - never break the gate
+        LOG.warning("Gate command-list record: resolution failed (%s)", exc)
+        return None
+    if _ordered_unique(commands) != _ordered_unique(canonical):
+        # A filtered/partial selection (e.g. ``--suite pytest``) is not the
+        # full suite and must not be recorded as its authority.
+        return None
+    tree = str(evidence.get("tree") or "").strip()
+    if not tree:
+        return None
+    try:
+        return record_gate_command_list(commands, tree, cwd=project_root)
+    except Exception as exc:  # noqa: BLE001 - never break the gate
+        LOG.warning("Gate command-list record failed for tree %s (%s)", tree, exc)
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     suites = (args.suite,)
@@ -5730,6 +5803,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if gate_evidence is not None:
+            record_gate_full_suite_commands(
+                gate_evidence,
+                result,
+                project_root,
+                scope=args.scope,
+                test_type=test_type,
+                group=group_name,
+            )
             _emit_gate_verdict(gate_evidence, result)
             # The same provenance is carried in the JSON report under
             # ``gate`` so a served verdict (hit/miss plus the reused entry's

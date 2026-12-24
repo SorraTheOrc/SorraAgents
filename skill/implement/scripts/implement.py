@@ -8066,6 +8066,15 @@ def _post_push_verification_commands(cwd: str) -> tuple[list[str], str]:
     second) without executing anything, so the verification step can query
     the cache for exactly the command the dev-push gate ran.
 
+    This is the **fallback** resolution only. The authority is the gate's own
+    record: when the dev-push gate recorded the command list it resolved for
+    the pushed tree (:func:`test_cache.record_gate_command_list`,
+    RISE-0MXZN8I2D00025J1),
+    :func:`_resolve_post_push_verification` checks exactly that recorded list
+    instead of this re-resolution, so a pinned profile whose convention
+    detection would diverge never produces phantom ``missing`` commands. An
+    absent record keeps this resolution; an expired one refuses.
+
     Args:
         cwd: The pushed-commit checkout (the worktree).
 

@@ -418,6 +418,20 @@ uncomputable tree SHA — with a non-zero exit, nothing executed, and a message
 naming the commit, the resolved `HEAD`, the remedy and `TEST_SCOPE_SKIP=1`;
 none falls back to a loose worktree key.
 
+**The gate records the full-suite command list it resolved**
+(RISE-0MXZN8I2D00025J1). A `--scope full --gate-commit` run whose resolved
+commands are the repository's canonical full-suite set
+(`full_suite_commands(project_root)`) writes them tree-keyed along with the
+verdict (`test_cache.record_gate_command_list`, under
+`.worklog/cache/gate-command-lists/tree-<sha>.json`), whether the run executed
+or was served from the cache. Post-push verification reads that record so it
+checks exactly the commands the gate measured — a pinned pytest-only full
+profile no longer trips over phantom `node --test` commands the gate never
+ran. A partial run (a named subset suite, a changed scope, a group) records
+nothing, so a subset can never stand in for the full-suite authority; an
+absent record keeps the historical re-resolution and an expired one fails
+closed.
+
 The `gate-root` line is a contract with `.githooks/pre-push`, which mirrors
 that checkout's cache entries (tree-kind included) into the main checkout's
 `.worklog/cache` — keys are content-addressed, so copying an entry the main
