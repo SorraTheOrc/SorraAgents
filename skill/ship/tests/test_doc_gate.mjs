@@ -740,3 +740,289 @@ describe('runDocGate', () => {
     assert.match(warning, /⚠|warning/i);
   });
 });
+
+// ── Explicit `## Documentation` declarations for gameplay items ──────────────
+
+const DOC_LINK_NODES = [
+  {
+    path: 'README.md',
+    hop: 0,
+    headings: [{ level: 1, text: 'Project hub', line: 1, anchor: 'project-hub' }],
+  },
+  {
+    path: 'docs/dev/guide.md',
+    hop: 2,
+    headings: [
+      { level: 1, text: 'Guide', line: 1, anchor: 'guide' },
+      { level: 2, text: 'Bot behaviour', line: 12, anchor: 'bot-behaviour' },
+    ],
+  },
+  {
+    path: 'docs/dev/too-far.md',
+    hop: 3,
+    headings: [{ level: 1, text: 'Too far', line: 1, anchor: 'too-far' }],
+  },
+];
+
+const CAPABILITY_REPORT = {
+  verdicts: [
+    {
+      id: 'script:perf-sweep',
+      name: 'perf-sweep',
+      verdict: 'partial',
+      source: 'scripts/perf-sweep.mjs',
+      reason: 'missing: developer-reference',
+      evidence: { file: 'docs/PERFORMANCE.md', heading: 'Sweep', anchor: 'sweep' },
+    },
+    {
+      id: 'npm:record',
+      name: 'record',
+      verdict: 'documented',
+      source: 'package.json',
+      reason: 'user-facing entry and developer reference found',
+      evidence: { file: 'docs/dev/recording.md', heading: 'Record', anchor: 'record' },
+    },
+  ],
+  nodes: DOC_LINK_NODES,
+};
+
+const gameplayItem = (id, description) => ({
+  id,
+  title: 'Salvage mineral value',
+  issueType: 'feature',
+  description,
+  acceptanceCriteria: [],
+});
+
+describe('extractDocumentationRefs', () => {
+  it('returns absent when the item has no ## Documentation section', () => {
+    const result = api().extractDocumentationRefs({ description: '## Problem\n\nText.' });
+    assert.deepEqual(result, { present: false, refs: [] });
+  });
+
+  it('parses repo-relative paths and optional lowercased anchors', () => {
+    const result = api().extractDocumentationRefs({
+      description: [
+        '## Documentation',
+        '',
+        '- `./docs/dev/guide.md#Bot-Behaviour` — why the bot behaves this way',
+        '* docs/dev/guide.md',
+        '',
+        '## Impact',
+        'Players see the change.',
+      ].join('\n'),
+    });
+    assert.equal(result.present, true);
+    assert.deepEqual(result.refs, [
+      {
+        raw: '`./docs/dev/guide.md#Bot-Behaviour` — why the bot behaves this way',
+        path: 'docs/dev/guide.md',
+        anchor: 'bot-behaviour',
+      },
+      { raw: 'docs/dev/guide.md', path: 'docs/dev/guide.md', anchor: null },
+    ]);
+  });
+
+  it('marks an empty section present with no refs', () => {
+    const result = api().extractDocumentationRefs({
+      description: '## Documentation\n\n## Impact\nPlayers see the change.',
+    });
+    assert.equal(result.present, true);
+    assert.deepEqual(result.refs, []);
+  });
+});
+
+describe('assessDeclaredDocumentation', () => {
+  it('accepts a reachable document and matching anchor', () => {
+    const evidence = api().assessDeclaredDocumentation(
+      {
+        present: true,
+        refs: [{ raw: 'docs/dev/guide.md#bot-behaviour', path: 'docs/dev/guide.md', anchor: 'bot-behaviour' }],
+      },
+      DOC_LINK_NODES,
+    );
+    assert.equal(evidence.verdict, 'documented');
+    assert.equal(evidence.docFile, 'docs/dev/guide.md');
+    assert.equal(evidence.heading, 'Bot behaviour');
+    assert.equal(evidence.anchor, 'bot-behaviour');
+  });
+
+  it('accepts a reachable document without an anchor using its first heading', () => {
+    const evidence = api().assessDeclaredDocumentation(
+      {
+        present: true,
+        refs: [{ raw: 'docs/dev/guide.md', path: 'docs/dev/guide.md', anchor: null }],
+      },
+      DOC_LINK_NODES,
+    );
+    assert.equal(evidence.verdict, 'documented');
+    assert.equal(evidence.heading, 'Guide');
+    assert.equal(evidence.anchor, 'guide');
+  });
+
+  it('blocks an empty declaration section with a clear reason', () => {
+    const evidence = api().assessDeclaredDocumentation({ present: true, refs: [] }, DOC_LINK_NODES);
+    assert.equal(evidence.verdict, 'missing');
+    assert.match(evidence.reason, /empty ## Documentation section/);
+  });
+
+  it('blocks unreachable, too-deep, escaping and bad-anchor entries', () => {
+    const cases = [
+      { ref: { raw: 'docs/missing.md', path: 'docs/missing.md', anchor: null }, pattern: /not reachable from README\.md/ },
+      { ref: { raw: 'docs/dev/too-far.md', path: 'docs/dev/too-far.md', anchor: null }, pattern: /3 link hops/ },
+      { ref: { raw: '../outside.md', path: '../outside.md', anchor: null }, pattern: /repo-relative/ },
+      { ref: { raw: 'docs/dev/guide.md#nope', path: 'docs/dev/guide.md', anchor: 'nope' }, pattern: /no matching heading anchor/ },
+    ];
+    for (const { ref, pattern } of cases) {
+      const evidence = api().assessDeclaredDocumentation({ present: true, refs: [ref] }, DOC_LINK_NODES);
+      assert.equal(evidence.verdict, 'missing', `expected missing for ${ref.raw}`);
+      assert.match(evidence.reason, pattern);
+    }
+  });
+});
+
+describe('runDocGate default assessor with declared documentation', () => {
+  function baseOptions(items, report, overrides = {}) {
+    let loads = 0;
+    const worklog = {
+      get: () => ({}),
+      createItem: () => { throw new Error('no work item expected'); },
+      comment: () => ({}),
+      update: () => ({}),
+      updateItem: () => ({}),
+    };
+    return {
+      loads: () => loads,
+      options: {
+        version: '1.2.3',
+        projectRoot: '/fixture-root',
+        getCandidateItemsFn: () => items,
+        loadCompletenessReportFn: () => {
+          loads += 1;
+          return typeof report === 'function' ? report() : report;
+        },
+        runDocReview: async () => ({
+          changed: false, changed_files: [], commit: null, work_item: null,
+        }),
+        worklog,
+        env: cleanEnv({}),
+        logWarning: () => {},
+        ...overrides,
+      },
+    };
+  }
+
+  it('records a gameplay item as documented from a valid declaration, overriding a partial capability match', async () => {
+    const item = gameplayItem(
+      'SA-GAMEPLAY1',
+      [
+        '## Problem',
+        'The perf-sweep tooling note is unrelated, but its capability name appears here.',
+        '',
+        '## Documentation',
+        '- docs/dev/guide.md#bot-behaviour',
+      ].join('\n'),
+    );
+    const { options, loads } = baseOptions([item], CAPABILITY_REPORT);
+
+    const result = await runDocGate(options);
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.exitCode, 0);
+    assert.equal(loads(), 1, 'completeness report loaded once per gate run');
+    const verdict = result.verdicts.find((v) => v.id === 'SA-GAMEPLAY1');
+    assert.equal(verdict.verdict, 'documented');
+    assert.equal(verdict.blocking, false);
+    assert.equal(verdict.docFile, 'docs/dev/guide.md');
+    assert.equal(verdict.anchor, 'bot-behaviour');
+  });
+
+  it('blocks a gameplay item with no declaration and no capability match (exit 15)', async () => {
+    const item = gameplayItem(
+      'SA-GAMEPLAY2',
+      '## Problem\n\nSalvage bounty drops should be worth three minerals.\n\n## Impact\nPlayers earn more.',
+    );
+    const { options } = baseOptions([item], CAPABILITY_REPORT);
+
+    const result = await runDocGate(options);
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 15);
+    const verdict = result.verdicts.find((v) => v.id === 'SA-GAMEPLAY2');
+    assert.equal(verdict.verdict, 'missing');
+    assert.equal(verdict.blocking, true);
+    assert.match(verdict.reason, /no documentation reachable from README\.md/);
+  });
+
+  it('does not let an incidental capability word match rescue an invalid declaration', async () => {
+    const item = gameplayItem(
+      'SA-GAMEPLAY3',
+      [
+        '## Problem',
+        'The record capability is documented, so the word record appears here.',
+        '',
+        '## Documentation',
+        '- docs/dev/guide.md#does-not-exist',
+      ].join('\n'),
+    );
+    const { options } = baseOptions([item], CAPABILITY_REPORT);
+
+    const result = await runDocGate(options);
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 15);
+    const verdict = result.verdicts.find((v) => v.id === 'SA-GAMEPLAY3');
+    assert.equal(verdict.verdict, 'missing');
+    assert.match(verdict.reason, /no matching heading anchor/);
+  });
+
+  it('keeps existing capability matching for tooling items without a declaration', async () => {
+    const item = {
+      id: 'SA-TOOL1',
+      title: 'Record sessions',
+      issueType: 'feature',
+      description: '## Problem\n\nRecord a session with record.',
+      acceptanceCriteria: [],
+    };
+    const { options } = baseOptions([item], CAPABILITY_REPORT);
+
+    const result = await runDocGate(options);
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const verdict = result.verdicts.find((v) => v.id === 'SA-TOOL1');
+    assert.equal(verdict.verdict, 'documented');
+    assert.equal(verdict.docFile, 'docs/dev/recording.md');
+  });
+
+  it('re-reads the completeness report after the editing pass changed docs', async () => {
+    const item = gameplayItem(
+      'SA-GAMEPLAY4',
+      '## Documentation\n- docs/dev/guide.md#bot-behaviour\n',
+    );
+    let pass = 0;
+    const { options, loads } = baseOptions([item], () => {
+      pass += 1;
+      return pass === 1
+        ? { verdicts: [], nodes: [] }
+        : { verdicts: [], nodes: DOC_LINK_NODES };
+    }, {
+      runDocReview: async () => ({
+        changed: true,
+        changed_files: ['docs/dev/guide.md'],
+        commit: { hash: 'feedface1' },
+        work_item: { id: 'SA-DOCWORK2' },
+      }),
+      git: {
+        commit: () => ({ hash: 'feedface1' }),
+        pushToDev: () => ({ ref: 'refs/heads/dev' }),
+      },
+    });
+
+    const result = await runDocGate(options);
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(loads(), 2, 'the report is re-read after the editing pass');
+    const verdict = result.verdicts.find((v) => v.id === 'SA-GAMEPLAY4');
+    assert.equal(verdict.verdict, 'documented');
+  });
+});

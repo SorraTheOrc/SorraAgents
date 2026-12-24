@@ -389,14 +389,132 @@ function isObviouslyExempt(item) {
   return null;
 }
 
+/** Maximum documentation link hops from `README.md` (doc-review layout rule). */
+export const MAX_DOC_LINK_HOPS = 2;
+
+/**
+ * Extract an explicit `## Documentation` declaration from an item description.
+ *
+ * List entries are repo-relative documentation paths with an optional
+ * `#anchor` (e.g. `- docs/Guide.md#section`). Absence of the section returns
+ * `{ present: false, refs: [] }`; when present the declaration is
+ * authoritative for the item's documentation evidence.
+ *
+ * @param {object} item - Work item carrying a `description`.
+ * @returns {{present: boolean, refs: Array<{raw: string, path: string,
+ *   anchor: string|null}>}} Parsed declaration.
+ */
+export function extractDocumentationRefs(item) {
+  const description = typeof item?.description === 'string' ? item.description : '';
+  const match = description.match(
+    /^##\s*Documentation\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/im,
+  );
+  if (!match) return { present: false, refs: [] };
+  const refs = match[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('- ') || line.startsWith('* '))
+    .map((raw) => {
+      const entry = raw.replace(/^[-*]\s+/, '').trim();
+      const token = entry.replace(/`/g, '').split(/\s+/)[0] || '';
+      const [pathPart, ...anchorParts] = token.split('#');
+      const path = pathPart.replace(/^\.\//, '').trim();
+      const anchor = anchorParts.length
+        ? anchorParts.join('#').trim().replace(/^#/, '').toLowerCase()
+        : null;
+      return { raw: entry, path, anchor: anchor || null };
+    })
+    .filter((ref) => ref.raw.length > 0);
+  return { present: true, refs };
+}
+
+/**
+ * Validate a declared documentation entry set against the doc-review link
+ * graph (reachable documents with their headings and hop distance).
+ *
+ * @param {{present: boolean, refs: Array<object>}} declaration - Parsed declaration.
+ * @param {Array<object>} nodes - Link-graph nodes (`path`, `hop`, `headings`).
+ * @returns {object} Evidence in the assessor shape.
+ */
+export function assessDeclaredDocumentation(declaration, nodes) {
+  if (!declaration || declaration.refs.length === 0) {
+    return {
+      verdict: 'missing',
+      reason: 'empty ## Documentation section; list at least one reachable '
+        + 'documentation path (e.g. - docs/Guide.md#section)',
+    };
+  }
+  const nodeByPath = new Map((nodes || []).map((node) => [node.path, node]));
+  const problems = [];
+  const valid = [];
+  for (const ref of declaration.refs) {
+    if (!ref.path) {
+      problems.push(`"${ref.raw}" is not a documentation path`);
+      continue;
+    }
+    if (ref.path.startsWith('/') || ref.path.split('/').includes('..')) {
+      problems.push(`"${ref.path}" must be a repo-relative path without ".."`);
+      continue;
+    }
+    const node = nodeByPath.get(ref.path);
+    if (!node) {
+      problems.push(`${ref.path} is not reachable from README.md`);
+      continue;
+    }
+    const hop = Number.isInteger(node.hop) ? node.hop : null;
+    if (hop === null || hop > MAX_DOC_LINK_HOPS) {
+      problems.push(
+        `${ref.path} is ${hop === null ? 'an unknown number of' : hop} link hops `
+        + `from README.md (max ${MAX_DOC_LINK_HOPS})`,
+      );
+      continue;
+    }
+    const headings = Array.isArray(node.headings) ? node.headings : [];
+    let heading = null;
+    if (ref.anchor) {
+      heading = headings.find(
+        (h) => String(h.anchor || '').toLowerCase() === ref.anchor,
+      ) || null;
+      if (!heading) {
+        problems.push(`${ref.path}#${ref.anchor} has no matching heading anchor`);
+        continue;
+      }
+    } else {
+      heading = headings.length ? headings[0] : null;
+    }
+    valid.push({
+      path: ref.path,
+      heading: heading ? heading.text : null,
+      anchor: heading ? (heading.anchor || null) : null,
+    });
+  }
+  if (problems.length > 0) {
+    return {
+      verdict: 'missing',
+      reason: `declared documentation entry invalid: ${problems.join('; ')}`,
+    };
+  }
+  const first = valid[0];
+  return {
+    verdict: 'documented',
+    docFile: first.path,
+    heading: first.heading,
+    anchor: first.anchor,
+    reason: 'declared documentation entry reachable from README.md '
+      + `(${valid.map((entry) => entry.path).join(', ')})`,
+  };
+}
+
 /**
  * Run the doc-review skill's completeness stage in report-only mode and return
- * its capability verdicts. Read-only: never mutates the repo or the worklog.
+ * its capability verdicts plus the reachable link-graph nodes (used to
+ * validate declared `## Documentation` entries). Read-only: never mutates the
+ * repo or the worklog.
  *
  * @param {string} projectRoot - Project root directory.
- * @returns {Array<object>} Completeness verdicts.
+ * @returns {{verdicts: Array<object>, nodes: Array<object>}} Completeness evidence.
  */
-function loadCompletenessVerdicts(projectRoot) {
+function loadCompletenessReport(projectRoot) {
   const output = execFileSync('python3', [
     DOC_REVIEW_SCRIPT,
     '--root', projectRoot,
@@ -409,7 +527,10 @@ function loadCompletenessVerdicts(projectRoot) {
     maxBuffer: 64 * 1024 * 1024,
   });
   const report = parseStdoutJson(output);
-  return report?.completeness?.verdicts ?? [];
+  return {
+    verdicts: report?.completeness?.verdicts ?? [],
+    nodes: report?.link_graph?.nodes ?? [],
+  };
 }
 
 /**
@@ -438,15 +559,27 @@ function normalizeEvidence(verdict) {
  * title/description/ACs, never the docs) onto the matching capability
  * verdicts.
  */
-function defaultAssessCompleteness(item, { projectRoot, cache }) {
+function defaultAssessCompleteness(
+  item,
+  { projectRoot, cache, loadReport = loadCompletenessReport },
+) {
+  // An explicit `## Documentation` declaration is authoritative: it is
+  // validated against the link graph and an invalid declaration blocks even
+  // when the item's prose incidentally matches a documented capability name.
+  const declaration = extractDocumentationRefs(item);
+  if (declaration.present) {
+    if (cache && !cache.report) cache.report = loadReport(projectRoot);
+    return assessDeclaredDocumentation(declaration, cache?.report?.nodes ?? []);
+  }
+
   const keyFiles = extractKeyFiles(item);
   const capIds = capabilityIdsForKeyFiles(keyFiles);
   const haystack = itemHaystack(item);
 
-  if (cache && !cache.completeness) {
-    cache.completeness = loadCompletenessVerdicts(projectRoot);
+  if (cache && !cache.report) {
+    cache.report = loadReport(projectRoot);
   }
-  const verdicts = cache?.completeness ?? [];
+  const verdicts = cache?.report?.verdicts ?? [];
 
   const wordMatch = (name) => {
     const lower = String(name || '').toLowerCase();
@@ -554,6 +687,7 @@ export async function runDocGate(options = {}) {
     projectRoot = process.cwd(),
     getCandidateItemsFn = getCandidateItems,
     assessCompleteness,
+    loadCompletenessReportFn = loadCompletenessReport,
     runDocReview,
     worklog = defaultWorklogBoundary(),
     git = defaultGitBoundary(projectRoot),
@@ -597,9 +731,13 @@ export async function runDocGate(options = {}) {
 
   const resolvedModel = resolveAuthorModel({ model, env });
   const guardedWorklog = guardWorklogImmutability(worklog);
-  const cache = { completeness: null };
+  const cache = { report: null };
   const assess = assessCompleteness
-    ?? ((item) => defaultAssessCompleteness(item, { projectRoot, cache }));
+    ?? ((item) => defaultAssessCompleteness(item, {
+      projectRoot,
+      cache,
+      loadReport: loadCompletenessReportFn,
+    }));
   const invokeDocReview = runDocReview ?? ((args) => defaultRunDocReview(args));
 
   try {
@@ -657,7 +795,7 @@ export async function runDocGate(options = {}) {
       commitHash = reviewResult.commit?.hash ?? null;
       workItemId = reviewResult.work_item?.id ?? null;
       // Docs may have changed: re-read completeness evidence before re-validating.
-      cache.completeness = null;
+      cache.report = null;
     }
 
     const finalVerdicts = [];

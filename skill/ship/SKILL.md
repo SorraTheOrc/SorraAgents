@@ -118,7 +118,16 @@ not forwarded to the merge script. Typical use: `--refresh-audits` first, then
 
 After the final-validation sweep and before the merge, the documentation gate
 (`release/doc-gate.js`) validates each release candidate item (`getCandidateItems()`) against the doc-review skill's completeness stage: its shipped
-capability must have a documentation entry reachable from `README.md`. A
+capability must have a documentation entry reachable from `README.md`.
+A candidate item can declare that entry explicitly with a `## Documentation`
+section in its description — one repo-relative path per list item with an
+optional `#anchor` (e.g. `- docs/BOT_FRAMEWORK.md#the-bot`). A declaration is
+validated against the link graph (reachable within two hops, anchor exists when
+given) and is authoritative: an empty or invalid declaration blocks even when
+incidental prose matches a tooling capability name. This is the documented path
+for gameplay items, whose `src/**` surface the tooling-only capability inventory
+cannot represent. Without a `## Documentation` section the existing capability
+matching applies. A
 `missing` or `partial` verdict blocks with **exit 15** and suppresses the merge
 and the whole post-release tail; obviously exempt items (chore/dependency
 bumps, pure internal refactors) are recorded `not-applicable` with a reason,

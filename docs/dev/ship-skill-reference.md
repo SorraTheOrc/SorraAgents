@@ -256,6 +256,29 @@ its code surface (`## Key Files`), never from the docs themselves. Each item
 gets a verdict — `documented`, `missing`, `partial` or `not-applicable` (with a
 reason) — plus the satisfying doc file/heading/anchor where present.
 
+**Explicit gameplay declaration (`## Documentation`)** — a candidate item in
+a project whose gameplay surface is `src/**` (not a script, command or skill)
+can declare its documentation entry directly in its description:
+
+```markdown
+## Documentation
+- docs/BOT_FRAMEWORK.md#the-competent-bot
+- docs/dev/bot-churn-reference.md
+```
+
+`extractDocumentationRefs` parses one repo-relative path per list item with an
+optional `#anchor`; `assessDeclaredDocumentation` validates every entry against
+the doc-review link graph (`link_graph.nodes`): the path must be reachable from
+`README.md` within `MAX_DOC_LINK_HOPS` (2) and a declared anchor must match a
+heading anchor in that document. All valid entries yield `documented` with
+`docFile`/`heading`/`anchor` evidence; an empty section or any invalid entry
+(unknown/unreachable path, too many hops, escaping path, missing anchor) yields
+blocking `missing` with a reason naming each problem. A present declaration is
+**authoritative**: incidental capability word-matches cannot rescue an invalid
+declaration. Without the section the existing capability matching runs
+unchanged. The completeness report is cached per gate run (`cache.report`, both
+verdicts and link-graph nodes) and re-read after the editing pass.
+
 **Verdict schema** — each row (`classifyItemVerdict`) carries `id`, `verdict`,
 `blocking` (`true` for `missing`/`partial`), `docFile`, `heading`, `anchor`
 (the satisfying entry; `null` unless one was found) and `reason`. The gate
