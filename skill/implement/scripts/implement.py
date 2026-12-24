@@ -338,6 +338,7 @@ from test_cache import (
     change_set_reuse_refusal,
     compute_change_set_state,
     query_cached,
+    query_gate_command_list,
     run_cached,
 )
 from test_runner import canonicalize_quiet_test_command
@@ -8099,6 +8100,52 @@ def _post_push_verification_commands(cwd: str) -> tuple[list[str], str]:
     return [], f"legacy tooling {tooling!r} has no canonical full-suite command"
 
 
+def _resolve_gate_command_record(
+    worktree_path: str, repo_root: str, tree: str | None, change_set: str | None
+) -> dict[str, Any] | None:
+    """The gate's recorded command-list record for the pushed tree, or None.
+
+    The dev-push gate records the full-suite command list it resolved under
+    the tree (and change-set) keys its verdicts are bound to
+    (:func:`test_cache.record_gate_command_list`, RISE-0MXZN8I2D00025J1).
+    This reads that record — the tree key first, then the change-set key,
+    each checked in the worktree that holds the pushed commit and the main
+    checkout's cache mirror — so verification can check the exact command
+    list the gate measured instead of a re-resolved set that may have
+    diverged (e.g. a pinned pytest-only full profile whose convention
+    detection would append node commands the gate never ran).
+
+    An **expired** record is returned as-is (``expired=True``): callers must
+    fail closed on it rather than treat it as absent, so a stale recording
+    never degrades silently into a re-resolved (possibly green) verdict.
+    Only a genuinely absent/corrupt record returns None (legacy fallback).
+    """
+    keys: list[tuple[str, str]] = []
+    if tree is not None:
+        keys.append((tree, FINGERPRINT_KIND_TREE))
+    if change_set is not None:
+        keys.append((change_set, FINGERPRINT_KIND_CHANGE_SET))
+    for fingerprint, kind in keys:
+        for cwd in (worktree_path, repo_root):
+            try:
+                record = query_gate_command_list(
+                    fingerprint, cwd=cwd, fingerprint_kind=kind
+                )
+            except Exception as exc:  # noqa: BLE001 - a broken record is a miss
+                LOG.warning(
+                    "Post-push verification: gate command-list query failed "
+                    "for %s %s in %s (%s)",
+                    kind,
+                    fingerprint,
+                    cwd,
+                    exc,
+                )
+                continue
+            if record is not None:
+                return record
+    return None
+
+
 def _resolve_post_push_verification(
     worktree_path: str, repo_root: str, commit_hash: str | None = None
 ) -> dict[str, Any]:
@@ -8134,6 +8181,16 @@ def _resolve_post_push_verification(
     ``fingerprint_kind``/``change_set_target_tree``/``verdict_origin`` are
     reported in the entry record, so the evidence states which tree it was
     actually measured on).
+
+    **Gate command-list authority** (RISE-0MXZN8I2D00025J1): when the
+    dev-push gate recorded the full-suite command list it resolved for the
+    pushed tree (or the identical change set), that record — not this
+    function's own re-resolution — is the command list checked. A pinned
+    pytest-only full profile therefore verifies as green on exactly the
+    commands the gate ran, instead of being refused for entries the gate
+    never produced. An expired recording refuses (``missing``): it is never
+    silently replaced by a re-resolved list, so a stale record can never
+    become a silent green.
 
     Verdict vocabulary:
 
@@ -8182,6 +8239,35 @@ def _resolve_post_push_verification(
         "checked_at": datetime.now(UTC).isoformat(),
         "cache_roots": [worktree_path, repo_root],
     }
+
+    # Gate command-list authority (RISE-0MXZN8I2D00025J1): when the dev-push
+    # gate recorded the full-suite command list it actually resolved for this
+    # tree (or the identical change set), verify exactly that list — never a
+    # re-resolved set that may have diverged from what the gate measured.
+    # An expired recording is refused (fail closed), never silently replaced
+    # by re-resolution; an absent recording keeps the historical resolution.
+    gate_record = _resolve_gate_command_record(
+        worktree_path, repo_root, tree, change_set
+    )
+    if gate_record is not None:
+        if gate_record.get("expired"):
+            reason = (
+                "the gate's recorded full-suite command list for the pushed "
+                "tree is expired — refusing instead of re-resolving (fail "
+                "closed); re-run the full-suite gate to refresh it"
+            )
+            verification["reason"] = reason
+            verification["verdict"] = POST_PUSH_VERDICT_MISSING
+            verification["success"] = False
+            LOG.warning("Post-push verification: %s", reason)
+            return verification
+        recorded_commands = gate_record.get("commands") or []
+        if recorded_commands:
+            commands = list(recorded_commands)
+            reason = ""
+            verification["commands"] = commands
+            verification["reason"] = reason
+
     if not commands:
         LOG.info("Post-push verification: not applicable (%s)", reason)
         return verification

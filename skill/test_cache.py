@@ -2331,6 +2331,125 @@ def query_cached(
 
 
 # ---------------------------------------------------------------------------
+# Gate command-list record (RISE-0MXZN8I2D00025J1)
+# ---------------------------------------------------------------------------
+
+#: Schema version of the gate command-list record. Bumped only when the
+#: on-disk shape changes incompatibly; an older/corrupt record degrades to
+#: "absent" (callers fall back to command re-resolution) rather than raising.
+_GATE_COMMAND_LIST_VERSION = 1
+
+#: Directory under the per-repo cache holding one JSON record per fingerprint
+#: the dev-push gate bound its verdict to.
+GATE_COMMAND_LIST_DIRNAME = "gate-command-lists"
+
+
+def _gate_command_list_path(
+    fingerprint: str, fingerprint_kind: str, cwd: str | Path | None
+) -> Path:
+    """The record file for *fingerprint* of *fingerprint_kind* in *cwd*'s cache."""
+    return (
+        cache_dir(cwd)
+        / GATE_COMMAND_LIST_DIRNAME
+        / f"{fingerprint_kind}-{fingerprint}.json"
+    )
+
+
+def record_gate_command_list(
+    commands: list[str],
+    fingerprint: str,
+    *,
+    cwd: str | Path | None = None,
+    fingerprint_kind: str = FINGERPRINT_KIND_TREE,
+    completed_at: float | None = None,
+) -> Path:
+    """Record the full-suite command list the gate resolved for *fingerprint*.
+
+    The dev-push gate (``run_tests.py --scope full --gate-commit``) resolves
+    the full-suite command set from the repository's authority and then caches
+    one verdict per resolved command. This records the resolved list itself,
+    keyed on the same fingerprint the verdicts are keyed on, so a read-only
+    consumer (``implement.py finish``'s post-push verification) verifies
+    exactly the command list the gate measured instead of re-resolving a set
+    that may have diverged since (a pinned profile that resolves differently
+    from convention detection — RISE-0MXZN8I2D00025J1).
+
+    The record is informational evidence, never a verdict: it carries no
+    ``exit_code`` and is never consulted as a pass/fail. An absent or corrupt
+    record leaves consumers falling back to their own resolution — it can
+    never fabricate a green verdict.
+
+    Args:
+        commands: The resolved full-suite commands, in resolved order.
+        fingerprint: The tree SHA (or change-set fingerprint) the verdicts
+            are bound to.
+        cwd: Checkout whose cache namespace holds the record (default the
+            process cwd).
+        fingerprint_kind: ``"tree"`` (default) or ``"change_set"``.
+        completed_at: Recording epoch (default ``time.time()``); consumers
+            apply their own TTL against it.
+
+    Returns:
+        The record file path.
+    """
+    path = _gate_command_list_path(fingerprint, fingerprint_kind, cwd)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "version": _GATE_COMMAND_LIST_VERSION,
+        "fingerprint": str(fingerprint),
+        "fingerprint_kind": fingerprint_kind,
+        "commands": [str(command) for command in commands],
+        "completed_at": time.time() if completed_at is None else float(completed_at),
+    }
+    _atomic_write(path, json.dumps(record, indent=2))
+    return path
+
+
+def query_gate_command_list(
+    fingerprint: str,
+    *,
+    cwd: str | Path | None = None,
+    fingerprint_kind: str = FINGERPRINT_KIND_TREE,
+    ttl: float = DEFAULT_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    """Return the gate command list recorded for *fingerprint*, or None.
+
+    Read-only: never executes anything. Returns ``{"commands": [...],
+    "completed_at": float, "expired": bool}`` when a record exists for the
+    named fingerprint and kind — **including when it is expired** (``expired``
+    True once it is older than *ttl*): an expired recording must stay visible
+    so a fail-closed consumer can refuse instead of mistaking it for an
+    absent record and silently falling back. Only a genuinely absent, corrupt
+    or mismatched record returns None.
+    """
+    path = _gate_command_list_path(fingerprint, fingerprint_kind, cwd)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != _GATE_COMMAND_LIST_VERSION:
+        return None
+    if data.get("fingerprint_kind") != fingerprint_kind:
+        return None
+    if str(data.get("fingerprint") or "") != str(fingerprint):
+        return None
+    commands = data.get("commands")
+    if not isinstance(commands, list):
+        return None
+    try:
+        completed_at = float(data.get("completed_at", 0))
+    except (TypeError, ValueError):
+        return None
+    return {
+        "commands": [str(command) for command in commands],
+        "completed_at": completed_at,
+        "expired": (time.time() - completed_at) > ttl,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Cache grafting (isolated-worktree run -> main checkout)
 # ---------------------------------------------------------------------------
 
@@ -2466,6 +2585,8 @@ __all__ = [
     "newest_build_artefact_mtime",
     "normalize_test_command",
     "query_cached",
+    "query_gate_command_list",
+    "record_gate_command_list",
     "run_cached",
     "store",
     "summary_lines",
