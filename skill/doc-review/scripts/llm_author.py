@@ -35,7 +35,8 @@ MODEL_ENV = "DOC_REVIEW_MODEL"
 BASE_URL_ENV = "DOC_REVIEW_BASE_URL"
 FALLBACK_BASE_URL_ENV = "LLM_BASE_URL"
 DEFAULT_BASE_URL = "http://192.168.0.199:8000/v1"
-DEFAULT_TIMEOUT = 120.0
+TIMEOUT_ENV = "DOC_REVIEW_TIMEOUT"
+DEFAULT_TIMEOUT = 900.0
 
 PROXY_PROVIDER_PREFIX = "Local Proxy/"
 
@@ -70,6 +71,25 @@ def resolve_base_url(env: Mapping[str, str] | None = None) -> str:
         if value:
             return value
     return DEFAULT_BASE_URL
+
+
+def resolve_timeout(env: Mapping[str, str] | None = None) -> float:
+    """Resolve the author-call timeout (seconds).
+
+    ``DOC_REVIEW_TIMEOUT`` (a positive float) overrides the default; an empty
+    or invalid value falls back to :data:`DEFAULT_TIMEOUT`. The default leaves
+    room for a reasoning model to produce the edit payload.
+    """
+    environ = os.environ if env is None else env
+    raw = str(environ.get(TIMEOUT_ENV, "") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    return DEFAULT_TIMEOUT
 
 
 def normalize_chat_url(base_url: str) -> str:
@@ -122,7 +142,7 @@ class AuthorClient:
         base_url: str | None = None,
         env: Mapping[str, str] | None = None,
         transport: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | None = None,
     ) -> None:
         resolved = resolve_model(model, env)
         self.model = resolved["model"]
@@ -130,7 +150,7 @@ class AuthorClient:
         self.base_url = resolve_base_url(env) if base_url is None else base_url
         self.endpoint = normalize_chat_url(self.base_url)
         self._transport = transport or _urllib_transport
-        self.timeout = timeout
+        self.timeout = resolve_timeout(env) if timeout is None else timeout
         self.calls: list[dict[str, Any]] = []
 
     def complete(

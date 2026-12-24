@@ -25,6 +25,26 @@ def test_env_override_then_cli_override() -> None:
     }
 
 
+def test_resolve_timeout_defaults_to_a_reasoning_model_budget() -> None:
+    assert llm_author.DEFAULT_TIMEOUT >= 600
+    assert llm_author.resolve_timeout({}) == llm_author.DEFAULT_TIMEOUT
+
+
+def test_resolve_timeout_honours_env_override_and_ignores_invalid() -> None:
+    assert llm_author.resolve_timeout({"DOC_REVIEW_TIMEOUT": "1200"}) == 1200.0
+    assert llm_author.resolve_timeout({"DOC_REVIEW_TIMEOUT": " 45.5 "}) == 45.5
+    for bad in ("", "abc", "0", "-5"):
+        assert (
+            llm_author.resolve_timeout({"DOC_REVIEW_TIMEOUT": bad})
+            == llm_author.DEFAULT_TIMEOUT
+        )
+
+
+def test_author_client_uses_the_resolved_timeout() -> None:
+    client = llm_author.AuthorClient(env={"DOC_REVIEW_TIMEOUT": "777"})
+    assert client.timeout == 777.0
+
+
 def test_wire_model_strips_proxy_provider_prefix() -> None:
     assert llm_author.wire_model_name("Local Proxy/author") == "author"
     assert llm_author.wire_model_name("deepseek-chat") == "deepseek-chat"
