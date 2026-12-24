@@ -289,6 +289,76 @@ def test_edit_mode_applies_author_supplied_edit(tmp_path: Path) -> None:
     )
 
 
+def test_edit_mode_accepts_markdown_fenced_author_json(tmp_path: Path) -> None:
+    write(tmp_path, "README.md", "# Hub\n\nOne. Two. Three. Four. Five. Six.\n")
+
+    class FencedAuthor:
+        def complete(self, prompt, **kwargs):
+            return (
+                "```json\n"
+                '{"edits": [{"file": "README.md", '
+                '"old_text": "One. Two. Three. Four. Five. Six.", '
+                '"new_text": "One short sentence."}]}'
+                "\n```\n"
+                "No other changes needed."
+            )
+
+    report = doc_review.run_review(
+        tmp_path,
+        stages=["conciseness"],
+        env={},
+        author_client=FencedAuthor(),
+    )
+    assert report["changed_files"] == ["README.md"]
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == (
+        "# Hub\n\nOne short sentence.\n"
+    )
+
+
+def test_edit_mode_accepts_prose_wrapped_author_json(tmp_path: Path) -> None:
+    write(tmp_path, "README.md", "# Hub\n\nOne. Two. Three. Four. Five. Six.\n")
+
+    class ProseAuthor:
+        def complete(self, prompt, **kwargs):
+            return (
+                "Here is the edit you asked for:\n"
+                '{"edits": [{"file": "README.md", '
+                '"old_text": "One. Two. Three. Four. Five. Six.", '
+                '"new_text": "One short sentence."}]}'
+                "\nI hope this helps."
+            )
+
+    report = doc_review.run_review(
+        tmp_path,
+        stages=["conciseness"],
+        env={},
+        author_client=ProseAuthor(),
+    )
+    assert report["changed_files"] == ["README.md"]
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == (
+        "# Hub\n\nOne short sentence.\n"
+    )
+
+
+def test_non_json_author_response_still_raises(tmp_path: Path) -> None:
+    original = "# Hub\n\nOne. Two. Three. Four. Five. Six.\n"
+    write(tmp_path, "README.md", original)
+
+    class GarbageAuthor:
+        def complete(self, prompt, **kwargs):
+            return "I cannot produce JSON for this request."
+
+    with pytest.raises(llm_author.AuthorError) as excinfo:
+        doc_review.run_review(
+            tmp_path,
+            stages=["conciseness"],
+            env={},
+            author_client=GarbageAuthor(),
+        )
+    assert "non-JSON edit payload" in str(excinfo.value)
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == original
+
+
 def test_worklog_immutability_refuses_fingerprinted_field_mutations() -> None:
     forbidden = [
         ["wl", "update", "SA-1", "--title", "New title"],

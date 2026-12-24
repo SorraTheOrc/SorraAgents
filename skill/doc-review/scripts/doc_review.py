@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY12QSOD00280ZT
+# smell: unknown
+# severity: medium
+# description: Remove exception handler; error is immediately re-raised
+# -->
 # <!-- REFACTOR-SA-0MXUB9U5A005SKZ1
 # smell: bug_risk
 # severity: medium
@@ -887,6 +892,38 @@ def _apply_text_edits(
     return applied
 
 
+def _extract_edit_json(raw: str) -> Mapping[str, Any]:
+    """Parse the author model's edit payload from *raw*.
+
+    The author model (a reasoning model behind the local proxy) may wrap the
+    JSON object in a markdown code fence or surround it with prose. Try, in
+    order: every fenced ```` ```json ... ``` ```` block, the whole text, and
+    the outermost ``{...}`` span. Raise the existing non-JSON AuthorError when
+    none of them parses as a JSON object.
+    """
+    text = (raw or "").strip()
+    candidates: list[str] = []
+    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
+        candidates.append(match.group(1))
+    candidates.append(text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start:end + 1])
+    last_error: json.JSONDecodeError | None = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+            continue
+        if isinstance(parsed, Mapping):
+            return parsed
+    raise llm_author.AuthorError(
+        f"Author model returned non-JSON edit payload: {last_error}"
+    )
+
+
 def _author_edits(
     root: Path,
     findings: Sequence[Mapping[str, Any]],
@@ -925,11 +962,9 @@ def _author_edits(
         ),
     )
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise llm_author.AuthorError(
-            f"Author model returned non-JSON edit payload: {exc}"
-        ) from exc
+        parsed = _extract_edit_json(raw)
+    except llm_author.AuthorError:
+        raise
     edits = parsed.get("edits") if isinstance(parsed, Mapping) else None
     if not isinstance(edits, list):
         raise llm_author.AuthorError(
