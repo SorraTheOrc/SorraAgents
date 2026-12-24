@@ -268,7 +268,9 @@ can declare its documentation entry directly in its description:
 ```
 
 `extractDocumentationRefs` parses one repo-relative path per list item with an
-optional `#anchor`; `assessDeclaredDocumentation` validates every entry against
+optional `#anchor` (a path containing spaces must be backtick-quoted, e.g.
+``- `docs/Game Design Document.md#section` ``; unquoted entries use the first
+whitespace-separated token); `assessDeclaredDocumentation` validates every entry against
 the doc-review link graph (`link_graph.nodes`): the path must be reachable from
 `README.md` within `MAX_DOC_LINK_HOPS` (2) and a declared anchor must match a
 heading anchor in that document. All valid entries yield `documented` with

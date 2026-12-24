@@ -823,6 +823,23 @@ describe('extractDocumentationRefs', () => {
     ]);
   });
 
+  it('parses a backtick-quoted path containing spaces and its anchor', () => {
+    const result = api().extractDocumentationRefs({
+      description: [
+        '## Documentation',
+        '- `docs/Game Design Document.md#plans-per-sortie-equip-and-upgrades` — equip rules',
+      ].join('\n'),
+    });
+    assert.equal(result.present, true);
+    assert.deepEqual(result.refs, [
+      {
+        raw: '`docs/Game Design Document.md#plans-per-sortie-equip-and-upgrades` — equip rules',
+        path: 'docs/Game Design Document.md',
+        anchor: 'plans-per-sortie-equip-and-upgrades',
+      },
+    ]);
+  });
+
   it('marks an empty section present with no refs', () => {
     const result = api().extractDocumentationRefs({
       description: '## Documentation\n\n## Impact\nPlayers see the change.',

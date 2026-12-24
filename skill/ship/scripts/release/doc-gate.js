@@ -416,7 +416,10 @@ export function extractDocumentationRefs(item) {
     .filter((line) => line.startsWith('- ') || line.startsWith('* '))
     .map((raw) => {
       const entry = raw.replace(/^[-*]\s+/, '').trim();
-      const token = entry.replace(/`/g, '').split(/\s+/)[0] || '';
+      // A backtick-quoted entry keeps paths with spaces intact; unquoted
+      // entries fall back to the first whitespace-separated token.
+      const quoted = entry.match(/^`([^`]+)`/);
+      const token = quoted ? quoted[1].trim() : (entry.replace(/`/g, '').split(/\s+/)[0] || '');
       const [pathPart, ...anchorParts] = token.split('#');
       const path = pathPart.replace(/^\.\//, '').trim();
       const anchor = anchorParts.length
