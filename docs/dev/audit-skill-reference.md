@@ -2421,7 +2421,11 @@ The ONLY relaxation of the audit's no-create rule, for tracking false positives:
   `python3 skill/audit/scripts/audit_waiver.py add <id> --rule <code> --file
   <path> [--line <n>] --justification "<why>"`, which comments a
   `AUDIT-FP-WAIVER: {"rule", "file", "line", "justification"}` marker on the
-  audited item (`--line` omitted accepts the rule for the whole file). The
+  audited item (`--line` omitted accepts the rule for the whole file). `<id>`
+  is always the **audited item** — the item whose audit run reported the
+  finding — never the tracking chore that carries the recipe text; the chore
+  description labels it "the audited item" for that reason
+  (RISE-0MXN61L3000515XZ). The
   worklog's `auditWaiver` column is a single-slot audit-gap waiver object the CLI
   cannot extend to a per-finding list, so the comment marker is the transport;
   `_collect_audit_waivers` also honours a `findings` list on `auditWaiver` should
@@ -2623,7 +2627,9 @@ The re-verification sweep re-runs the verification command and closes the chore
 once the finding stops reproducing. A finding the producer accepted once is
 recorded with `audit_waiver.py add <id> --rule <code> --file <path> [--line
 <n>] --justification "<why>"` (an `AUDIT-FP-WAIVER:` comment marker) and never
-creates a chore or blocks again.
+creates a chore or blocks again. `<id>` is the **audited item** (the item the
+waiver applies to and whose title the finding was reported under), not the
+tracking chore: the chore description says so explicitly next to the recipe.
 
 ### Per-project suite extension (F2) — configuration shape
 

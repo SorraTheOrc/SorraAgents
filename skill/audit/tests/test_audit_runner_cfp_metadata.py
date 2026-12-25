@@ -113,3 +113,63 @@ class TestCfpChoreMetadata:
         # The command marker is still recorded: the sweep classifies it
         # target-gone from the missing file.
         assert audit_runner.AUDIT_VERIFICATION_CMD_MARKER in description
+
+    def test_waiver_recipe_names_the_audited_item_not_the_chore(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """AC1: the recipe says which item its id belongs to (RISE-0MXN61L3000515XZ)."""
+        _patch_paths(tmp_path, monkeypatch)
+        target = tmp_path / "src" / "bad.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("import os\n")
+
+        audited_id = "RISE-0MX62RNN4006XX1M"
+        description = audit_runner._chore_description_for_cfp_decision(
+            _finding(str(target)),
+            {"justification": "misfires"},
+            "ruff:F401:src/bad.py:7",
+            issue_id=audited_id,
+        )
+
+        # The id is labelled as the audited item, never as this chore's own id.
+        assert f"audited item `{audited_id}`" in description
+        assert "not this chore" in description
+
+    def test_waiver_recipe_command_arguments_are_unchanged(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """AC2: only the prose changes — the command stays copy-pasteable."""
+        _patch_paths(tmp_path, monkeypatch)
+        target = tmp_path / "src" / "bad.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("import os\n")
+
+        audited_id = "RISE-0MX62RNN4006XX1M"
+        description = audit_runner._chore_description_for_cfp_decision(
+            _finding(str(target)),
+            {"justification": "misfires"},
+            "ruff:F401:src/bad.py:7",
+            issue_id=audited_id,
+        )
+
+        assert (
+            f"`python3 $(skill_path audit)/scripts/audit_waiver.py add {audited_id} "
+            f"--rule F401 --file {target} --line 7 "
+            '--justification "<why this is a false positive>"`'
+        ) in description
+
+    def test_waiver_recipe_keeps_a_placeholder_without_an_issue_id(
+        self, tmp_path: Path, monkeypatch
+    ):
+        _patch_paths(tmp_path, monkeypatch)
+        target = tmp_path / "src" / "bad.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("import os\n")
+
+        description = audit_runner._chore_description_for_cfp_decision(
+            _finding(str(target)),
+            {"justification": "misfires"},
+            "ruff:F401:src/bad.py:7",
+        )
+
+        assert "audited item `<audited-item-id>`" in description
