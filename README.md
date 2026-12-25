@@ -132,6 +132,21 @@ fast-forward → push → ancestry assertion (SA-0MWFJS3820032YB4). See
 [`docs/dev/test-skill-reference.md`](docs/dev/test-skill-reference.md#04-pre-push-gate-subject-binding-sa-0mvtrbt50005dueh)
 and [`docs/dev/test-isolation.md`](docs/dev/test-isolation.md).
 
+### Audit-rejected work is escalated to `critical`
+
+A work item rejected by an audit — a genuine explicit `Ready to close: No`
+verdict — is demoted to `open`/`plan_complete` **and escalated to `critical`
+priority** in the same single CAS-guarded, readback-verified demotion write
+(top-level and child items alike; it is the mirror of the `Yes`-path
+`critical` → `high` lowering). A rejected item therefore ranks at the top of
+`wl next` and blocks the next release at the ship skill's critical-items gate
+(`check-critical-items.js`) until it is fixed. Non-demoting outcomes — a
+cascade-demotion-suppressed `No`, an infrastructure-failure restore, a model
+timeout, a parse failure and an aborted run — never change priority. See
+[`skill/audit/SKILL.md`](skill/audit/SKILL.md) and
+[`docs/dev/audit-skill-reference.md`](docs/dev/audit-skill-reference.md)
+(priority normalisation, both directions).
+
 ### For Release Managers
 
 Running a release does not require a work item — the `/skill:ship release`
