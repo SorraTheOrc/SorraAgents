@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY4BFNU70074USH
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Tests for the Phase 1 merge gate (SA-0MT456M27001LRTL).
 
 The gate guarantees, at the very start of audit Phase 1 (before the
@@ -19,6 +25,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -1546,3 +1554,142 @@ class TestProvisionWorktreeDependencies:
             worktree / ".pi" / "packages" / "pkg-a" / "node_modules"
         ).is_symlink()
         assert not any("vendored node_modules" in line for line in evidence)
+
+
+# ---------------------------------------------------------------------------
+# _integrate_into_dev — declaration-driven materialisation of expected-dirty
+# paths (SA-0MX4LVB230070OVN — test-first child of epic SA-0MX4KM3UH009QG5N)
+#
+# The integration worktree carries the audited commit's ``ignoreDirtyPaths``
+# declaration (it is checked out of ``origin/dev``), so the shared helper
+# ``shared.worktree_deps.materialise_expected_dirty_paths`` must materialise
+# the declared bootstrap paths from the owning repo at the same ordering
+# point as the execution worktree — after submodule initialisation, before
+# the root ``node_modules`` symlink — appending every evidence line to the
+# merge-gate ``evidence`` list (epic AC7, parent AC3 fail-open).
+#
+# TEST-FIRST CONTRACT — the wiring sibling SA-0MX4LVKHZ007EPNW adds the call
+# to ``_integrate_into_dev``. Until it lands these tests are
+# ``xfail(strict=True)`` tracer bullets (red-first convention, same as
+# ``tests/test_repository_override_isolation.py``): each turns green — and
+# its marker must then be removed — once the wiring lands. The
+# execution-worktree counterpart lives in
+# ``test_audit_runner_execution_worktree_host.py`` (wiring sibling
+# SA-0MX4LVFSZ000G2B9).
+#
+# The integration worktree is removed in the function's ``finally`` block, so
+# these tests extend the module's ``evidence`` assertions: the helper's
+# evidence lines are generated from real filesystem operations during the
+# run, so each asserted line proves the materialiser ran at that point.
+# ---------------------------------------------------------------------------
+
+_MERGE_GATE_WIRING_REASON = (
+    "declared-path materialisation is not yet wired into "
+    "_integrate_into_dev (SA-0MX4LVKHZ007EPNW, epic "
+    "SA-0MX4KM3UH009QG5N AC7): this tracer bullet turns green — and its "
+    "xfail marker must be removed — when the wiring sibling lands"
+)
+
+
+def _commit_declaration_to_dev(owning: Path, paths: list[str]) -> None:
+    """Commit the ``ignoreDirtyPaths`` declaration to ``dev`` and push it.
+
+    The integration worktree is checked out of ``origin/dev``, so the
+    declaration must live on dev — exactly as the audited commit carries it
+    (the shared helper reads the declaration from the worktree being
+    prepared, never the host).
+    """
+    directory = owning / ".pi" / "skills_extensions" / "implement"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "extension.json").write_text(
+        json.dumps({"ignoreDirtyPaths": paths}), encoding="utf-8",
+    )
+    run_git(
+        owning,
+        ["add", ".pi/skills_extensions/implement/extension.json"],
+        check=True,
+    )
+    run_git(owning, ["commit", "-m", "dev: declare expected-dirty paths"],
+            check=True)
+    run_git(owning, ["push", "origin", "dev"], check=True)
+
+
+@pytest.mark.xfail(strict=True, reason=_MERGE_GATE_WIRING_REASON)
+class TestIntegrateMaterialisesDeclaredPaths:
+    """The merge-gate integration worktree materialises the audited commit's
+    declared ``ignoreDirtyPaths`` from the owning repo (epic AC7; parent AC3
+    fail-open)."""
+
+    def test_integration_worktree_materialises_declared_paths(
+        self, tmp_path: Path,
+    ) -> None:
+        """AC1/AC2: the declared path is materialised at the same ordering
+        point as the execution worktree and its evidence line is appended to
+        the merge-gate ``evidence`` list."""
+        _wl, owning, _shas = _make_real_repo(tmp_path)
+        _commit_declaration_to_dev(owning, [".llm-wiki"])
+        # Host-side sources (untracked working-tree state is fine — the
+        # helper only needs the host directories to exist).
+        (owning / ".llm-wiki").mkdir()
+        (owning / ".llm-wiki" / "page.md").write_text("wiki\n")
+        (owning / "node_modules").mkdir()
+        (owning / "node_modules" / "marker").write_text("x\n")
+        ctx = _make_ctx(owning_root=str(owning), runner=_git_runner(owning))
+        branch = "wl-WL-0MSI4TAT70058921-rename-tab"
+        with mock.patch(
+            "test.scripts.run_tests.run_suite",
+            return_value=_GREEN_SUITE,
+        ):
+            ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
+        assert ok is True, evidence
+        lines = evidence.splitlines()
+        # Assert membership first so the pre-wiring failure is a clean
+        # assertion (red for the right reason).
+        assert "submodules initialised in integration worktree" in lines
+        assert "declared path linked: .llm-wiki" in lines, lines
+        assert "node_modules symlinked into worktree" in lines, lines
+        idx_submodules = lines.index(
+            "submodules initialised in integration worktree"
+        )
+        idx_linked = lines.index("declared path linked: .llm-wiki")
+        idx_root_node_modules = lines.index(
+            "node_modules symlinked into worktree"
+        )
+        assert idx_submodules < idx_linked < idx_root_node_modules, (
+            f"expected submodule init < materialisation < root "
+            f"node_modules symlink, got {lines}"
+        )
+
+    def test_missing_host_source_is_fail_open(self, tmp_path: Path) -> None:
+        """AC3 (parent AC3): a declared path absent from the host is skipped
+        with evidence and never aborts the merge."""
+        _wl, owning, _shas = _make_real_repo(tmp_path)
+        _commit_declaration_to_dev(owning, [".llm-wiki"])
+        # Deliberately NO ``.llm-wiki`` in the owning (host) working tree.
+        ctx = _make_ctx(owning_root=str(owning), runner=_git_runner(owning))
+        branch = "wl-WL-0MSI4TAT70058921-rename-tab"
+        with mock.patch(
+            "test.scripts.run_tests.run_suite",
+            return_value=_GREEN_SUITE,
+        ):
+            ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
+        assert ok is True, evidence
+        assert "declared path skipped: .llm-wiki (absent in host)" in evidence
+
+    def test_repo_without_declaration_still_integrates(
+        self, tmp_path: Path,
+    ) -> None:
+        """AC3: a repo without the declaration is a no-op that still surfaces
+        the helper's ``nothing to materialise`` evidence line."""
+        from shared.worktree_deps import NO_DECLARATION_EVIDENCE
+
+        _wl, owning, _shas = _make_real_repo(tmp_path)
+        ctx = _make_ctx(owning_root=str(owning), runner=_git_runner(owning))
+        branch = "wl-WL-0MSI4TAT70058921-rename-tab"
+        with mock.patch(
+            "test.scripts.run_tests.run_suite",
+            return_value=_GREEN_SUITE,
+        ):
+            ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
+        assert ok is True, evidence
+        assert NO_DECLARATION_EVIDENCE in evidence, evidence
