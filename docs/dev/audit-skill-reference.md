@@ -2424,6 +2424,59 @@ surgical ruff config change, then re-scanned:
 Outcomes surface in the report as `#### Remediation loop` and in
 `_build_issue_json` under `code_quality.remediation`.
 
+## Bounded gap remediation (SA-0MXLP0BJ9000E00Y)
+
+The audit is read-only, so an unmet acceptance criterion used to leave the item
+stuck red until an operator ran a separate implement session (the out-of-band
+pattern recorded in SA-0MSLSHK9600667FO). The audit now carries a **bounded**
+remediation authority: on a `Ready to close: No` verdict whose cause is an
+unmet or partial AC, it may close that gap itself, inside the audited item's own
+area of influence.
+
+### Authority and trigger
+
+- **Standing permission.** No per-run operator confirmation for an in-scope gap;
+  the closing sentence (`_CLOSING_NOT_READY` in `audit_runner.py`) is an offer,
+  not a gate, and names the remediation path.
+- **Trigger.** `Ready to close: No` caused by unmet/partial ACs on the audited
+  item (or a child it owns). Blocking findings, a failing suite, a failed merge
+  gate or an inactive child are **not** gap-remediation triggers.
+- **Verdict authority is unchanged.** The runner's verdict stays canonical;
+  remediation is a follow-on action on a `No` verdict and never rewrites it. A
+  re-audit (subject to the freshness gate) is what moves the item forward.
+
+### Scope boundary
+
+The permission stops at the audited item's **own area of influence**:
+
+1. its acceptance criteria;
+2. its `Key Files`;
+3. its owning repository/worktree.
+
+A gap needing a file, module or behaviour outside that boundary is recorded as a
+`discovered-from` work item (`wl create … --deps discovered-from:<id>`) and is
+explicitly **not** implemented by the audit. Unrelated improvements noticed while
+remediating follow the same rule — they are linked items, never scope.
+
+### Hand-off to the implement skill
+
+Remediation reuses the implement skill rather than duplicating it: the audit
+follows `skill/implement/SKILL.md` for the **same** work item, so the worktree
+lifecycle (`implement.py start <id>` → build → test → `implement.py finish <id>`)
+and its confinement checks are the ones already defined there. The audit never
+edits the main checkout and never restates the implement steps — see
+[docs/dev/worktree-isolation.md](worktree-isolation.md) for the isolation
+invariant and [docs/dev/implement-skill-reference.md](implement-skill-reference.md)
+for the lifecycle detail.
+
+### Why not a new skill
+
+The audit skill already delegates to the implement skill's scripts and the
+implement skill already knows how to close an audit-identified gap on an
+already-implemented item (its steps 4.2/4.3, SA-0MSRK7AE1004AA31). The change is
+therefore documentation plus operator-facing guidance — no new skill, no copied
+procedure.
+
 ## Chore work-item creation (SA-0MST01PQQ009T0CI)
 
 The ONLY relaxation of the audit's no-create rule, for tracking false positives:

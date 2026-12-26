@@ -1853,9 +1853,18 @@ def _downgrade_child_ac_results(
 _CLOSING_READY = (
     "Audit passed. The item is ready for release."
 )
+#: Operator-facing guidance on a not-ready verdict. It names the concrete
+#: remediation path (the implement skill's worktree lifecycle, per
+#: ``skill/audit/SKILL.md`` § Bounded gap remediation) and its scope bound, so
+#: a standing permission can be acted on without a further round-trip.
+#: SA-0MXLP0BJ9000E00Y.
 _CLOSING_NOT_READY = (
     "Work item is not ready to close (see above), "
-    "would you like me to address the gaps in the audit?"
+    "would you like me to close the gaps in the audit? "
+    "In-scope gaps (this item's acceptance criteria, Key Files and owning "
+    "repository/worktree) can be closed via the implement workflow; "
+    "anything outside that boundary becomes a `discovered-from` work item "
+    "instead."
 )
 
 # Model constants
