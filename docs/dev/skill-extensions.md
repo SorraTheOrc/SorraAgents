@@ -121,6 +121,13 @@ The implement skill defines one machine-readable key in its extension:
   entry) raises `SkillExtensionError` naming the file; `implement.py start`
   refuses with an actionable message and releases the work item rather than
   silently changing the gate.
+- The parser is single-sourced in `skill/shared/expected_dirty.py`:
+  `parse_expected_dirty` / `expected_dirty_paths` keep the strict gate contract
+  above (entries verbatim, malformed input loud), while
+  `expected_dirty_paths_best_effort` serves harness worktree provisioning: it
+  normalises prefixes (`.llm-wiki/` -> `.llm-wiki`), skips non-string/empty
+  entries with an `ExpectedDirtyWarning`, returns an empty tuple on malformed
+  JSON and never raises (SA-0MX4LUNAD008EGSJ).
 
 ### Consumer schema: test `fileCommands`
 
