@@ -3069,8 +3069,12 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
     * a touched path resolves outside the effective audited root
       (:func:`_path_is_outside_root` — symlink-resolving, same-repo
       checkouts inside), or
-    * a touched path is held by a sibling project root
-      (:func:`_sibling_project_roots` / :func:`_sibling_repo_holds_path`), or
+    * a touched path is held by a sibling project root AND ABSENT from the
+      audited root (:func:`_sibling_project_roots` /
+      :func:`_sibling_repo_holds_path`; the presence requirement is
+      SA-0MY136N8A008ZRZJ — repo-local paths shared with sibling checkouts,
+      e.g. ``.worklog/config.yaml``, are evidence FOR the audited root, not
+      against it), or
     * the item names a commit sha absent from the audited repository
       (``ctx.integration_absent_shas``).
 
@@ -3131,7 +3135,17 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
                 continue
             if candidate_resolved == audited_root:
                 continue
-            if _sibling_repo_holds_path(candidate, path):
+            # SA-0MY136N8A008ZRZJ: sibling-held presence is positive
+            # out-of-scope evidence ONLY when the path is ABSENT from the
+            # audited root (the same intent the cross-repo detector applies
+            # via its owning-repo existence check). Every sibling checkout
+            # carries repo-local paths like ``.worklog/config.yaml``; a path
+            # present in the audited root is held HERE, so a sibling sharing
+            # the relative path must never trigger the abort.
+            if (
+                _sibling_repo_holds_path(candidate, path)
+                and not _touched_file_present(path, audited_root)
+            ):
                 sibling_held.append((candidate_resolved, path))
 
     absent_shas = list(ctx.integration_absent_shas)

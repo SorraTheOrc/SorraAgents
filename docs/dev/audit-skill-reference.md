@@ -1605,7 +1605,10 @@ content from the worklog by supplying an explicit **code-repository root**:
     (`_path_is_outside_root` — symlink-resolving, same-repository worktrees
     inside),
   - a touched path held by a sibling project root (`_sibling_project_roots`
-    / `_sibling_repo_holds_path`), or
+    / `_sibling_repo_holds_path`) **and absent from the audited root** —
+    repo-local paths shared with sibling checkouts (every checkout carries
+    `.worklog/config.yaml`; SA-0MY136N8A008ZRZJ) are evidence *for* the
+    audited root, never against it, or
   - a commit sha named by the item that the audited repository cannot resolve
     to a commit object (`_AuditContext.integration_absent_shas`, retained by
     `_resolve_item_integration_evidence` instead of being dropped).
