@@ -216,6 +216,13 @@ Refactor-Affected-Lines: <n>, <m>
 ```
 
 - `Refactor-Finding-Key` is the exact identity the pre-creation guard matches.
+  The code-quality epic generator emits the same marker and key shape
+  (`<rule>:<repository-relative path>`, line excluded) and the shared parse
+  path also accepts the code-quality title format
+  (`[SEVERITY] <path>[:<line>] — <message> (<RULE>)`) and structured
+  `**File**` / `**Code**` fields, so `consolidate_duplicates.py` collapses
+  legacy code-quality duplicates together with marker-carrying items
+  (SA-0MX61QKFQ0063C93 AC6).
 - `Refactor-Fingerprint` is the **sha256** of the target file's bytes, a NUL
   separator, and the rule code. It changes when the file content or rule
   changes and is stable otherwise; the path is not hashed, so worktree and

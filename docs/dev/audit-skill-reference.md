@@ -2236,7 +2236,23 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    `--fix` mode). As defence in depth, the epic creator drops any
    Python-only-linter finding on a non-Python file, so such a finding can
    never become a work item.
-8. **Cwd-independent linter invocation** (WL-0MWVZEZXC00748QD,
+8. **Identity-based filing is idempotent** (SA-0MX61QKFQ0063C93): a
+   code-quality finding's identity is `(rule, repository-relative path)` —
+   the line number is excluded from the identity and from the child title.
+   `create_quality_epics` carries it in a `Refactor-Finding-Key:` marker
+   (immediately below the description heading), so the same identity is
+   recognised across line drift and worktree prefixes. Findings are
+   re-validated against the current tree before filing (a ruff rule is
+   re-run with `ruff check --isolated --select <RULE>` and a missing target
+   file is definitive; indeterminate cases fail open), and filing is skipped
+   when a non-deleted item already covers the identity in any status —
+   open **or** completed — unless the finding explicitly reports a
+   regression (`regression: true` or an identity in `regressions`), which
+   files a fresh item recording the completed item it re-opens. Several
+   instances of one identity in a scan produce one item. Both
+   `create_quality_epics.py` paths share this one implementation (the
+   hyphenated `skill/code-review/scripts/` path is a re-export shim).
+9. **Cwd-independent linter invocation** (WL-0MWVZEZXC00748QD,
    WL-0MWVZF57Y005VOKN): every linter call site funnels through
    `_invoke_pinned(runner, cmd, root)` in `linter_runner.py`, which invokes the
    child process with `cwd=<project_root>` (ruff check and `--fix`/rescan,

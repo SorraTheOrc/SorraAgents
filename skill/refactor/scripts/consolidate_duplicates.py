@@ -59,14 +59,14 @@ if _SKILLS_ROOT_STR in sys.path:
     sys.path.remove(_SKILLS_ROOT_STR)
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
+from shared import finding_identity as _finding_identity  # noqa: E402
+
 LOG = logging.getLogger("refactor.consolidate_duplicates")
 
 # Audit-family title marker — mirrors refactor.workitem_creation.
 AUDIT_FP_TITLE_MARKER = "candidate false positive"
-_REFACTOR_KEY_RE = re.compile(
-    r"Refactor-Finding-Key:[ \t]*(\S+)", re.IGNORECASE
-)
-REFACTOR_KEY_MARKER = "Refactor-Finding-Key:"
+_REFACTOR_KEY_RE = _finding_identity.FINDING_KEY_RE
+REFACTOR_KEY_MARKER = _finding_identity.FINDING_KEY_MARKER
 _AFFECTED_LINES_RE = re.compile(
     r"Refactor-Affected-Lines:[ \t]*([0-9][0-9, \t]*)", re.IGNORECASE
 )
@@ -80,11 +80,10 @@ _LEGACY_SMELL_RE = re.compile(r"^## Code Smell:\s*(\S+)", re.MULTILINE)
 _LEGACY_FILE_RE = re.compile(r"\*\*File\*\*\s*[:\s]+`?([^`\n]+)`?")
 _TITLE_IN_RE = re.compile(r"\bin\s+(.+?)\s*$", re.IGNORECASE)
 
-# Code-quality finding titles: ``[SEVERITY] /abs/path:line — message (CODE)``.
-_CODE_QUALITY_TITLE_RE = re.compile(
-    r"^\[[^\]]+\]\s+(\S+?):\d+\s*—.*\(([A-Za-z0-9]+)\)\s*$",
-    re.IGNORECASE,
-)
+# Code-quality finding titles: ``[SEVERITY] path[:line] — message (CODE)``.
+# Shared with the code-quality producer so both the legacy line-carrying
+# title and the new line-free title identify one identity.
+_CODE_QUALITY_TITLE_RE = _finding_identity.QUALITY_TITLE_RE
 
 _TERMINAL_STATUSES = frozenset({"completed", "deleted"})
 
@@ -97,17 +96,15 @@ SUPERSEDED_REASON = "superseded by {canonical_id} — duplicate identity"
 
 
 def parse_finding_key(key: str) -> dict[str, str]:
-    """Parse ``<code>:<path>``; mirrors workitem_creation.parse_finding_key."""
-    text = str(key or "").strip()
-    if ":" in text:
-        code, path = text.split(":", 1)
-    else:
-        code, path = text, ""
-    return {"code": code.strip(), "path": path.strip()}
+    """Parse ``<rule>:<path>``; mirrors workitem_creation.parse_finding_key.
+
+    Accepts both the refactor key and the code-quality key format.
+    """
+    return _finding_identity.parse_finding_key(key)
 
 
 def _normalise_key(key: str) -> str:
-    """Normalise an identity key to ``<code>:<repo-relative path>``.
+    """Normalise an identity key to ``<rule>:<repo-relative path>``.
 
     Paths are normalised against the MAIN checkout root so a worktree-recorded
     path and a main-checkout-recorded path for the same file collapse to one
@@ -116,64 +113,52 @@ def _normalise_key(key: str) -> str:
     never touches subprocesses.
     """
     parsed = parse_finding_key(key)
-    code = parsed["code"]
     path = parsed["path"]
-    if path:
-        norm = path.replace("\\", "/")
-        if os.path.isabs(norm):
-            norm = _strip_worktree_prefix(norm)
-            root = _main_root()
-            if root:
-                try:
-                    norm = os.path.relpath(norm, root).replace("\\", "/")
-                except (ValueError, OSError):
-                    pass
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if norm and norm != "/":
-            norm = norm.rstrip("/")
-        path = norm
-    return f"{code}:{path}"
+    if path and os.path.isabs(path.replace("\\", "/")):
+        return _finding_identity.normalise_finding_key(key, _main_root())
+    return _finding_identity.normalise_finding_key(key, None)
 
 
 def _item_identity(item: dict[str, Any]) -> str | None:
     """The identity of *item*, from its marker, else its legacy fields.
 
     Items filed since SA-0MWE1E4GQ004E1JG carry ``Refactor-Finding-Key``;
-    older items (the substring-dedupe era — the exact backlog this tool
-    exists to collapse) carry the structured legacy fields
+    older refactor items (the substring-dedupe era — the exact backlog this
+    tool exists to collapse) carry the structured legacy fields
     (``**File:**`` / ``**Code:**`` and the ``Refactor: <type> in <path>``
-    title). Both are reduced to the same ``<code>:<repo-relative path>``
-    identity so a legacy clone and a marker item for the same finding group
-    together.
+    title), and legacy code-quality items carry the
+    ``[SEVERITY] <path>[:<line>] — <msg> (<CODE>)`` title and/or
+    ``**File**`` / ``**Code**`` fields. The shared parser accepts both the
+    refactor and code-quality key formats (SA-0MX61QKFQ0063C93 AC6), so every
+    form reduces to the same ``<rule>:<repo-relative path>`` identity and
+    legacy clones group with marker items.
     """
     haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
-    for found in _REFACTOR_KEY_RE.findall(haystack):
-        return _normalise_key(found)
+    identity = _finding_identity.extract_identity_from_text(haystack, None)
+    if identity:
+        _code, _sep, path = identity.partition(":")
+        if path and os.path.isabs(path.replace("\\", "/")):
+            identity = _finding_identity.normalise_finding_key(
+                identity, _main_root()
+            )
+        return identity
 
-    code_match = _LEGACY_CODE_RE.search(item.get("description", "") or "")
+    # Refactor-family legacy title: ``Refactor: <type> in <path>`` (the
+    # shared parser only understands code-quality titles).
+    description = item.get("description", "") or ""
+    code_match = _LEGACY_CODE_RE.search(description)
     code = code_match.group(1).strip().strip("`") if code_match else ""
     if not code:
-        smell_match = _LEGACY_SMELL_RE.search(
-            item.get("description", "") or ""
-        )
+        smell_match = _LEGACY_SMELL_RE.search(description)
         if smell_match:
             code = smell_match.group(1).strip()
-    file_match = _LEGACY_FILE_RE.search(item.get("description", "") or "")
+    file_match = _LEGACY_FILE_RE.search(description)
     path = file_match.group(1).strip().strip("`") if file_match else ""
     if not path:
-        # Code-quality finding titles carry the path and rule code directly.
         title = str(item.get("title") or "")
-        cq_match = _CODE_QUALITY_TITLE_RE.match(title)
-        if cq_match:
-            candidate_path, title_code = cq_match.groups()
-            if not code:
-                code = title_code
-            path = candidate_path
-        else:
-            in_match = _TITLE_IN_RE.search(title)
-            if in_match:
-                path = in_match.group(1).strip()
+        in_match = _TITLE_IN_RE.search(title)
+        if in_match:
+            path = in_match.group(1).strip()
     if not code or not path:
         return None
     return _normalise_key(f"{code}:{path}")
@@ -228,14 +213,7 @@ def _strip_worktree_prefix(path: str) -> str:
     main-checkout path for the same file become directly comparable before
     the repo-root relabelling (parent AC4).
     """
-    marker = "/.worklog/worktrees/"
-    idx = path.find(marker)
-    if idx >= 0:
-        rest = path[idx + len(marker):]
-        slash = rest.find("/")
-        if slash >= 0:
-            return rest[slash + 1:]
-    return path
+    return _finding_identity.strip_worktree_prefix(path)
 
 
 # ---------------------------------------------------------------------------

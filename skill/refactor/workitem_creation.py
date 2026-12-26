@@ -44,7 +44,19 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
+
+# Make the shared identity helpers importable when this module is loaded
+# directly (e.g. by path in an isolated test) as well as as
+# ``refactor.workitem_creation``. Appending keeps the repository root and the
+# caller's search order ahead of the skills root.
+_SKILLS_ROOT = Path(__file__).resolve().parents[1]
+if str(_SKILLS_ROOT) not in sys.path:
+    sys.path.append(str(_SKILLS_ROOT))
+
+from shared import finding_identity as _finding_identity  # noqa: E402
 
 LOG = logging.getLogger("refactor.workitem_creation")
 
@@ -99,9 +111,9 @@ _RUFF_CODE_RE = re.compile(r"^[A-Z]{1,6}[0-9]{1,4}$")
 
 # Local parser for the identity marker, mirroring the audit-side
 # ``CFP-Chore-Key`` precedent: one ``wl list`` call, then a regex parse here.
-_FINDING_KEY_RE = re.compile(
-    r"Refactor-Finding-Key:[ \t]*(\S+)", re.IGNORECASE
-)
+# Shared with the code-quality producer so both families' keys parse through
+# the same path (SA-0MX61QKFQ0063C93 AC6).
+_FINDING_KEY_RE = _finding_identity.FINDING_KEY_RE
 
 # Local parser for the affected-line list marker. Used to decide whether a
 # repeat finding observes genuinely new lines (append an occurrence comment)
@@ -185,11 +197,14 @@ def build_finding_key(
 
 
 def parse_finding_key(key: str) -> dict[str, str]:
-    """Parse a ``<code>:<repository-relative path>`` finding key.
+    """Parse a ``<rule>:<repository-relative path>`` finding key.
 
-    The key is split on the first colon only. File paths containing a colon
-    are out of scope (matching the audit-side ``CFP-Chore-Key`` precedent,
-    documented in ``skill/refactor/SKILL.md``).
+    Accepts both the refactor smell key and the code-quality key format —
+    both serialise ``(rule, repository-relative path)`` as
+    ``<rule>:<path>`` — so one parse path serves both families
+    (SA-0MX61QKFQ0063C93 AC6). The key is split on the first colon only;
+    file paths containing a colon are out of scope (matching the audit-side
+    ``CFP-Chore-Key`` precedent, documented in ``skill/refactor/SKILL.md``).
 
     Args:
         key: An identity string. A value without a colon is treated as a code
@@ -198,12 +213,7 @@ def parse_finding_key(key: str) -> dict[str, str]:
     Returns:
         ``{"code": <code>, "path": <path>}``.
     """
-    text = str(key or "").strip()
-    if ":" in text:
-        code, path = text.split(":", 1)
-    else:
-        code, path = text, ""
-    return {"code": code.strip(), "path": path.strip()}
+    return _finding_identity.parse_finding_key(key)
 
 
 def _normalise_finding_key(key: str, repo_root: str | None = None) -> str:
@@ -768,9 +778,17 @@ def _find_existing_worklog_item(
         if status in FINDING_KEY_TERMINAL_STATUSES:
             continue
         haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
-        for found in _FINDING_KEY_RE.findall(haystack):
-            if _normalise_finding_key(found, repo_root) == target_key:
-                return item
+        # The shared parse path accepts the Refactor-Finding-Key marker and
+        # the code-quality identity formats (title with/without a line, or
+        # the structured File/Code fields) so a legacy code-quality item's
+        # identity is recognised too (SA-0MX61QKFQ0063C93 AC6).
+        identity = _finding_identity.extract_identity_from_text(
+            haystack, repo_root
+        )
+        if identity and _normalise_finding_key(
+            identity, repo_root
+        ) == target_key:
+            return item
 
     return None
 

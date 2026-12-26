@@ -20470,7 +20470,9 @@ def _phase_report(ctx: _AuditContext) -> int:
                 from code_review.scripts.create_quality_epics import (
                     create_epics_for_findings,
                 )
-                _epic_result = create_epics_for_findings(cq_findings, runner=runner)
+                _epic_result = create_epics_for_findings(
+                    cq_findings, runner=runner, project_root=ctx.per_audit_root,
+                )
             except ImportError:
                 _epic_result = {"epic_id": None, "error": "create_quality_epics module not available"}
             except Exception as exc:  # noqa: BLE001 -- epic creation failure
