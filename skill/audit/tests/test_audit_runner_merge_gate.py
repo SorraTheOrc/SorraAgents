@@ -26,7 +26,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -1568,12 +1567,10 @@ class TestProvisionWorktreeDependencies:
 # the root ``node_modules`` symlink — appending every evidence line to the
 # merge-gate ``evidence`` list (epic AC7, parent AC3 fail-open).
 #
-# TEST-FIRST CONTRACT — the wiring sibling SA-0MX4LVKHZ007EPNW adds the call
-# to ``_integrate_into_dev``. Until it lands these tests are
-# ``xfail(strict=True)`` tracer bullets (red-first convention, same as
-# ``tests/test_repository_override_isolation.py``): each turns green — and
-# its marker must then be removed — once the wiring lands. The
-# execution-worktree counterpart lives in
+# The wiring sibling SA-0MX4LVKHZ007EPNW added the call to
+# ``_integrate_into_dev``; these tests were introduced as
+# ``xfail(strict=True)`` tracer bullets and are now live (markers removed).
+# The execution-worktree counterpart lives in
 # ``test_audit_runner_execution_worktree_host.py`` (wiring sibling
 # SA-0MX4LVFSZ000G2B9).
 #
@@ -1582,14 +1579,6 @@ class TestProvisionWorktreeDependencies:
 # evidence lines are generated from real filesystem operations during the
 # run, so each asserted line proves the materialiser ran at that point.
 # ---------------------------------------------------------------------------
-
-_MERGE_GATE_WIRING_REASON = (
-    "declared-path materialisation is not yet wired into "
-    "_integrate_into_dev (SA-0MX4LVKHZ007EPNW, epic "
-    "SA-0MX4KM3UH009QG5N AC7): this tracer bullet turns green — and its "
-    "xfail marker must be removed — when the wiring sibling lands"
-)
-
 
 def _commit_declaration_to_dev(owning: Path, paths: list[str]) -> None:
     """Commit the ``ignoreDirtyPaths`` declaration to ``dev`` and push it.
@@ -1614,7 +1603,6 @@ def _commit_declaration_to_dev(owning: Path, paths: list[str]) -> None:
     run_git(owning, ["push", "origin", "dev"], check=True)
 
 
-@pytest.mark.xfail(strict=True, reason=_MERGE_GATE_WIRING_REASON)
 class TestIntegrateMaterialisesDeclaredPaths:
     """The merge-gate integration worktree materialises the audited commit's
     declared ``ignoreDirtyPaths`` from the owning repo (epic AC7; parent AC3
@@ -1693,3 +1681,28 @@ class TestIntegrateMaterialisesDeclaredPaths:
             ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
         assert ok is True, evidence
         assert NO_DECLARATION_EVIDENCE in evidence, evidence
+
+    def test_helper_failure_never_aborts_the_merge(self, tmp_path: Path) -> None:
+        """AC4: a materialisation failure records evidence and never aborts
+        the merge-gate integration."""
+        _wl, owning, _shas = _make_real_repo(tmp_path)
+        ctx = _make_ctx(owning_root=str(owning), runner=_git_runner(owning))
+        branch = "wl-WL-0MSI4TAT70058921-rename-tab"
+        worktree_path = (
+            owning / ".worklog" / "worktrees"
+            / f"audit-merge-{ctx.issue_id}"
+        )
+        with (
+            mock.patch.object(
+                audit_runner, "materialise_expected_dirty_paths",
+                side_effect=RuntimeError("symlink refused"),
+            ) as helper,
+            mock.patch(
+                "test.scripts.run_tests.run_suite",
+                return_value=_GREEN_SUITE,
+            ),
+        ):
+            ok, evidence = audit_runner._integrate_into_dev(ctx, [], branch)
+        helper.assert_called_once_with(worktree_path, owning)
+        assert ok is True, evidence
+        assert "symlink refused" in evidence

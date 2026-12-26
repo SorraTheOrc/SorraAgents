@@ -15024,6 +15024,22 @@ def _integrate_into_dev(ctx: _AuditContext,
         # merge-gate suite cannot fail for the same materialisation reason
         # (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
+        # Declaration-driven materialisation of the audited commit's
+        # ``ignoreDirtyPaths`` (SA-0MX4LVKHZ007EPNW, epic SA-0MX4KM3UH009QG5N
+        # AC7): the same shared helper as the execution worktree reads the
+        # declaration from the worktree being prepared and links each declared
+        # path from ``owning_root``. Ordered after submodule init and before
+        # the root node_modules symlink/build (ordering hazard
+        # SA-0MVTOR53E003IIEQ). Fail-open: a helper failure is recorded in the
+        # evidence and never aborts the merge.
+        try:
+            evidence.extend(
+                materialise_expected_dirty_paths(worktree_path, owning_root)
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail-open: best-effort
+            evidence.append(
+                f"declared path materialisation skipped (best-effort): {exc}"
+            )
 
         # Build + test (build → test → commit order per AGENTS.md).
         # Root + vendored node_modules symlinks (implement-skill convention,
