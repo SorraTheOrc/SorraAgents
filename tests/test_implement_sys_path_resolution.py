@@ -114,6 +114,12 @@ def _make_skill_layout(tmp_path: Path, use_symlink: bool) -> tuple[Path, Path]:
         _REPO_ROOT / "skill" / "shared" / "skill_extensions.py"
     ).read_text()
     (skill_pkg / "shared" / "skill_extensions.py").write_text(real_se)
+    # Provide the shared expected-dirty declaration parser
+    # (SA-0MX4LURCJ002XESB) — implement.py imports it at module load.
+    real_ed = (
+        _REPO_ROOT / "skill" / "shared" / "expected_dirty.py"
+    ).read_text()
+    (skill_pkg / "shared" / "expected_dirty.py").write_text(real_ed)
     # Provide the timing module (SA-0MT319YGQ002E801) — implement.py imports
     # ``Timer`` from it at module load for timing instrumentation.
     real_timing = (_REPO_ROOT / "skill" / "shared" / "timing.py").read_text()

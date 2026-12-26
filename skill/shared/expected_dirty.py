@@ -37,6 +37,7 @@ __all__ = [
     "EXPECTED_DIRTY_KEY",
     "IMPLEMENT_SKILL_NAME",
     "ExpectedDirtyWarning",
+    "_parse_expected_dirty",
     "expected_dirty_paths",
     "expected_dirty_paths_best_effort",
     "load_implement_extension",
@@ -70,7 +71,7 @@ def load_implement_extension(
     return extension if extension.present else None
 
 
-def parse_expected_dirty(extension: SkillExtension | None) -> tuple[str, ...]:
+def _parse_expected_dirty(extension: SkillExtension | None) -> tuple[str, ...]:
     """Parse the expected-dirty declaration from a loaded extension (strict).
 
     The declaration is a list of repository-relative path prefixes under the
@@ -102,6 +103,10 @@ def parse_expected_dirty(extension: SkillExtension | None) -> tuple[str, ...]:
             )
         paths.append(entry.strip())
     return tuple(paths)
+
+
+#: Public name retained for existing consumers/tests of the shared module.
+parse_expected_dirty = _parse_expected_dirty
 
 
 def expected_dirty_paths(

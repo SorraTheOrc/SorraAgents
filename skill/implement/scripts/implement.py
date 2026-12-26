@@ -143,6 +143,7 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 from import_guard import guard_shared_import
 
 try:
+    from shared import expected_dirty as _shared_expected_dirty
     from shared.code_freeze import is_code_freeze_active
     from shared.code_root import (
         ENV_VAR as CODE_ROOT_ENV,
@@ -170,7 +171,6 @@ try:
     from shared.skill_extensions import (
         SkillExtension,
         SkillExtensionError,
-        load_extension,
     )
     from shared.status_lifecycle import (
         StatusLifecycle,
@@ -196,6 +196,10 @@ try:
     from shared.worktree_deps import (
         iter_declared_submodule_paths as _iter_declared_submodule_paths,
     )
+
+    # Re-exported public constants from the shared single source of truth.
+    EXPECTED_DIRTY_KEY = _shared_expected_dirty.EXPECTED_DIRTY_KEY
+    IMPLEMENT_SKILL_NAME = _shared_expected_dirty.IMPLEMENT_SKILL_NAME
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 
@@ -3321,60 +3325,23 @@ def git_status(cwd: str | None = None) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-IMPLEMENT_SKILL_NAME = "implement"
-#: ``extension.json`` key holding the project's expected-dirty path prefixes.
-EXPECTED_DIRTY_KEY = "ignoreDirtyPaths"
-
-
 def load_implement_extension(
     project_root: str | Path | None = None,
 ) -> SkillExtension | None:
     """Load the project-local ``implement`` skill extension.
 
-    Discovery follows the shared convention
-    (``<project_root>/.pi/skills_extensions/implement/``, contract
-    SA-0MSQ7MQEJ0064ZB0): the project root defaults to the invoking git root,
-    falling back to the cwd. Absence is a no-op and returns ``None``; a
-    present-but-malformed ``extension.json`` raises
-    :class:`SkillExtensionError` (the loader's loud-failure contract).
+    Public wrapper delegating to ``shared.expected_dirty`` (single source of
+    truth for the ``ignoreDirtyPaths`` declaration parser).
     """
-    extension = load_extension(IMPLEMENT_SKILL_NAME, project_root)
-    return extension if extension.present else None
+    return _shared_expected_dirty.load_implement_extension(project_root)
 
 
 def _parse_expected_dirty(extension: SkillExtension | None) -> tuple[str, ...]:
     """Parse the expected-dirty declaration from a loaded extension.
 
-    The declaration is a list of repository-relative path prefixes under the
-    ``ignoreDirtyPaths`` key. A trailing ``/`` is ignored so ``.llm-wiki/`` and
-    ``.llm-wiki`` are equivalent. A non-string or empty entry is a project
-    configuration error and raises :class:`SkillExtensionError` naming the
-    file — a malformed declaration must never silently change the dirty-tree
-    gate.
+    Public wrapper delegating to ``shared.expected_dirty.parse_expected_dirty``.
     """
-    if extension is None:
-        return ()
-    raw = extension.data.get(EXPECTED_DIRTY_KEY)
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        entries: list[Any] = [raw]
-    elif isinstance(raw, (list, tuple)):
-        entries = list(raw)
-    else:
-        raise SkillExtensionError(
-            f"Invalid '{EXPECTED_DIRTY_KEY}' in {extension.data_path}: "
-            "expected a string or a list of strings."
-        )
-    paths: list[str] = []
-    for entry in entries:
-        if not isinstance(entry, str) or not entry.strip():
-            raise SkillExtensionError(
-                f"Invalid '{EXPECTED_DIRTY_KEY}' entry {entry!r} in "
-                f"{extension.data_path}: every entry must be a non-empty string."
-            )
-        paths.append(entry.strip())
-    return tuple(paths)
+    return _shared_expected_dirty.parse_expected_dirty(extension)
 
 
 def expected_dirty_paths(
@@ -3382,11 +3349,9 @@ def expected_dirty_paths(
 ) -> tuple[str, ...]:
     """Return the project-declared expected-dirty path prefixes.
 
-    Loads (and validates) the implement extension for *project_root*. Returns
-    an empty tuple when no extension — or no ``ignoreDirtyPaths`` declaration —
-    is present, so an absent extension is a no-op.
+    Public wrapper delegating to ``shared.expected_dirty.expected_dirty_paths``.
     """
-    return _parse_expected_dirty(load_implement_extension(project_root))
+    return _shared_expected_dirty.expected_dirty_paths(project_root)
 
 
 def _path_is_expected_dirty(file_path: str, expected_dirty: tuple[str, ...]) -> bool:
