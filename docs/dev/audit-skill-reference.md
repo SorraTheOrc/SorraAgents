@@ -2255,6 +2255,24 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    or changing a runner wrapper; the seam is pinned by
    `tests/test_linter_runner_cwd.py`.
 
+9. **Deterministic ruff rule selection** (SA-0MY3W8HZT006U9QQ): ruff's
+   built-in default rule set is not stable across versions — ruff 0.16.0
+   enables 413 rules (including stylistic `I001`/`ISC004`/`B023`), far beyond
+   the long-standing `E4/E7/E9/F` baseline — and a repo with no committed ruff
+   config inherits it. Every unfiltered scan therefore churned a stream of
+   low-value false-positive producer-decision chores.
+   `_run_ruff_check` and the fix-mode builders (both shipped `linter_runner`
+   copies) now append `--select E4,E7,E9,F` when the project has no explicit
+   rule selection (`select` / `extend-select` in `ruff.toml`,
+   `.ruff.toml`, `pyproject.toml` `[tool.ruff]`, or `setup.cfg` `[ruff]`); an
+   explicit project selection is never overridden, and a
+   `per-file-ignores`-only config (from the remediation loop) still receives
+   the fallback. This repository commits a root `ruff.toml` with that curated
+   selection and `[lint.isort] known-first-party`, so the non-isolated scan
+   reads it directly. The generated `Audit-Verification-Command` keeps
+   `--isolated` (used by `reverify` to reproduce a diagnostic independent of
+   config) — only the non-isolated scan changes here.
+
 - Persist from stdin: `cat report.md | python3 ./scripts/persist_audit.py --issue-id SA-123`
 - Persist from a file: `python3 ./scripts/persist_audit.py --issue-id SA-123 --file report.md`
 - Persist from a CLI string: `python3 ./scripts/persist_audit.py --issue-id SA-123 --report "Ready to close: Yes\n..."`
