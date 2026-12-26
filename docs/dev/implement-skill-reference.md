@@ -1072,6 +1072,57 @@ attributable at both guards; no lock / stale lock / same-session lock ⇒ still
 attributable; the exemption is logged. Cross-reference:
 [worktree isolation — concurrent drives](worktree-isolation.md#concurrent-drives-in-one-checkout).
 
+## Concurrent foreign-worktree churn is never evidence (AH-0MXSU0QKW0040NWP)
+
+A driven child can finish while **another** session working another item in
+its own tagged worktree commits and starts a rebase there. The baseline
+comparison alone cannot tell that churn from a stray write: every path that
+appeared on the sibling since the child's baseline was attributed to the
+child, and the drive reset the child's worktree — discarding real work
+(incident 2026-12-18, child `AH-0MXF0K6AM006CZ2D` while
+`AH-0MXCE2HH9004ZEHJ`'s session committed and rebased).
+
+Attribution is therefore **evidence-based**: `_sibling_attribution_evidence`
+exempts a sibling surface whose post-baseline churn proves another git session
+produced it, and `_attributable_foreign_paths` (the single attribution seam)
+applies that evidence for both placement guards.
+
+| Evidence | Effect |
+|---|---|
+| Every commit the sibling gained since the baseline `HEAD` is subject-tagged for a **different** work item (`<OTHER-ID>: …`) | the paths those commits touch are exempt, and a commit gain that is entirely another item's is not reported as this child's (`ahead_added` cleared) |
+| An in-progress `rebase` / `merge` / `cherry-pick` / `revert` marker in the sibling's git dir | the whole sibling surface is exempt — a file-write stray can never create such a marker |
+
+Fail-closed everywhere else:
+
+- **No baseline** — the evidence filter does not apply at all; the legacy
+guard reports every non-excluded path.
+- **Untagged or ambiguous commit subjects**, and commits tagged for *this*
+child, stay attributable.
+- **Untagged worktree directories / unreadable commit ranges / git failures**
+stay attributable (no evidence ⇒ no exemption).
+- **Path-scoped** — an unrelated plain dirty path that coexists with a foreign
+commit is still refused; the exemption never becomes a blanket surface
+amnesty.
+- **Logged** — every exemption is reported by one informational log line naming
+the surface, the paths and the evidence.
+
+**Fresh baseline after a reset.** The reset-to-dev recovery discards the
+child's WIP, so its `<worktree>/.worklog/session-baseline.json` (describing the
+pre-reset ambient state) is stale: the very next parent-phase scan would
+re-attribute the foreign churn against it and abort the drive with
+`sessions_spawned=0`. `_reset_child_worktree` clears the record
+(`baseline_cleared`; `git clean -fd` never removes it — `.worklog/` is
+gitignored) and the drive records a fresh ambient one via
+`_refresh_session_baseline_after_reset` (`baseline_refreshed`), both reported
+on the `reset-for-retry` entry.
+
+Regression coverage:
+`skill/implement/tests/test_drive_sibling_worktree_stray.py`
+(`TestConcurrentForeignWorktreeChurn`) and
+`tests/test_implement_drive_recovery.py` (`TestNonTerminalResetForRetry`).
+Cross-reference:
+[worktree isolation — the placement guard](worktree-isolation.md#the-placement-guard).
+
 ## Assignee release when a kill cannot run an exit hook (SA-0MVVF75ZA007XNKB)
 
 A non-empty `assignee` is a **scheduling hold** (see the
@@ -6145,7 +6196,11 @@ Guards (deterministic, in `phase_parent`):
   [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)),
   and neither is a sibling whose owning item holds a live child lock from a
   different session (a concurrent drive; MS-0MX65PZJN008S1BM — see
-  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)).
+  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)),
+  nor a sibling whose post-baseline churn proves another git session produced
+  it — a commit subject-tagged for a different work item, or an in-progress
+  rebase/merge (`_sibling_attribution_evidence`, AH-0MXSU0QKW0040NWP — see
+  [concurrent foreign-worktree churn](#concurrent-foreign-worktree-churn-is-never-evidence-ah-0mxsu0qkw0040nwp)).
   A child whose last session died before producing any work is exempt: the
   driver's recorded spawn-failure evidence
   (`<worktree>/.worklog/spawn-failure.json`) makes the foreign dirt

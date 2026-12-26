@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY4DRLW7001FZDX
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
+
 # <!-- REFACTOR-SA-0MY0PYNUG002ZRYI
 # smell: unused_import
 # severity: critical
@@ -51,6 +57,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -1525,6 +1532,85 @@ class TestNonTerminalResetForRetry:
         assert result["success"] is False
         assert result["reset"] is False
         assert "does not exist" in result["reason"]
+
+    def test_reset_clears_the_stale_session_baseline(
+        self, implement_mod, child_worktree,  # noqa: F811 — fixture param
+    ):
+        """AH-0MXSU0QKW0040NWP: a reset invalidates the recorded baseline."""
+        m = implement_mod
+        worktree = child_worktree["worktree"]
+        baseline_path = m._session_baseline_path(worktree)
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(
+            json.dumps({"child_id": "SA-C1", "surfaces": {}}), encoding="utf-8"
+        )
+
+        result = m._reset_child_worktree(str(worktree), "dev", child_id="SA-C1")
+
+        assert result["success"] is True
+        assert result["baseline_cleared"] is True
+        assert not baseline_path.exists()
+
+    def test_reset_leaves_no_stale_baseline_when_absent(
+        self, implement_mod, child_worktree,  # noqa: F811 — fixture param
+    ):
+        """Clearing is idempotent: a worktree with no record still resets."""
+        m = implement_mod
+        worktree = child_worktree["worktree"]
+        assert not m._session_baseline_path(worktree).exists()
+
+        result = m._reset_child_worktree(str(worktree), "dev", child_id="SA-C1")
+
+        assert result["success"] is True
+        assert result["baseline_cleared"] is True
+
+    def test_drive_recovery_records_a_fresh_ambient_baseline(
+        self, drive_harness, child_worktree, implement_mod,  # noqa: F811
+    ):
+        """AC4: the next scan after a reset compares against a fresh baseline.
+
+        The pre-reset record described the old ambient state; without a fresh
+        one the very next parent-phase scan re-attributes the concurrent
+        foreign churn and the drive aborts with sessions_spawned=0.
+        """
+        m = implement_mod
+        worktree = child_worktree["worktree"]
+        baseline_path = m._session_baseline_path(worktree)
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(
+            json.dumps(
+                {
+                    "child_id": "SA-C1",
+                    "parent_branch": "dev",
+                    "recorded_at": "2020-01-01T00:00:00+00:00",
+                    "surfaces": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        harness = drive_harness(
+            children=[_child("SA-C1")],
+            runner=RecordingParent([
+                *(finishing_failed_report("SA-C1") for _ in range(3)),
+                {"success": True, "next_child": "SA-C1",
+                 "worktree_path": str(worktree)},
+                {"success": True, "parent_advanced": True},
+            ]),
+            child_states={"SA-C1": _child("SA-C1")},
+            worktree_path=str(worktree),
+        )
+
+        report = harness.run(finish_attempt_limit=3)
+
+        assert report["success"] is True
+        reset_entry = report["children_driven"][0]
+        assert reset_entry["result"] == "reset-for-retry"
+        assert reset_entry["baseline_cleared"] is True
+        assert reset_entry["baseline_refreshed"] is True
+        record = m.read_session_baseline(str(worktree), "SA-C1")
+        assert record is not None, "no fresh ambient baseline was recorded"
+        assert record["recorded_at"] != "2020-01-01T00:00:00+00:00"
+        assert str(worktree.resolve()) not in record["surfaces"]
 
     def test_non_terminal_child_reset_then_retried_in_fresh_session(
         self, drive_harness, child_worktree,

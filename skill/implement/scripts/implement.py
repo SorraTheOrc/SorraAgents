@@ -24903,7 +24903,71 @@ def _reset_child_worktree(
     # removed (uncommitted paths only), for the audit comment.
     result["discarded_paths"] = discarded_paths
     result["cleaned"] = (clean.stdout or "").strip()
+    # The session baseline describes the *pre-reset* ambient state, so it is
+    # stale the moment the worktree is reset: the next parent-phase scan would
+    # compare the freshly-reset worktree against it and re-attribute foreign
+    # churn to the child (AH-0MXSU0QKW0040NWP). ``git clean -fd`` never
+    # removes it (``.worklog/`` is gitignored), so drop it explicitly; the
+    # caller records a fresh ambient one before the next session.
+    result["baseline_cleared"] = _clear_session_baseline(wt)
     return result
+
+
+def _clear_session_baseline(worktree_path: str | Path) -> bool:
+    """Remove a worktree's persisted session baseline (idempotent).
+
+    Returns:
+        ``True`` when no stale record remains (removed or never present).
+    """
+    path = _session_baseline_path(worktree_path)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        LOG.warning("Could not clear the stale session baseline at %s", path)
+        return False
+    return not path.exists()
+
+
+def _refresh_session_baseline_after_reset(
+    child_id: str,
+    worktree_path: str | Path,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> bool:
+    """Record a fresh ambient baseline for a just-reset child worktree.
+
+    The reset-to-dev recovery discards the child's WIP and the baseline that
+    described the pre-session ambient state, so the next parent-phase scan
+    must compare against a freshly captured ambient baseline instead of the
+    stale one — otherwise the very next scan re-attributes the concurrent
+    foreign churn and aborts the drive again (AH-0MXSU0QKW0040NWP).
+
+    Returns:
+        ``True`` when a fresh baseline was written, else ``False`` (the guard
+        then falls back to the legacy fail-closed scan).
+    """
+    if not Path(worktree_path).exists():
+        return False
+    repo_root = _get_repo_root(str(worktree_path))
+    if not repo_root:
+        return False
+    record = record_session_baseline(
+        repo_root, worktree_path, child_id, parent_branch
+    )
+    if record is None:
+        LOG.warning(
+            "Could not record a fresh ambient baseline for %s after its "
+            "worktree reset; the next placement scan falls back to the "
+            "legacy fail-closed guard.",
+            child_id,
+        )
+        return False
+    LOG.info(
+        "Recorded a fresh ambient session baseline for %s after its "
+        "worktree reset to %s.",
+        child_id,
+        parent_branch,
+    )
+    return True
 
 
 def _reset_for_retry_comment(
@@ -27308,6 +27372,14 @@ def phase_drive(
                     report["failed_child"] = failed_cid
                     break
                 reset_cids.add(failed_cid)
+                # A reset invalidates the child's session baseline (it
+                # described the pre-reset ambient state). Record a fresh
+                # ambient baseline now so the next parent-phase scan never
+                # re-attributes the concurrent foreign churn against the
+                # stale one (AH-0MXSU0QKW0040NWP).
+                baseline_refreshed = _refresh_session_baseline_after_reset(
+                    failed_cid, reset_worktree, parent_branch
+                )
                 # Record the discard *before* changing the status, so the
                 # child owner's WIP is never discarded silently.
                 wl_add_comment(
@@ -27350,6 +27422,10 @@ def phase_drive(
                     "discarded_paths": list(
                         reset_result.get("discarded_paths") or []
                     ),
+                    "baseline_cleared": bool(
+                        reset_result.get("baseline_cleared")
+                    ),
+                    "baseline_refreshed": baseline_refreshed,
                     "evidence": reconciliation["evidence"],
                     "message": _describe_finish_failure(finish_failure),
                     "reason": (
@@ -28378,6 +28454,7 @@ def _split_offending_by_baseline(
     baseline: dict[str, Any] | None,
     surface: Path,
     offending: list[str],
+    child_id: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Split *offending* into ``(post_baseline, pre_existing)`` paths.
 
@@ -28402,7 +28479,9 @@ def _split_offending_by_baseline(
         A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
         union is exactly *offending* (no path is dropped or duplicated).
     """
-    post = _attributable_foreign_paths(surface, offending, baseline=baseline)
+    post = _attributable_foreign_paths(
+        surface, offending, baseline=baseline, child_id=child_id
+    )
     post_set = set(post)
     pre = sorted(p for p in offending if p not in post_set)
     return post, pre
@@ -28420,11 +28499,200 @@ def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
     return baseline if all(isinstance(k, str) for k in baseline) else {}
 
 
+#: Commit-subject work-item tag (``<ID>: <summary>``) — the convention the
+#: implement skill's own commits use.
+COMMIT_SUBJECT_ITEM_RE = re.compile(
+    r"^\s*(?P<item_id>[A-Z][A-Z0-9]{1,9}-[A-Z0-9]{2,})\b"
+)
+
+#: ``git rev-parse --git-path`` markers that mean an in-progress git
+#: operation owns the working tree. A file-write tool can never create one, so
+#: their presence is positive evidence that another git session is operating
+#: the surface (AH-0MXSU0QKW0040NWP).
+GIT_IN_PROGRESS_MARKERS: tuple[tuple[str, str], ...] = (
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+)
+
+
+def _baseline_entry_for(
+    baseline: dict[str, Any] | None, surface_root: str | Path
+) -> dict[str, Any] | None:
+    """Return the baseline record entry for *surface_root*, if any."""
+    surfaces = _baseline_surfaces(baseline)
+    entry = surfaces.get(str(Path(surface_root).resolve()))
+    return entry if isinstance(entry, dict) else None
+
+
+def _git_in_progress_operation(surface: Path) -> str | None:
+    """Return the in-progress git operation owning *surface*, if any.
+
+    Reads the operation marker files through ``git rev-parse --git-path`` so a
+    linked worktree's own git dir is consulted. Any git failure yields
+    ``None`` (no evidence, fail closed).
+    """
+    for marker, name in GIT_IN_PROGRESS_MARKERS:
+        result = run_cmd(
+            ["git", "rev-parse", "--git-path", marker],
+            cwd=str(surface),
+            check=False,
+        )
+        raw = (result.stdout or "").strip()
+        if result.returncode != 0 or not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute():
+            path = surface / path
+        if path.exists():
+            return name
+    return None
+
+
+def _gained_commits_since(
+    surface: Path, base_head: str
+) -> list[dict[str, str]] | None:
+    """Commits *surface* gained since *base_head* (``{"sha", "subject"}``).
+
+    Returns ``None`` when the range cannot be read (no recorded base HEAD, or a
+    git failure) so callers stay fail-closed instead of assuming "no commits".
+    """
+    if not base_head:
+        return None
+    result = run_cmd(
+        ["git", "log", "--format=%H%x1f%s", f"{base_head}..HEAD"],
+        cwd=str(surface),
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    commits: list[dict[str, str]] = []
+    for line in (result.stdout or "").splitlines():
+        sha, _, subject = line.partition("\x1f")
+        if sha.strip():
+            commits.append({"sha": sha.strip(), "subject": subject.strip()})
+    return commits
+
+
+def _commit_subject_item_id(subject: str) -> str | None:
+    """Return the work-item id a commit subject is tagged with, if any."""
+    match = COMMIT_SUBJECT_ITEM_RE.match(subject or "")
+    return match.group("item_id") if match else None
+
+
+def _git_name_only(surface: Path, args: list[str]) -> set[str]:
+    """Resolve a ``--name-only`` git query in *surface* to a path set."""
+    result = run_cmd(["git", *args], cwd=str(surface), check=False)
+    if result.returncode != 0:
+        return set()
+    return {
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
+def _sibling_attribution_evidence(
+    surface: str | Path,
+    child_id: str,
+    base_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Positive evidence that a sibling surface's churn is another session's.
+
+    The baseline comparison alone cannot tell "another session committed or
+    rebased here" from "this child wrote here": any path that changed since
+    the baseline was attributed to the child. This helper adds
+    **evidence-based exemptions** — a surface whose churn carries proof that
+    another git session produced it is never attributed to *child_id*
+    (AH-0MXSU0QKW0040NWP):
+
+    1. **In-progress git operation.** A ``rebase``/``merge``/``cherry-pick``/
+       ``revert`` marker file in the sibling's git dir means the whole working
+       tree is owned by that operation, which a file-write tool (the shape of
+       a genuine stray write) can never create. ``exempt_all`` is set.
+    2. **Foreign-item commits.** Every commit the sibling gained since the
+       baseline head is subject-tagged with a work-item id other than
+       *child_id* (``<OTHER-ID>: …``), so the work committed there belongs to
+       that item. The paths those commits touch are exempt.
+
+    Everything else stays fail-closed (no exemption): no baseline head, an
+    unreadable commit range, a commit tagged for *child_id* itself, an
+    untagged/ambiguous subject, a plain dirty path, an untagged worktree
+    directory, or a surface that is not a sibling of *child_id*.
+
+    Args:
+        surface: The sibling worktree surface under consideration.
+        child_id: The child whose attribution is being decided.
+        base_entry: The surface's baseline record entry (carries ``head``).
+
+    Returns:
+        A dict with ``applies`` (whether the surface is a sibling of
+        *child_id*), ``exempt_all``, ``exempt_paths`` (frozenset),
+        ``foreign_commits``, ``all_gained_foreign`` (every gained commit is a
+        foreign item's), ``in_progress`` and a human ``reason``.
+    """
+    evidence: dict[str, Any] = {
+        "applies": False,
+        "exempt_all": False,
+        "exempt_paths": frozenset(),
+        "foreign_commits": (),
+        "all_gained_foreign": False,
+        "in_progress": None,
+        "reason": "",
+    }
+    item_id = _worktree_path_to_item_id(surface)
+    if not item_id or item_id == child_id:
+        return evidence
+    evidence["applies"] = True
+    path = Path(surface)
+
+    in_progress = _git_in_progress_operation(path)
+    base_head = str((base_entry or {}).get("head") or "")
+    gained = _gained_commits_since(path, base_head) or []
+
+    foreign: list[str] = []
+    all_foreign = bool(gained)
+    for commit in gained:
+        tagged = _commit_subject_item_id(commit["subject"])
+        if tagged and tagged != child_id:
+            foreign.append(commit["sha"])
+        else:
+            # A commit tagged for this child, or one with no item tag, is not
+            # foreign evidence: it stays attributable (fail closed).
+            all_foreign = False
+
+    reasons: list[str] = []
+    exempt: set[str] = set()
+    if in_progress:
+        reasons.append(f"a {in_progress} is in progress")
+    if all_foreign:
+        exempt |= _git_name_only(path, ["diff", "--name-only", base_head, "HEAD"])
+        reasons.append(
+            f"it gained {len(foreign)} commit(s) tagged for another work item"
+        )
+        evidence["foreign_commits"] = tuple(foreign)
+        evidence["all_gained_foreign"] = True
+    if in_progress:
+        exempt |= _git_name_only(
+            path, ["diff", "--name-only", "--diff-filter=U"]
+        )
+
+    evidence["in_progress"] = in_progress
+    evidence["exempt_all"] = bool(in_progress)
+    evidence["exempt_paths"] = frozenset(exempt)
+    evidence["reason"] = "; ".join(reasons)
+    return evidence
+
+
 def _attributable_foreign_paths(
     surface_root: str | Path,
     dirty_paths: list[str],
     *,
     baseline: dict[str, Any] | None = None,
+    child_id: str | None = None,
+    sibling_evidence: dict[str, Any] | None = None,
 ) -> list[str]:
     """Single attribution seam for foreign dirty paths in the placement guards.
 
@@ -28440,6 +28708,14 @@ def _attributable_foreign_paths(
     status differs from the recorded status. Pre-existing ambient dirt is
     therefore never attributed to a session.
 
+    **Evidence-based sibling attribution** (AH-0MXSU0QKW0040NWP): with a
+    baseline and a *child_id*, a sibling worktree surface is additionally
+    filtered through :func:`_sibling_attribution_evidence`, so churn that
+    proves another git session produced it — a commit tagged for another work
+    item, or an in-progress rebase/merge — is never attributed to this child.
+    The no-baseline path stays fully fail-closed: without a baseline there is
+    no evidence base to compare against.
+
     The blocked baseline items (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS)
     plug in **here**: they refine how the baseline is captured and compared
     without restructuring either guard.
@@ -28451,32 +28727,76 @@ def _attributable_foreign_paths(
             :func:`_main_checkout_offending_paths`.
         baseline: Optional session-baseline record (or raw surface mapping).
             ``None`` treats every path as a change surface.
+        child_id: The child under check; enables the sibling evidence filter
+            when a baseline is present.
+        sibling_evidence: Pre-computed evidence from
+            :func:`_sibling_attribution_evidence` (avoids recomputing it).
 
     Returns:
         The subset of *dirty_paths* attributable to the session, sorted.
     """
     if baseline is None:
-        return list(dirty_paths)
-    surfaces = _baseline_surfaces(baseline)
-    surface = Path(surface_root).resolve()
-    entry = surfaces.get(str(surface))
-    if not isinstance(entry, dict):
-        # The surface is absent from the baseline: it is entirely new, so
-        # every dirty path on it appeared since the baseline.
-        return list(dirty_paths)
-    base_dirty = set(entry.get("dirty") or [])
-    base_status = entry.get("status") or {}
-    if not base_dirty and not base_status:
-        return list(dirty_paths)
-    current_status = _surface_status_map(
-        surface, expected_dirty_paths(str(surface))
-    )
-    attributable: list[str] = []
-    for path in dirty_paths:
-        status_changed = current_status.get(path) != base_status.get(path)
-        if path not in base_dirty or status_changed:
-            attributable.append(path)
-    return sorted(attributable)
+        attributable = list(dirty_paths)
+    else:
+        surfaces = _baseline_surfaces(baseline)
+        surface = Path(surface_root).resolve()
+        entry = surfaces.get(str(surface))
+        if not isinstance(entry, dict):
+            # The surface is absent from the baseline: it is entirely new, so
+            # every dirty path on it appeared since the baseline.
+            attributable = list(dirty_paths)
+        else:
+            base_dirty = set(entry.get("dirty") or [])
+            base_status = entry.get("status") or {}
+            if not base_dirty and not base_status:
+                attributable = list(dirty_paths)
+            else:
+                current_status = _surface_status_map(
+                    surface, expected_dirty_paths(str(surface))
+                )
+                attributable = sorted(
+                    path
+                    for path in dirty_paths
+                    if path not in base_dirty
+                    or current_status.get(path) != base_status.get(path)
+                )
+
+    # Evidence-based sibling exemption: only with a baseline (no baseline ⇒
+    # no evidence base ⇒ the legacy fail-closed classification stands).
+    evidence = sibling_evidence
+    if baseline is not None and evidence is None and child_id:
+        evidence = _sibling_attribution_evidence(
+            surface_root, str(child_id), _baseline_entry_for(baseline, surface_root)
+        )
+    if baseline is None:
+        evidence = None
+    if evidence and evidence.get("applies"):
+        if evidence.get("exempt_all"):
+            if attributable:
+                LOG.info(
+                    "Sibling worktree %s churn is not attributed to child %s: "
+                    "%s — a file-write stray cannot produce that "
+                    "(AH-0MXSU0QKW0040NWP).",
+                    surface_root,
+                    child_id,
+                    evidence.get("reason") or "another git session owns it",
+                )
+            return []
+        exempt = set(evidence.get("exempt_paths") or ())
+        if exempt:
+            dropped = sorted(p for p in attributable if p in exempt)
+            attributable = [p for p in attributable if p not in exempt]
+            if dropped:
+                LOG.info(
+                    "Sibling worktree %s: not attributing %d path(s) to "
+                    "child %s — %s (%s).",
+                    surface_root,
+                    len(dropped),
+                    child_id,
+                    evidence.get("reason"),
+                    ", ".join(dropped),
+                )
+    return attributable
 
 
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
@@ -28513,6 +28833,24 @@ def _worktree_path_to_item_id(worktree_path: str | Path) -> str | None:
     if match is None:
         return None
     return match.group("item_id")
+
+
+def _child_id_for_worktree(worktree_path: str | Path) -> str | None:
+    """Resolve the work-item id that owns *worktree_path*.
+
+    Reads ``.implement_state.json`` first (the authoritative ownership record)
+    and falls back to the directory-name convention
+    (:func:`_worktree_path_to_item_id`). Returns ``None`` when neither
+    resolves, so callers stay fail-closed.
+    """
+    try:
+        state = read_state(str(worktree_path))
+    except Exception:  # noqa: BLE001 — an unreadable state file is no evidence
+        state = None
+    item_id = getattr(state, "work_item_id", None) if state is not None else None
+    if item_id:
+        return str(item_id)
+    return _worktree_path_to_item_id(worktree_path)
 
 
 def _worktree_owner_is_terminal(worktree_path: str | Path) -> bool | None:
@@ -28824,6 +29162,7 @@ def _worktree_placement_violation(
     # dirty sibling is not evidence and the scan falls through to the main
     # checkout.
     sibling = _sibling_worktree_containing(cur, root, wt)
+    child_id = _child_id_for_worktree(wt)
     if sibling is not None and not worktree_has_changes:
         # Resolve the *sibling's own* expected-dirty declaration, not the
         # root repo's: a linked worktree is a checkout of the project and may
@@ -28839,28 +29178,41 @@ def _worktree_placement_violation(
             # pre-existing dirt when a baseline was supplied, so the clause
             # names only what pre-dates the session and no path is listed
             # twice (RISE-0MWOIAXAG008HMK3 AC3). Both sides go through the
-            # single attribution seam.
+            # single attribution seam (which also applies the evidence-based
+            # sibling exemption, AH-0MXSU0QKW0040NWP).
             post, pre = _split_offending_by_baseline(
-                baseline, sibling, offending
+                baseline, sibling, offending, child_id=child_id
             )
-            if post:
-                evidence = _placement_path_listing(post, parent_branch)
-            elif not pre:
-                evidence = _placement_path_listing(offending, parent_branch)
+            if baseline is not None and not post:
+                # With a baseline, nothing on this sibling is attributable to
+                # the child: it is pre-existing dirt, or churn another git
+                # session's evidence explains. The sibling is not evidence
+                # and the main-checkout scan below still applies.
+                LOG.info(
+                    "Sibling worktree %s carries no post-baseline path "
+                    "attributable to %s; ignoring it as a change surface.",
+                    sibling,
+                    child_id or "(unknown child)",
+                )
             else:
-                evidence = ""
-            pre_clause = _render_preexisting_clause(pre)
-            return (
-                f"Work done outside the worktree: uncommitted changes were "
-                f"found in the sibling worktree {sibling} while this "
-                f"worktree {wt} contains no changes. A driven child MUST "
-                f"write only inside its own worktree ({wt} — the "
-                f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
-                f"another work item and racing its session is forbidden. "
-                f"{evidence}{pre_clause}\n"
-                f"Move these changes into {wt} (or discard them), then "
-                f"re-run `implement.py finish`."
-            )
+                if post:
+                    evidence = _placement_path_listing(post, parent_branch)
+                elif not pre:
+                    evidence = _placement_path_listing(offending, parent_branch)
+                else:
+                    evidence = ""
+                pre_clause = _render_preexisting_clause(pre)
+                return (
+                    f"Work done outside the worktree: uncommitted changes were "
+                    f"found in the sibling worktree {sibling} while this "
+                    f"worktree {wt} contains no changes. A driven child MUST "
+                    f"write only inside its own worktree ({wt} — the "
+                    f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
+                    f"another work item and racing its session is forbidden. "
+                    f"{evidence}{pre_clause}\n"
+                    f"Move these changes into {wt} (or discard them), then "
+                    f"re-run `implement.py finish`."
+                )
         # A clean (or exempt) sibling is not evidence; fall through to the
         # main-checkout scan, which still applies when the work landed there.
 
@@ -29043,6 +29395,8 @@ def _snapshot_foreign_surfaces(
 def _foreign_surface_offenders_since(
     baseline: dict[str, Any],
     current: dict[str, dict[str, Any]],
+    *,
+    child_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the surfaces whose change surface grew since *baseline*.
 
@@ -29051,10 +29405,16 @@ def _foreign_surface_offenders_since(
     commits ahead (``ahead`` increased). A surface absent from the baseline is
     entirely new, so all of its dirty paths count.
 
+    With *child_id*, a sibling surface whose churn carries positive evidence
+    that another git session produced it (:func:`_sibling_attribution_evidence`)
+    is exempted: its foreign-commit paths are dropped and a commit gain that is
+    entirely another item's is not reported as this child's (AH-0MXSU0QKW0040NWP).
+
     Args:
         baseline: A :func:`_snapshot_foreign_surfaces` mapping captured
             earlier (or a persisted record carrying it under ``surfaces``).
         current: The fresh snapshot to compare against.
+        child_id: The child under check; enables the sibling evidence filter.
 
     Returns:
         A list of ``{"surface": path, "paths": [...], "ahead_added": bool}``
@@ -29067,16 +29427,41 @@ def _foreign_surface_offenders_since(
     for surface, cur in current.items():
         base = surfaces.get(surface)
         cur_dirty = sorted(cur.get("dirty", []))
+        evidence = (
+            _sibling_attribution_evidence(
+                surface,
+                str(child_id),
+                base if isinstance(base, dict) else None,
+            )
+            if child_id
+            else None
+        )
         # Every foreign dirty path goes through the single attribution seam,
         # so a later baseline refinement (SA-0MWM88CIH0026QXI /
         # SA-0MWM88J2D001HFMS) needs no change here.
         offending = _attributable_foreign_paths(
-            surface, cur_dirty, baseline=baseline
+            surface,
+            cur_dirty,
+            baseline=baseline,
+            sibling_evidence=evidence,
         )
         if base is None:
             ahead_added = bool(cur.get("ahead", 0))
         else:
             ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
+        if ahead_added and evidence and evidence.get("all_gained_foreign"):
+            # Commits the sibling gained are all subject-tagged for another
+            # work item: that item's session committed them, not this child.
+            LOG.info(
+                "Sibling worktree %s: not attributing %d commit(s) to child "
+                "%s — %s (%s).",
+                surface,
+                len(evidence.get("foreign_commits") or ()),
+                child_id,
+                evidence.get("reason"),
+                ", ".join(evidence.get("foreign_commits") or ()),
+            )
+            ahead_added = False
         if offending or ahead_added:
             offenders.append(
                 {
@@ -29435,7 +29820,9 @@ def _child_main_checkout_violation(
             )
             baseline = None
     if baseline is not None:
-        offenders = _foreign_surface_offenders_since(baseline, current)
+        offenders = _foreign_surface_offenders_since(
+            baseline, current, child_id=child_id
+        )
         reportable: list[dict[str, Any]] = []
         for offender in offenders:
             surface = Path(offender["surface"]).resolve()

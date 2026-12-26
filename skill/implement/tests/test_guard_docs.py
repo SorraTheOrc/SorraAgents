@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY4DRIHC00362Q9
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
+
 # <!-- REFACTOR-SA-0MXD4A60G0010W0X
 # smell: unused_import
 # severity: critical
@@ -287,6 +293,7 @@ EXEMPTION_LABELS: tuple[str, ...] = (
     "Spawn-failure evidence",
     "Behind-only worktree",
     "Sibling-surface exemption",
+    "Foreign-worktree churn",
 )
 
 #: The retired exemption sentence family: the docs must no longer claim that a
