@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY4WZS9H003M9CI
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Tests for audit_runner concurrency cap (SA-0MSAK2SNN005HCM5).
 
 Validates that audit_runner.py bounds concurrent pi subprocess launches
@@ -894,8 +900,33 @@ def test_parent_screen_priority_beats_child_under_saturation(monkeypatch, capsys
     t_child = threading.Thread(target=_child_call)
     t_child.start()
 
+    # Deterministic synchronisation (SA-0MY4SIC6G000X0AQ): wait until BOTH
+    # admission tickets are visible in the audit queue before releasing the
+    # held slot. A fixed sleep races under heavy host contention — the
+    # parent thread may not have enqueued its CRITICAL ticket yet, letting
+    # the child (MEDIUM) be admitted first (order assertion fails) or a
+    # starved head ticket pushing the child past AUDIT_QUEUE_TIMEOUT.
+    from shared.queue import PriorityQueue
+
+    obs_queue = PriorityQueue(audit_runner.AUDIT_QUEUE_NAME)
+
+    def _observed_depth() -> int:
+        try:
+            return len(obs_queue)
+        except TimeoutError:
+            return 0  # lock contended — retry on the next poll
+
+    wait_deadline = time.monotonic() + 30
+    depth = _observed_depth()
+    while depth < 2 and time.monotonic() < wait_deadline:
+        time.sleep(0.05)
+        depth = _observed_depth()
+    assert depth >= 2, (
+        "expected both admission tickets queued before releasing the held "
+        f"slot, observed queue depth {depth}"
+    )
+
     # Release the held slot
-    time.sleep(0.2)
     sem.release()
 
     t_parent.join(timeout=30)
