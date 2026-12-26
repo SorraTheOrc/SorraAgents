@@ -851,7 +851,9 @@ checkout and for every sibling alike, and a sibling's declaration can never
 silently grant the main checkout an exemption (or vice versa). The
 declaration is **additive, never a blanket exemption**: a path that is not
 actually dirty is unaffected, and undeclared dirt in the same tree is still
-reported.
+reported. The shared link-farm bootstrap contract that reproduces these paths
+in implement, audit-execution and merge-gate worktrees is
+[worktree-bootstrap.md](worktree-bootstrap.md).
 
 A dirty **submodule** (gitlink) entry is classified by what changed *inside*
 it, not by its bare outer entry. `git status` reports a submodule as a single

@@ -15028,8 +15028,9 @@ def _integrate_into_dev(ctx: _AuditContext,
         # ``ignoreDirtyPaths`` (SA-0MX4LVKHZ007EPNW, epic SA-0MX4KM3UH009QG5N
         # AC7): the same shared helper as the execution worktree reads the
         # declaration from the worktree being prepared and links each declared
-        # path from ``owning_root``. Ordered after submodule init and before
-        # the root node_modules symlink/build (ordering hazard
+        # path from ``owning_root``. Shared contract:
+        # docs/dev/worktree-bootstrap.md. Ordered after submodule init and
+        # before the root node_modules symlink/build (ordering hazard
         # SA-0MVTOR53E003IIEQ). Fail-open: a helper failure is recorded in the
         # evidence and never aborts the merge.
         try:
@@ -15459,9 +15460,10 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # ``ignoreDirtyPaths`` (SA-0MX4LVFSZ000G2B9, epic
         # SA-0MX4KM3UH009QG5N AC7): the declaration is read from the worktree
         # being prepared and each declared path is linked from ``host_root``.
-        # Ordered after submodule init and before the root node_modules
-        # symlink (ordering hazard SA-0MVTOR53E003IIEQ). Fail-open: a helper
-        # failure is reported in the evidence and never aborts creation.
+        # Shared contract: docs/dev/worktree-bootstrap.md. Ordered after
+        # submodule init and before the root node_modules symlink (ordering
+        # hazard SA-0MVTOR53E003IIEQ). Fail-open: a helper failure is reported
+        # in the evidence and never aborts creation.
         try:
             evidence.extend(
                 materialise_expected_dirty_paths(worktree_path, host_root)

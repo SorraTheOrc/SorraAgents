@@ -34,6 +34,12 @@ a delimited block in human mode.
   {"ignoreDirtyPaths": [".llm-wiki/"]}
   ```
 
+  - **Materialised into harness worktrees.** The declaration also drives the
+    shared worktree bootstrap: `implement.py start` (nested-`node_modules`
+    discovery) and both audit worktrees (`materialise_expected_dirty_paths`)
+    reproduce the declared expected-dirty link farm from the host checkout
+    (symlink-only, after submodule init, fail-open) — see
+    [worktree-bootstrap.md](worktree-bootstrap.md).
   - `git_has_dirty_files(status_output, expected_dirty=..., repo_root=...)`
     skips a dirty path matching a declared prefix. It defaults to no
     exemption, so callers that do not opt in keep the original behaviour.

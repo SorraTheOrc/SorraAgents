@@ -127,7 +127,8 @@ The implement skill defines one machine-readable key in its extension:
   `expected_dirty_paths_best_effort` serves harness worktree provisioning: it
   normalises prefixes (`.llm-wiki/` -> `.llm-wiki`), skips non-string/empty
   entries with an `ExpectedDirtyWarning`, returns an empty tuple on malformed
-  JSON and never raises (SA-0MX4LUNAD008EGSJ).
+  JSON and never raises (SA-0MX4LUNAD008EGSJ). The worktree materialisation
+  contract is documented in [worktree-bootstrap.md](worktree-bootstrap.md).
 
 ### Consumer schema: test `fileCommands`
 
