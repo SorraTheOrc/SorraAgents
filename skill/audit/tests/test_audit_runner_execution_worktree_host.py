@@ -868,26 +868,15 @@ class TestResidualSweepRealGit:
 # pinned by ``skill/shared/tests/test_expected_dirty_materialise.py``
 # (SA-0MX4LV06N007FJYA); these tests pin the CALL SITE.
 #
-# TEST-FIRST CONTRACT — the wiring sibling SA-0MX4LVFSZ000G2B9 adds the call
-# to ``_create_execution_worktree``. Until it lands these tests are
-# ``xfail(strict=True)`` tracer bullets (red-first convention, same as
-# ``tests/test_repository_override_isolation.py``): each turns green — and
-# its marker must then be removed — once the wiring lands. The merge-gate
-# counterpart lives in ``test_audit_runner_merge_gate.py`` (wiring sibling
-# SA-0MX4LVKHZ007EPNW).
+# WIRED — SA-0MX4LVFSZ000G2B9 wired the call into
+# ``_create_execution_worktree``; the tracer bullets now assert the live
+# contract (no xfail marker). The merge-gate counterpart lives in
+# ``test_audit_runner_merge_gate.py`` (wiring sibling SA-0MX4LVKHZ007EPNW).
 #
 # Fixture pattern: the module's offline fake-git runner (section 2), extended
 # so ``git worktree add`` also writes the declaration the audited commit
 # carries — exactly what a real checkout of a declaring commit provides.
 # ---------------------------------------------------------------------------
-
-_DECLARATION_WIRING_REASON = (
-    "declared-path materialisation is not yet wired into "
-    "_create_execution_worktree (SA-0MX4LVFSZ000G2B9, epic "
-    "SA-0MX4KM3UH009QG5N AC7): this tracer bullet turns green — and its "
-    "xfail marker must be removed — when the wiring sibling lands"
-)
-
 
 def _fake_git_runner_with_declaration(calls: list[list[str]],
                                       declared_paths: list[str]):
@@ -918,7 +907,6 @@ def _fake_git_runner_with_declaration(calls: list[list[str]],
     return runner
 
 
-@pytest.mark.xfail(strict=True, reason=_DECLARATION_WIRING_REASON)
 class TestExecutionWorktreeDeclaredPathMaterialisation:
     """The execution worktree materialises the audited commit's declared
     ``ignoreDirtyPaths`` from the host checkout (AC7 of the epic; parent AC3
@@ -1036,3 +1024,64 @@ class TestExecutionWorktreeDeclaredPathMaterialisation:
 
         assert path is not None, evidence
         assert NO_DECLARATION_EVIDENCE in evidence
+
+    def test_a_helper_failure_never_aborts_worktree_creation(self, tmp_path):
+        """AC3/AC4 (parent): even if the shared helper raised, the worktree is
+        still returned — the materialiser is a bootstrap nicety, never a hard
+        dependency of the F3 gate (fail-open)."""
+        owning_root = tmp_path / "worklog-owner"
+        owning_root.mkdir()
+        (owning_root / ".llm-wiki").mkdir()
+        calls: list[list[str]] = []
+
+        with (
+            mock.patch.object(
+                audit_runner, "_ensure_worktree_submodules",
+                return_value=True,
+            ),
+            mock.patch.object(
+                audit_runner, "materialise_expected_dirty_paths",
+                side_effect=RuntimeError("boom"),
+            ) as helper,
+        ):
+            path, evidence = audit_runner._create_execution_worktree(
+                owning_root,
+                _fake_git_runner_with_declaration(calls, [".llm-wiki"]),
+                "MAT-5",
+            )
+
+        helper.assert_called_once()
+        assert path is not None, evidence
+        assert "boom" in evidence, evidence
+        # The worktree is still usable: dependency provisioning continued.
+        assert (path / ".git").exists()
+
+    def test_no_hardcoded_submodule_paths_in_the_declaration_read(self, tmp_path):
+        """AC6: the declaration is read from the worktree being prepared, so a
+        path the audited commit declares (``docs/wiki``, say) is materialised
+        with no ``core/node_modules``-style hardcoding anywhere."""
+        owning_root = tmp_path / "worklog-owner"
+        owning_root.mkdir()
+        (owning_root / "docs" / "wiki").mkdir(parents=True)
+        calls: list[list[str]] = []
+        base = _fake_git_runner_with_declaration(calls, ["docs/wiki"])
+
+        def runner(cmd):
+            result = base(cmd)
+            if cmd[:4] == ["git", "worktree", "add", "--detach"]:
+                # A real checkout of a declaring commit carries the declared
+                # path's parent directory in its tracked tree.
+                (Path(cmd[4]) / "docs").mkdir(exist_ok=True)
+            return result
+
+        with mock.patch.object(
+            audit_runner, "_ensure_worktree_submodules",
+            return_value=True,
+        ):
+            path, evidence = audit_runner._create_execution_worktree(
+                owning_root, runner, "MAT-6",
+            )
+
+        assert path is not None, evidence
+        assert (path / "docs" / "wiki").is_symlink(), evidence
+        assert "declared path linked: docs/wiki" in evidence

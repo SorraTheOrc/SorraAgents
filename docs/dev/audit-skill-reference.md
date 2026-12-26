@@ -347,7 +347,10 @@ Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 `_link_submodule_node_modules(worktree, host_root)` immediately after
 `_ensure_worktree_submodules` — never before it, because a `node_modules` link
 inside a still-empty gitlink blocks `git submodule update --init`
-(SA-0MVTOR53E003IIEQ). For every `.gitmodules` path whose submodule is checked
+(SA-0MVTOR53E003IIEQ). The execution worktree also materialises the audited
+commit's declared `ignoreDirtyPaths` (`shared.worktree_deps.materialise_expected_dirty_paths(worktree, host_root)`, SA-0MX4LVFSZ000G2B9) at the same
+ordering point — after submodule init, before the root `node_modules` symlink,
+fail-open with the helper's evidence lines appended to the returned evidence. For every `.gitmodules` path whose submodule is checked
 out in the worktree and whose `node_modules` exists in the host checkout, it
 symlinks `<worktree>/<path>/node_modules` to `<host>/<path>/node_modules`
 (`core/node_modules` for tce-the-rising's `core` submodule). This mirrors

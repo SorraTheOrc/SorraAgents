@@ -167,6 +167,9 @@ try:
     from shared.worktree_deps import (
         ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
     )
+    from shared.worktree_deps import (
+        materialise_expected_dirty_paths,
+    )
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 from test.scripts.run_tests import (
@@ -15436,6 +15439,21 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # checkout-relative rot-check sees the same materialised paths it
         # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
+        # Declaration-driven materialisation of the audited commit's
+        # ``ignoreDirtyPaths`` (SA-0MX4LVFSZ000G2B9, epic
+        # SA-0MX4KM3UH009QG5N AC7): the declaration is read from the worktree
+        # being prepared and each declared path is linked from ``host_root``.
+        # Ordered after submodule init and before the root node_modules
+        # symlink (ordering hazard SA-0MVTOR53E003IIEQ). Fail-open: a helper
+        # failure is reported in the evidence and never aborts creation.
+        try:
+            evidence.extend(
+                materialise_expected_dirty_paths(worktree_path, host_root)
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail-open: best-effort
+            evidence.append(
+                f"declared path materialisation skipped (best-effort): {exc}"
+            )
         # Root + vendored node_modules symlinks (SA-0MSGS763C006SM1B,
         # SA-0MWQZGZ83001RSO6): never npm-install inside a worktree.
         evidence.extend(_provision_worktree_dependencies(worktree_path, host_root))
