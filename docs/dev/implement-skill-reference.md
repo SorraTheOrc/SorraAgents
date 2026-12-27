@@ -4395,7 +4395,9 @@ that survives the rebuild is diagnosed as a build/resolution problem naming
 `packages/shared/dist`, never attributed to the pushed change set.
 
 The post-push fast-forward of the main checkout's local parent branch is
-**main-checkout hygiene only** (it keeps the next worktree's base up to date),
+**main-checkout hygiene only** (it keeps the next worktree's base up to date;
+its git steps run hooks-disabled — see
+[Hook-free main-checkout hygiene](#hook-free-main-checkout-hygiene-sa-0mx9foyp2003i05z)),
 never the gate subject, and may be skipped safely while the push and the
 ancestry assertion remain authoritative. Crucially (WL-0MWFKDH78002T2CR
 AC1/AC2) it runs **only after ``git push`` reports success**: advancing local

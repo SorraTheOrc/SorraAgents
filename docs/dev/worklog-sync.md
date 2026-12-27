@@ -160,6 +160,25 @@ never trigger the warning.
 install, with no `WORKLOG_SKIP_POST_PULL=1` or `core.hooksPath=/dev/null`
 workaround. Regression coverage: `tests/test_githooks_portability.py`.
 
+### Finish's main-checkout hygiene steps bypass this sync
+
+`implement.py finish` runs several git hygiene steps against the **main
+checkout** — `_fast_forward_local_dev_for_push` (checkout + fast-forward
+merges), `_sync_parent_branch` (`merge --ff-only`) and `_restore_repo_state`
+(checkout / pull). These steps run with the post-pull sync bypassed: the
+`WORKLOG_SKIP_POST_PULL=1` / `WORKLOG_SKIP_POST_CHECKOUT=1` environment **and**
+`git -c core.hooksPath=/dev/null`, so neither the committed hooks nor a hook
+reached from a non-`core.hooksPath` location can start a blocking `wl sync`
+(incident SA-0MX90WZKU008BIRT — a `post-checkout` hook's `wl sync` stalled a
+finish git step for >9 minutes). Full contract:
+[implement-skill-reference.md — Hook-free main-checkout hygiene](implement-skill-reference.md#hook-free-main-checkout-hygiene-sa-0mx9foyp2003i05z).
+
+**The bypass is not a licence to skip the pre-push gate.** Only the
+post-checkout / post-merge / post-pull sync hooks are bypassed, and only for
+those hygiene steps: `finish`'s `git push` to `dev` keeps its `pre-push` hook
+running — the full-suite dev gate (`.githooks/pre-push`) must execute on every
+dev push. Doc-hygiene pin: `tests/test_implement_skill_doc_hygiene.py`.
+
 ### Bounding the hook's sync (timeout, tuning and recovery)
 
 The hook's sync is **bounded** (SA-0MXAWIJUT001A18P). Before this change a
