@@ -270,12 +270,22 @@ else
     git add CHANGELOG.md
   fi
   # Auto-resolve version-file conflicts: keep the bumped release version
-  # (the release branch bumped it before the merge; dev may be behind). Covers
-  # both version sources — package.json and pyproject.toml (Python-only repos).
-  if [[ -n "${VERSION_FILE:-}" ]] && git ls-files -u | grep -qF "$VERSION_FILE"; then
-    echo "Resolving $VERSION_FILE merge conflict (keeping bumped version)" >&2
-    git checkout --ours "$VERSION_FILE"
-    git add "$VERSION_FILE"
+  # WITHOUT discarding dev-side changes to the version file. The old
+  # `git checkout --ours` resolution took the release branch's file wholesale,
+  # dropping every dev change made since main (scripts, fields, key order) —
+  # not just the version line (SA-0MXCF749C003S2S5). resolve-version-conflict.js
+  # takes dev's side of the merge and re-applies the bumped version via
+  # bump-version.js's scoped writers; it covers both version sources
+  # (package.json and pyproject.toml) and fails closed: on any error the file
+  # is left unresolved and the check below aborts the merge.
+  if [[ -n "${VERSION_FILE:-}" && -n "${NEW_VERSION:-}" ]] && git ls-files -u | grep -qF "$VERSION_FILE"; then
+    echo "Resolving $VERSION_FILE merge conflict (dev's content + bumped v${NEW_VERSION})" >&2
+    VERSION_RESOLVE_SCRIPT="${SCRIPT_DIR}/resolve-version-conflict.js"
+    if [[ -f "$VERSION_RESOLVE_SCRIPT" ]] && node "$VERSION_RESOLVE_SCRIPT" --version-file "$VERSION_FILE" --version "$NEW_VERSION"; then
+      git add "$VERSION_FILE"
+    else
+      echo "Error: could not auto-resolve the $VERSION_FILE conflict; leaving it unresolved for manual resolution." >&2
+    fi
   fi
   if git ls-files -u | grep -q .; then
     echo "Merge failed; please resolve conflicts manually." >&2
