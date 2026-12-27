@@ -62,3 +62,15 @@ set only: 13 open items gained an `issue type`, and 9 open items had tag
 synonyms normalised. The vocabulary and the applied mappings are also recorded
 as a comment on SA-0MX61W3W4001DAKF. Known out-of-scope anomaly left in place:
 completed item SA-0MMOMZCN914PK1C5 carries the typo `issueType=bugg`.
+
+### 2026-12-27 correction
+
+The first pass *added* the canonical tag without removing the folded synonym,
+so 12 open items carried both forms, and two later-filed open items had no
+`issue type`. The 2026-12-27 correction (SA-0MX61W3W4001DAKF, re-audit after
+the parent audit rejected the backfill) removed the synonyms from 11 open
+items and assigned `task` to the two missing-type items; a fresh export then
+showed zero open items with an empty/invalid `issue type` or a synonym tag.
+The refactor producer's filing path (`skill/refactor/workitem_creation.py`)
+still emits the lower-case `refactor` tag and no `issue type`; that generator
+fix is tracked separately as a `discovered-from` item.
