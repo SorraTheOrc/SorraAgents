@@ -118,6 +118,36 @@ def mock_wl_create_json() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _strip_worklog_dir(argv: list[str] | str) -> list[str]:
+    """Return *argv* without its ``--worklog-dir <path>`` global flag pair.
+
+    Creation sites resolve the owning store through the shared
+    ``work_item_ownership`` helper and pass ``--worklog-dir``; stripping the
+    flag keeps these fakes matching the underlying ``wl`` command shape.
+    """
+    tokens = (
+        list(argv) if isinstance(argv, (list, tuple)) else str(argv).split()
+    )
+    if "--worklog-dir" in tokens:
+        idx = tokens.index("--worklog-dir")
+        del tokens[idx:idx + 2]
+    return tokens
+
+
+def _wl_subcommand(tokens: list[str]) -> str | None:
+    """Return the ``wl`` subcommand in *tokens*, skipping global flags."""
+    i = 1 if tokens and tokens[0] == "wl" else 0
+    while i < len(tokens):
+        if tokens[i] == "--worklog-dir":
+            i += 2
+            continue
+        if tokens[i].startswith("-"):
+            i += 1
+            continue
+        return tokens[i]
+    return None
+
+
 def _make_fake_subprocess_run(
     responses: dict[str, subprocess.CompletedProcess],
 ) -> Any:
@@ -125,7 +155,9 @@ def _make_fake_subprocess_run(
 
     ``responses`` maps a cmd string (``" ".join(cmd)``) to a
     ``subprocess.CompletedProcess`` instance.  If a command is not found the
-    fake raises ``FileNotFoundError``.
+    fake raises ``FileNotFoundError``. Resolved ``--worklog-dir`` flags are
+    ignored when matching, since ownership wiring is covered by dedicated
+    tests.
     """
 
     def fake_run(
@@ -133,7 +165,7 @@ def _make_fake_subprocess_run(
         *args: Any,
         **kwargs: Any,
     ) -> subprocess.CompletedProcess:
-        key = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        key = " ".join(_strip_worklog_dir(cmd))
         if key not in responses:
             raise FileNotFoundError(f"Unexpected command: {key}")
         return responses[key]
@@ -968,13 +1000,14 @@ class TestLifecycleAwareSmellCommentGuard:
 
         def fake_run(cmd, *args, **kwargs):
             argv = list(cmd)
-            if argv[:2] == ["wl", "list"]:
+            sub = _wl_subcommand(argv)
+            if sub == "list":
                 return _cp(
                     stdout=json.dumps(
                         {"success": True, "workItems": list(items)}
                     )
                 )
-            if argv[:2] == ["wl", "create"]:
+            if sub == "create":
                 created.append(argv)
                 title = argv[argv.index("--title") + 1]
                 description = argv[argv.index("--description") + 1]
@@ -1219,7 +1252,7 @@ class TestWorklogDuplicatePrevention:
         responses[expected_list_cmd] = cp_list
 
         def _fake_run(cmd, *args, **kwargs):
-            key = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            key = " ".join(_strip_worklog_dir(cmd))
             if key in responses:
                 return responses[key]
             # Default: return empty for any other command
@@ -1280,7 +1313,7 @@ class TestWorklogDuplicatePrevention:
         }
 
         def _fake_run(cmd, *args, **kwargs):
-            key = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            key = " ".join(_strip_worklog_dir(cmd))
             if key in responses:
                 return responses[key]
             raise FileNotFoundError(f"Unexpected command: {key}")
@@ -1707,7 +1740,7 @@ class TestRepoRelativePathNormalisation:
         created: list[dict[str, Any]] = []
 
         def fake_run(cmd, *args, **kwargs):
-            key = " ".join(cmd)
+            key = " ".join(_strip_worklog_dir(cmd))
             if key.startswith("wl list"):
                 return _cp(stdout=json.dumps({"success": True, "workItems": created}))
             if key.startswith("wl create"):
@@ -1873,8 +1906,8 @@ class TestIdentityDedupeScenarios:
             prog = argv[0] if argv else ""
             if prog == "git" and "rev-parse" in argv:
                 return _cp(stdout=str(tmp_path))
-            if prog == "wl" and len(argv) > 1:
-                sub = argv[1]
+            if prog == "wl":
+                sub = _wl_subcommand(argv)
                 if sub == "list":
                     return _cp(
                         stdout=json.dumps(

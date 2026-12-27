@@ -1,10 +1,9 @@
-"""Red-first contract tests for the shared work-item ownership resolver.
+"""Contract tests for the shared work-item ownership resolver.
 
 These tests pin the behaviour of ``skill/shared/work_item_ownership.py``, the
 single ownership-resolution helper for code-driven work-item creation sites
-(parent item ``SA-0MXBVZNLJ006BRIG`` AC4). They are written **before** the
-helper exists (the helper is the blocked child ``SA-0MXBZU0DF0081UEJ``) and
-define the contract it must satisfy:
+(parent item ``SA-0MXBVZNLJ006BRIG`` AC4, implemented by
+``SA-0MXBZU0DF0081UEJ``). They define the contract the helper satisfies:
 
 ``WorklogOwner``
     A frozen dataclass with fields ``repo_root: Path``,
@@ -44,17 +43,10 @@ define the contract it must satisfy:
     never silently returns a foreign repository's store. Unresolved results
     emit a ``WARNING`` log record.
 
-``pytestmark`` below applies ``xfail(strict=True)`` as a live red-first net:
-the tests are expected to fail until the helper lands, and ``strict`` turns an
-unexpectedly passing case into a failure, so the helper child must remove the
-marker together with the ``work_item_ownership`` implementation.
-
 Every fixture is a throwaway git repository under ``tmp_path`` built with the
 shared ``git_sandbox`` helpers, with sibling stores laid out under a temporary
 scan root that patches ``status_lifecycle.SIBLING_SCAN_ROOT``: no network and
-no real sibling repositories. The helper is imported lazily inside each test
-so the red-first checkpoint is a clean per-test ``ImportError``, not a
-module-level collection crash.
+no real sibling repositories. The helper is imported lazily inside each test.
 """
 
 from __future__ import annotations
@@ -74,17 +66,6 @@ if str(_SKILLS_ROOT) not in sys.path:
     sys.path.append(str(_SKILLS_ROOT))
 
 from shared import git_sandbox as gs  # noqa: E402
-
-RED_FIRST_REASON = (
-    "red-first: skill/shared/work_item_ownership.py is not implemented until "
-    "SA-0MXBZU0DF0081UEJ lands; remove this marker with the implementation"
-)
-
-# Live red-first net: every case is expected to fail until the helper lands.
-# ``strict`` turns an unexpectedly passing case into a failure, so the helper
-# child must delete this marker when it implements the module.
-pytestmark = pytest.mark.xfail(strict=True, reason=RED_FIRST_REASON)
-
 
 def _ownership():
     """Import the resolver lazily so its absence is a clean per-test ImportError."""

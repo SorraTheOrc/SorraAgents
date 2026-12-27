@@ -64,6 +64,7 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from scripts.failure_notice import FailureNotice
 from shared.test_infra import INFRA_NOTICE_CODE
+from shared.work_item_ownership import resolve_creation_target
 from test_runner import canonicalize_quiet_pytest_command
 
 # ---------------------------------------------------------------------------
@@ -225,8 +226,25 @@ def run_wl(args: list[str]) -> str | None:
         return None
 
 
-def list_critical_issues() -> list[dict[str, Any]]:
+def _with_worklog_dir(
+    args: list[str], worklog_dir: str | None
+) -> list[str]:
+    """Target the owning store by appending ``--worklog-dir`` when resolved.
+
+    ``wl`` accepts its global ``--worklog-dir`` option on every subcommand;
+    appending keeps the subcommand first in the argument list (the shape the
+    triage helpers and their tests build on).
+    """
+    if not worklog_dir:
+        return args
+    return [*args, "--worklog-dir", str(worklog_dir)]
+
+
+def list_critical_issues(worklog_dir: str | None = None) -> list[dict[str, Any]]:
     """List incomplete triage issues across **every** priority.
+
+    Queries the owning store when *worklog_dir* is supplied (resolved by
+    :func:`shared.work_item_ownership.resolve_creation_target`).
 
     The heuristics only accept ``open``/``in_progress`` items
     (:func:`_is_incomplete`), so the query filters by those statuses directly
@@ -245,9 +263,9 @@ def list_critical_issues() -> list[dict[str, Any]]:
     seen_ids: set[str] = set()
     for status in ("open", "in-progress"):
         for tag in _TRIAGE_TAGS:
-            out = run_wl([
+            out = run_wl(_with_worklog_dir([
                 "list", "--tags", tag, "--status", status, "--json",
-            ])
+            ], worklog_dir))
             if not out:
                 continue
             try:
@@ -281,14 +299,24 @@ def create_issue(
     *,
     tags: tuple[str, ...] = ("test-failure",),
     priority: str = "critical",
+    worklog_dir: str | None = None,
 ) -> dict[str, Any] | None:
-    """Create a triage work item via wl create.
+    """Create a triage work item via wl create in the owning store.
 
-    If parent_id is provided, the created issue will be a child of the parent.
-    *tags*/*priority* distinguish a real regression (critical ``test-failure``)
-    from a gate/cache artefact (``gate-artefact``, non-critical), per
-    SA-0MWOTZ17K005RH8P.
+    Ownership is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper (a child
+    under *parent_id* inherits the parent item's repository) and passed as
+    ``--worklog-dir``; unresolved ownership falls back to the current
+    repository's store with a warning. If parent_id is provided, the created
+    issue will be a child of the parent. *tags*/*priority* distinguish a real
+    regression (critical ``test-failure``) from a gate/cache artefact
+    (``gate-artefact``, non-critical), per SA-0MWOTZ17K005RH8P.
     """
+    if worklog_dir is None:
+        owner = resolve_creation_target(parent_id=parent_id)
+        worklog_dir = (
+            str(owner.worklog_dir) if owner.worklog_dir is not None else None
+        )
     args = [
         "create",
         "--title",
@@ -307,7 +335,7 @@ def create_issue(
     if parent_id:
         args.extend(["--parent", parent_id])
     args.append("--json")
-    out = run_wl(args)
+    out = run_wl(_with_worklog_dir(args, worklog_dir))
     if not out:
         return None
     try:
@@ -316,29 +344,41 @@ def create_issue(
         return None
 
 
-def add_comment(issue_id: str, comment: str) -> None:
-    """Attach a comment to an existing work item."""
+def add_comment(
+    issue_id: str, comment: str, *, worklog_dir: str | None = None
+) -> None:
+    """Attach a comment to an existing work item in the owning store."""
     run_wl(
-        [
-            "comment",
-            "add",
-            issue_id,
-            "--comment",
-            comment,
-            "--author",
-            "triage-bot",
-            "--json",
-        ]
+        _with_worklog_dir(
+            [
+                "comment",
+                "add",
+                issue_id,
+                "--comment",
+                comment,
+                "--author",
+                "triage-bot",
+                "--json",
+            ],
+            worklog_dir,
+        )
     )
 
 
-def add_dependency(parent_id: str, child_id: str) -> None:
+def add_dependency(
+    parent_id: str, child_id: str, *, worklog_dir: str | None = None
+) -> None:
     """Add a blocking dependency: parent depends on child being completed.
 
     This ensures the parent work item cannot be closed until the child
-    (test-failure fix) is completed.
+    (test-failure fix) is completed. Targets the owning store when
+    *worklog_dir* is supplied.
     """
-    run_wl(["dep", "add", parent_id, child_id, "--json"])
+    run_wl(
+        _with_worklog_dir(
+            ["dep", "add", parent_id, child_id, "--json"], worklog_dir
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -731,8 +771,18 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
     if not test_name:
         return {"error": "test_name is required"}
 
+    # Resolve the owning store once: a parented item (including a gate
+    # artefact's discovered-from origin item) inherits the parent's
+    # repository; unresolved ownership falls back safely to the current repo.
+    owner = resolve_creation_target(
+        parent_id=parent_work_item_id or discovered_from_work_item_id
+    )
+    worklog_dir = (
+        str(owner.worklog_dir) if owner.worklog_dir is not None else None
+    )
+
     # Fetch candidates
-    candidates = list_critical_issues()
+    candidates = list_critical_issues(worklog_dir=worklog_dir)
 
     # Run heuristics in order
     heuristic_name = None
@@ -767,12 +817,16 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             comment_lines += ["", "Stack trace:", "```", stack_trace, "```"]
         if commit_hash:
             comment_lines.append(f"\nFailing commit: {commit_hash}")
-        add_comment(issue_id, "\n".join(comment_lines))
+        add_comment(
+                issue_id, "\n".join(comment_lines), worklog_dir=worklog_dir
+            )
 
         # If parent_work_item_id is provided, add dependency so the existing
         # issue blocks the parent work item (ensures it gets fixed)
         if parent_work_item_id:
-            add_dependency(parent_work_item_id, issue_id)
+            add_dependency(
+                parent_work_item_id, issue_id, worklog_dir=worklog_dir
+            )
             emit_event(
                 "triage.issue.blocking_child",
                 {"issueId": issue_id, "parentWorkItemId": parent_work_item_id, "heuristic": heuristic_name}
@@ -786,7 +840,10 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
         # dependency edge are both recorded before the item leaves idea (AC2).
         current_stage = _get_field(match, "stage")
         if not current_stage or current_stage == "idea":
-            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
+            run_wl(_with_worklog_dir(
+                ["update", issue_id, "--stage", "intake_complete", "--json"],
+                worklog_dir,
+            ))
 
         return {
             "issueId": issue_id,
@@ -835,7 +892,12 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     created = create_issue(
-        title, body, parent_id=parent_work_item_id, tags=tags, priority=priority
+        title,
+        body,
+        parent_id=parent_work_item_id,
+        tags=tags,
+        priority=priority,
+        worklog_dir=worklog_dir,
     )
     if not created:
         return {"error": "failed to create issue via wl create"}

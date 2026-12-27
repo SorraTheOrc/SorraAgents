@@ -454,8 +454,13 @@ def test_child_mode_matched_issue_linked_to_parent(monkeypatch):
         if args and args[0] == "comment":
             return "{}"
         if args and args[0] == "dep":
-            # Capture the dependency add call (strip --json for comparison)
-            captured_args["dep_add"] = [a for a in args[1:] if a != "--json"]
+            # Capture the dependency add call (strip --json and the
+            # ownership target flags for comparison)
+            dep_args = [a for a in args[1:] if a != "--json"]
+            if "--worklog-dir" in dep_args:
+                idx = dep_args.index("--worklog-dir")
+                del dep_args[idx:idx + 2]
+            captured_args["dep_add"] = dep_args
             return "{}"
         return None
 

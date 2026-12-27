@@ -164,6 +164,9 @@ try:
     )
     from shared.timing import Timer as SharedTimer
     from shared.tree_coverage import fetch_acceptance_criteria
+    from shared.work_item_ownership import (
+        resolve_creation_target as shared_resolve_creation_target,
+    )
     from shared.worktree_deps import (
         ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
     )
@@ -18034,8 +18037,17 @@ def _fp_remediation_change_summary(targets: list[dict]) -> str:
 
 
 def _create_chore_item(runner: Runner, *, title: str, description: str,
-                       worklog_dir: str | None) -> str | None:
+                       worklog_dir: str | None,
+                       owning_path: str | Path | None = None) -> str | None:
     """Create a ``chore`` work item via ``wl create`` (F3 scope).
+
+    Ownership: an explicit *worklog_dir* (CLI override) is honoured as-is;
+    otherwise the owning store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper from
+    the audited project's *owning_path* (so a sibling project's audit files
+    the chore in that project's store) and passed as ``--worklog-dir``.
+    Unresolved ownership falls back safely to the current repository's store
+    with a warning.
 
     Dispatches through ``_run_wl`` so ``--worklog-dir`` resolves via
     ``_resolve_worklog_flags`` (explicit dir / prefix-to-sibling — sibling
@@ -18045,6 +18057,10 @@ def _create_chore_item(runner: Runner, *, title: str, description: str,
     (F3 AC5: the remediation commit still stands, the finding stays
     blocking 'genuine', the failure is recorded in the report).
     """
+    if worklog_dir is None:
+        owner = shared_resolve_creation_target(owning_path=owning_path)
+        if owner.worklog_dir is not None:
+            worklog_dir = str(owner.worklog_dir)
     cmd = ["wl", "create", "--issue-type", "chore",
            "--title", title, "--description", description, "--json"]
     try:
@@ -18257,6 +18273,7 @@ def _run_remediation_loop(
             title=f"ruff false positives silenced by config fix {sha}",
             description=_chore_description_for_fix(targets, sha),
             worklog_dir=worklog_dir,
+            owning_path=project_root,
         )
         if chore_id:
             results["chore_items"].append({
@@ -18402,6 +18419,7 @@ def _run_remediation_loop(
             ),
             description=description,
             worklog_dir=worklog_dir,
+            owning_path=project_root,
         )
         if chore_id:
             seen_chores[key] = chore_id

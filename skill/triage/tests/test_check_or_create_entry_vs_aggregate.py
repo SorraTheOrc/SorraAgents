@@ -66,6 +66,21 @@ def _arg(args: list[str], flag: str) -> str | None:
     return args[args.index(flag) + 1] if flag in args else None
 
 
+def _without_worklog_target(args: list[str]) -> list[str]:
+    """Strip the ownership target ``--worklog-dir <path>`` flag pair."""
+    out: list[str] = []
+    skip = False
+    for token in args:
+        if skip:
+            skip = False
+            continue
+        if token == "--worklog-dir":
+            skip = True
+            continue
+        out.append(token)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # AC1 — the observed payload files a [gate-artefact], not a [test-failure]
 # ---------------------------------------------------------------------------
@@ -245,4 +260,6 @@ def test_red_regression_match_still_adds_blocking_dependency(monkeypatch):
     assert result["created"] is False
     assert result["matchedId"] == "SA-RED-EXISTING"
     dep_edges = [c for c in calls["dep"] if c[:2] == ["dep", "add"]]
-    assert dep_edges == [["dep", "add", "SA-FEATURE", "SA-RED-EXISTING", "--json"]]
+    assert [_without_worklog_target(edge) for edge in dep_edges] == [
+        ["dep", "add", "SA-FEATURE", "SA-RED-EXISTING", "--json"]
+    ]

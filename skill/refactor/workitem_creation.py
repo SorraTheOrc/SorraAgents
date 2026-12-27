@@ -57,6 +57,7 @@ if str(_SKILLS_ROOT) not in sys.path:
     sys.path.append(str(_SKILLS_ROOT))
 
 from shared import finding_identity as _finding_identity  # noqa: E402
+from shared.work_item_ownership import resolve_creation_target  # noqa: E402
 
 LOG = logging.getLogger("refactor.workitem_creation")
 
@@ -876,10 +877,17 @@ def create_smell_work_item(
        items with the same (file, line, code) combination as a secondary
        safety net.
 
+    Ownership: the target worklog store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper — from
+    *repo_root* when supplied, else the smell file's git top-level — and
+    passed as ``--worklog-dir``. Unresolved ownership falls back safely to the
+    current repository's store with a warning, never a foreign store.
+
     Args:
         smell: A smell finding dict.
         repo_root: Optional repository root used to normalise an absolute
-            ``file`` path to a repository-relative identity.
+            ``file`` path to a repository-relative identity and to resolve
+            the owning worklog store.
 
     Returns:
         The work item ID if creation succeeded, or ``None`` if it was
@@ -961,9 +969,18 @@ def create_smell_work_item(
     description = build_smell_description(smell, repo_root)
     priority = severity_to_priority(smell.get("severity", "medium"))
 
-    # Build the wl create command
-    cmd = [
-        "wl",
+    # Resolve the owning repository's store through the shared helper. The
+    # explicit repo_root wins; otherwise the smell file's git top-level is
+    # used. Unresolved ownership falls back to the current repo with a warning.
+    owner = resolve_creation_target(
+        repo_root=repo_root, owning_path=file_path or None
+    )
+
+    # Build the wl create command targeting the owning store.
+    cmd = ["wl"]
+    if owner.worklog_dir is not None:
+        cmd.extend(["--worklog-dir", str(owner.worklog_dir)])
+    cmd.extend([
         "create",
         "--title",
         title,
@@ -974,7 +991,7 @@ def create_smell_work_item(
         "--tags",
         REFACTOR_TAG,
         "--json",
-    ]
+    ])
 
     try:
         result = subprocess.run(  # noqa: PLW1510

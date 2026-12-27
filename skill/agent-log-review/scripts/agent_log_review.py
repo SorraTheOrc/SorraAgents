@@ -1327,6 +1327,28 @@ def _resolve_wl_flags(cmd: list[str]) -> list[str]:
         return []
 
 
+def _resolve_ownership_flags(parent_id: str) -> list[str]:
+    """Resolve ``--worklog-dir`` for child creation under *parent_id*.
+
+    Recommendation children are created under ``--parent parent_id``, so the
+    owning store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper
+    (parent inheritance); an unresolved owner falls back to the current
+    repository's store with a warning. Degrades to the cwd/prefix resolver
+    when the shared helper is unavailable (e.g. a partial install).
+    """
+    try:
+        from shared.work_item_ownership import (  # type: ignore
+            resolve_creation_target,
+        )
+    except Exception:  # noqa: BLE001 - best-effort resolution
+        return _resolve_wl_flags(["show", parent_id])
+    owner = resolve_creation_target(parent_id=parent_id)
+    if owner.worklog_dir is None:
+        return []
+    return ["--worklog-dir", str(owner.worklog_dir)]
+
+
 def _wl_command(
     subcommand: list[str],
     worklog_flags: list[str] | None = None,
@@ -1419,6 +1441,13 @@ def file_recommendations(
 ) -> dict[str, Any]:
     """File recommendations as a comment and auto-create child work items.
 
+    Ownership: the owning worklog store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper. Because
+    every child is created under ``--parent parent_id``, it inherits the
+    parent item's repository; unresolved ownership falls back safely to the
+    current repository's store with a warning. The resolved store is passed
+    as ``--worklog-dir`` on every ``wl`` command.
+
     Ordering (idempotent, conservative):
 
     1. Read the parent's existing children (``wl show --children``) so a
@@ -1447,10 +1476,15 @@ def file_recommendations(
         "errors": [],
         "actions": [],
     }
+    flags = (
+        list(worklog_flags)
+        if worklog_flags is not None
+        else _resolve_ownership_flags(parent_id)
+    )
 
     # 1. Fetch existing children for idempotence.
     show_cmd = _wl_command(
-        ["show", parent_id, "--children", "--json"], worklog_flags
+        ["show", parent_id, "--children", "--json"], flags
     )
     existing: dict[str, str] = {}
     try:
@@ -1468,7 +1502,7 @@ def file_recommendations(
         comment_cmd = _wl_command(
             ["comment", "add", parent_id, "--comment", comment_body,
              "--author", assignee, "--json"],
-            worklog_flags,
+            flags,
         )
         try:
             proc = runner(comment_cmd)
@@ -1524,7 +1558,7 @@ def file_recommendations(
             ["create", "--title", title, "--description", description,
              "--parent", parent_id, "--issue-type", issue_type,
              "--priority", priority, "--assignee", assignee, "--json"],
-            worklog_flags,
+            flags,
         )
         try:
             proc = runner(create_cmd)

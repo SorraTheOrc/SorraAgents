@@ -180,8 +180,11 @@ def _fake_run_factory(
         prog = argv[0] if argv else ""
         if prog == "git" and "rev-parse" in argv:
             return _cp(stdout=str(repo_root))
-        if prog == "wl" and len(argv) > 1:
-            sub = argv[1]
+        if prog == "wl":
+            i = 1
+            while i < len(argv) and argv[i] == "--worklog-dir":
+                i += 2
+            sub = argv[i] if i < len(argv) else ""
             if sub == "list":
                 return _cp(
                     stdout=json.dumps({"success": True, "workItems": list_items})
