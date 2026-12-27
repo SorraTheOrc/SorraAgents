@@ -57,6 +57,35 @@ turn (or, mid-run, require a delivery mode that steers/restarts the in-flight
 run) — the status update must be an observation, never an action on the job or
 the agent.
 
+## Live smoke command
+
+One-shot live verification against a real instrumented job: a non-interactive
+Pi session (print mode, `-p`) runs `tests/fixtures/fake_long_job.py` under
+`skill/shared/wait_for_job.py` with the extension loaded explicitly and the
+interval shortened to 2 seconds. Run it from the repository root.
+
+```bash
+# One-shot live smoke: real Pi session + real instrumented job under
+# wait_for_job.py. Print mode has no TUI, so the durable `job-status-update`
+# transcript entries (pi.appendEntry) in the session JSONL are the captured
+# injection evidence; the widget/notification channels are TUI/RPC-only.
+LIVE=$(mktemp -d)
+export WORKLOG_JOB_PROGRESS_DIR="$LIVE/progress"
+export PI_JOB_STATUS_INTERVAL_SECONDS=2
+mkdir -p "$LIVE/sessions"
+pi -p --approve --no-extensions -e pi-client/job-status-updates/index.ts \
+  --provider "Local Proxy" --model code --thinking off \
+  --no-context-files --no-skills --no-prompt-templates --tools bash \
+  --session-dir "$LIVE/sessions" \
+  "Use the bash tool to run this exact shell command, then report its exit code and output summary. Do not run any other command and do not edit any file: python3 tests/fixtures/fake_long_job.py --job-id live-smoke --cadence 2 > $LIVE/job.log 2>&1 & JOB_PID=\$!; python3 skill/shared/wait_for_job.py --pid \"\$JOB_PID\" --job-id live-smoke --log $LIVE/job.log --timeout 30 --interval 0.5 --message 'Live smoke fake job'; echo WAIT_EXIT=\$?"
+# Show the injected updates (timestamp + text) captured in the session JSONL:
+jq -c 'select(.type=="custom" and .customType=="job-status-update") | {timestamp, text: .data.text}' "$LIVE"/sessions/*.jsonl
+```
+
+Expected: one update per 2-second interval while the ~8-second job runs, each
+with completed/current/remaining steps and per-remaining-step ETAs, and no
+further update once the job completes and the watcher is removed.
+
 ## Files
 
 - `index.ts` — thin `ExtensionAPI` adapter (events + entry renderer)
@@ -73,4 +102,8 @@ script change. Run `/reload` inside pi (or restart pi) to load it; `/extensions`
 should list `job-status-updates`.
 
 Unit tests run in the project suite (`tests/node/test-job-status-renderer.mjs`,
-`tests/node/test-job-status-updates.mjs`).
+`tests/node/test-job-status-updates.mjs`). The end-to-end injection test
+(`tests/node/test-job-status-updates.e2e.mjs`) drives the real
+`tests/fixtures/fake_long_job.py` and `skill/shared/wait_for_job.py` through a
+stub `ExtensionAPI`/`ExtensionContext` harness, covering both the structured
+progress-record path and the un-instrumented fallback path.
