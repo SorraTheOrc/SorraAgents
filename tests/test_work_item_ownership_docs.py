@@ -270,6 +270,22 @@ class TestCreationSiteSkills:
                 resolved = (skill.parent / target).resolve()
                 assert resolved.exists(), f"Dangling link in {name}/SKILL.md: {target}"
 
+    def test_creation_command_samples_target_the_owning_store(self) -> None:
+        """AC1: no creation-site skill documents a blind `wl create` sample.
+
+        The ownership rule is only enforceable when a copy-pasteable creation
+        command carries the owning store (`--worklog-dir <owning>/.worklog`);
+        a bare `wl create` sample would write into the cwd store.
+        """
+        for name in _CREATION_SITE_SKILLS:
+            for line in _content(_skill_path(name)).splitlines():
+                stripped = line.strip().lstrip("-*` ").strip()
+                if stripped.startswith("wl create"):
+                    assert "--worklog-dir" in line, (
+                        f"{name}/SKILL.md documents a blind `wl create` command "
+                        f"without --worklog-dir: {line.strip()}"
+                    )
+
     def test_ownership_doc_pins_rule_and_discovered_from(self) -> None:
         content = _normalised(_content(_OWNERSHIP_DOC))
         assert _RULE_PHRASE in content

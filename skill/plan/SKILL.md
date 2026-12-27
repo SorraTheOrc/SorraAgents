@@ -283,7 +283,7 @@ on `false`, proceed to steps 5-6. Semantics:
 
    - Create each child with that description in the parent item's owning store
      (`--worklog-dir <owning>/.worklog`):
-     `wl create --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
+     `wl create --worklog-dir <owning>/.worklog --title "<Short Title>" --description "<Full description>" --parent <work-item-id> --priority P2 --stage intake_complete --json`
    - **Ownership:** a work item is created in the repository [whose code its
      acceptance criteria will change](../../docs/dev/work-item-ownership.md);
      a child created under `--parent` inherits the parent item's repository.
