@@ -436,12 +436,16 @@ overrides it. No git mutation happens before the choice is settled.
     nothing.
 12. **Branch cleanup (non-blocking)** — prunes merged local/stale remote
     branches.
-13. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch/checkout
-    `dev`, merge `origin/main`, push; runs after the verified tail so network
-    failure can never suppress notification/closure/cleanup (loud warning +
-    `git push origin dev`, exit 0). Exit 5 reserved. Runs from the main
-    checkout, not worktrees. Transport-class failures retry with exponential
-    backoff (3 attempts); deterministic failures abort on the first attempt.
+13. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch,
+    checkout `dev` deterministically (`git checkout dev` when the local branch
+    exists, else `git checkout -b dev --track origin/dev` — a missing local
+    `dev` is recreated unambiguously even when a second remote advertises
+    `dev`, SA-0MX9P7BTP005IHM6), merge `origin/main`, push; runs after the
+    verified tail so network failure can never suppress
+    notification/closure/cleanup (loud warning + `git push origin dev`,
+    exit 0). Exit 5 reserved. Runs from the main checkout, not worktrees.
+    Transport-class failures retry with exponential backoff (3 attempts);
+    deterministic failures abort on the first attempt.
 
 Steps 9-13 are the shared `runVerifiedPostReleaseTail({ version, prUrl,
 projectRoot, dryRun })` helper, reused verbatim by `--finish-release`.

@@ -77,7 +77,7 @@ Run `$(skill_path cleanup)/scripts/summarize_branches.py --report /tmp/cleanup/b
 
 ### 5. Delete local merged branches
 
-Run `$(skill_path cleanup)/scripts/prune_local_branches.py --branches-file <file> --report /tmp/cleanup/prune_local.json` with an explicit branch list from the summarize report and user input. Never delete outside that list. Use `--dry-run` for preview.
+Run `$(skill_path cleanup)/scripts/prune_local_branches.py --branches-file <file> --report /tmp/cleanup/prune_local.json` with an explicit branch list from the summarize report and user input. Never delete outside that list. Use `--dry-run` for preview. `dev`, `main`/`master`/`develop` and the currently checked-out branch are never pruned (`PROTECTED_BRANCHES`); `summarize_branches.py` and `delete_remote_branches.py` flag the same branches `protected` so they never reach a deletion list (SA-0MX9P7BTP005IHM6).
 
 ### 6. Delete remote merged branches
 

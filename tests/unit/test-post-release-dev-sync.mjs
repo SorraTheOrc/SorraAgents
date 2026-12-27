@@ -116,6 +116,7 @@ describe('syncDevWithMain (hermetic)', () => {
     assert.ok(result.message.includes('sync'), result.message);
     assert.deepEqual(commands, [
       'git fetch origin --prune',
+      'git show-ref --verify --quiet refs/heads/dev',
       'git checkout dev',
       'git merge origin/main',
       'git push origin dev',
@@ -170,8 +171,14 @@ describe('syncDevWithMain (hermetic)', () => {
 // and the markers were removed by the retry implementation
 // (SA-0MWXMTQ4Q001N0WJ).
 
+// The checkout step probes the local `dev` ref first (SA-0MX9P7BTP005IHM6):
+// a plain `git checkout dev` is ambiguous when a second remote also
+// advertises `dev`, so the sequence resolves the command per attempt.
+const DEV_REF_PROBE = 'git show-ref --verify --quiet refs/heads/dev';
+
 const SYNC_SEQUENCE = [
   'git fetch origin --prune',
+  DEV_REF_PROBE,
   'git checkout dev',
   'git merge origin/main',
   'git push origin dev',
@@ -409,6 +416,186 @@ describe('syncDevWithMain (retry policy)', () => {
         calls,
         [...SYNC_SEQUENCE, ...SYNC_SEQUENCE],
         'the retry replays fetch → checkout → merge → push, not just the failed push',
+      );
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4c. syncDevWithMain — deterministic checkout (SA-0MX9P7BTP005IHM6)
+// ---------------------------------------------------------------------------
+//
+// Regression for the v0.3.0 release tail: post-release cleanup pruned the
+// local `dev` branch and a stray git remote (`denial-wiring`, pointing at a
+// local worktree path) also advertised a `dev` branch, so `git checkout dev`
+// aborted with `fatal: 'dev' matched multiple (2) remote tracking branches`
+// and the sync could not deterministically recreate the integration branch.
+// The checkout is now resolved per attempt: probe the local ref, then either
+// `git checkout dev` (local branch exists) or
+// `git checkout -b dev --track origin/dev` (missing local branch).
+
+/**
+ * A fake runner that reproduces BOTH incident conditions at once:
+ *  - a second remote (`denial-wiring`) that also advertises a `dev` branch,
+ *  - a missing local `dev` branch.
+ *
+ * It models the real git behaviours the sync depends on:
+ *  - `git show-ref --verify --quiet refs/heads/dev` exits non-zero when the
+ *    local branch is absent;
+ *  - plain `git checkout dev` DWIMs to a remote-tracking branch when no local
+ *    branch exists — and aborts ambiguously when more than one remote
+ *    advertises `dev`;
+ *  - `git checkout -b dev --track origin/dev` creates the branch unambiguously.
+ *
+ * @returns {{ run: (cmd: string) => string, calls: string[] }} The runner and
+ *   the recorded command list.
+ */
+function makeAmbiguousRemoteRunner() {
+  const calls = [];
+  const state = { localDevExists: false, remotes: ['origin', 'denial-wiring'] };
+  const fail = (text) => {
+    const err = new Error(text);
+    err.stderr = Buffer.from(text);
+    throw err;
+  };
+  const run = (cmd) => {
+    calls.push(cmd);
+    if (cmd === 'git fetch origin --prune') return '';
+    if (cmd === DEV_REF_PROBE) {
+      if (!state.localDevExists) fail(`fatal: refs/heads/dev not found`);
+      return '';
+    }
+    if (cmd === 'git checkout dev') {
+      if (!state.localDevExists) {
+        // DWIM across remotes: ambiguous when >1 remote advertises dev.
+        const advertisers = state.remotes.length;
+        if (advertisers > 1) {
+          fail(`fatal: 'dev' matched multiple (${advertisers}) remote tracking branches`);
+        }
+        state.localDevExists = true;
+        return '';
+      }
+      return '';
+    }
+    if (cmd === 'git checkout -b dev --track origin/dev') {
+      if (!state.remotes.includes('origin')) {
+        fail("fatal: remote ref refs/remotes/origin/dev does not exist");
+      }
+      state.localDevExists = true;
+      return '';
+    }
+    if (cmd === 'git merge origin/main' || cmd === 'git push origin dev') return '';
+    fail(`unexpected command: ${cmd}`);
+  };
+  return { run, calls, state };
+}
+
+describe('syncDevWithMain (deterministic checkout, SA-0MX9P7BTP005IHM6)', () => {
+  test(
+    'recreates a missing local dev from origin/dev when a second remote also advertises dev',
+    async () => {
+      const mod = await import(RUN_RELEASE_PATH);
+      const { run, calls } = makeAmbiguousRemoteRunner();
+
+      const result = await mod.syncDevWithMain({ run, sleep: () => {} });
+
+      assert.equal(
+        result.success,
+        true,
+        `the tail must complete without manual repair, got: ${result.message}`,
+      );
+      assert.equal(result.attempts, 1, 'the deterministic path needs no retry');
+      assert.ok(
+        calls.includes('git checkout -b dev --track origin/dev'),
+        `missing local dev must be recreated with an explicit remote ref, got: ${calls.join(', ')}`,
+      );
+      assert.ok(
+        !calls.includes('git checkout dev'),
+        'the ambiguous plain checkout must never run when local dev is missing',
+      );
+      assert.deepEqual(
+        calls,
+        [
+          'git fetch origin --prune',
+          DEV_REF_PROBE,
+          'git checkout -b dev --track origin/dev',
+          'git merge origin/main',
+          'git push origin dev',
+        ],
+        'the full fetch → checkout → merge → push sequence still replays',
+      );
+    },
+  );
+
+  test(
+    'uses the plain checkout when the local dev branch already exists',
+    async () => {
+      const mod = await import(RUN_RELEASE_PATH);
+      const { run, calls, state } = makeAmbiguousRemoteRunner();
+      // Pre-existing local dev: the probe succeeds and the plain checkout is
+      // unambiguous (git checks out the local branch, no remote DWIM).
+      state.localDevExists = true;
+      const result = await mod.syncDevWithMain({ run, sleep: () => {} });
+
+      assert.equal(result.success, true, result.message);
+      assert.ok(
+        calls.includes('git checkout dev'),
+        `an existing local dev must be checked out plainly, got: ${calls.join(', ')}`,
+      );
+      assert.ok(
+        !calls.includes('git checkout -b dev --track origin/dev'),
+        'an existing local dev must not be re-created or reset',
+      );
+    },
+  );
+
+  test(
+    'a failed explicit recreate (missing origin/dev) is deterministic and never retried',
+    async () => {
+      const mod = await import(RUN_RELEASE_PATH);
+      const calls = [];
+      const { sleep, sleeps } = makeRecordingSleep();
+      const fail = (text) => {
+        const err = new Error(text);
+        err.stderr = Buffer.from(text);
+        throw err;
+      };
+      const run = (cmd) => {
+        calls.push(cmd);
+        if (cmd === DEV_REF_PROBE) fail('fatal: refs/heads/dev not found');
+        if (cmd === 'git checkout -b dev --track origin/dev') {
+          fail("fatal: couldn't find remote ref refs/heads/dev");
+        }
+        return '';
+      };
+
+      const result = await mod.syncDevWithMain({ run, sleep });
+
+      assert.equal(result.success, false);
+      assert.equal(result.attempts, 1, 'a missing origin/dev is not a transport fault');
+      assert.deepEqual(sleeps, [], 'no backoff for a deterministic failure');
+      assert.ok(
+        result.message.includes("couldn't find remote ref"),
+        `failure message should carry the git output, got: ${result.message}`,
+      );
+    },
+  );
+
+  test(
+    'the ambiguous-remote incident sequence is pinned: probe precedes every checkout',
+    async () => {
+      const mod = await import(RUN_RELEASE_PATH);
+      const { run, calls } = makeAmbiguousRemoteRunner();
+      // Even with the stray remote gone, a missing local dev must still be
+      // recreated explicitly rather than DWIM-ed.
+      await mod.syncDevWithMain({ run, sleep: () => {} });
+
+      const probeIndex = calls.indexOf(DEV_REF_PROBE);
+      const checkoutIndex = calls.findIndex((c) => c.startsWith('git checkout'));
+      assert.ok(probeIndex >= 0, 'the local-ref probe must run');
+      assert.ok(
+        probeIndex < checkoutIndex,
+        'the probe must always precede the checkout it resolves',
       );
     },
   );

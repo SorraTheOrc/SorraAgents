@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY5CTVLW000OCFV
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 from __future__ import annotations
 
 import argparse
@@ -14,7 +20,12 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from cleanup.scripts import lib
 
-PROTECTED_BRANCHES = {"main", "master", "develop"}
+# SA-0MX9P7BTP005IHM6: the v0.3.0 release tail pruned the local `dev`
+# integration branch along with 125 merged feature branches. `dev` is the
+# integration branch and must never be pruned, alongside the default
+# branches (`main`/`master`/`develop`). The currently checked-out branch is
+# additionally skipped at runtime (see `main()`).
+PROTECTED_BRANCHES = {"main", "master", "develop", "dev"}
 
 
 def parse_branch_list(output: str) -> list[str]:

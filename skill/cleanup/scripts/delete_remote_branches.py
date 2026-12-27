@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY5CTT7F002F17R
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 from __future__ import annotations
 
 import argparse
@@ -14,7 +20,10 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from cleanup.scripts import lib
 
-PROTECTED = {"main", "master", "develop", "worklog/"}
+# `dev` is protected like the default branches: the release tail must never
+# delete the remote integration branch (SA-0MX9P7BTP005IHM6, same defect
+# class as the local prune). `worklog/` is a prefix guard (trailing slash).
+PROTECTED = {"main", "master", "develop", "dev", "worklog/"}
 
 
 def is_merged_remote(runner: lib.CommandRunner, branch: str, default_ref: str) -> bool:
