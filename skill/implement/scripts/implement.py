@@ -334,6 +334,14 @@ except ImportError:  # pragma: no cover - older test skill
     _classify_gate_result = None  # type: ignore[assignment]
     _GATE_REMEDIATION = {}  # type: ignore[assignment]
 
+try:
+    # Shared structured job-progress protocol (SA-0MXN544QA005UO3K). Kept
+    # optional/fail-open: a partial skill install without the module degrades
+    # to progress publishing disabled rather than breaking implement.py.
+    from shared import job_progress
+except Exception:  # noqa: BLE001 -- best-effort progress, never blocks implement
+    job_progress = None  # type: ignore[assignment]
+
 import build_cache
 from test_cache import (
     FINGERPRINT_KIND_CHANGE_SET,
@@ -934,6 +942,144 @@ def _clear_finish_progress() -> None:
     or the phase already converged.
     """
     _finish_progress_global.clear()
+
+
+# ---------------------------------------------------------------------------
+# Structured progress publishing (SA-0MXN544QA005UO3K)
+# ---------------------------------------------------------------------------
+
+#: Ordered finish-phase progress step ids (AC1).
+PROGRESS_STEP_BUILD = "build"
+PROGRESS_STEP_TESTS = "tests"
+PROGRESS_STEP_COMMIT = "commit"
+PROGRESS_STEP_PUSH = "push"
+
+
+class _ImplementProgressPublisher:
+    """Best-effort publisher of implement finish/drive progress (SA-0MXN544QA005UO3K).
+
+    Publishing is **off by default**: enabled only when the wait/linkage
+    environment carries both ``WORKLOG_JOB_ID`` and ``PI_SESSION_ID`` (the
+    same pair ``wait_for_job.py`` links on — see
+    ``shared.job_progress.linkage_from_env``), so a direct ``implement.py
+    start/finish/drive`` run is unchanged (AC3). Every call is wrapped: a
+    publish failure (e.g. an unwritable progress directory) never raises and
+    never alters finish/drive semantics, exit codes or gate decisions (AC2).
+
+    The record is ephemeral (``.worklog/tmp/job-progress/``, TTL-cleaned) and
+    references the existing finish state (work item / worktree / commit); it
+    never reads or writes ``.implement_state.json`` (AC4).
+    """
+
+    def __init__(self, job_id: str, session_id: str, module: Any):
+        self.job_id = job_id
+        self.session_id = session_id
+        self._module = module
+        self._step_ids: tuple[str, ...] = ()
+        self._status: dict[str, str] = {}
+
+    @classmethod
+    def from_env(
+        cls, module: Any = None
+    ) -> "_ImplementProgressPublisher | None":
+        module = job_progress if module is None else module
+        if module is None:
+            return None
+        try:
+            linkage = module.linkage_from_env()
+        except Exception:  # noqa: BLE001 -- best-effort, never alters finish
+            return None
+        if not linkage:
+            return None
+        return cls(linkage[0], linkage[1], module)
+
+    def _call(self, fn_name: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return getattr(self._module, fn_name)(*args, **kwargs)
+        except Exception:  # noqa: BLE001 -- best-effort, never alters finish
+            return None
+
+    def start(
+        self, steps: list[dict], message: str = "implement running"
+    ) -> None:
+        self._step_ids = tuple(step["id"] for step in steps)
+        self._status = {
+            step["id"]: step.get("status", "pending") for step in steps
+        }
+        self._call(
+            "create", self.job_id, self.session_id,
+            message=message, steps=steps,
+        )
+
+    def mark(
+        self, step_id: str, status: str, *, label: str | None = None
+    ) -> None:
+        self._status[step_id] = status
+        if step_id not in self._step_ids:
+            self._step_ids = self._step_ids + (step_id,)
+        self._call(
+            "step", self.job_id, self.session_id, step_id,
+            label=label, status=status,
+        )
+
+    def message(self, text: str) -> None:
+        self._call("update", self.job_id, self.session_id, message=text)
+
+    def finish(
+        self, status: str = "completed", message: str | None = None
+    ) -> None:
+        if status != "completed":
+            for step_id in self._step_ids:
+                if self._status.get(step_id) != "done":
+                    self.mark(step_id, "failed")
+        self._call(
+            "complete", self.job_id, self.session_id,
+            status=status, message=message,
+        )
+
+
+def _progress_mark(progress: Any, step_id: str, status: str) -> None:
+    """Best-effort step transition; a ``None`` publisher is a no-op."""
+    if progress is not None:
+        progress.mark(step_id, status)
+
+
+def _finish_progress_steps() -> list[dict]:
+    """Ordered finish steps: build -> changed-scope tests -> commit -> push."""
+    return [
+        {"id": PROGRESS_STEP_BUILD, "label": "Build", "status": "pending"},
+        {
+            "id": PROGRESS_STEP_TESTS,
+            "label": "Changed-scope tests",
+            "status": "pending",
+        },
+        {"id": PROGRESS_STEP_COMMIT, "label": "Commit", "status": "pending"},
+        {
+            "id": PROGRESS_STEP_PUSH,
+            "label": "Push / dev gate",
+            "status": "pending",
+        },
+    ]
+
+
+def _drive_progress_steps(
+    children: list[dict], child_titles: dict[str, str]
+) -> list[dict]:
+    """Ordered per-child drive steps carrying child index + title (AC1)."""
+    steps: list[dict] = []
+    for index, child in enumerate(children, start=1):
+        child_id = str(child.get("id") or "")
+        if not child_id:
+            continue
+        title = child_titles.get(child_id) or child_id
+        steps.append(
+            {
+                "id": child_id,
+                "label": f"#{index} {title}",
+                "status": "pending",
+            }
+        )
+    return steps
 
 
 # ---------------------------------------------------------------------------
@@ -18679,8 +18825,18 @@ def phase_finish(
         commit="",
     )
 
+    # Best-effort ordered progress (SA-0MXN544QA005UO3K AC1/AC3): off unless
+    # the wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the finish outcome (AC2).
+    progress = _ImplementProgressPublisher.from_env()
+    if progress is not None:
+        progress.start(
+            _finish_progress_steps(),
+            message=f"finishing {work_item_id} on {branch}",
+        )
+
     try:
-        return _phase_finish_locked(
+        result = _phase_finish_locked(
             report,
             work_item_id,
             json_output=json_output,
@@ -18696,7 +18852,18 @@ def phase_finish(
             main_checkout_guard=main_checkout_guard,
             _abort_on_main_checkout_violation=_abort_on_main_checkout_violation,
             _record_main_checkout_verify=_record_main_checkout_verify,
+            progress=progress,
         )
+        if progress is not None:
+            progress.finish(
+                "completed" if result.get("success") else "failed",
+                str(result.get("message") or ""),
+            )
+        return result
+    except BaseException:
+        if progress is not None:
+            progress.finish("failed", "finish interrupted")
+        raise
     finally:
         # A dev-push child never outlives its finish (SA-0MX4SKIZG003082B):
         # terminate and reap anything still in flight before the lock is
@@ -18729,6 +18896,7 @@ def _phase_finish_locked(
     main_checkout_guard: dict[str, Any],
     _abort_on_main_checkout_violation: Callable[[str, list[str]], None],
     _record_main_checkout_verify: Callable[..., list[str]],
+    progress: Any = None,
 ) -> dict[str, Any]:
     """Run finish Steps 1-15 while the per-child lock is held.
 
@@ -18801,6 +18969,7 @@ def _phase_finish_locked(
     # and stage the pin plus the gitlink.
     build_churn_baseline = _build_churn_baseline(worktree_path)
     LOG.info("Running build...")
+    _progress_mark(progress, PROGRESS_STEP_BUILD, "running")
     build_result = run_build(worktree_path)
     if not build_result["success"]:
         # A failed build may itself have advanced the engine past the item's
@@ -18811,6 +18980,11 @@ def _phase_finish_locked(
             worktree_path, build_churn_baseline
         )
     report["steps"]["build"] = build_result
+    _progress_mark(
+        progress,
+        PROGRESS_STEP_BUILD,
+        "done" if build_result["success"] else "failed",
+    )
     if not build_result["success"]:
         msg = f"Build failed (exit code {build_result['exit_code']})"
         LOG.error(msg)
@@ -18923,6 +19097,7 @@ def _phase_finish_locked(
         "Running test suite (%s scope, would-be-commit tree)...", gate_scope
     )
     test_attempts = 0
+    _progress_mark(progress, PROGRESS_STEP_TESTS, "running")
     test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
     report["steps"]["would_be_commit"] = gate_tree
     report["steps"]["tests"] = []
@@ -19053,6 +19228,7 @@ def _phase_finish_locked(
             LOG.info("Live-repo guard note: %s", note)
 
     if not test_result["success"]:
+        _progress_mark(progress, PROGRESS_STEP_TESTS, "failed")
         msg = (
             f"Tests failed after {max_retry} retries.\n\n"
             f"{_gate_failure_detail(test_result)}\n\n"
@@ -19073,6 +19249,8 @@ def _phase_finish_locked(
         else:
             LOG.error(msg)
         return report
+
+    _progress_mark(progress, PROGRESS_STEP_TESTS, "done")
 
     # ── Step 3a: Full-suite coverage stays at the dev-push gate ─────
     # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) On a
@@ -19274,6 +19452,7 @@ def _phase_finish_locked(
             # ── Step 4: Commit ─────────────────────────────────────────────
             commit_msg = commit_msg_override or f"{work_item_id}: Implementation complete"
             LOG.info("Committing changes...")
+            _progress_mark(progress, PROGRESS_STEP_COMMIT, "running")
             commit_outcome = git_commit(worktree_path, commit_msg)
             if not commit_outcome:
                 # AC5 (LP-0MVWEP1MM0097RAT): structured steps entry so the
@@ -19282,6 +19461,7 @@ def _phase_finish_locked(
                     "success": False,
                     "reason": "commit_failed",
                 }
+                _progress_mark(progress, PROGRESS_STEP_COMMIT, "failed")
                 raise RuntimeError("git commit failed")
 
             # ``git_commit`` now distinguishes a created commit from a clean
@@ -19510,6 +19690,7 @@ def _phase_finish_locked(
                         "  python3 skill/implement/scripts/implement.py "
                         f"finish {work_item_id} --verification-only",
                     )
+                    _progress_mark(progress, PROGRESS_STEP_COMMIT, "failed")
                     raise RuntimeError(msg)
                 LOG.info(
                     "No changes to commit; --verification-only finalisation "
@@ -19527,6 +19708,7 @@ def _phase_finish_locked(
                 or concurrent_convergence is not None
                 or pushed_convergence is not None
             )
+            _progress_mark(progress, PROGRESS_STEP_COMMIT, "done")
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
             # here on names the committed (and, after Step 6, published) work
@@ -19618,6 +19800,8 @@ def _phase_finish_locked(
             _abort_on_main_checkout_violation(
                 "pre_push", main_checkout_guard["own_churn"]
             )
+
+            _progress_mark(progress, PROGRESS_STEP_PUSH, "running")
 
             # ── Step 6: Push to dev ────────────────────────────────────────
             # The push runs *before* the worktree is removed: a
@@ -20301,6 +20485,7 @@ def _phase_finish_locked(
                         freshness_builds
                     )
             LOG.info("Push to dev succeeded")
+            _progress_mark(progress, PROGRESS_STEP_PUSH, "done")
 
             # ── Step 6a: Post-push ancestry assertion (AC2) ───────────────
             # The push's return value is not trusted on its own: finish may
@@ -27269,6 +27454,16 @@ def phase_drive(
         if child.get("id")
     }
 
+    # Best-effort per-child progress (SA-0MXN544QA005UO3K AC1): off unless the
+    # wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the drive outcome (AC2/AC3).
+    progress = _ImplementProgressPublisher.from_env()
+    if progress is not None:
+        progress.start(
+            _drive_progress_steps(children, child_titles),
+            message=f"driving {work_item_id}",
+        )
+
     # ── Resolve + pre-validate the child-session model ──────────────
     # One resolution per invocation, before the child loop and before any
     # lock/spawn work (SA-0MWOVCA0Z006RPIP). A model that cannot be resolved
@@ -27311,6 +27506,8 @@ def phase_drive(
             report["sessions_spawned"] = 0
             report["message"] = refusal
             LOG.error(refusal)
+            if progress is not None:
+                progress.finish("failed", refusal)
             _emit_phase_report(report, json_output)
             return report
 
@@ -28385,6 +28582,7 @@ def phase_drive(
                 child_id, attempts[child_id], max_child_sessions,
                 worktree_path,
             )
+            _progress_mark(progress, child_id, "running")
             spawn_result = _call_spawner(
                 spawner,
                 child_id,
@@ -28431,6 +28629,7 @@ def phase_drive(
             # (AC2).
             entry["result"] = "blocked"
             entry["agent_status"] = "blocked"
+            _progress_mark(progress, child_id, "failed")
             report["blocked_child"] = child_id
             report["blocked_pane"] = pane_id
             if current_auto_entry is not None:
@@ -28484,6 +28683,7 @@ def phase_drive(
             break
 
         if spawn_result.get("success"):
+            _progress_mark(progress, child_id, "done")
             # Queue the tree for removal: the follow-up `parent` report names
             # the child's terminal state, which is the signal to remove it
             # without an extra store fetch on the hot path.
@@ -28515,6 +28715,7 @@ def phase_drive(
             if reconciliation["terminal"]:
                 entry["result"] = "completed-late"
                 entry["reconciled"] = True
+                _progress_mark(progress, child_id, "done")
                 report["completed_late"] += 1
                 if current_auto_entry is not None:
                     current_auto_entry["outcome"] = "completed"
@@ -28862,6 +29063,7 @@ def phase_drive(
                     f"Reason: {failure_reason_text}"
                     f"{spawn_failure_note}"
                 )
+                _progress_mark(progress, child_id, "failed")
                 report["failed_child"] = child_id
                 break
 
@@ -28869,6 +29071,7 @@ def phase_drive(
                 f"Child session for {child_id} failed: "
                 f"{failure_reason_text}{spawn_failure_note}"
             )
+            _progress_mark(progress, child_id, "failed")
             report["failed_child"] = child_id
             break
     else:
@@ -28899,6 +29102,11 @@ def phase_drive(
     # resolve is reported as retained with its inspection remedy
     # (SA-0MVPHZ1CI0045QR0 AC3).
     _retain_pending_panes(pending_panes, report)
+    if progress is not None:
+        progress.finish(
+            "completed" if report.get("success") else "failed",
+            str(report.get("message") or ""),
+        )
     _emit_phase_report(report, json_output)
     return report
 
