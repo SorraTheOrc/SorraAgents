@@ -1611,7 +1611,12 @@ content from the worklog by supplying an explicit **code-repository root**:
     audited root, never against it, or
   - a commit sha named by the item that the audited repository cannot resolve
     to a commit object (`_AuditContext.integration_absent_shas`, retained by
-    `_resolve_item_integration_evidence` instead of being dropped).
+    `_resolve_item_integration_evidence` instead of being dropped). Only
+    tokens `_is_commit_sha_reference` accepts as plausible commit citations
+    count: decimal runs, `label:`/`label=` glued marker values and run-ID
+    tokens introduced by a `run id(s)` label or `run_id=` marker (quoted
+    `AUDIT_RELIABILITY_SUMMARY` run IDs) are never commit references
+    (SA-0MXYX5J1B000YE9E, SA-0MY136N8A008ZRZJ).
 
   It **fails closed only on positive evidence**: a path that is merely missing
   or unresolvable is *no* evidence and keeps today's fail-open, so a same-repo
@@ -1625,8 +1630,12 @@ content from the worklog by supplying an explicit **code-repository root**:
   **zero** `pi` calls, no persisted report, pre-audit lifecycle restored and
   `needsProducerReview` untouched (a scope error is a launch error, not a
   producer decision). Its message names the touched paths, the audited root,
-  the likely owning repository(ies) and the suggested `--code-root <repo>`
-  re-run. When the guard lets a run proceed but the scope stayed unresolved,
+  the likely owning repository(ies) and — only when no `--code-root` was
+  supplied — the suggested `--code-root <repo>` re-run; when an explicit code
+  root was already given it instead directs the operator to verify that
+  repository holds the item's files and that the commit reference(s) are
+  correct (SA-0MY136N8A008ZRZJ). When the guard lets a run proceed but the
+  scope stayed unresolved,
   the report still records it — see the *unresolved-scope statement* under
   *Audit Scope in the report* below.
 

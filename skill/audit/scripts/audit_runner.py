@@ -1645,6 +1645,36 @@ _COMMIT_SHA_RE = re.compile(r"(?<!\.)\b[0-9a-f]{7,40}\b(?!\.\d)", re.IGNORECASE)
 
 _HEX_LETTER_RE = re.compile(r"[a-f]", re.IGNORECASE)
 
+#: Label that introduces an audit execution run ID (``run_id=<hex>`` in an
+#: ``AUDIT_RELIABILITY_SUMMARY`` line, or a prose run-id list).
+_RUN_ID_LABEL_RE = re.compile(r"\brun[\s_-]?ids?\b", re.IGNORECASE)
+
+#: Bounded look-back window for the run-id label inside the current clause.
+_RUN_ID_CLAUSE_WINDOW = 160
+
+#: Hard clause separators that end a run-id label's reach (a later clause —
+#: e.g. a separate ``Delivered in commit <sha>`` sentence — is unaffected).
+_RUN_ID_CLAUSE_BREAK_RE = re.compile(r"[\n;()\[\]]|\.\s")
+
+
+def _in_run_id_clause(text: str, start: int) -> bool:
+    """True when *start* in *text* sits in a clause carrying a run-id label.
+
+    ``audit_runner.py`` prints audit execution identifiers as
+    ``run_id=<32 hex>`` in its ``AUDIT_RELIABILITY_SUMMARY`` line, and
+    agents quoting a failed run write ``run ids <hex> and <hex>`` in a work
+    item comment. Those tokens are audit run identifiers, never commit
+    citations, so they must not signal absent-commit-sha scope evidence
+    (SA-0MY136N8A008ZRZJ). The look-back is bounded to the current clause
+    (``;``, brackets, newline or sentence end) within
+    :data:`_RUN_ID_CLAUSE_WINDOW` characters.
+    """
+    window = text[max(0, start - _RUN_ID_CLAUSE_WINDOW):start]
+    breaks = list(_RUN_ID_CLAUSE_BREAK_RE.finditer(window))
+    if breaks:
+        window = window[breaks[-1].end():]
+    return bool(_RUN_ID_LABEL_RE.search(window))
+
 
 def _is_commit_sha_reference(token: str, text: str,
                             start: int, end: int) -> bool:
@@ -1652,19 +1682,22 @@ def _is_commit_sha_reference(token: str, text: str,
 
     ``_COMMIT_SHA_RE`` matches any 7-40 char hex token, so ordinary prose
     tokens match too: decimal runs inside a herdr session ID
-    (``herdr-1797806003-1060279-15052``) and hashes glued to a label marker
-    (``intake-autoplan-decision:f80f95773a1fdf29``). Neither is a commit
-    reference, so treating them as absent-from-the-repository scope evidence
-    aborted audits with a bogus wrong-repository error
-    (SA-0MXYX5J1B000YE9E).
+    (``herdr-1797806003-1060279-15052``), hashes glued to a label marker
+    (``intake-autoplan-decision:f80f95773a1fdf29``), and audit execution
+    run IDs (``run ids <32 hex> and <32 hex>``; ``run_id=<32 hex>``). None
+    is a commit reference, so treating them as absent-from-the-repository
+    scope evidence aborted audits with a bogus wrong-repository error
+    (SA-0MXYX5J1B000YE9E, SA-0MY136N8A008ZRZJ).
 
     The classification is token-shape + immediate context only:
 
     * a token with no hex letter is a decimal number, not a commit sha;
     * a token joined to a neighbour by a hyphen is a segment of a composite
       identifier (session ID, slugged path);
-    * a token glued to a ``label:`` prefix or ``:suffix`` is a marker value
-      rather than a free-standing citation.
+    * a token glued to a ``label:`` / ``label=`` prefix or ``:suffix`` is a
+      marker value rather than a free-standing citation;
+    * a token inside a clause introduced by a run-id label
+      (:func:`_in_run_id_clause`) is an audit execution identifier.
 
     Candidates that exist as git objects are unaffected: this only narrows
     what an *absent* candidate may signal to the scope-evidence guard.
@@ -1676,6 +1709,10 @@ def _is_commit_sha_reference(token: str, text: str,
     if before == "-" or after == "-":
         return False
     if before == ":" and start >= 2 and not text[start - 2].isspace():
+        return False
+    if before == "=" and start >= 2 and not text[start - 2].isspace():
+        return False
+    if _in_run_id_clause(text, start):
         return False
     return not (
         after == ":" and end + 1 < len(text)
@@ -3194,15 +3231,26 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
             "Likely owning repository(ies): "
             + ", ".join(str(owner) for owner in owners) + ". "
         )
-    remedy_root = (
-        str(owners[0]) if owners
-        else "<repository holding the item's files>"
-    )
-    message += (
-        f"Re-run the audit with an explicit --code-root {remedy_root} naming "
-        "the repository that holds the item's files (or launch the audit "
-        "from that project)."
-    )
+    if ctx.code_root:
+        # SA-0MY136N8A008ZRZJ AC9: an explicit code root was already
+        # supplied — suggesting --code-root again is not an actionable
+        # remedy (the absent-sha evidence was found *within* that root).
+        message += (
+            f"The audit's explicit code root is {audited_root}; verify "
+            "that repository holds the item's files and that the commit "
+            "reference(s) named by the item are correct, then re-run the "
+            "audit."
+        )
+    else:
+        remedy_root = (
+            str(owners[0]) if owners
+            else "<repository holding the item's files>"
+        )
+        message += (
+            f"Re-run the audit with an explicit --code-root {remedy_root} "
+            "naming the repository that holds the item's files (or launch "
+            "the audit from that project)."
+        )
     return message
 
 

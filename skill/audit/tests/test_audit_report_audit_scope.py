@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY52YMXG004H09O
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Report-format contract: the persisted report records its ``## Audit Scope``.
 
 AC4 (LP-0MWDDRV5U005GVHM): a report-format test asserting that the audit
@@ -517,6 +523,7 @@ _SIBLING_HELD_KEY_FILE_DESCRIPTION = (
 def _run_scope_probe_on_pair(
     worklog_a: Path, repo_a: Path, repo_b: Path, *,
     description: str, comments: list[dict], link_skill: bool = False,
+    code_root: str | None = None,
 ) -> tuple[int, int, list[str]]:
     """Drive ``cmd_issue(persist=True)`` with comment-bearing wl payload.
 
@@ -578,9 +585,12 @@ def _run_scope_probe_on_pair(
             return_value={"success": True, "findings": [], "fixes_applied": 0},
         ),
     ):
+        cmd_kwargs: dict = {}
+        if code_root is not None:
+            cmd_kwargs["code_root"] = code_root
         rc = audit_runner.cmd_issue(
             "OSL-1", persist=True, force=True, runner=runner,
-            worklog_dir=str(worklog_a),
+            worklog_dir=str(worklog_a), **cmd_kwargs,
         )
     return rc, pi_mock.call_count, persisted
 
