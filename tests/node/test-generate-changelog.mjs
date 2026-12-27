@@ -27,6 +27,7 @@ import {
   reviewClassification,
   categorizeItems,
   generateReleaseFocus,
+  CHANGELOG_WORDING_RULES,
 } from '../../skill/ship/scripts/release/generate-changelog.js';
 import { createLlmPromptStub } from '../helpers/llm-prompt-stub.mjs';
 
@@ -596,6 +597,35 @@ asyncTest('no-LLM fallbacks are unchanged even when a digest is supplied', async
     );
     assert.equal(focus, null, 'focus omitted without an LLM');
   });
+});
+
+
+console.log('\nshared changelog wording rules (SA-0MX9HJ59D007CEHO)\n');
+
+const WORDING_EXAMPLE_PAIR =
+  '"Prevent bar from crashing…" → "Hardened foo to prevent bar from crashing when …"';
+
+asyncTest('both prompts carry the shared wording rules and contrasting example', async () => {
+  const item = { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Play with friends' };
+  const categorized = {
+    features: ['- Add co-op mode (SA-1)'],
+    bugFixes: [],
+    other: [],
+  };
+
+  const description = createLlmPromptStub('Play co-op with friends.');
+  await generatePlayerDescription(item, { fetchFn: description.fetchFn, apiKey: STUB_API_KEY });
+  const descriptionPrompt = userPromptOf(description.calls[0]);
+  assert.ok(descriptionPrompt.includes(CHANGELOG_WORDING_RULES), 'description prompt carries rule');
+  assert.ok(descriptionPrompt.includes(WORDING_EXAMPLE_PAIR), 'description prompt carries example');
+  assert.ok(descriptionPrompt.includes('under 100 characters'), 'length cap preserved');
+  assert.ok(descriptionPrompt.includes('Do NOT include the work item ID'), 'no work-item IDs preserved');
+
+  const focus = createLlmPromptStub('Co-op mode lands.');
+  await generateReleaseFocus(categorized, { fetchFn: focus.fetchFn, apiKey: STUB_API_KEY });
+  const focusPrompt = userPromptOf(focus.calls[0]);
+  assert.ok(focusPrompt.includes(CHANGELOG_WORDING_RULES), 'focus prompt carries rule');
+  assert.ok(focusPrompt.includes(WORDING_EXAMPLE_PAIR), 'focus prompt carries example');
 });
 
 console.log('\n--- All generate-changelog logic tests complete ---\n');

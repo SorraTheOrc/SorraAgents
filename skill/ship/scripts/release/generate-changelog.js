@@ -210,6 +210,29 @@ export function enrichWithDescriptions(items) {
  *   changelog text, as returned by {@link extractPriorReleaseSummaries}.
  * @returns {string} Instruction block, or `''` when there is nothing to add.
  */
+/**
+ * Shared wording rules for generated changelog text, included verbatim in both
+ * the per-entry (`generatePlayerDescription`) and release-focus
+ * (`generateReleaseFocus`) prompts (SA-0MX9HJ59D007CEHO).
+ *
+ * Generated entries must lead with the area that changed and express the
+ * outcome as intent, instead of opening with an absolute outcome/status claim
+ * such as "Prevent bar from crashing", "X no longer fails" or "now always
+ * works". A single contrasting before/after example makes the framing rule
+ * concrete for the model, and holding the whole rule in one exported constant
+ * keeps the two prompts identical (no duplicated literal).
+ *
+ * @type {string}
+ */
+export const CHANGELOG_WORDING_RULES =
+  'Wording rules: name the area that changed and express the outcome as intent ' +
+  'instead of opening with an absolute outcome/status claim ' +
+  '(for example, do not start with "Prevent bar from crashing", ' +
+  '"X no longer fails" or "now always works"). ' +
+  'For example: "Prevent bar from crashing…" → ' +
+  '"Hardened foo to prevent bar from crashing when …". ' +
+  'Use UK English spelling.';
+
 function buildPriorReleaseInstructions(priorReleaseDigest) {
   const digest = typeof priorReleaseDigest === 'string' ? priorReleaseDigest.trim() : '';
   if (!digest) return '';
@@ -246,6 +269,8 @@ You are a changelog writer for a game. Convert the following work item into a sh
 
 Focus on WHY this change matters to players, not technical implementation details.
 Keep it concise (under 100 characters). Do NOT include the work item ID, technical jargon, or markdown formatting.
+
+${CHANGELOG_WORDING_RULES}
 
 Title: ${escapeForPrompt(item.title)}
 Description: ${escapeForPrompt(item.description || 'No additional description.')}
@@ -768,6 +793,7 @@ export async function generateReleaseFocus(categorized, opts = {}) {
     {
       role: 'user',
       content: `Release notes:\n${entries.map((e) => `- ${e}`).join('\n')}\n\n` +
+        `${CHANGELOG_WORDING_RULES}\n\n` +
         (priorInstructions ? `${priorInstructions}\n\n` : '') +
         'Release focus (1-3 sentences):',
     },
