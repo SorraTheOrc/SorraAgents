@@ -205,6 +205,16 @@ SA-0MT4DFE8Y004J8SP):
 > it is mandatory always-read content; the thresholds were regenerated to the
 > accepted surface. Conscious, recorded revision — the ratchet stays.
 
+> **Work-item ownership rule bump (2026-12-27, SA-0MXBZU1OA0088P8X):** the
+> work-item repository ownership rule in `AGENTS_GLOBAL.md` (created in the
+> repository whose code its acceptance criteria will change; foreign
+> discovered items carry `discovered-from:<origin-id>`) added 787 B
+> (`global_agents 18336` → `19123`; `total 25188` → `25954`;
+> `project_agents`, `skills_prose` and `skill_implement_md` unchanged). The
+> rule prevents misfiled work items and producer toil across every framework
+> project, so the thresholds were regenerated to the accepted surface rather
+> than compacting the rule. Conscious, recorded revision — the ratchet stays.
+
 > **doc-review skill description note (2026-12-19, SA-0MXKA2863000NP9S):**
 > the new `doc-review` skill adds its 90 B frontmatter description to the
 > startup surface (`skills_prose 2580` → `2670`; `total 25098` → `25188`;

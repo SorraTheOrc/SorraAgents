@@ -99,6 +99,18 @@ cwd, so shared skill helpers inject `--worklog-dir` with this precedence
 This means skill scripts resolve the correct worklog store regardless of which
 directory they are invoked from.
 
+For **creation**, ownership is decided by the
+[work-item repository ownership rule](work-item-ownership.md): an item belongs
+in the repository whose code its acceptance criteria will change. Creation
+sites resolve the owning store through the shared helper
+`shared.work_item_ownership.resolve_creation_target` and pass it as
+`--worklog-dir`. When creating an item in another repository by hand, `wl sync`
+**before and after** creation from inside the target repository root — the
+`assertDataFileInCwdRepo` repo-context guard refuses a sync whose data file
+lives in a different git repository than the cwd (see
+[work-item ownership](work-item-ownership.md) and
+[worklog cross-project protection](worklog-cross-project-protection.md)).
+
 ## Post-pull sync hooks (portable wrappers + central install)
 
 Every framework project commits three git hooks — `.githooks/post-checkout`,
