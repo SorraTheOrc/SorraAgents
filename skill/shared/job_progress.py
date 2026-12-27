@@ -24,6 +24,16 @@ Guarantees
 - **TTL cleanup:** ``cleanup_stale`` removes records whose last update is
   older than the TTL.
 
+Watcher records
+---------------
+``register_watcher`` writes a small *``_watcher.json``* record under the same
+session-scoped directory naming the job id, markers/log paths, timeout, start
+time and progress-record path, so the in-session Pi extension knows a wait is
+active for its session and where to read progress. ``read_watcher`` returns it
+(``{}`` when absent) and ``remove_watcher`` deletes it when the wait ends.
+Watcher records are excluded from ``cleanup_stale`` (they are lifecycle-managed
+by the waiter, never aged out mid-wait).
+
 CLI::
 
     python3 skill/shared/job_progress.py set --job-id J --session-id S --message "starting" --json
@@ -68,6 +78,11 @@ EXIT_USAGE = 2
 #: Default store root relative to the repository root.
 DEFAULT_STORE_RELATIVE = Path(".worklog") / "tmp" / "job-progress"
 
+#: Watcher-record filename within a session-scoped directory. Cannot collide
+#: with a progress-record filename because ``_safe_name`` never yields a
+#: leading underscore (it strips leading ``._``).
+WATCHER_FILENAME = "_watcher.json"
+
 #: Repo root (this file lives at <repo>/skill/shared/job_progress.py).
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -98,6 +113,17 @@ def _record_path(job_id: str, session_id: str, env: Optional[dict] = None) -> Pa
     """Path of the JSON record for a job within its session-scoped directory."""
     root = progress_store_root(env)
     return root / _safe_name(session_id) / f"{_safe_name(job_id)}.json"
+
+
+def record_path(job_id: str, session_id: str, env: Optional[dict] = None) -> Path:
+    """Public path of the progress record for *job_id* in *session_id*."""
+    return _record_path(job_id, session_id, env)
+
+
+def watcher_path(session_id: str, env: Optional[dict] = None) -> Path:
+    """Path of the watcher record for *session_id* (session-scoped directory)."""
+    root = progress_store_root(env)
+    return root / _safe_name(session_id) / WATCHER_FILENAME
 
 
 @dataclass
@@ -325,6 +351,10 @@ def cleanup_stale(max_age_seconds: float, env: Optional[dict] = None) -> list:
     now = time.time()
     removed: list = []
     for path in sorted(root.rglob("*.json")) if root.is_dir() else []:
+        if path.name == WATCHER_FILENAME:
+            # Watcher records are lifecycle-managed by the waiter — never age
+            # one out mid-wait (its absence would stop in-session updates).
+            continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -357,6 +387,63 @@ def _parse_iso(value: str) -> Optional[float]:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Watcher records (SA-0MXN52VIY0065RDP)
+# ---------------------------------------------------------------------------
+
+
+def register_watcher(
+    job_id: str,
+    session_id: str,
+    *,
+    markers: Optional[list] = None,
+    logs: Optional[list] = None,
+    timeout: Optional[float] = None,
+    progress_path: Optional[str] = None,
+    message: str = "",
+    env: Optional[dict] = None,
+) -> dict:
+    """Write the watcher record for *session_id* and return it.
+
+    Names the *job_id*, markers/log paths, *timeout*, start time and the
+    progress-record path so the in-session Pi extension can inject updates.
+    Written atomically under the session-scoped store directory.
+    """
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "record_type": "watcher",
+        "job_id": str(job_id),
+        "session_id": str(session_id),
+        "message": message,
+        "markers": [str(m) for m in (markers or [])],
+        "logs": [str(p) for p in (logs or [])],
+        "timeout": timeout,
+        "started_at": utc_now(),
+        "progress_path": str(progress_path) if progress_path is not None else None,
+    }
+    _atomic_write(watcher_path(session_id, env), record)
+    return record
+
+
+def read_watcher(session_id: str, env: Optional[dict] = None) -> dict:
+    """Return the watcher record for *session_id*, or ``{}`` when absent/corrupt."""
+    path = watcher_path(session_id, env)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def remove_watcher(session_id: str, env: Optional[dict] = None) -> bool:
+    """Remove the watcher record for *session_id*; returns whether one existed."""
+    try:
+        watcher_path(session_id, env).unlink()
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------

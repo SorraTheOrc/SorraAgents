@@ -389,6 +389,31 @@ def test_cleanup_stale_removes_only_expired_records(tmp_path, monkeypatch):
     assert jp.read("job-fresh", "sess-1")["message"] == "new"
 
 
+def test_watcher_record_roundtrip_and_cleanup_protection(tmp_path, monkeypatch):
+    """Watcher records register/read/remove and survive stale-progress cleanup."""
+    jp = _jp()
+    _store(jp, tmp_path, monkeypatch)
+    session = "sess-watch"
+    record = jp.register_watcher(
+        "job-1", session,
+        markers=["marker file /tmp/m"],
+        logs=["/tmp/job.log"],
+        timeout=30,
+        progress_path=str(jp.record_path("job-1", session)),
+        message="watching",
+    )
+    assert record["record_type"] == "watcher"
+    assert record["job_id"] == "job-1"
+    assert record["session_id"] == session
+    assert jp.read_watcher(session)["job_id"] == "job-1"
+    # cleanup_stale must not age out a lifecycle-managed watcher record.
+    jp.cleanup_stale(max_age_seconds=-1)
+    assert jp.read_watcher(session)["job_id"] == "job-1"
+    assert jp.remove_watcher(session) is True
+    assert jp.read_watcher(session) == {}
+    assert jp.remove_watcher(session) is False
+
+
 def test_cli_publishes_full_lifecycle_with_json_output(tmp_path):
     jp = _jp()
     store = tmp_path / "cli-progress"
