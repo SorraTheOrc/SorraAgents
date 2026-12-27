@@ -52,6 +52,16 @@ are never sent to the model and never persisted.
   item per actionable recommendation (`chore`/`feature`, assigned to `Map`,
   description linked via `related-to:<parent-id>`). Idempotent: same-title
   children are reused, never duplicated.
+- **Ownership:** recommendations are filed in the analysed project's owning
+  repository — a work item is created in the repository [whose code its
+  acceptance criteria will change](../../docs/dev/work-item-ownership.md),
+  never blindly in the cwd store; a child created under `--parent` inherits
+  the parent item's repository. `file_recommendations()` resolves the owning
+  store through the shared
+  [`resolve_creation_target`](../shared/work_item_ownership.py) helper and
+  passes `--worklog-dir`; record `discovered-from:<origin-id>` when a
+  recommendation belongs to another repository's work. Procedure:
+  [work-item-ownership.md](../../docs/dev/work-item-ownership.md).
 - A full report may be written to a file with `--output-file` (Markdown).
 
 ## Process

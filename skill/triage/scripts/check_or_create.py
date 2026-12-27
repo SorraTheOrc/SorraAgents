@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY5YHFH0004XC72
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """check_or_create_critical_issue — triage helper.
 
 Searches Worklog for matching incomplete triage issues and creates a new one
@@ -695,6 +700,14 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
     Returns a structured dict with issueId, created, matchedId, reason.
 
     Supports parent_work_item_id to create child work items for test failures.
+
+    Ownership: the item is created in the repository whose code its acceptance
+    criteria will change (see ``docs/dev/work-item-ownership.md``); the owning
+    store is resolved through
+    :func:`shared.work_item_ownership.resolve_creation_target` (a child
+    created under ``--parent`` inherits the parent item's repository) and
+    passed as ``--worklog-dir``; `discovered-from:<origin-id>` records
+    cross-repository provenance.
     """
     # Suppression runs before any lookup or creation: a mixed-tree verdict or
     # an execution-environment failure must never mint (or enhance) a critical

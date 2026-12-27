@@ -198,3 +198,119 @@ class TestWordingConsistency:
             assert _RULE_PHRASE in _normalised(_content(path)), (
                 f"{path.name} must use the canonical phrase {_RULE_PHRASE!r}"
             )
+
+
+_SKILLS_ROOT = _REPO_ROOT / "skill"
+_README = _REPO_ROOT / "README.md"
+_HELPER_REL = "../shared/work_item_ownership.py"
+_OWNERSHIP_DOC_REL = "../../docs/dev/work-item-ownership.md"
+
+#: Every agent-driven creation-site skill that must state the ownership rule.
+_CREATION_SITE_SKILLS = (
+    "implement",
+    "intake",
+    "plan",
+    "triage",
+    "agent-log-review",
+    "refactor",
+    "audit",
+)
+
+
+def _skill_path(name: str) -> Path:
+    return _SKILLS_ROOT / name / "SKILL.md"
+
+
+def _link_targets(content: str) -> list[str]:
+    return [
+        match.group(1).split("#", 1)[0]
+        for match in _LINK_RE.finditer(content)
+    ]
+
+
+class TestCreationSiteSkills:
+    """AC1-AC3: every creation-site skill documents ownership before creating."""
+
+    def test_each_creation_site_states_the_ownership_rule(self) -> None:
+        for name in _CREATION_SITE_SKILLS:
+            content = _normalised(_content(_skill_path(name)))
+            assert _RULE_PHRASE in content, f"{name}/SKILL.md must state the ownership rule"
+            assert "work item" in content, (
+                f"{name}/SKILL.md must name the work item's owning repository"
+            )
+
+    def test_each_creation_site_pins_the_discovered_from_requirement(self) -> None:
+        for name in _CREATION_SITE_SKILLS:
+            content = _content(_skill_path(name))
+            assert "discovered-from:" in content, (
+                f"{name}/SKILL.md must require discovered-from provenance"
+            )
+
+    def test_each_creation_site_states_parent_inheritance(self) -> None:
+        for name in _CREATION_SITE_SKILLS:
+            content = _normalised(_content(_skill_path(name)))
+            assert "--parent" in content, f"{name}/SKILL.md must name --parent"
+            assert "inherits the parent" in content, (
+                f"{name}/SKILL.md must state that a child created under --parent "
+                "inherits the parent item's repository"
+            )
+
+    def test_each_creation_site_links_the_reference_and_helper(self) -> None:
+        for name in _CREATION_SITE_SKILLS:
+            skill = _skill_path(name)
+            content = _content(skill)
+            targets = _link_targets(content)
+            assert _OWNERSHIP_DOC_REL in targets, (
+                f"{name}/SKILL.md must link docs/dev/work-item-ownership.md"
+            )
+            assert _HELPER_REL in targets, (
+                f"{name}/SKILL.md must link skill/shared/work_item_ownership.py"
+            )
+            for target in (_OWNERSHIP_DOC_REL, _HELPER_REL):
+                resolved = (skill.parent / target).resolve()
+                assert resolved.exists(), f"Dangling link in {name}/SKILL.md: {target}"
+
+    def test_ownership_doc_pins_rule_and_discovered_from(self) -> None:
+        content = _normalised(_content(_OWNERSHIP_DOC))
+        assert _RULE_PHRASE in content
+        assert _DISCOVERED_FROM in content
+        assert "discovered-from:" in content
+
+    def test_ownership_doc_names_every_creation_site(self) -> None:
+        content = _content(_OWNERSHIP_DOC)
+        assert "## Creation-site guidance" in content
+        for name in _CREATION_SITE_SKILLS:
+            assert f"../../skill/{name}/SKILL.md" in content, (
+                f"work-item-ownership.md must name the {name} creation site"
+            )
+
+    def test_ownership_doc_creation_site_links_resolve(self) -> None:
+        base = _OWNERSHIP_DOC.parent
+        for target in _link_targets(_content(_OWNERSHIP_DOC)):
+            if not target or "://" in target:
+                continue
+            resolved = (base / target).resolve()
+            assert resolved.exists(), f"Dangling link in work-item-ownership.md: {target}"
+
+
+class TestReadmeOwnershipParity:
+    """AC4: README's worklog-dir resolution paragraph reflects ownership."""
+
+    def test_readme_states_creation_time_ownership_resolution(self) -> None:
+        content = _normalised(_content(_README))
+        assert "Creation-time ownership resolution" in content
+        assert _RULE_PHRASE in content
+        assert _DISCOVERED_FROM in content
+        assert "resolve_creation_target" in content
+        assert "skill/shared/work_item_ownership.py" in content
+        assert "--parent" in content and "inherits the parent" in content
+
+    def test_readme_links_the_ownership_reference(self) -> None:
+        content = _content(_README)
+        assert "docs/dev/work-item-ownership.md" in content
+        for target in _link_targets(content):
+            if target == "docs/dev/work-item-ownership.md":
+                assert (_REPO_ROOT / target).exists()
+                break
+        else:
+            raise AssertionError("README.md must link docs/dev/work-item-ownership.md")

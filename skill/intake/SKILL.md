@@ -151,7 +151,7 @@ note the check and proceed. Idempotent: never re-close/re-rewrite a closed item.
 ### 3. Work Item prep (agent responsibility)
 
 - If `<work-item-id>` was provided: review `issueType`; update if it doesn't match: `wl update <work-item-id> --issue-type <correct-type> --json`.
-- If no id was provided: extract a working title, infer the issue type (guide below), and create:
+- If no id was provided: extract a working title, infer the issue type (guide below), determine the owning repository first, and create the item in **that** repository's worklog (`--worklog-dir <owning>/.worklog`). A work item is created in the repository [whose code its acceptance criteria will change](../../docs/dev/work-item-ownership.md); an item discovered in another repository's work is filed there with `discovered-from:<origin-id>` recorded, never in the discovering repository. Resolve the owning store with the shared [`resolve_creation_target`](../shared/work_item_ownership.py) helper; a child created under `--parent` inherits the parent item's repository. Procedure: [work-item-ownership.md](../../docs/dev/work-item-ownership.md).
   ```bash
   wl create --stage idea --status in_progress --title "<title>" --description "<seed-context>" --issue-type <type> --assignee Intake --json
   ```

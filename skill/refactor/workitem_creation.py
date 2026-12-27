@@ -880,8 +880,11 @@ def create_smell_work_item(
     Ownership: the target worklog store is resolved through the shared
     :func:`shared.work_item_ownership.resolve_creation_target` helper — from
     *repo_root* when supplied, else the smell file's git top-level — and
-    passed as ``--worklog-dir``. Unresolved ownership falls back safely to the
-    current repository's store with a warning, never a foreign store.
+    passed as ``--worklog-dir``. An item is created in the repository whose
+    code its acceptance criteria will change (``discovered-from:<origin-id>``
+    marks cross-repository discovery; see ``docs/dev/work-item-ownership.md``).
+    Unresolved ownership falls back safely to the current repository's store
+    with a warning, never a foreign store.
 
     Args:
         smell: A smell finding dict.

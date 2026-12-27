@@ -314,6 +314,14 @@ pre-push hook enforces it alongside the startup thresholds.
 > [`docs/dev/implement-skill-reference.md`](implement-skill-reference.md#cross-repo-delivery-checkout-and-code-root-resolution).
 > Conscious, recorded revision — the ratchet stays.
 
+> **Creation-site ownership guidance brief note (2026-12-27,
+> SA-0MXBZU32J007FMOA):** the implement brief's discovered-work bullet now
+> requires ownership resolution before creating an item (rule, `discovered-from`,
+> helper link and `--parent` inheritance); the procedure stays in
+> [`docs/dev/work-item-ownership.md`](work-item-ownership.md). That added 268 B
+> (`skill_implement_md` `20890` → `21158`, a component excluded from `total`).
+> Conscious, recorded revision — the ratchet stays.
+
 **Before/after composition of a cold implement turn** (chars/4 token
 estimate):
 

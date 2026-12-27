@@ -18045,9 +18045,12 @@ def _create_chore_item(runner: Runner, *, title: str, description: str,
     otherwise the owning store is resolved through the shared
     :func:`shared.work_item_ownership.resolve_creation_target` helper from
     the audited project's *owning_path* (so a sibling project's audit files
-    the chore in that project's store) and passed as ``--worklog-dir``.
-    Unresolved ownership falls back safely to the current repository's store
-    with a warning.
+    the chore in that project's store) and passed as ``--worklog-dir``. An
+    item is created in the repository whose code its acceptance criteria will
+    change (a child created under ``--parent`` inherits the parent item's
+    repository; ``discovered-from:<origin-id>`` records cross-repository
+    provenance; see ``docs/dev/work-item-ownership.md``). Unresolved ownership
+    falls back safely to the current repository's store with a warning.
 
     Dispatches through ``_run_wl`` so ``--worklog-dir`` resolves via
     ``_resolve_worklog_flags`` (explicit dir / prefix-to-sibling — sibling

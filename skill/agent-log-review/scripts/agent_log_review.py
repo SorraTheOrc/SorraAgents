@@ -1444,9 +1444,12 @@ def file_recommendations(
     Ownership: the owning worklog store is resolved through the shared
     :func:`shared.work_item_ownership.resolve_creation_target` helper. Because
     every child is created under ``--parent parent_id``, it inherits the
-    parent item's repository; unresolved ownership falls back safely to the
-    current repository's store with a warning. The resolved store is passed
-    as ``--worklog-dir`` on every ``wl`` command.
+    parent item's repository (see ``docs/dev/work-item-ownership.md``: an item
+    is created in the repository whose code its acceptance criteria will
+    change); unresolved ownership falls back safely to the current
+    repository's store with a warning. The resolved store is passed as
+    ``--worklog-dir`` on every ``wl`` command; `discovered-from:<origin-id>`
+    records cross-repository provenance.
 
     Ordering (idempotent, conservative):
 

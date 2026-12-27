@@ -53,6 +53,17 @@ Full detail: [refactor-skill-reference](../../docs/dev/refactor-skill-reference.
 
 `wl sync --if-idle` runs first via the shared `worklog_sync` helper: **lock-aware** (another sync in progress → skip, exit 0), **non-fatal** (offline, unborn-HEAD, author-gate or lock-contention failures log a warning and continue; exit-code semantics unchanged), skipped gracefully when no `.worklog` context resolves. Pass `--no-sync` to skip (offline or deterministic runs).
 
+**Ownership:** every filed work item is created in the repository [whose code
+its acceptance criteria will change](../../docs/dev/work-item-ownership.md) —
+never blindly in the cwd store. Work-item creation resolves the owning store
+through the shared [`resolve_creation_target`](../shared/work_item_ownership.py)
+helper (from the finding's repository root or owning file path) and passes
+`--worklog-dir`; unresolved ownership falls back to the current repository's
+store with a warning. A child created under `--parent` inherits the parent
+item's repository, and an item discovered in another repository's work records
+`discovered-from:<origin-id>`. Procedure:
+[work-item-ownership.md](../../docs/dev/work-item-ownership.md).
+
 ## When To Use
 
 - Post-implementation quality check in the implement workflow.

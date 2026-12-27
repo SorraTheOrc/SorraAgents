@@ -26,6 +26,32 @@ that will satisfy them.
 item — it names the item whose work surfaced the new one, so a producer
 reading the target repository's backlog can trace why the item exists.
 
+## Creation-site guidance
+
+Every agent-driven creation site states the ownership rule and links this
+reference plus the shared helper — the procedure is stated once here, not
+restated in each skill:
+
+- [implement](../../skill/implement/SKILL.md) — discovered work (also
+  `discovered-from:<work-item-id>`).
+- [intake](../../skill/intake/SKILL.md) — new-item creation (also
+  `discovered-from:<origin-id>`).
+- [plan](../../skill/plan/SKILL.md) — child creation; a child created under
+  `--parent` inherits the parent item's repository.
+- [triage](../../skill/triage/SKILL.md) — owning-store resolution before creating.
+- [agent-log-review](../../skill/agent-log-review/SKILL.md) — recommendations file
+  against the analysed project's owning repository.
+- [refactor](../../skill/refactor/SKILL.md) — owning-store resolution for smell
+  items.
+- [audit](../../skill/audit/SKILL.md) — created chores and `discovered-from` gap
+  items target the audited project's owning repository.
+
+Each site resolves the owning store through
+[`skill/shared/work_item_ownership.py`](../../skill/shared/work_item_ownership.py)
+and passes it as `--worklog-dir`; unresolved ownership falls back to the
+current repository's store with a warning (see
+[Safe-fallback policy](#safe-fallback-policy)).
+
 ## Ownership resolution (source of truth)
 
 The shared ownership-resolution helper
