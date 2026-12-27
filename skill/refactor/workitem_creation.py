@@ -481,18 +481,75 @@ def build_repeat_comment(
     return f"Refactor-Repeat: {code} in {path}"
 
 
-def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
-    """Check if a source file already has a REFACTOR comment for a smell type.
+def _non_terminal_refactor_ids() -> set[str] | None:
+    """Return IDs of non-terminal items carrying a refactor identity marker.
 
-    Prevents duplicate work items for the same code smell.
+    One batched ``wl list "Refactor-Finding-Key:" --json`` call (the same
+    contract as Guard 3's ``_find_existing_worklog_item``) resolves the
+    lifecycle of every REFACTOR marker referenced in a source file, avoiding
+    one ``wl show`` per marker (SA-0MXCBATQ60052WAA AC3).
+
+    Returns:
+        The set of non-terminal work item IDs, or ``None`` when the lookup
+        itself fails so callers can fail open (file the smell) instead of
+        suppressing it.
+    """
+    if not shutil.which("wl"):
+        return None
+
+    try:
+        result = subprocess.run(  # noqa: PLW1510
+            ["wl", "list", FINDING_KEY_MARKER, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    try:
+        data = json.loads(result.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+    work_items = data.get("workItems", data.get("data", []))
+    if not isinstance(work_items, list):
+        return None
+
+    live_ids: set[str] = set()
+    for item in work_items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "") or "").strip().lower()
+        if status in FINDING_KEY_TERMINAL_STATUSES:
+            continue
+        item_id = str(item.get("id", "") or "").strip()
+        if item_id:
+            live_ids.add(item_id)
+    return live_ids
+
+
+def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
+    """Check for a live REFACTOR comment tracking a smell type.
+
+    A ``REFACTOR-<id>`` marker only suppresses a new work item while the
+    referenced work item is non-terminal. Markers pointing at completed,
+    deleted or unknown items no longer track a live smell and return
+    ``False`` so the smell is filed again (SA-0MXCBATQ60052WAA AC1/AC2).
+    The lifecycle of every referenced ID is resolved with one batched
+    ``wl list`` call; when that lookup fails the check fails open
+    (returns ``False`` — file the smell, AC4).
 
     Args:
         file_path: Path to the source file to check.
         smell_type: The smell type to look for (e.g. ``"security"``).
 
     Returns:
-        ``True`` if a REFACTOR comment with the given smell type exists,
-        ``False`` otherwise.
+        ``True`` only if a REFACTOR comment with the given smell type points
+        to a non-terminal work item, ``False`` otherwise.
     """
     if not os.path.isfile(file_path):
         return False
@@ -506,13 +563,19 @@ def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
     if not content.strip():
         return False
 
-    # Check for REFACTOR comments matching the smell type
-    for match in REFACTOR_COMMENT_PATTERN.finditer(content):
-        matched_smell_type = match.group(2).strip().lower()
-        if matched_smell_type == smell_type.lower():
-            return True
+    # Collect the work item IDs of matching REFACTOR comments (group(1)).
+    marker_ids = [
+        match.group(1).strip()
+        for match in REFACTOR_COMMENT_PATTERN.finditer(content)
+        if match.group(2).strip().lower() == smell_type.lower()
+    ]
+    if not marker_ids:
+        return False
 
-    return False
+    live_ids = _non_terminal_refactor_ids()
+    if not live_ids:
+        return False
+    return any(marker_id in live_ids for marker_id in marker_ids)
 
 
 # Prefix (relative to the repository root) denoting ephemeral implement

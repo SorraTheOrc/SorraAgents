@@ -239,7 +239,16 @@ Refactor-Affected-Lines: <n>, <m>
 
 ### Duplicate prevention
 
-Before creating an item the skill makes **one** lookup:
+Two guards run before an item is created. The source-file `REFACTOR-<id>`
+comment guard suppresses a smell only while a comment matching its smell type
+points at a **non-terminal** work item: it extracts the work item ID from
+each matching marker (`group(1)`) and resolves their lifecycle with a single
+batched `wl list "Refactor-Finding-Key:" --json` call. Markers pointing at
+`completed`, `deleted` or unknown items no longer suppress a live smell, and
+a failed lookup fails open (the smell is filed).
+
+For the worklog identity guard, before creating an item the skill makes
+**one** lookup:
 
 ```bash
 wl list "Refactor-Finding-Key:" --json

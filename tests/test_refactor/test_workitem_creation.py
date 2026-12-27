@@ -556,8 +556,10 @@ class TestWorklogCLIIntegration:
 class TestDuplicatePrevention:
     """Duplicate work item prevention via code comment detection."""
 
-    def test_detects_existing_refactor_comment(self, temp_dir: Path):
-        """Detects an existing REFACTOR comment in a source file."""
+    def test_detects_existing_refactor_comment(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """Detects a REFACTOR comment pointing to a live work item."""
         file_path = temp_dir / "src" / "example.py"
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(
@@ -569,6 +571,16 @@ class TestDuplicatePrevention:
             "\n"
             'API_KEY = "sk-12345"\n'
         )
+
+        live_list = json.dumps({
+            "success": True,
+            "workItems": [{"id": "SA-0MOCK9999", "status": "open"}],
+        })
+        responses = {FINDING_KEY_LIST_CMD: _cp(stdout=live_list)}
+        monkeypatch.setattr(
+            subprocess, "run", _make_fake_subprocess_run(responses)
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
 
         from refactor.workitem_creation import has_existing_smell_comment
 
@@ -632,6 +644,16 @@ class TestDuplicatePrevention:
         from refactor.workitem_creation import (
             create_smell_work_item,
         )
+
+        live_list = json.dumps({
+            "success": True,
+            "workItems": [{"id": "SA-0MOCK9999", "status": "open"}],
+        })
+        responses = {FINDING_KEY_LIST_CMD: _cp(stdout=live_list)}
+        monkeypatch.setattr(
+            subprocess, "run", _make_fake_subprocess_run(responses)
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
 
         # Override the file path in the smell to match our temp file
         smell = dict(sample_smell_critical)
@@ -697,6 +719,357 @@ class TestDuplicatePrevention:
         assert (
             has_existing_smell_comment(str(file_path), "security") is False
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests: Lifecycle-aware REFACTOR comment guard (SA-0MXCBATQ60052WAA)
+# ---------------------------------------------------------------------------
+
+
+class TestLifecycleAwareSmellCommentGuard:
+    """Guard 2 only suppresses a smell while its marker points at a live item."""
+
+    @staticmethod
+    def _write_marker_file(temp_dir: Path, body: str) -> Path:
+        file_path = temp_dir / "src" / "example.py"
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(body)
+        return file_path
+
+    @staticmethod
+    def _marker_block(item_id: str, smell: str) -> str:
+        return (
+            f"# <!-- REFACTOR-{item_id}\n"
+            f"# smell: {smell}\n"
+            "# description: A code smell\n"
+            "# -->\n"
+        )
+
+    @staticmethod
+    def _mock_list(monkeypatch, work_items: list[dict[str, Any]]) -> None:
+        payload = json.dumps({"success": True, "workItems": work_items})
+        responses = {FINDING_KEY_LIST_CMD: _cp(stdout=payload)}
+        monkeypatch.setattr(
+            subprocess, "run", _make_fake_subprocess_run(responses)
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+    @pytest.mark.parametrize("status", ["open", "in-progress"])
+    def test_live_marker_suppresses_smell(
+        self, monkeypatch, temp_dir: Path, status: str
+    ):
+        """AC1: a matching marker pointing at a live item returns True."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+        self._mock_list(
+            monkeypatch, [{"id": "SA-0LIVEXX", "status": status}]
+        )
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is True
+
+    @pytest.mark.parametrize("status", ["completed", "deleted"])
+    def test_terminal_marker_does_not_suppress_smell(
+        self, monkeypatch, temp_dir: Path, status: str
+    ):
+        """AC2: a marker pointing at a completed/deleted item returns False."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0GONEX", "security")
+        )
+        self._mock_list(
+            monkeypatch, [{"id": "SA-0GONEX", "status": status}]
+        )
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    def test_unknown_marker_id_does_not_suppress_smell(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC2: a marker whose ID resolves to no item returns False."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0MISSING", "security")
+        )
+        self._mock_list(monkeypatch, [])
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    def test_mixed_markers_suppress_when_any_marker_is_live(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """Mixed markers: one terminal + one live still suppresses the file."""
+        file_path = self._write_marker_file(
+            temp_dir,
+            self._marker_block("SA-0DONEXX", "security")
+            + self._marker_block("SA-0OPENXX", "security"),
+        )
+        self._mock_list(
+            monkeypatch,
+            [
+                {"id": "SA-0DONEXX", "status": "completed"},
+                {"id": "SA-0OPENXX", "status": "open"},
+            ],
+        )
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is True
+
+    def test_mixed_smell_types_only_match_requested_type(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """Mixed markers with different smell types are matched individually."""
+        file_path = self._write_marker_file(
+            temp_dir,
+            self._marker_block("SA-0DONEXX", "security")
+            + self._marker_block("SA-0OPENXX", "complex_function"),
+        )
+        self._mock_list(
+            monkeypatch,
+            [
+                {"id": "SA-0DONEXX", "status": "completed"},
+                {"id": "SA-0OPENXX", "status": "open"},
+            ],
+        )
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+        assert (
+            has_existing_smell_comment(str(file_path), "complex_function")
+            is True
+        )
+
+    def test_lifecycle_check_is_one_batched_wl_list_call(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC3: several markers resolve with one wl list, never wl show."""
+        file_path = self._write_marker_file(
+            temp_dir,
+            self._marker_block("SA-0ONEXXX", "security")
+            + self._marker_block("SA-0TWOXXX", "security")
+            + self._marker_block("SA-0THREEXX", "security"),
+        )
+        payload = json.dumps({
+            "success": True,
+            "workItems": [{"id": "SA-0TWOXXX", "status": "open"}],
+        })
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            argv = list(cmd)
+            commands.append(argv)
+            return _cp(stdout=payload)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is True
+        assert commands == [["wl", "list", "Refactor-Finding-Key:", "--json"]]
+        assert not any("show" in cmd for cmd in commands)
+
+    def test_lookup_nonzero_exit_fails_open(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC4: a failed wl list returns False so the smell is filed."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **k: _cp(returncode=1, stderr="wl failed"),
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    def test_lookup_invalid_json_fails_open(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC4: unparseable wl list output returns False."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **k: _cp(returncode=0, stdout="not json {{{"),
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    def test_lookup_exception_fails_open(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC4: a subprocess failure returns False."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("wl disappeared")
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    def test_missing_wl_binary_fails_open(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC4: when wl is unavailable the check fails open."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+        monkeypatch.setattr("shutil.which", lambda _name: None)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **k: pytest.fail("wl must not be invoked"),
+        )
+
+        from refactor.workitem_creation import has_existing_smell_comment
+
+        assert has_existing_smell_comment(str(file_path), "security") is False
+
+    @staticmethod
+    def _smell(file_path: Path) -> dict[str, Any]:
+        return {
+            "file": str(file_path),
+            "line": 42,
+            "severity": "medium",
+            "message": "Hardcoded API key",
+            "source": "linter",
+            "smell_type": "security",
+            "code": "S105",
+        }
+
+    @staticmethod
+    def _stateful_wl(
+        items: list[dict[str, Any]],
+    ) -> tuple[Any, list[list[str]]]:
+        """Fake wl runner whose list reflects items created during the test."""
+        created: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            argv = list(cmd)
+            if argv[:2] == ["wl", "list"]:
+                return _cp(
+                    stdout=json.dumps(
+                        {"success": True, "workItems": list(items)}
+                    )
+                )
+            if argv[:2] == ["wl", "create"]:
+                created.append(argv)
+                title = argv[argv.index("--title") + 1]
+                description = argv[argv.index("--description") + 1]
+                items.append({
+                    "id": "SA-0NEWXX",
+                    "title": title,
+                    "description": description,
+                    "status": "open",
+                })
+                return _cp(
+                    stdout=json.dumps(
+                        {"success": True, "workItem": {"id": "SA-0NEWXX"}}
+                    )
+                )
+            raise FileNotFoundError(" ".join(argv))
+
+        return fake_run, created
+
+    @pytest.mark.parametrize(
+        "initial_items",
+        [
+            pytest.param(
+                [{"id": "SA-0GONEX", "status": "completed"}],
+                id="completed-item",
+            ),
+            pytest.param(
+                [{"id": "SA-0GONEX", "status": "deleted"}],
+                id="deleted-item",
+            ),
+            pytest.param([], id="missing-id"),
+        ],
+    )
+    def test_terminal_or_unknown_marker_files_new_item(
+        self, monkeypatch, temp_dir: Path, initial_items: list[dict[str, Any]]
+    ):
+        """AC2/AC5: a stale marker no longer blocks filing the smell."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0GONEX", "security")
+        )
+        items = list(initial_items)
+        fake_run, created = self._stateful_wl(items)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import create_smell_work_item
+
+        result = create_smell_work_item(
+            self._smell(file_path), repo_root=str(temp_dir)
+        )
+
+        assert result == "SA-0NEWXX"
+        assert len(created) == 1
+
+    def test_live_marker_suppresses_item_creation(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC1/AC5: a marker pointing at an open item blocks filing."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0LIVEXX", "security")
+        )
+        items = [{"id": "SA-0LIVEXX", "status": "open"}]
+        fake_run, created = self._stateful_wl(items)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import create_smell_work_item
+
+        result = create_smell_work_item(
+            self._smell(file_path), repo_root=str(temp_dir)
+        )
+
+        assert result is None
+        assert not created
+
+    def test_rerunning_scan_files_stale_marker_smell_once(
+        self, monkeypatch, temp_dir: Path
+    ):
+        """AC6: a second scan finds the newly filed item and creates nothing."""
+        file_path = self._write_marker_file(
+            temp_dir, self._marker_block("SA-0GONEX", "security")
+        )
+        items = [{"id": "SA-0GONEX", "status": "completed"}]
+        fake_run, created = self._stateful_wl(items)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
+
+        from refactor.workitem_creation import create_smell_work_item
+
+        smell = self._smell(file_path)
+        first = create_smell_work_item(smell, repo_root=str(temp_dir))
+        second = create_smell_work_item(smell, repo_root=str(temp_dir))
+
+        assert first == "SA-0NEWXX"
+        assert second is None
+        assert len(created) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1059,12 +1432,16 @@ class TestBatchWorkItemCreation:
             },
         })
 
-        empty_list = '{"success":true,"workItems":[]}'
+        live_list = json.dumps({
+            "success": True,
+            "workItems": [{"id": "SA-0MOCK9999", "status": "open"}],
+        })
         responses = {
-            FINDING_KEY_LIST_CMD: _cp(stdout=empty_list),
+            FINDING_KEY_LIST_CMD: _cp(stdout=live_list),
             expected_create_cmd: _cp(stdout=mock_json),
         }
         monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_run(responses))
+        monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/wl")
 
         results = create_smell_work_items([smell_with_dup, smell_clean])
         # Only the non-duplicate smell should be attempted
