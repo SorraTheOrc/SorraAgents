@@ -16,3 +16,16 @@ select = ["E4", "E7", "E9", "F"]
 
 [lint.isort]
 known-first-party = ["shared", "skill", "scripts", "code_review", "tests"]
+
+# Test-module E402 exemption (producer decision, SA-0MY4F94HH008NMZI Option A).
+#
+# Test modules compute REPO_ROOT / _SKILLS_ROOT and re-insert them onto
+# sys.path before importing first-party packages. The bootstrap must run before
+# the imports, so E402 there is structural noise rather than a defect
+# (SA-0MTJQB2MA008HMO6). This deliberately relaxes the "no sweeping rule
+# ignores" constraint from SA-0MY3W8HZT006U9QQ, but keeps the exemption scoped
+# to test modules: production-code E402 findings stay visible under
+# `ruff check --select E402 skill/`.
+[lint.per-file-ignores]
+"skill/*/tests/*.py" = ["E402"]
+"tests/*.py" = ["E402"]

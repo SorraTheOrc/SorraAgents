@@ -2306,7 +2306,12 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    `per-file-ignores`-only config (from the remediation loop) still receives
    the fallback. This repository commits a root `ruff.toml` with that curated
    selection and `[lint.isort] known-first-party`, so the non-isolated scan
-   reads it directly. The generated `Audit-Verification-Command` keeps
+   reads it directly. `ruff.toml` also carries a test-scoped
+   `[lint.per-file-ignores]` E402 exemption (`skill/*/tests/*.py`,
+   `tests/*.py`) — the producer-approved relaxation for the test `sys.path`
+   bootstrap (`SA-0MY4F94HH008NMZI`, Option A), deliberately narrower than the
+   SA-0MY3W8HZT006U9QQ "no sweeping rule ignores" constraint so production
+   E402 findings stay visible. The generated `Audit-Verification-Command` keeps
    `--isolated` (used by `reverify` to reproduce a diagnostic independent of
    config) — only the non-isolated scan changes here.
 

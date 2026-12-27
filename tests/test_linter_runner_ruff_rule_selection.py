@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -42,6 +43,25 @@ EXPECTED_FALLBACK_SELECT = "E4,E7,E9,F"
 
 #: First-party packages the root config must classify for isort.
 REQUIRED_FIRST_PARTY = ("shared", "skill", "scripts", "code_review", "tests")
+
+#: Producer-approved E402 relaxation (SA-0MY4F94HH008NMZI, Option A): test
+#: modules run a ``sys.path`` bootstrap before their first-party imports, so the
+#: ordering is structural. The per-file ignore must stay confined to test
+#: modules so production-code E402 findings remain visible.
+EXPECTED_E402_IGNORE_PATTERNS = ("skill/*/tests/*.py", "tests/*.py")
+
+#: A bootstrap shape ruff's E402 flags under ``--isolated``.
+E402_BOOTSTRAP_SOURCE = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "\n"
+    "REPO_ROOT = Path(__file__).resolve().parents[1]\n"
+    "if str(REPO_ROOT) in sys.path:\n"
+    "    sys.path.remove(str(REPO_ROOT))\n"
+    "sys.path.insert(0, str(REPO_ROOT))\n"
+    "\n"
+    "import json\n"
+)
 
 
 def _mock_result(returncode: int = 0, stdout: str = "[]", stderr: str = ""):
@@ -215,3 +235,81 @@ class TestCommittedRepoRuffConfig:
         known = data.get("lint", {}).get("isort", {}).get("known-first-party", [])
         missing = [pkg for pkg in REQUIRED_FIRST_PARTY if pkg not in known]
         assert not missing, f"known-first-party missing: {missing}"
+
+
+class TestTestBootstrapE402PerFileIgnore:
+    """SA-0MY4F94HH008NMZI — E402 exemption scoped to test modules only."""
+
+    def test_e402_per_file_ignore_is_scoped_to_test_modules_only(self):
+        config_path = REPO_ROOT / "ruff.toml"
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        ignores = data.get("lint", {}).get("per-file-ignores", {})
+        e402_patterns = {
+            pattern for pattern, rules in ignores.items() if "E402" in rules
+        }
+        assert e402_patterns == set(EXPECTED_E402_IGNORE_PATTERNS), (
+            "E402 per-file-ignores must stay confined to the test-bootstrap "
+            f"patterns {sorted(EXPECTED_E402_IGNORE_PATTERNS)}; got "
+            f"{sorted(e402_patterns)}"
+        )
+
+    def test_config_suppresses_e402_in_test_modules_but_not_production(
+        self, tmp_path
+    ):
+        ruff = shutil.which("ruff")
+        if ruff is None:
+            pytest.skip("ruff is not installed")
+        shutil.copy(REPO_ROOT / "ruff.toml", tmp_path / "ruff.toml")
+        for relative in (
+            "tests/test_sample.py",
+            "skill/demo/tests/test_sample.py",
+            "skill/demo/scripts/run.py",
+        ):
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(E402_BOOTSTRAP_SOURCE, encoding="utf-8")
+        result = subprocess.run(
+            [ruff, "check", "--select", "E402", "--output-format", "concise", "."],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        reported = {
+            line.split(":", 1)[0]
+            for line in result.stdout.splitlines()
+            if ": E402 " in line
+        }
+        assert "skill/demo/scripts/run.py" in reported, (
+            f"production E402 must stay visible; got {sorted(reported)}"
+        )
+        assert not any("tests/" in path for path in reported), (
+            f"test-bootstrap E402 must be suppressed; got {sorted(reported)}"
+        )
+
+    def test_repo_has_no_e402_findings_in_test_modules(self):
+        ruff = shutil.which("ruff")
+        if ruff is None:
+            pytest.skip("ruff is not installed")
+        result = subprocess.run(
+            [ruff, "check", "--select", "E402", "--output-format", "concise", "."],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        test_findings = [
+            line
+            for line in result.stdout.splitlines()
+            if ": E402 " in line
+            and (
+                line.startswith("tests/")
+                or "/tests/" in line.split(":", 1)[0]
+            )
+        ]
+        assert not test_findings, (
+            "test modules must have zero E402 findings under the committed "
+            f"ruff.toml; got {test_findings[:5]}"
+        )
