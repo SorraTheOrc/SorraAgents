@@ -6306,6 +6306,93 @@ def _build_churn_baseline(cwd: str) -> dict[str, Any]:
     }
 
 
+def _session_change_baseline(cwd: str) -> dict[str, Any]:
+    """Snapshot the session-authored change set before the refactor step.
+
+    Taken immediately before :func:`run_refactor` so the refactor step's effect
+    on the session's own uncommitted work can be observed afterwards
+    (SA-0MXAHB7AE002Z12X AC1/AC2). Tracked dirty paths come from
+    :func:`_tracked_dirty_paths` and untracked files from
+    :func:`_worktree_change_set_paths`; every path carries its
+    :func:`_path_state_token` content fingerprint. The ``.worklog/``
+    bookkeeping surface stays excluded.
+
+    Args:
+        cwd: Worktree root.
+
+    Returns:
+        An opaque ``dict`` (``gitlinks``, ``dirty_paths``, ``untracked_paths``)
+        meant to be passed back to :func:`_detect_refactor_reverts`.
+    """
+    gitlinks = _head_gitlinks(cwd)
+    known = {**_index_gitlinks(cwd), **gitlinks}
+    dirty = sorted(_tracked_dirty_paths(cwd))
+    ls_files = _run_git_plumbing(cwd, ["ls-files", "-z"])
+    tracked = (
+        {p for p in ls_files.stdout.split("\0") if p}
+        if ls_files.returncode == 0
+        else set()
+    )
+    change_set = _worktree_change_set_paths(cwd, DEFAULT_PARENT_BRANCH) or []
+    untracked = sorted(
+        path
+        for path in change_set
+        if path not in tracked
+        and not path.startswith(CHURN_EXEMPT_PREFIX)
+        and (Path(cwd) / path).exists()
+    )
+    return {
+        "gitlinks": gitlinks,
+        "dirty_paths": {
+            path: _path_state_token(cwd, path, known) for path in dirty
+        },
+        "untracked_paths": {
+            path: _path_state_token(cwd, path, known) for path in untracked
+        },
+    }
+
+
+def _detect_refactor_reverts(
+    baseline: dict[str, Any], cwd: str
+) -> dict[str, list[str]]:
+    """Compare a pre-refactor snapshot with the post-refactor worktree.
+
+    Args:
+        baseline: The :func:`_session_change_baseline` taken before the
+            refactor step.
+        cwd: Worktree root.
+
+    Returns:
+        ``{"reverted_paths", "changed_paths", "removed_untracked"}`` where
+        ``reverted_paths`` are tracked paths dirty before and clean/
+        ``HEAD`` after, ``changed_paths`` are tracked paths still dirty whose
+        content token changed, and ``removed_untracked`` are untracked session
+        files that no longer exist.
+    """
+    before_tracked = baseline.get("dirty_paths") or {}
+    before_untracked = baseline.get("untracked_paths") or {}
+    known = {
+        **_index_gitlinks(cwd),
+        **dict(baseline.get("gitlinks") or {}),
+    }
+    after = _tracked_dirty_paths(cwd)
+    reverted = sorted(p for p in before_tracked if p not in after)
+    changed = sorted(
+        p
+        for p in before_tracked
+        if p in after
+        and before_tracked[p] != _path_state_token(cwd, p, known)
+    )
+    removed_untracked = sorted(
+        p for p in before_untracked if not (Path(cwd) / p).exists()
+    )
+    return {
+        "reverted_paths": reverted,
+        "changed_paths": changed,
+        "removed_untracked": removed_untracked,
+    }
+
+
 def _composed_engine_state(
     cwd: str, commit_tree: str | None = None
 ) -> dict[str, Any]:
@@ -18580,9 +18667,22 @@ def _phase_finish_locked(
         Dict with result information.
     """
     # ── Step 1: Refactor step ──────────────────────────────────────
+    refactor_reverted_paths: list[str] = []
     if not no_refactor:
         LOG.info("Running refactor step...")
+        refactor_baseline = _session_change_baseline(worktree_path)
         refactor_result = run_refactor(work_item_id, worktree_path)
+        refactor_result = dict(refactor_result)
+        reverts = _detect_refactor_reverts(refactor_baseline, worktree_path)
+        refactor_result.update(reverts)
+        refactor_reverted_paths = sorted(
+            set(reverts["reverted_paths"]) | set(reverts["removed_untracked"])
+        )
+        if refactor_reverted_paths:
+            LOG.warning(
+                "Refactor step modified or reverted session-authored paths: %s",
+                ", ".join(refactor_reverted_paths),
+            )
         report["steps"]["refactor"] = refactor_result
         if not refactor_result["success"]:
             # Report-only guard verify (SA-0MVXVBYXI000QMXM): refactor
@@ -19260,6 +19360,20 @@ def _phase_finish_locked(
                     # commit is attributable to this item — never the false
                     # "nothing was committed or pushed" (an unattributable
                     # commit may exist here).
+                    # AC3 (SA-0MXAHB7AE002Z12X): when the refactor step
+                    # reverted or removed session-authored paths, name them in
+                    # the report, the refusal message and the work log comment
+                    # so the revert is never silent.
+                    revert_note = ""
+                    if refactor_reverted_paths:
+                        revert_note = (
+                            "\n- Refactor step reverted/removed session "
+                            "paths: "
+                            + ", ".join(refactor_reverted_paths)
+                        )
+                        report["steps"]["commit"][
+                            "refactor_reverted_paths"
+                        ] = list(refactor_reverted_paths)
                     msg = (
                         f"Finish refused: no commit attributable to "
                         f"{work_item_id} exists (the worktree is clean and "
@@ -19271,7 +19385,8 @@ def _phase_finish_locked(
                         f"- Commit: none attributable to this item — nothing "
                         f"was pushed by this run.\n"
                         f"- No terminal transition was written; the item stays "
-                        f"in its prior state (released to open).\n"
+                        f"in its prior state (released to open)."
+                        f"{revert_note}\n"
                         f"If this item genuinely needs no code change (evidence "
                         f"lives elsewhere), finalise it deliberately with:\n"
                         f"  python3 skill/implement/scripts/implement.py finish "
@@ -19291,7 +19406,8 @@ def _phase_finish_locked(
                         "- Commit: none attributable to this item — "
                         "nothing was pushed by this run.\n"
                         "- No terminal transition was written; the item "
-                        "is released to open.\n"
+                        "is released to open."
+                        f"{revert_note}\n"
                         "If the item genuinely needs no code change, "
                         "finalise it deliberately with:\n"
                         "  python3 skill/implement/scripts/implement.py "

@@ -2521,6 +2521,34 @@ surface (`.worklog/` — `wl` comments, status and cache writes are never
 composition, so a concurrent bookkeeping write is never mistaken for build
 churn and restored).
 
+#### Refactor-revert report (SA-0MXAHB7AE002Z12X)
+
+The optional refactor step runs before the build and stays **advisory**
+(report-only): its `success` semantics are unchanged and no new abort source
+is introduced. To make a reverted change visible rather than silent, `finish`
+snapshots the session-authored change set immediately **before** the refactor
+step (`_session_change_baseline`) and compares it afterwards
+(`_detect_refactor_reverts`). The snapshot covers tracked dirty paths
+(`_tracked_dirty_paths`) plus untracked files from the change set
+(`_worktree_change_set_paths`), each fingerprinted with `_path_state_token`;
+`.worklog/` bookkeeping stays excluded.
+
+Report shape (`report["steps"]["refactor"]`, alongside the refactor step's own
+`success`/`report` payload):
+
+| Key | Meaning |
+| --- | --- |
+| `reverted_paths` | Tracked paths dirty before the refactor step and clean/`HEAD` after it (restored or reverted). |
+| `changed_paths` | Tracked paths still dirty whose content token changed (modified, not reverted). |
+| `removed_untracked` | Untracked session files the refactor step deleted. |
+
+When the commit gate would otherwise refuse `no_commit_no_signal` and the
+refactor step reverted or removed session-authored paths, those paths are
+named in `report["steps"]["commit"]["refactor_reverted_paths"]`, in the
+refusal message and in the work log refusal comment (a
+`- Refactor step reverted/removed session paths: <paths>` line), so the
+revert is never silent.
+
 #### The composed engine SHA in every verdict (SA-0MVZE164P0048306 AC4)
 
 `_composed_engine_state()` resolves, for every gitlink recorded by the tree
@@ -3088,6 +3116,13 @@ attributable to the item (SA-0MW98UNVB0085LFA AC1):
 | clean tree, no commit | `--verification-only` **or** `verification_only` in the state file | Verification-only finalisation: no-op push, terminal write; report and completion comment say “no changes / no commit” and never name a hash |
 | clean tree, no new commit, an **attributable commit already on `origin/<parent_branch>`** whose tree carries a green tree-keyed full-suite verdict | — | **Post-rebase convergence** (`already_pushed_rebase_recovery`, WL-0MXWTSNRC000TWB6): the published commit is named in the report and completion comment, the push step short-circuits `already_pushed` (no re-push) and the item is finalised |
 | clean tree, no commit, no attributable commit | neither | **Refused**: `success: false`, `steps.commit.reason = "no_commit_no_signal"`, no push, no terminal write, no completion comment; the item is released to `open` and the retained worktree is named with the exact opt-in |
+
+**Refactor-reverted paths in the refusal (SA-0MXAHB7AE002Z12X).** When the
+refactor step reverted or removed session-authored paths and the commit gate
+would otherwise refuse `no_commit_no_signal`, the refusal message and the work
+log comment name those paths (a `- Refactor step reverted/removed session
+paths: <paths>` line) and `report["steps"]["commit"]` carries
+`refactor_reverted_paths` — see the refactor-revert report section above.
 
 **Interrupted-push re-run (SA-0MW98UNVB0085LFA).** A finish interrupted during
 its push leaves a clean worktree whose commit already exists on the branch and
