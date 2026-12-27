@@ -994,6 +994,27 @@ def run_cmd(
     )
 
 
+# Environment bypass for the worklog post-checkout / post-merge hooks
+# (SA-0MX90WZKU008BIRT). Hooks still run from non-``core.hooksPath`` locations
+# when a wrapper ignores the env, so hygiene git commands also pass
+# ``-c core.hooksPath=/dev/null`` via :func:`_git_hooks_disabled_cmd`.
+_HOOK_BYPASS_ENV: dict[str, str] = {
+    "WORKLOG_SKIP_POST_PULL": "1",
+    "WORKLOG_SKIP_POST_CHECKOUT": "1",
+}
+
+
+def _git_hooks_disabled_cmd(args: list[str]) -> list[str]:
+    """Return a ``git`` invocation with hooks disabled for *args*.
+
+    Used only for finish's main-checkout hygiene steps (checkout / pull /
+    merge): a hanging ``post-checkout``/``post-merge`` worklog network sync
+    must never consume the step's budget. The dev-push ``git push`` is
+    deliberately excluded — its pre-push hook is the dev gate.
+    """
+    return ["git", "-c", "core.hooksPath=/dev/null", *args]
+
+
 def format_json_output(data: dict[str, Any]) -> str:
     """Format dict as pretty-printed JSON."""
     return json.dumps(data, indent=2, default=str)
@@ -11210,8 +11231,18 @@ def _restore_repo_state(repo_root: str) -> None:
     Args:
         repo_root: Path to the repo root.
     """
-    run_cmd(["git", "checkout", DEFAULT_PARENT_BRANCH], cwd=repo_root, check=False)
-    run_cmd(["git", "pull", "origin", DEFAULT_PARENT_BRANCH], cwd=repo_root, check=False)
+    run_cmd(
+        _git_hooks_disabled_cmd(["checkout", DEFAULT_PARENT_BRANCH]),
+        cwd=repo_root,
+        check=False,
+        env={**_HOOK_BYPASS_ENV},
+    )
+    run_cmd(
+        _git_hooks_disabled_cmd(["pull", "origin", DEFAULT_PARENT_BRANCH]),
+        cwd=repo_root,
+        check=False,
+        env={**_HOOK_BYPASS_ENV},
+    )
 
 
 def _ahead_behind_counts(
@@ -11440,9 +11471,10 @@ def _sync_parent_branch(
             return result
 
         merge_result = run_cmd(
-            ["git", "merge", "--ff-only", remote_parent_ref],
+            _git_hooks_disabled_cmd(["merge", "--ff-only", remote_parent_ref]),
             cwd=repo_root,
             check=False,
+            env={**_HOOK_BYPASS_ENV},
         )
         if merge_result.returncode != 0:
             result["method"] = "skipped"
@@ -12401,7 +12433,10 @@ def _fast_forward_local_dev_for_push(
     #    the worktree), never this checkout, so the fast-forward just keeps the
     #    main checkout current for the next worktree.
     checkout_result = run_cmd(
-        ["git", "checkout", parent_branch], cwd=repo_root, check=False
+        _git_hooks_disabled_cmd(["checkout", parent_branch]),
+        cwd=repo_root,
+        check=False,
+        env={**_HOOK_BYPASS_ENV},
     )
     if checkout_result.returncode != 0:
         return _refuse(
@@ -12440,7 +12475,10 @@ def _fast_forward_local_dev_for_push(
 
     # 3. Fast-forward local dev to origin/dev only (never rewrite history).
     merge_origin_result = run_cmd(
-        ["git", "merge", "--ff-only", remote_ref], cwd=repo_root, check=False
+        _git_hooks_disabled_cmd(["merge", "--ff-only", remote_ref]),
+        cwd=repo_root,
+        check=False,
+        env={**_HOOK_BYPASS_ENV},
     )
     if merge_origin_result.returncode != 0:
         return _refuse(
@@ -12456,9 +12494,10 @@ def _fast_forward_local_dev_for_push(
 
     # 4. Fast-forward local dev onto the finish commit.
     merge_commit_result = run_cmd(
-        ["git", "merge", "--ff-only", commit_hash],
+        _git_hooks_disabled_cmd(["merge", "--ff-only", commit_hash]),
         cwd=repo_root,
         check=False,
+        env={**_HOOK_BYPASS_ENV},
     )
     if merge_commit_result.returncode != 0:
         return _refuse(

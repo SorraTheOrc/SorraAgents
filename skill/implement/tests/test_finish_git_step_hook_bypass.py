@@ -1,15 +1,10 @@
 
-# <!-- REFACTOR-SA-0MY58JNB5008XTCD
-# smell: unused_import
-# severity: critical
-# description: Undefined name `sandbox_main`
-# -->
-
-# <!-- REFACTOR-SA-0MY58JLQ0009KTY6
+# <!-- REFACTOR-SA-0MY5PLRQY0081KO1
 # smell: formatting
 # severity: high
 # description: Module level import not at top of file
 # -->
+
 """Regression tests: finish's main-checkout git hygiene steps never run a
 ``post-checkout`` / ``post-merge`` hook.
 
@@ -35,10 +30,10 @@ The contract pinned here:
 * the hygiene still does its job: local ``dev`` really fast-forwards to
   ``origin/dev`` (a no-op-because-disabled regression fails that assertion).
 
-Both tests are ``xfail(strict=True)`` until the production fix (sibling
-item) lands: today the hanging hook consumes the whole injected budget and
-trips ``run_cmd``'s timeout, which is exactly the incident being pinned.
-When the fix lands the tests pass and the strict marker must be removed.
+Both tests were ``xfail(strict=True)`` until the production fix
+(SA-0MX9FOYP2003I05Z) landed: the hanging hook consumed the whole injected
+budget and tripped ``run_cmd``'s timeout, exactly the incident being pinned.
+With the fix in place they pass and the strict markers are removed.
 """
 
 from __future__ import annotations
@@ -78,13 +73,6 @@ _HOOK_BODY = """#!/bin/sh
 echo $$ >> "{marker}"
 exec sleep {sleep_seconds}
 """
-
-_XFAIL_REASON = (
-    "hook-bypass fix not yet implemented (sibling of SA-0MX90WZKU008BIRT): "
-    "the unconditional hanging hook consumes the whole budget and trips "
-    "run_cmd's timeout — the SA-0MX90WZKU008BIRT incident"
-)
-
 
 def _rev(cwd: Path, ref: str = "HEAD") -> str:
     return gs.run_git(cwd, ["rev-parse", ref], check=True).stdout.strip()
@@ -213,7 +201,6 @@ def capped_run_cmd():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_fast_forward_step_never_runs_hanging_checkout_hook(ff_sandbox, capped_run_cmd):
     """The ``git checkout dev`` hygiene step must not run the post-checkout hook.
 
@@ -230,7 +217,7 @@ def test_fast_forward_step_never_runs_hanging_checkout_hook(ff_sandbox, capped_r
     start = time.monotonic()
     try:
         result = implement._fast_forward_local_dev_for_push(
-            str(sandbox_main), ff_sandbox["remote_tip"], "dev"
+            str(ff_sandbox["main"]), ff_sandbox["remote_tip"], "dev"
         )
     except subprocess.TimeoutExpired:
         pytest.fail(
@@ -260,7 +247,6 @@ def test_fast_forward_step_never_runs_hanging_checkout_hook(ff_sandbox, capped_r
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_sync_parent_branch_never_runs_hanging_merge_hook(sync_sandbox, capped_run_cmd):
     """The ``git merge --ff-only`` parent sync must not run the post-merge hook.
 

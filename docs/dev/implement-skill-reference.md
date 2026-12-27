@@ -2953,6 +2953,38 @@ A push timeout never silently loses work:
 4. Status is reset to `open` (not abandoned).
 5. The agent or operator can push manually with the posted instruction.
 
+## Hook-free main-checkout hygiene (SA-0MX9FOYP2003I05Z)
+
+`finish`'s main-checkout git hygiene steps must never block on a worklog
+`post-checkout` / `post-merge` network sync. Incident SA-0MX90WZKU008BIRT:
+`_fast_forward_local_dev_for_push` ran `git checkout dev` in the main
+checkout; its `post-checkout` hook ran `wl sync`, which blocked in `git
+fetch` for >9 minutes and tripped `run_cmd`'s 300 s timeout. `_sync_parent_branch`
+(Step 8, `git merge --ff-only`) and the abort path's `_restore_repo_state`
+(`git checkout` / `git pull`) carried the same exposure.
+
+Contract:
+
+- **Hooks disabled at the git level.** Every main-checkout hygiene git call
+  (`_fast_forward_local_dev_for_push`'s `checkout` and both `merge --ff-only`
+  steps, `_sync_parent_branch`'s `merge --ff-only`, and `_restore_repo_state`'s
+  `checkout` / `pull`) is built with `_git_hooks_disabled_cmd(args)` —
+  `git -c core.hooksPath=/dev/null <args>` — so a hook is impossible to run,
+  even one that ignores any bypass variable.
+- **Bypass environment too.** The same calls pass
+  `env={**_HOOK_BYPASS_ENV}` (`WORKLOG_SKIP_POST_PULL=1`,
+  `WORKLOG_SKIP_POST_CHECKOUT=1`), neutralising a hook reached from a
+  non-`core.hooksPath` location.
+- **The push is explicitly excluded.** `git_push_to_dev` is unchanged: its
+  `pre-push` hook is the dev gate and must keep running.
+- **Refusal contract unchanged.** A failing checkout still returns
+  `checkout_failed`; a diverged fast-forward still returns `local_dev_diverged`
+  with its own `own_churn` attribution.
+- **Regression pin:** `skill/implement/tests/test_finish_git_step_hook_bypass.py`
+  installs unconditional hanging hooks (marker file + `exec sleep`) and proves
+  both steps finish well inside their budget, run no hook, and still
+  fast-forward local `dev`.
+
 ## Terminal-status read-back (no-op-push guarantee) (OSL-0MVME1PI5005WU58)
 
 `implement.py finish` must never report success while the main-checkout store
