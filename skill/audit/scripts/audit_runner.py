@@ -132,6 +132,7 @@ from scripts.failure_notice import FailureNotice
 from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 
 try:
+    from shared import job_progress
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
     from shared.headless_extensions import (
@@ -14507,6 +14508,9 @@ class _AuditContext:
     # the checkpoint store itself (SA-0MW2J7NGP006CIEG AC3).
     explicit_checkpoint_dir: str | None = None
     no_checkpoint: bool = False
+    # Best-effort progress publisher for the audit phases
+    # (SA-0MXN53U1Z002OB7Y); None when the wait/linkage env is absent.
+    progress: object | None = None
 
     # Resolved / gate-phase state (set by _phase_gate)
     owning_root: str | None = None
@@ -18462,6 +18466,129 @@ def _run_remediation_loop(
     return results
 
 
+#: Ordered progress step ids for the audit's long-running phases
+#: (SA-0MXN53U1Z002OB7Y).
+PROGRESS_STEP_CONTEXT = "context-build"
+PROGRESS_STEP_PHASE1 = "phase1-screening"
+PROGRESS_STEP_PHASE2 = "phase2-deep"
+PROGRESS_STEP_REPORT = "aggregate-synthesise"
+
+
+class _AuditProgressPublisher:
+    """Best-effort publisher of audit phase progress (SA-0MXN53U1Z002OB7Y).
+
+    Publishing is **off by default**: it is enabled only when the wait/linkage
+    environment carries both ``WORKLOG_JOB_ID`` and ``PI_SESSION_ID`` (the
+    same pair ``wait_for_job.py`` links on — see
+    ``shared.job_progress.linkage_from_env``), so a standalone audit run is
+    unaffected. Every call is wrapped: a publish failure (e.g. an unwritable
+    progress directory) never raises, never changes the verdict, and never
+    adds output to the audit report.
+    """
+
+    def __init__(self, job_id: str, session_id: str, module):
+        self.job_id = job_id
+        self.session_id = session_id
+        self._module = module
+        self._step_ids: tuple[str, ...] = ()
+        self._status: dict[str, str] = {}
+
+    @classmethod
+    def from_env(cls, module=None):
+        module = job_progress if module is None else module
+        if module is None:
+            return None
+        try:
+            linkage = module.linkage_from_env()
+        except Exception:  # noqa: BLE001 -- best-effort, never alters the audit
+            return None
+        if not linkage:
+            return None
+        return cls(linkage[0], linkage[1], module)
+
+    def _call(self, fn_name: str, *args, **kwargs):
+        try:
+            return getattr(self._module, fn_name)(*args, **kwargs)
+        except Exception:  # noqa: BLE001 -- best-effort, never alters the audit
+            return None
+
+    def start(self, steps: list[dict]) -> None:
+        self._step_ids = tuple(step["id"] for step in steps)
+        self._status = {step["id"]: step.get("status", "pending")
+                        for step in steps}
+        self._call(
+            "create", self.job_id, self.session_id,
+            message="audit running", steps=steps,
+        )
+
+    def mark(self, step_id: str, status: str) -> None:
+        self._status[step_id] = status
+        self._call(
+            "step", self.job_id, self.session_id, step_id, status=status,
+        )
+
+    def message(self, text: str) -> None:
+        self._call("update", self.job_id, self.session_id, message=text)
+
+    def finish(self, status: str = "completed", message: str | None = None) -> None:
+        if status != "completed":
+            for step_id in self._step_ids:
+                if self._status.get(step_id) != "done":
+                    self.mark(step_id, "failed")
+        self._call(
+            "complete", self.job_id, self.session_id,
+            status=status, message=message,
+        )
+
+
+def _audit_progress_steps(ctx: _AuditContext) -> list[dict]:
+    """Phase-to-step mapping with ETA provenance (AC1).
+
+    Phase 1 and Phase 2 use the runner's resolved per-call budgets (``job``
+    provenance); context build and report synthesis have no known budget and
+    are marked ``extrapolated``.
+    """
+    phase1_budget = _resolve_call_timeout(ctx.timeout, parent_screen=True)
+    phase2_budget = _resolve_call_timeout(ctx.timeout)
+    return [
+        {
+            "id": PROGRESS_STEP_CONTEXT,
+            "label": "Context build",
+            "status": "pending",
+            "eta_seconds": 60,
+            "eta_source": "extrapolated",
+        },
+        {
+            "id": PROGRESS_STEP_PHASE1,
+            "label": "Phase 1 child screening",
+            "status": "pending",
+            "eta_seconds": phase1_budget,
+            "eta_source": "job",
+        },
+        {
+            "id": PROGRESS_STEP_PHASE2,
+            "label": "Phase 2 deep review",
+            "status": "pending",
+            "eta_seconds": phase2_budget,
+            "eta_source": "job",
+        },
+        {
+            "id": PROGRESS_STEP_REPORT,
+            "label": "Aggregation / synthesis",
+            "status": "pending",
+            "eta_seconds": 60,
+            "eta_source": "extrapolated",
+        },
+    ]
+
+
+def _progress_mark(ctx: _AuditContext, step_id: str, status: str) -> None:
+    """Best-effort step transition for phases that receive the context."""
+    publisher = getattr(ctx, "progress", None)
+    if publisher is not None:
+        publisher.mark(step_id, status)
+
+
 def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
     """Phase 2 — fetch the item + children, capture the content fingerprint,
     run the scoped code-quality scan, and extract the acceptance criteria.
@@ -19585,6 +19712,8 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                 f"{PHASE_LABELS[PHASE_PHASE2]}",
                 file=sys.stderr,
             )
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "done")
             return None
         elif phase1_checkpointed:
             # Child screenings completed; only the Phase 2 segment remains.
@@ -20001,6 +20130,10 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                     "phase2_completed": phase2_completed,
                     "phase2_skip_note": phase2_skip_note,
                 })
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "running")
+            if ctx.progress is not None:
+                ctx.progress.message("audit: phase 2 deep review")
             _checkpoint_phase_start(checkpoint, PHASE_PHASE2)
 
             # ------------------------------------------------------------------
@@ -20116,6 +20249,10 @@ def _phase_children(ctx: _AuditContext) -> int | None:
             has_blocking_cq = bool(_effective_blocking_findings(
                 cq_findings, ctx.fp_screen_results
             ))
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "running")
+            if ctx.progress is not None:
+                ctx.progress.message("audit: phase 2 deep review")
             _checkpoint_phase_start(checkpoint, PHASE_PHASE2)
             pending_children: list[tuple[int, dict]] = []
             if not phase1_checkpointed:
@@ -20479,6 +20616,7 @@ def _phase_children(ctx: _AuditContext) -> int | None:
 
 
         # ------------------------------------------------------------------
+        _progress_mark(ctx, PROGRESS_STEP_PHASE2, "done")
         _checkpoint_phase_done(checkpoint, PHASE_PHASE2, {
             "ac_results": ac_results,
             "child_results": child_results,
@@ -22196,8 +22334,18 @@ def cmd_issue(issue_id: str, persist: bool = True,
         no_checkpoint=no_checkpoint,
         ship_triggered=ship_triggered,
     )
+    # Best-effort phase progress (SA-0MXN53U1Z002OB7Y): off unless the
+    # wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the audit verdict (AC2/AC3).
+    progress = _AuditProgressPublisher.from_env()
+    ctx.progress = progress
+    if progress is not None:
+        progress.start(_audit_progress_steps(ctx))
     rc = _phase_gate(ctx, code_root=code_root)
     if rc is not None:
+        if progress is not None:
+            progress.mark(PROGRESS_STEP_CONTEXT, "failed")
+            progress.finish("failed", "audit did not start")
         return rc
 
     try:
@@ -22225,9 +22373,12 @@ def cmd_issue(issue_id: str, persist: bool = True,
         # blocked gate (integration failed) emits a fail-closed report here
         # ("Ready to close: No" + ``needsProducerReview``) — the pipeline
         # never proceeds past Phase 1 with unmerged work (AC3).
+        if progress is not None:
+            progress.mark(PROGRESS_STEP_CONTEXT, "running")
         rc = _phase_fetch_and_cq(ctx)
         if rc is not None:
-            pass
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         elif ctx.merge_gate_stale:
             # Stale audit base (SA-0MT9EK1UU000DT1R): the item's work is on
             # origin/dev but the local checkout the audit resolves its git
@@ -22263,6 +22414,8 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     file=sys.stderr,
                 )
             rc = 1
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         elif ctx.merge_gate_blocker:
             # Integration failed: fail the audit closed (AC3). No further
             # Phase 1 screening and no Phase 2 — any assessment would be
@@ -22295,7 +22448,13 @@ def cmd_issue(issue_id: str, persist: bool = True,
                 persist_audit(ctx.issue_id, fail_report,
                               worklog_dir=ctx.worklog_dir)
             rc = 1
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         else:
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "done")
+                progress.mark(PROGRESS_STEP_PHASE1, "running")
+                progress.message("audit: phase 1 screening")
             # Capture the child-exemption snapshot at the very start of the
             # audit — before Phase 1 screening or any child re-audit runs
             # (SA-0MUJAPC680078396).  Children that were ``in_review`` or
@@ -22312,7 +22471,15 @@ def cmd_issue(issue_id: str, persist: bool = True,
                 pass
             else:
                 audit_lease_renew_current()
+                if progress is not None:
+                    progress.mark(PROGRESS_STEP_REPORT, "running")
+                    progress.message("audit: aggregating report")
                 rc = _phase_report(ctx)
+                if progress is not None:
+                    progress.mark(
+                        PROGRESS_STEP_REPORT,
+                        "done" if rc == 0 else "failed",
+                    )
     except AuditScopeError as exc:
         # Scope error (LP-0MSQ32HNR007AI6B): the Phase 2 FILE SCOPE
         # manifest does not cover the item repository. Fail loudly with a
@@ -22391,6 +22558,11 @@ def cmd_issue(issue_id: str, persist: bool = True,
             # slot for the next audit on ANY host. The proxy's TTL backstop
             # covers a crashed holder regardless.
             audit_lease_end()
+    if progress is not None:
+        progress.finish(
+            "completed" if rc == 0 else "failed",
+            "audit complete" if rc == 0 else f"audit failed (rc={rc})",
+        )
     if rc == 0 and ctx.checkpoint is not None:
         if ctx.checkpoint.budget_exceeded_children():
             # Budget-exceeded children remain unverified: KEEP the checkpoint

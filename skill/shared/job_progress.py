@@ -63,6 +63,13 @@ from typing import Optional
 #: Environment variable overriding the progress-store root (tests redirect it).
 PROGRESS_DIR_ENV = "WORKLOG_JOB_PROGRESS_DIR"
 
+#: Environment variable carrying the job id for jobs launched under a wait
+#: (paired with ``PI_SESSION_ID`` to opt a job into progress publishing).
+JOB_ID_ENV = "WORKLOG_JOB_ID"
+
+#: Environment variable carrying the launching Pi session id.
+SESSION_ID_ENV = "PI_SESSION_ID"
+
 #: Record schema version.
 SCHEMA_VERSION = 1
 
@@ -101,6 +108,21 @@ def progress_store_root(env: Optional[dict] = None) -> Path:
     if override:
         return Path(override)
     return _REPO_ROOT / DEFAULT_STORE_RELATIVE
+
+
+def linkage_from_env(env: Optional[dict] = None) -> Optional[tuple[str, str]]:
+    """Return ``(job_id, session_id)`` when the wait/linkage env is complete.
+
+    Publishing is opt-in: both ``WORKLOG_JOB_ID`` and ``PI_SESSION_ID`` must be
+    non-empty (the pair a launcher exports for a job it waits on). A standalone
+    run returns ``None`` so it publishes nothing.
+    """
+    source = os.environ if env is None else env
+    job_id = str(source.get(JOB_ID_ENV, "") or "").strip()
+    session_id = str(source.get(SESSION_ID_ENV, "") or "").strip()
+    if not job_id or not session_id:
+        return None
+    return job_id, session_id
 
 
 def _safe_name(value: str) -> str:
