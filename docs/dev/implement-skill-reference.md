@@ -1916,7 +1916,7 @@ sentinel is preserved: a failure (parsed report or not) still returns
 
 | `(step, reason)` | kind |
 |---|---|
-| `local_dev_fast_forward` + `local_dev_diverged` / `commit_not_based_on_remote_tip` / `fetch_failed` / `checkout_failed` / `no_remote_tracking_ref` | `infrastructure` |
+| `local_dev_fast_forward` + `local_dev_diverged` / `commit_not_based_on_remote_tip` / `fetch_failed` / `checkout_failed` / `no_remote_tracking_ref` / `git_step_timeout` | `infrastructure` |
 | `main_checkout_lock` refusal (`lock_held`) | `infrastructure` |
 | `main_checkout_guard` verdict `fail` | `infrastructure` |
 | `push` + `timeout` / `connection_closed` / `transport` | `infrastructure` |
@@ -2984,6 +2984,39 @@ Contract:
   installs unconditional hanging hooks (marker file + `exec sleep`) and proves
   both steps finish well inside their budget, run no hook, and still
   fast-forward local `dev`.
+
+### Timed-out hygiene step reaping (SA-0MX9FP00F005SB0F)
+
+Every main-checkout hygiene git step in `_fast_forward_local_dev_for_push`,
+`_sync_parent_branch` and `_restore_repo_state` runs through
+`_run_hygiene_git_step` → `run_cmd(..., start_new_session=True,
+reap_process_group_on_timeout=True)`. The step therefore owns its own process
+group, and on `TimeoutExpired` the wrapper calls `_kill_process_group(proc.pid)`
+plus `proc.wait()` and then waits (bounded, `_wait_for_process_group_exit`)
+until the whole group is gone **before** raising `GitStepTimeoutError`: no
+hook / `wl sync` child can survive reparented to PID 1 still holding
+`.worklog/worklog-data.jsonl.lock` (incident SA-0MX90WZKU008BIRT).
+
+The timeout is reported as a classified, actionable refusal:
+
+- `_fast_forward_local_dev_for_push` returns `method="refused"`,
+  `reason="git_step_timeout"` and a warning naming the command, timeout,
+  commit and retained worktree (classified `infrastructure` in the
+  finish-failure vocabulary).
+- `_sync_parent_branch` returns `method="skipped"`,
+  `reason="git_step_timeout"` with the same actionable warning (fail-open).
+- `_restore_repo_state` logs the reaped timeout and continues.
+- A `GitStepTimeoutError` escaping to `phase_finish` is a classified failure
+  (`report["steps"]["finish"]["reason"] = "git_step_timeout"`, message naming
+  the command, timeout, retained commit/branch/worktree) that still releases
+  the claim (`open`, empty assignee) — never the generic
+  `Unexpected error during finish` message.
+
+- **Regression pin:** `skill/implement/tests/test_finish_git_step_timeout_reap.py`
+  hangs a hygiene `git checkout` (git shim on PATH with a lock-holding child
+  in the step's process group) and proves the timed-out step leaves no
+  surviving process (none in the killed group), the store lock is released, a
+  later worklog-style mutation lands, and the refusal is classified.
 
 ## Terminal-status read-back (no-op-push guarantee) (OSL-0MVME1PI5005WU58)
 
@@ -4356,8 +4389,10 @@ inside the per-repository lock where the push runs:
   and hashes, and a machine-readable `reason`: `fetch_failed`,
   `no_remote_tracking_ref`, `checkout_failed`, `local_dev_diverged` (local
   `dev` carries commits the remote does not have, or cannot fast-forward to
-  the remote tip) and `commit_not_based_on_remote_tip` (a sibling landed
-  first). A refusal never fails the finish: the post-push ancestry assertion
+  the remote tip), `commit_not_based_on_remote_tip` (a sibling landed
+  first) and `git_step_timeout` (a hygiene git step timed out; its process
+  tree was killed and reaped — see
+  [Timed-out hygiene step reaping](#timed-out-hygiene-step-reaping-sa-0mx9fp00f005sb0f)). A refusal never fails the finish: the post-push ancestry assertion
   remains authoritative, and the Step-8 parent-branch sync is a safe-skip
   backstop.
 - **Deferred after the recovery rebase (WL-0MWFKDH78002T2CR AC1).** When a

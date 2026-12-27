@@ -950,6 +950,7 @@ def run_cmd(
     env: dict[str, str] | None = None,
     start_new_session: bool = False,
     keep_git_index: bool = False,
+    reap_process_group_on_timeout: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a shell command and return the result.
 
@@ -969,12 +970,20 @@ def run_cmd(
             any non-suite command it spawns) always act on the real index
             while the gate exports a temporary index for the suite
             (SA-0MVQHVGFR006W8LG). Suite runners opt in explicitly.
+        reap_process_group_on_timeout: If True, spawn via ``Popen`` and on
+            timeout kill the child's whole process group
+            (``_kill_process_group``) and reap the direct child before
+            raising :class:`GitStepTimeoutError`. Used by the finish
+            main-checkout hygiene steps so no hook / ``wl sync`` child
+            survives holding the worklog store lock
+            (SA-0MX9FP00F005SB0F).
 
     Returns:
         ``subprocess.CompletedProcess``
 
     Raises:
-        ``subprocess.TimeoutExpired`` on timeout.
+        ``subprocess.TimeoutExpired`` on timeout (or
+        :class:`GitStepTimeoutError` when *reap_process_group_on_timeout*).
         ``subprocess.CalledProcessError`` if *check* is True and exit != 0.
     """
     LOG.debug("Running: %s (cwd=%s)", " ".join(cmd), cwd or os.getcwd())
@@ -982,6 +991,39 @@ def run_cmd(
     if not keep_git_index:
         child_env.pop("GIT_INDEX_FILE", None)
     child_env.update(env or {})
+    if reap_process_group_on_timeout:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            text=True,
+            env=child_env,
+            start_new_session=start_new_session,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Kill the whole process group (hooks, ``wl sync``, any other
+            # grandchild), reap the direct child, then wait (bounded) until
+            # every group member is gone — an orphan must never outlive the
+            # step, and ``proc.wait()`` alone only reaps the direct child.
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pgid = proc.pid
+            _kill_process_group(proc.pid)
+            proc.wait()
+            _wait_for_process_group_exit(pgid)
+            raise GitStepTimeoutError(cmd, cwd, timeout) from None
+        result = subprocess.CompletedProcess(
+            cmd, proc.returncode, stdout, stderr
+        )
+        if check and result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, output=stdout, stderr=stderr
+            )
+        return result
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -1013,6 +1055,41 @@ def _git_hooks_disabled_cmd(args: list[str]) -> list[str]:
     deliberately excluded — its pre-push hook is the dev gate.
     """
     return ["git", "-c", "core.hooksPath=/dev/null", *args]
+
+
+def _describe_timed_out_git_step(exc: "GitStepTimeoutError") -> str:
+    """Human-readable identity of a timed-out hygiene git step."""
+    cwd_note = f" (cwd {exc.cwd})" if exc.cwd else ""
+    return (
+        f"`{' '.join(exc.cmd)}`{cwd_note} timed out after {exc.timeout}s"
+    )
+
+
+def _run_hygiene_git_step(
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a finish main-checkout hygiene git step in its own process group.
+
+    Spawns with ``start_new_session=True`` and, on timeout, kills the whole
+    process group via ``_kill_process_group`` and reaps the direct child
+    before raising :class:`GitStepTimeoutError` — so no hook / ``wl sync``
+    child survives holding ``.worklog/worklog-data.jsonl.lock``
+    (SA-0MX9FP00F005SB0F). Routes through :func:`run_cmd` so the injectable
+    timeout cap and test seams keep applying.
+    """
+    return run_cmd(
+        cmd,
+        cwd=cwd,
+        capture=True,
+        check=False,
+        timeout=timeout,
+        env=env,
+        start_new_session=True,
+        reap_process_group_on_timeout=True,
+    )
 
 
 def format_json_output(data: dict[str, Any]) -> str:
@@ -7315,6 +7392,29 @@ def git_commit(cwd: str, message: str) -> CommitOutcome:
     )
 
 
+class GitStepTimeoutError(RuntimeError):
+    """A finish main-checkout hygiene git step exceeded its timeout.
+
+    Raised only after the step's whole process group has been killed and the
+    direct child reaped (``_kill_process_group`` + ``wait``), so callers can
+    report a classified ``git_step_timeout`` refusal knowing no orphaned hook
+    / ``wl sync`` child still holds the worklog store lock
+    (SA-0MX9FP00F005SB0F).
+    """
+
+    def __init__(
+        self, cmd: list[str], cwd: str | None, timeout: int | float
+    ) -> None:
+        self.cmd = list(cmd)
+        self.cwd = cwd
+        self.timeout = timeout
+        cwd_note = f" (cwd {cwd})" if cwd else ""
+        super().__init__(
+            f"git step `{' '.join(self.cmd)}`{cwd_note} timed out after "
+            f"{timeout}s; its process group was killed and reaped"
+        )
+
+
 class PushTimeoutError(RuntimeError):
     """Raised when a push times out, carrying commit/branch info for recovery."""
 
@@ -7530,6 +7630,27 @@ class AncestryAssertionError(RuntimeError):
             f"git push origin HEAD:refs/heads/dev from the worktree (rebase "
             f"onto {target_ref} first if the push is rejected)."
         )
+
+
+def _wait_for_process_group_exit(pgid: int, timeout: float = 10.0) -> None:
+    """Wait (bounded) until no member of process group *pgid* remains.
+
+    ``_kill_process_group`` delivers SIGKILL asynchronously and reaping the
+    direct child does not reap its killed grandchildren. A caller that moves
+    straight on to a worklog store write can otherwise race a dying child
+    that still holds ``.worklog/worklog-data.jsonl.lock`` for a few
+    milliseconds (SA-0MX9FP00F005SB0F). ``signal 0`` to the group succeeds
+    while any member exists; ``ProcessLookupError`` means the group is gone.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.02)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -11231,18 +11352,21 @@ def _restore_repo_state(repo_root: str) -> None:
     Args:
         repo_root: Path to the repo root.
     """
-    run_cmd(
+    for cmd in (
         _git_hooks_disabled_cmd(["checkout", DEFAULT_PARENT_BRANCH]),
-        cwd=repo_root,
-        check=False,
-        env={**_HOOK_BYPASS_ENV},
-    )
-    run_cmd(
         _git_hooks_disabled_cmd(["pull", "origin", DEFAULT_PARENT_BRANCH]),
-        cwd=repo_root,
-        check=False,
-        env={**_HOOK_BYPASS_ENV},
-    )
+    ):
+        try:
+            _run_hygiene_git_step(
+                cmd, cwd=repo_root, env={**_HOOK_BYPASS_ENV}
+            )
+        except GitStepTimeoutError as exc:
+            # The step's process group is already killed and reaped; log and
+            # continue so the abort path never stalls on a restore step.
+            LOG.warning(
+                "Restore step timed out (process group killed and reaped): %s",
+                _describe_timed_out_git_step(exc),
+            )
 
 
 def _ahead_behind_counts(
@@ -11362,6 +11486,41 @@ def _sync_parent_branch(
 ) -> dict[str, Any]:
     """Sync the main checkout's local parent branch to origin/<parent_branch>.
 
+    Wrapper over :func:`_sync_parent_branch_impl` that turns a timed-out
+    hygiene git step (:class:`GitStepTimeoutError`) into a classified
+    ``git_step_timeout`` skipped result naming the command and timeout (the
+    step's process group has already been killed and reaped), never an
+    unclassified crash (SA-0MX9FP00F005SB0F).
+    """
+    try:
+        return _sync_parent_branch_impl(repo_root, parent_branch)
+    except GitStepTimeoutError as exc:
+        warning = (
+            f"Skipped syncing parent branch {parent_branch}: main-checkout "
+            f"git step {_describe_timed_out_git_step(exc)}. Its whole "
+            "process group was killed and reaped, so no hook/`wl sync` child "
+            "survives holding the worklog store lock. Local "
+            f"{parent_branch} was not updated."
+        )
+        LOG.warning("%s", warning)
+        return {
+            "method": "skipped",
+            "success": True,
+            "reason": "git_step_timeout",
+            "warning": warning,
+            "timeout_exceeded": {
+                "command": list(exc.cmd),
+                "cwd": exc.cwd,
+                "timeout": exc.timeout,
+            },
+        }
+
+
+def _sync_parent_branch_impl(
+    repo_root: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> dict[str, Any]:
+    """Sync the main checkout's local parent branch to origin/<parent_branch>.
+
     After ``implement.py finish`` pushes a child branch to ``origin/<parent>",
     the local parent branch can be left behind.  This helper fast-forwards
     the local parent branch so that the next ``phase_start`` / child
@@ -11405,10 +11564,9 @@ def _sync_parent_branch(
 
     # 2. Fetch the latest parent ref. Remote unreachable → degrade
     #    gracefully (report, never fail a finish that already pushed).
-    fetch_result = run_cmd(
+    fetch_result = _run_hygiene_git_step(
         ["git", "fetch", "origin", parent_branch],
         cwd=repo_root,
-        check=False,
         timeout=120,
     )
     if fetch_result.returncode != 0:
@@ -11426,10 +11584,9 @@ def _sync_parent_branch(
         return result
 
     # 3. Determine the current branch of the main checkout
-    branch_result = run_cmd(
+    branch_result = _run_hygiene_git_step(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=repo_root,
-        check=False,
     )
     if branch_result.returncode != 0:
         result["method"] = "skipped"
@@ -11450,11 +11607,10 @@ def _sync_parent_branch(
         # 4a. Checked out on the parent branch: fast-forward with
         #     ``merge --ff-only`` (refuses on divergence; never rewrites
         #     the working tree or loses local commits).
-        ff_result = run_cmd(
+        ff_result = _run_hygiene_git_step(
             ["git", "merge-base", "--is-ancestor",
              "HEAD", remote_parent_ref],
             cwd=repo_root,
-            check=False,
         )
         if ff_result.returncode != 0:
             result["method"] = "skipped"
@@ -11470,10 +11626,9 @@ def _sync_parent_branch(
             LOG.info("%s", result["warning"])
             return result
 
-        merge_result = run_cmd(
+        merge_result = _run_hygiene_git_step(
             _git_hooks_disabled_cmd(["merge", "--ff-only", remote_parent_ref]),
             cwd=repo_root,
-            check=False,
             env={**_HOOK_BYPASS_ENV},
         )
         if merge_result.returncode != 0:
@@ -11493,11 +11648,10 @@ def _sync_parent_branch(
         #     ``git fetch origin <parent>:<parent>``. Git refuses a
         #     non-fast-forward update, so local commits are never lost,
         #     and no branch switch is performed.
-        ref_fetch_result = run_cmd(
+        ref_fetch_result = _run_hygiene_git_step(
             ["git", "fetch", "origin",
              f"{parent_branch}:{parent_branch}"],
             cwd=repo_root,
-            check=False,
             timeout=120,
         )
         if ref_fetch_result.returncode != 0:
@@ -11904,6 +12058,7 @@ FINISH_INFRA_REFUSALS: frozenset[tuple[str, str]] = frozenset({
     ("local_dev_fast_forward", "fetch_failed"),
     ("local_dev_fast_forward", "checkout_failed"),
     ("local_dev_fast_forward", "no_remote_tracking_ref"),
+    ("local_dev_fast_forward", "git_step_timeout"),
     ("main_checkout_lock", "lock_held"),
     ("main_checkout_guard", "fail"),
     ("push", "timeout"),
@@ -12329,6 +12484,51 @@ def _fast_forward_local_dev_for_push(
 ) -> dict[str, Any]:
     """Advance the main checkout's local parent branch to *commit_hash*.
 
+    Wrapper over :func:`_fast_forward_local_dev_for_push_impl` that turns a
+    timed-out hygiene git step (:class:`GitStepTimeoutError`) into a
+    classified ``git_step_timeout`` refusal naming the command, the timeout
+    and the retained commit — never an unclassified crash
+    (SA-0MX9FP00F005SB0F). The step's process group has already been killed
+    and reaped, so the worklog store lock is free.
+    """
+    try:
+        return _fast_forward_local_dev_for_push_impl(
+            repo_root, commit_hash, parent_branch
+        )
+    except GitStepTimeoutError as exc:
+        warning = (
+            f"Refusing to advance local {parent_branch}: main-checkout git "
+            f"step {_describe_timed_out_git_step(exc)}. Its whole process "
+            "group was killed and reaped, so no hook/`wl sync` child "
+            "survives holding the worklog store lock. Commit "
+            f"{commit_hash} is retained on its feature branch and the "
+            "worktree is kept; the push proceeds and the commit is verified "
+            f"against refs/remotes/origin/{parent_branch} after the push."
+        )
+        LOG.warning("%s", warning)
+        return {
+            "method": "refused",
+            "success": True,
+            "advanced": False,
+            "commit": commit_hash,
+            "own_churn": [],
+            "reason": "git_step_timeout",
+            "warning": warning,
+            "timeout_exceeded": {
+                "command": list(exc.cmd),
+                "cwd": exc.cwd,
+                "timeout": exc.timeout,
+            },
+        }
+
+
+def _fast_forward_local_dev_for_push_impl(
+    repo_root: str,
+    commit_hash: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any]:
+    """Advance the main checkout's local parent branch to *commit_hash*.
+
     **Call contract (WL-0MWFKDH78002T2CR AC1): this helper runs only after
     ``git push`` reports success** — it is invoked from the post-push step in
     ``phase_finish`` (Step 6a.5), never before or during a push. Advancing
@@ -12394,7 +12594,9 @@ def _fast_forward_local_dev_for_push(
 
     # 0. Capture the pre-fast-forward HEAD so the main-checkout guard can
     #    attribute the fast-forward's own file churn.
-    before_head_result = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    before_head_result = _run_hygiene_git_step(
+        ["git", "rev-parse", "HEAD"], cwd=repo_root
+    )
     before_head = (
         before_head_result.stdout.strip()
         if before_head_result.returncode == 0
@@ -12403,10 +12605,9 @@ def _fast_forward_local_dev_for_push(
 
     # 1. Refresh the remote-tracking ref the advance is measured against.
     #    Without it the remote tip cannot be verified, so no advance happens.
-    fetch_result = run_cmd(
+    fetch_result = _run_hygiene_git_step(
         ["git", "fetch", "origin", parent_branch],
         cwd=repo_root,
-        check=False,
         timeout=120,
     )
     if fetch_result.returncode != 0:
@@ -12432,10 +12633,9 @@ def _fast_forward_local_dev_for_push(
     #    only: the dev-push gate's subject is the pushed commit (resolved from
     #    the worktree), never this checkout, so the fast-forward just keeps the
     #    main checkout current for the next worktree.
-    checkout_result = run_cmd(
+    checkout_result = _run_hygiene_git_step(
         _git_hooks_disabled_cmd(["checkout", parent_branch]),
         cwd=repo_root,
-        check=False,
         env={**_HOOK_BYPASS_ENV},
     )
     if checkout_result.returncode != 0:
@@ -12457,10 +12657,9 @@ def _fast_forward_local_dev_for_push(
     #     impossible to fast-forward onto — so refuse loudly *before*
     #     touching anything (AC1).
     if local_tip and remote_tip and local_tip != remote_tip:
-        local_ahead_result = run_cmd(
+        local_ahead_result = _run_hygiene_git_step(
             ["git", "merge-base", "--is-ancestor", remote_tip, local_tip],
             cwd=repo_root,
-            check=False,
         )
         if local_ahead_result.returncode == 0:
             return _refuse(
@@ -12474,10 +12673,9 @@ def _fast_forward_local_dev_for_push(
             )
 
     # 3. Fast-forward local dev to origin/dev only (never rewrite history).
-    merge_origin_result = run_cmd(
+    merge_origin_result = _run_hygiene_git_step(
         _git_hooks_disabled_cmd(["merge", "--ff-only", remote_ref]),
         cwd=repo_root,
-        check=False,
         env={**_HOOK_BYPASS_ENV},
     )
     if merge_origin_result.returncode != 0:
@@ -12493,10 +12691,9 @@ def _fast_forward_local_dev_for_push(
         )
 
     # 4. Fast-forward local dev onto the finish commit.
-    merge_commit_result = run_cmd(
+    merge_commit_result = _run_hygiene_git_step(
         _git_hooks_disabled_cmd(["merge", "--ff-only", commit_hash]),
         cwd=repo_root,
-        check=False,
         env={**_HOOK_BYPASS_ENV},
     )
     if merge_commit_result.returncode != 0:
@@ -20018,6 +20215,18 @@ def _phase_finish_locked(
             local_dev_fast_forward = _fast_forward_local_dev_for_push(
                 repo_root, commit_hash, parent_branch
             )
+            if local_dev_fast_forward.get("reason") == "git_step_timeout":
+                local_dev_fast_forward.setdefault(
+                    "worktree_path", worktree_path
+                )
+                local_dev_fast_forward.setdefault("branch", branch)
+                local_dev_fast_forward.setdefault("commit", commit_hash)
+                LOG.warning(
+                    "Main-checkout fast-forward timed out (git_step_timeout); "
+                    "commit %s and worktree %s are retained.",
+                    commit_hash,
+                    worktree_path,
+                )
             # Preserve the recovery's deferral record (a non-fast-forward
             # rebase earlier recorded ``retry`` on the Step-5 marker): the
             # post-push result replaces the marker but must not swallow the
@@ -20144,6 +20353,16 @@ def _phase_finish_locked(
             sync_parent_branch = parent_branch
             LOG.info("Syncing local parent branch %s...", sync_parent_branch)
             sync_result = _sync_parent_branch(repo_root, sync_parent_branch)
+            if sync_result.get("reason") == "git_step_timeout":
+                sync_result.setdefault("commit", commit_hash)
+                sync_result.setdefault("branch", branch)
+                sync_result.setdefault("worktree_path", worktree_path)
+                LOG.warning(
+                    "Parent-branch sync timed out (git_step_timeout); commit "
+                    "%s and worktree %s are retained.",
+                    commit_hash,
+                    worktree_path,
+                )
             report["steps"]["sync_parent_branch"] = sync_result
             if sync_result.get("warning"):
                 LOG.info("Parent-branch sync: %s", sync_result["warning"])
@@ -20279,6 +20498,64 @@ def _phase_finish_locked(
             print(format_json_output(report))
         else:
             LOG.info("%s", report["message"])
+        return report
+    except GitStepTimeoutError as exc:
+        # A main-checkout hygiene git step timed out: the wrapper already
+        # killed and reaped its whole process group (SA-0MX9FP00F005SB0F), so
+        # the worklog store lock is free. Report a classified, actionable
+        # refusal naming the command, the timeout and the retained state —
+        # never the generic "Unexpected error during finish" crash.
+        retained_commit = locals().get("commit_hash") or "none"
+        msg = (
+            "git_step_timeout: main-checkout git step "
+            f"{_describe_timed_out_git_step(exc)}. Commit {retained_commit} "
+            f"on branch {branch} and worktree {worktree_path} are retained. "
+            "The timed-out step's whole process group was killed and "
+            "reaped; re-run finish or complete the main-checkout update "
+            "manually."
+        )
+        report["success"] = False
+        report["message"] = msg
+        report["steps"]["finish"] = {
+            "success": False,
+            "reason": "git_step_timeout",
+            "command": list(exc.cmd),
+            "timeout": exc.timeout,
+            "commit": retained_commit,
+            "branch": branch,
+            "worktree_path": worktree_path,
+        }
+        try:
+            StatusLifecycle.update_status(work_item_id, "open", assignee="")
+        except RuntimeError:
+            LOG.error(
+                "Failed to reset work item %s status to open",
+                work_item_id,
+            )
+        if (
+            _finish_progress_global.get("work_item_id") == work_item_id
+            and _finish_progress_global.get("commit")
+        ):
+            try:
+                report["steps"]["interruption_comment"] = (
+                    _record_interruption_comment(
+                        work_item_id,
+                        f"git_step_timeout ({msg[:200]})",
+                        worktree_retained=bool(
+                            worktree_path and Path(worktree_path).exists()
+                        ),
+                        worktree_path=worktree_path,
+                    )
+                )
+            except Exception as record_exc:  # noqa: BLE001 - never mask it
+                LOG.error(
+                    "Failed to record the interruption on %s: %s",
+                    work_item_id, record_exc,
+                )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            LOG.error(msg)
         return report
     except RuntimeError as e:
         msg = str(e)

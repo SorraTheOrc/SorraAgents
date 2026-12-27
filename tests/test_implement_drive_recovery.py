@@ -765,6 +765,7 @@ class TestFinishFailureClassifier:
             "fetch_failed",
             "checkout_failed",
             "no_remote_tracking_ref",
+            "git_step_timeout",
         }
         for reason in emitted_fast_forward_refusals:
             pair = ("local_dev_fast_forward", reason)

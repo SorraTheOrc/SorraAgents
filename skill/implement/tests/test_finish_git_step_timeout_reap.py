@@ -26,12 +26,13 @@ The contract pinned here (parent AC2):
 * a second ordinary worklog-style mutation (lock + append) is not blocked
   after the timed-out step.
 
-The fix (sibling item SA-0MX9FP00F005SB0F) spawns the hygiene step in its own
-process group and kills the whole group on ``TimeoutExpired``. Both tests are
-``xfail(strict=True)`` until it lands: today the orphaned hook tree survives
-the timeout and keeps holding the store lock, which is exactly the incident
-being pinned. When the fix lands the tests pass and the strict markers must
-be removed.
+The fix (SA-0MX9FP00F005SB0F) spawns the hygiene step in its own process group
+(``start_new_session=True``), kills the whole group on timeout, and reports a
+classified ``git_step_timeout`` refusal. The hang is injected through a
+``git`` shim rather than a ``post-checkout`` hook: the hook-bypass fix
+(SA-0MX9FOYP2003I05Z) disables hooks at the git level for these steps, so the
+incident's child tree is modelled by a hanging ``git checkout`` shim that
+spawns its lock-holding child in the step's process group.
 
 Hermeticity: every scenario runs in a bare-remote + main-checkout sandbox
 under ``tmp_path`` built with ``shared.git_sandbox``. The hanging hook and
@@ -39,9 +40,8 @@ its lock-holding child live only inside the sandbox; the long-lived children
 are killed by PID at teardown, so nothing leaks between tests.
 
 Note for the fix session: the injected budget below caps
-``implement.run_cmd``. If the fix moves the hygiene step off ``run_cmd`` onto
-a dedicated spawn wrapper, retarget the cap at that wrapper so the injected
-small timeout keeps applying.
+``implement.run_cmd``; the hygiene wrapper routes through ``run_cmd`` so the
+cap keeps applying.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -82,28 +83,24 @@ LOCK_WAIT_SECONDS = 5
 #: left to run its 600 s course.
 _HOOK_SLEEP_SECONDS = 600
 
-_XFAIL_REASON = (
-    "process-tree reap fix not yet implemented (SA-0MX9FP00F005SB0F, "
-    "sibling of SA-0MX90WZKU008BIRT): the timed-out git step orphans its "
-    "hook / lock-holding child, which keeps holding the store lock — the "
-    "SA-0MX90WZKU008BIRT incident"
-)
-
-# The hook models the incident's ``post-checkout`` → ``wl sync`` tree:
+# The hanging checkout models the incident's ``post-checkout`` → ``wl sync``
+# tree:
 #   * it records its own PID and process group (the captured step group);
 #   * it spawns a background child (in the same process group) that takes
 #     an exclusive flock on the sandbox store lock — modelling ``wl sync``
 #     holding the mutation lock — records that it took the lock, then
 #     sleeps long enough to outlast the step;
-#   * the hook itself blocks the git step (``exec sleep``), modelling the
-#     synchronous network fetch that tripped the timeout.
-_HOOK_BODY = """#!/bin/sh
-marker="{marker}"
-lock_path="{lock_path}"
-mkdir -p "$(dirname "$lock_path")"
-pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
-echo "hook $$ ${{pgid:--1}}" >> "$marker"
-python3 - "{lock_path}" "{marker}" <<'PY' &
+#   * the checkout itself blocks (``exec sleep``), modelling the synchronous
+#     network fetch that tripped the timeout.
+_GIT_SHIM_TEMPLATE = """#!/bin/sh
+case " $* " in
+  *" checkout "*)
+    marker="{marker}"
+    lock_path="{lock_path}"
+    mkdir -p "$(dirname "$lock_path")"
+    pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+    echo "hook $$ ${{pgid:--1}}" >> "$marker"
+    python3 - "$lock_path" "$marker" <<'PYCHILD' &
 import fcntl, os, sys, time
 lock_path, marker = sys.argv[1], sys.argv[2]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -111,9 +108,12 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 with open(marker, "a", encoding="utf-8") as fh:
     fh.write("locked %d\\n" % os.getpid())
 time.sleep({sleep_seconds})
-PY
-echo "child $!" >> "$marker"
-exec sleep {sleep_seconds}
+PYCHILD
+    echo "child $!" >> "$marker"
+    exec sleep {sleep_seconds}
+    ;;
+esac
+exec {real_git} "$@"
 """
 
 
@@ -132,27 +132,36 @@ def _current_branch(cwd: Path) -> str:
     ).stdout.strip()
 
 
-def _install_hanging_checkout_hook(
-    main: Path, hooks_dir: Path, marker: Path, lock_path: Path
-) -> None:
-    """Point the sandbox's ``core.hooksPath`` at the hanging post-checkout hook.
+def _install_hanging_git_shim(tmp_path: Path, marker: Path, lock_path: Path) -> Path:
+    """Install a ``git`` shim that hangs on ``checkout`` with a child tree.
 
-    Installed **after** all fixture setup, so no setup command can trip it.
-    The hook hangs unconditionally — no bypass variable is consulted — so the
-    test cannot be satisfied by a hook that merely chose not to run.
+    The hygiene steps run with hooks disabled at the git level
+    (SA-0MX9FOYP2003I05Z), so a ``post-checkout`` hook can never fire. The
+    incident shape — a hygiene ``git checkout`` that blocks with a
+    lock-holding child in its process group — is injected at the ``git``
+    binary instead: a PATH shim that passes every other invocation through
+    to the real git and, for ``checkout``, records itself and spawns the
+    lock-taking child before blocking (``exec sleep``).
+
+    Installed **after** all fixture setup and prepended to PATH only for the
+    timed-out step, so fixture commands use the real git.
     """
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-    hook = hooks_dir / "post-checkout"
-    hook.write_text(
-        _HOOK_BODY.format(
+    real_git = shutil.which("git")
+    assert real_git, "git must be on PATH for the sandbox fixture"
+    shim_dir = tmp_path / "shim-bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim = shim_dir / "git"
+    shim.write_text(
+        _GIT_SHIM_TEMPLATE.format(
             marker=marker,
             lock_path=lock_path,
             sleep_seconds=_HOOK_SLEEP_SECONDS,
+            real_git=real_git,
         ),
         encoding="utf-8",
     )
-    hook.chmod(0o755)
-    gs.run_git(main, ["config", "core.hooksPath", str(hooks_dir)], check=True)
+    shim.chmod(0o755)
+    return shim_dir
 
 
 def _build_sandbox(tmp_path: Path) -> dict[str, Any]:
@@ -179,7 +188,7 @@ def _build_sandbox(tmp_path: Path) -> dict[str, Any]:
 
     marker = tmp_path / "hook.marker"
     lock_path = main / ".worklog" / "worklog-data.jsonl.lock"
-    _install_hanging_checkout_hook(main, tmp_path / "hooks", marker, lock_path)
+    shim_dir = _install_hanging_git_shim(tmp_path, marker, lock_path)
 
     assert _rev(main, "dev") == base, "fixture sanity: local dev lags"
     assert _rev(main, "dev") != _rev(remote, "dev"), (
@@ -197,6 +206,7 @@ def _build_sandbox(tmp_path: Path) -> dict[str, Any]:
         "remote_tip": remote_tip,
         "marker": marker,
         "lock_path": lock_path,
+        "shim_dir": shim_dir,
     }
 
 
@@ -347,6 +357,10 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(var, raising=False)
     sandbox = _build_sandbox(tmp_path)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "PATH",
+        f"{sandbox['shim_dir']}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
     yield sandbox
     _kill_recorded_pids(sandbox["marker"])
 
@@ -371,22 +385,19 @@ def capped_run_cmd():
         yield
 
 
-def _drive_timed_out_step(sandbox: dict[str, Any]) -> float:
-    """Run the finish hygiene step under the small budget; return elapsed.
+def _drive_timed_out_step(
+    sandbox: dict[str, Any],
+) -> tuple[float, dict[str, Any]]:
+    """Run the finish hygiene step under the small budget.
 
-    Today the timeout escapes the helper as ``TimeoutExpired`` (the
-    incident). Once the fix lands the helper reaps the process group and
-    returns a classified refusal instead; either shape is accepted so the
-    assertions below pin the *reap* contract, not the error shape.
+    Returns ``(elapsed_seconds, refusal_result)``: the fix reaps the process
+    group and returns a classified refusal instead of raising.
     """
     start = time.monotonic()
-    try:
-        implement._fast_forward_local_dev_for_push(
-            str(sandbox["main"]), sandbox["remote_tip"], "dev"
-        )
-    except subprocess.TimeoutExpired:
-        pass
-    return time.monotonic() - start
+    result = implement._fast_forward_local_dev_for_push(
+        str(sandbox["main"]), sandbox["remote_tip"], "dev"
+    )
+    return time.monotonic() - start, result
 
 
 # ---------------------------------------------------------------------------
@@ -394,12 +405,11 @@ def _drive_timed_out_step(sandbox: dict[str, Any]) -> float:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_timed_out_git_step_leaves_no_surviving_process_tree(
     sandbox, capped_run_cmd
 ):
     """No child of the timed-out step may survive it (the orphan contract)."""
-    elapsed = _drive_timed_out_step(sandbox)
+    elapsed, result = _drive_timed_out_step(sandbox)
     entries = _require_reproduced(sandbox["marker"])
     assert elapsed >= BUDGET_SECONDS * 0.8, (
         f"the step returned in {elapsed:.1f}s, before the {BUDGET_SECONDS}s "
@@ -427,18 +437,27 @@ def test_timed_out_git_step_leaves_no_surviving_process_tree(
             f"surviving members {group_survivors}"
         )
 
+    # The timed-out step is a classified, actionable refusal (never an
+    # unclassified crash) naming the command, the timeout and the commit.
+    assert result["method"] == "refused"
+    assert result["reason"] == "git_step_timeout"
+    warning = result["warning"]
+    assert "checkout" in warning and "dev" in warning, warning
+    assert f"{BUDGET_SECONDS}s" in warning, warning
+    assert str(sandbox["remote_tip"]) in warning, warning
+
 
 # ---------------------------------------------------------------------------
 # AC3/AC4: the store lock is released and a later mutation is not blocked
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=_XFAIL_REASON)
 def test_store_lock_released_and_mutation_unblocked_after_timeout(
     sandbox, capped_run_cmd
 ):
     """The orphan's store lock must not block the next worklog mutation."""
-    _drive_timed_out_step(sandbox)
+    _elapsed, result = _drive_timed_out_step(sandbox)
+    assert result["reason"] == "git_step_timeout"
     _require_reproduced(sandbox["marker"])
 
     # AC3: the store lock file is not held after the timeout — a fresh flock
@@ -476,3 +495,52 @@ def test_store_lock_released_and_mutation_unblocked_after_timeout(
         "the post-timeout worklog-style mutation did not land in the "
         "sandbox store"
     )
+
+
+# ---------------------------------------------------------------------------
+# AC: a timed-out hygiene step surfaces as a classified refusal from finish
+# ---------------------------------------------------------------------------
+
+
+def test_phase_finish_reports_classified_git_step_timeout(tmp_path):
+    """A GitStepTimeoutError escaping to phase_finish is a classified refusal.
+
+    It must never fall through to the generic ``Unexpected error during
+    finish`` message, and the claim release (``open`` + empty assignee) must
+    still run.
+    """
+    from skill.implement.tests.test_finish_main_checkout_guard import (
+        _finish_harness,
+    )
+
+    exc = implement.GitStepTimeoutError(
+        cmd=["git", "-c", "core.hooksPath=/dev/null", "checkout", "dev"],
+        cwd=str(tmp_path / "main"),
+        timeout=300,
+    )
+    with _finish_harness(tmp_path) as mocks:
+        with patch.object(
+            implement, "_fast_forward_local_dev_for_push", side_effect=exc
+        ):
+            report = implement.phase_finish(
+                "WL-TEST", json_output=True, no_refactor=True
+            )
+
+    assert report["success"] is False
+    message = report["message"]
+    assert "Unexpected error during finish" not in message
+    assert "git_step_timeout" in message
+    assert "checkout" in message
+    assert "300" in message
+    assert "abc1234" in message or "commit" in message.lower()
+    assert str(tmp_path / "wt") in message
+    finish_step = report["steps"]["finish"]
+    assert finish_step["reason"] == "git_step_timeout"
+    assert finish_step["timeout"] == 300
+    release_calls = [
+        call
+        for call in mocks["update_status"].call_args_list
+        if call.args[:2] == ("WL-TEST", "open")
+        and call.kwargs.get("assignee") == ""
+    ]
+    assert release_calls, mocks["update_status"].call_args_list
