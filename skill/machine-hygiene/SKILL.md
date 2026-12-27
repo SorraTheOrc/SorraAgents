@@ -82,7 +82,7 @@ For each identified pressure, proposes **concrete remediation actions**:
 
 | Action type | Description |
 |---|---|
-| kill | Terminate a runaway process (with ancestry verification) |
+| kill | Terminate a runaway process or a critical per-process sustained-CPU (pinned-core) offender, with ancestry verification evidence attached; the explicit approval gate stays mandatory |
 | renice | Lower priority of a non-urgent process |
 | prune | Close stale sessions, remove stale lock files |
 | pace | Suggest throttling concurrent work |

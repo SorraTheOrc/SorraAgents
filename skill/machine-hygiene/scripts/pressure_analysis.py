@@ -398,19 +398,79 @@ def dedupe_actions(actions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
-def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _propose_per_process_cpu_kills(
+    pressure: dict[str, Any],
+    ancestry_fn: Callable[[int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build approval-gated ``kill`` actions for critical per-process CPU.
+
+    Each critical entry in the ``per_process_cpu`` finding becomes one kill
+    action whose target is the flagged PID and whose ``ancestry`` field carries
+    the ancestry verification evidence (parent/session/uid/unit) the action
+    executor re-verifies before any signal is sent. The action stays a
+    *proposal*: ``execute_actions`` only runs it when explicitly approved.
+    """
+    actions: list[dict[str, Any]] = []
+    for entry in pressure.get("value") or []:
+        if not isinstance(entry, dict) or entry.get("level") != "critical":
+            continue
+        pid = entry.get("pid")
+        if pid is None:
+            continue
+        try:
+            ancestry = ancestry_fn(pid)
+        except Exception:  # noqa: BLE001 — best-effort enrichment
+            ancestry = {}
+        if not isinstance(ancestry, dict):
+            ancestry = {}
+        name = ancestry.get("name") or (
+            (entry.get("cmdline") or "").split(" ")[0] or None
+        )
+        reason = (
+            f"PID {pid} sustained {entry.get('cpu_pct', 0)}% CPU for "
+            f"{entry.get('elapsed_minutes', 0)} min"
+        )
+        if entry.get("orphaned"):
+            reason += " (orphaned)"
+        if entry.get("missing_path"):
+            reason += " (missing path)"
+        risk = assess_risk(ancestry, terminating=True)
+        action = _action(
+            "kill",
+            {"name": name, "pids": [pid]},
+            reason,
+            "Stop the pinned-core process and free a full CPU core",
+            "high",
+            risk,
+        )
+        action["ancestry"] = ancestry
+        actions.append(action)
+    return actions
+
+
+def propose_remediations(
+    pressures: list[dict[str, Any]],
+    *,
+    ancestry_fn: Callable[[int], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Propose remediation actions for *pressures*.
 
-    Emits, per pressure: ``kill`` for runaway ephemeral tools, ``renice`` for
-    other large contributors, ``prune`` for zombies/stale locks and ``pace``
-    for sustained CPU/load pressure. One action is emitted per distinct
-    target: the same target suggested by several pressures is emitted once.
+    Emits, per pressure: ``kill`` for runaway ephemeral tools and for critical
+    per-process sustained-CPU findings (with ancestry evidence attached),
+    ``renice`` for other large contributors, ``prune`` for zombies/stale locks
+    and ``pace`` for sustained CPU/load pressure. One action is emitted per
+    distinct target: the same target suggested by several pressures is emitted
+    once.
 
     A ``renice`` is a no-op when the target is already at ``MAX_NICE``, so it
     is suppressed (dropped silently) rather than proposed. When a renice *is*
     proposed, the target's current nice value is carried in
     ``target["nice"]`` and named in the ``reason``.
+
+    ``ancestry_fn`` resolves the ancestry evidence attached to per-process
+    ``kill`` proposals (defaults to :func:`find_ancestry` against ``/proc``).
     """
+    ancestry_fn = ancestry_fn or find_ancestry
     actions: list[dict[str, Any]] = []
 
     for pressure in pressures:
@@ -463,6 +523,11 @@ def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]
                     risk,
                 ))
 
+        # Critical per-process sustained CPU → approval-gated kill with
+        # ancestry evidence (pinned-core detection).
+        if metric == "per_process_cpu" and status == "critical":
+            actions.extend(_propose_per_process_cpu_kills(pressure, ancestry_fn))
+
         # Sustained CPU/load pressure → pace concurrent work.
         if metric in ("cpu_pressure", "load_average", "runnable_processes") and status == "critical":
             actions.append(_action(
@@ -493,14 +558,20 @@ def propose_remediations(pressures: list[dict[str, Any]]) -> list[dict[str, Any]
 def propose_remediations_from_metrics(
     metrics: dict[str, Any],
     pressures: list[dict[str, Any]] | None = None,
+    *,
+    ancestry_fn: Callable[[int], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Convenience wrapper: propose actions from *metrics* (and pressures).
 
     Adds a prune action for stale lock files, which are not modelled as a
-    pressure metric.
+    pressure metric. ``ancestry_fn`` is forwarded to pressure analysis and to
+    the per-process ``kill`` proposals' ancestry evidence.
     """
-    pressures = pressures if pressures is not None else analyze_pressures(metrics)
-    actions = propose_remediations(pressures)
+    if pressures is None:
+        pressures = analyze_pressures(
+            metrics, ancestry_fn=ancestry_fn or find_ancestry
+        )
+    actions = propose_remediations(pressures, ancestry_fn=ancestry_fn)
 
     lock_info = metrics.get("stale_lock_files") or {}
     lock_count = lock_info.get("value") or 0

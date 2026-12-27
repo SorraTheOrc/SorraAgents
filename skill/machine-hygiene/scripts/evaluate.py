@@ -68,7 +68,9 @@ def run_workflow(
     # Step 2 — pressure analysis.
     pressures = _pa.analyze_pressures(before, ancestry_fn=ancestry_fn)
     # Step 3 — remediation proposal.
-    actions = _pa.propose_remediations_from_metrics(before, pressures)
+    actions = _pa.propose_remediations_from_metrics(
+        before, pressures, ancestry_fn=ancestry_fn
+    )
 
     # Step 4 — approval gate.
     findings_rendered = False
