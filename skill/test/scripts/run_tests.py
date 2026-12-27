@@ -36,7 +36,11 @@ default 4), so a 1-3 s changed-scope run never queues behind a 7-minute full
 suite (SA-0MVWZQ269009SJXV). TEST_LOCK_TIMEOUT (default 600s) bounds the wait
 for either lane's free slot. Only ACTUAL executions acquire a slot — cache
 hits are served without executing and never block on the semaphore
-(SA-0MTG5U75A001F1RG). Every result reports ``slot_wait_seconds`` (queue time)
+(SA-0MTG5U75A001F1RG). Before a slot is acquired, an actual execution also
+waits (bounded by TEST_CPU_WAIT_TIMEOUT, default 1800s) until host CPU usage
+drops below TEST_CPU_THRESHOLD (default 80%), so a queued run never holds a
+slot while idle-waiting and a herd of agents cannot saturate the host; a
+heartbeat line is emitted every 60 s while waiting (SA-0MXIV59PR008683O). Every result reports ``slot_wait_seconds`` (queue time)
 separately from ``elapsed_seconds`` (execution time) so a queue-delayed run
 can never read as a slow suite (SA-0MVU8XRBQ000DG9D).
 
@@ -166,6 +170,12 @@ from shared.git_sandbox import (
     snapshot_guarded_roots,
 )
 from shared.process_semaphore import Semaphore, nested_semaphore_dir  # noqa: F401
+from shared.wait_for_cpu import (
+    CpuWaitTimeout,
+    resolve_cpu_threshold,
+    resolve_cpu_wait_timeout,
+    wait_for_cpu,
+)
 from shared.skill_extensions import (
     DATA_FILENAME,
     SkillExtensionError,
@@ -319,6 +329,12 @@ NOTICE_NO_SUITES_DETECTED = "no_suites_detected"
 #: predates ``notice_code`` can classify slot contention without duplicating
 #: the wording (WL-0MVGUT787000LNDG).
 SLOT_BUSY_NOTICE_PREFIX = "test concurrency slot busy:"
+
+#: Prefix of the CPU-gate failure notice produced by :func:`_test_concurrency_slot`
+#: when ``TEST_CPU_WAIT_TIMEOUT`` expires (SA-0MXIV59PR008683O). Exposed as a
+#: stable constant so a consumer can classify a CPU-gate timeout distinctly
+#: from slot saturation without duplicating the wording.
+CPU_BUSY_NOTICE_PREFIX = "test cpu wait timed out:"
 
 #: Bound for the stdout/stderr tail carried on a suite result
 #: (WL-0MVGUT787000LNDG): large enough to include a stack trace, small enough
@@ -3110,6 +3126,21 @@ class TestConcurrencyTimeout(RuntimeError):
     __test__ = False  # suppress pytest collection warning
 
 
+class TestCpuWaitTimeout(TestConcurrencyTimeout):
+    """Raised when host CPU stays above the gate threshold past the bound.
+
+    A subclass of :class:`TestConcurrencyTimeout` because both are bounded
+    host-contention waits in the same acquisition path — existing contention
+    consumers (the runner's failure notices, the stable-failure rerun guard)
+    keep classifying them together. The message carries
+    :data:`CPU_BUSY_NOTICE_PREFIX` so a consumer that needs to distinguish a
+    CPU-gate timeout from slot saturation can do so without duplicating
+    wording (SA-0MXIV59PR008683O constraint A2).
+    """
+
+    __test__ = False  # suppress pytest collection warning
+
+
 def _test_semaphore_max_workers() -> int:
     """Resolve the FULL-suite concurrency ceiling.
 
@@ -3295,6 +3326,15 @@ def _test_vitest_max_workers() -> int:
     return TEST_VITEST_MAX_WORKERS_DEFAULT
 
 
+def _emit_cpu_gate_line(line: str) -> None:
+    """Emit a CPU-gate progress/warning line to stderr.
+
+    stderr keeps ``--json`` output on stdout parseable — a heartbeat printed to
+    stdout would corrupt the JSON document consumers parse.
+    """
+    print(line, file=sys.stderr, flush=True)
+
+
 @contextmanager
 def _test_concurrency_slot(lane: str | None = None) -> Iterator[None]:
     """Hold a shared test-run slot for the duration of an actual execution.
@@ -3315,6 +3355,14 @@ def _test_concurrency_slot(lane: str | None = None) -> Iterator[None]:
     and never blocks on the semaphore, so cache behavior is unchanged
     (SA-0MTG5U75A001F1RG AC4).
 
+    Before the slot is acquired, the CPU availability gate runs
+    (SA-0MXIV59PR008683O AC1): the wait for CPU headroom happens *outside*
+    the semaphore, so a queued run never holds a slot while idle-waiting —
+    waiting after acquisition would starve the other lanes. The gate is
+    bounded by ``TEST_CPU_WAIT_TIMEOUT`` and thresholded by
+    ``TEST_CPU_THRESHOLD``; cache hits never reach this context manager, so
+    they bypass the gate exactly like the semaphore.
+
     Nested-run isolation (SA-0MUY6U05F008RG86): fixtures that spawn a nested
     ``run_tests.py`` (or call the runner in-process) set ``PI_SEMAPHORE_DIR``
     to a per-test isolated directory via :func:`nested_semaphore_dir`, so the
@@ -3325,7 +3373,21 @@ def _test_concurrency_slot(lane: str | None = None) -> Iterator[None]:
 
     Raises:
         TestConcurrencyTimeout: when no slot frees within the bound.
+        TestCpuWaitTimeout: when CPU stays above the threshold past
+            ``TEST_CPU_WAIT_TIMEOUT``.
     """
+    # CPU availability gate (SA-0MXIV59PR008683O AC1): a precondition checked
+    # *before* slot acquisition — a queued run must never hold a slot while
+    # idle-waiting for headroom.
+    try:
+        wait_for_cpu(
+            threshold=resolve_cpu_threshold(),
+            timeout=resolve_cpu_wait_timeout(),
+            emit=_emit_cpu_gate_line,
+        )
+    except CpuWaitTimeout as exc:
+        raise TestCpuWaitTimeout(f"{CPU_BUSY_NOTICE_PREFIX} {exc}") from exc
+
     lane, semaphore_name, max_workers = _lane_semaphore_config(
         lane if lane is not None else _SLOT_LANE.get()
     )

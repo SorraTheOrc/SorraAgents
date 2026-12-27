@@ -79,6 +79,11 @@ from shared.process_semaphore import ENV_LOCK_DIR, Semaphore
 def _isolate_semaphore_dir(tmp_path, monkeypatch):
     """Isolate the shared lock dir and clear test/audit env per test."""
     monkeypatch.setenv(ENV_LOCK_DIR, str(tmp_path / "locks"))
+    # The CPU availability gate (SA-0MXIV59PR008683O) is orthogonal to these
+    # semaphore/namespace pins and its sampling window inflates their tight
+    # timing bounds — disable it here; its own coverage lives in
+    # test_run_tests_cpu_gate.py.
+    monkeypatch.setenv("TEST_CPU_THRESHOLD", "101")
     monkeypatch.delenv(TEST_MAX_CONCURRENCY_ENV, raising=False)
     monkeypatch.delenv(TEST_LOCK_TIMEOUT_ENV, raising=False)
     monkeypatch.delenv(TEST_LOCK_JITTER_ENV, raising=False)
