@@ -63,6 +63,53 @@ host can be retuned without loosening the process alarm (and vice versa).
 This recalibrates the alarm rather than disabling it: values above each
 critical multiplier still classify `critical`.
 
+## Per-process sustained-CPU detection (pinned-core finding)
+
+Machine-aggregate metrics cannot see a single process pegging one core for
+minutes: a lone spinner is diluted across the load average, contributes
+nothing to PSI stall lines, and never moves the process/thread-count
+multipliers. The `per_process_cpu` block closes that blind spot.
+
+**Sampling method.** For every PID under the procfs root, cumulative CPU
+ticks (`utime + stime`) are read from `/proc/<pid>/stat` and divided by the
+process's elapsed wall time since its `starttime` (stat field 22), measured
+against `/proc/uptime` (falling back to the `btime` line of `/proc/stat`).
+This is a lifetime-average CPU percentage — **no sleeping or repeated
+polling is required**, so collection never blocks `evaluate.py`. A minimum
+elapsed-time guard applies: a process younger than `warn_minutes` is never
+flagged, so short-lived build spikes are not reported as sustained work.
+All sampling is parameterisable by `proc_root`, so the fixture-driven tests
+exercise it without touching the host `/proc`.
+
+**Thresholds** (config block `per_process_cpu`; 100 % = one fully pinned
+core):
+
+- `warn_pct` / `warn_minutes` — warning when a process sustains at least
+  `warn_pct` % CPU for at least `warn_minutes` minutes (defaults 95 % / 10
+  min).
+- `crit_pct` / `crit_minutes` — critical when a process sustains at least
+  `crit_pct` % CPU for at least `crit_minutes` minutes (defaults 99 % / 30
+  min).
+
+All four keys must be numeric and strictly positive, with `crit_pct >=
+warn_pct` and `crit_minutes >= warn_minutes`; invalid values are rejected
+with `ValueError` by `config.py`.
+
+**Severity escalation.** A warning-level finding escalates to `critical`
+when the process is **orphaned** (`PPID=1`, reparented) or its `cmdline`
+references an absolute path that **no longer exists** (a deleted
+script/binary). Dead work is strictly more severe than a live active process
+at the same CPU level: an orphaned process on a deleted path escalates to
+critical while an equivalent live active process stays at warning. The
+`per_process_cpu` block lists only processes meeting the warning threshold,
+sorted by level then CPU percentage, with per-entry `pid`, `ppid`,
+`cpu_pct`, `elapsed_minutes`, `cmdline`, `orphaned`, `missing_path` and
+`level`.
+
+The block is mapped by `analyze_pressures()` to a pressure finding naming
+the offending PIDs, and rendered in the before/after tables via
+`METRIC_ORDER`.
+
 ## Stale-lock validation (`/var/lock`)
 
 Each regular file in `/var/lock` is validated before it can count as stale:
@@ -119,7 +166,9 @@ Each pressure metric has its own block: `cpu_pressure`, `memory_pressure`
 and `io_pressure` apply to the `avg10` value of the PSI line named in the
 metric table; `memory_usage` and `swap_usage` are `/proc/meminfo`
 percentages; `process_count`, `thread_count`, `runnable_processes` and
-`load_average` are core-count multipliers. Threshold provenance, the
-`some` vs `full` rationale, the multi-agent calibration, stale-lock
-validation and the swap/memory cross-check are documented both above and in
-`config.yaml`.
+`load_average` are core-count multipliers; `per_process_cpu` holds the
+per-process sustained-CPU thresholds (`warn_pct`, `warn_minutes`,
+`crit_pct`, `crit_minutes`). Threshold provenance, the
+`some` vs `full` rationale, the multi-agent calibration, the pinned-core
+finding, stale-lock validation and the swap/memory cross-check are
+documented both above and in `config.yaml`.

@@ -163,7 +163,7 @@ _PSI_BASIS = {
 }
 
 
-def _read_proc_pressure(key: str, which: str = "some") -> float | None:
+def _read_proc_pressure(key: str, which: str = "some", proc_root: str = "/proc") -> float | None:
     """Read a PSI stall percentage from ``/proc/pressure/<key>``.
 
     Pressure stall information (PSI) files expose up to two lines:
@@ -181,6 +181,7 @@ def _read_proc_pressure(key: str, which: str = "some") -> float | None:
     Args:
         key: The pressure resource — ``cpu``, ``memory`` or ``io``.
         which: Which PSI line to read — ``some`` (default) or ``full``.
+        proc_root: The procfs mount point (overridable for fixture tests).
 
     Returns
     -------
@@ -198,7 +199,7 @@ def _read_proc_pressure(key: str, which: str = "some") -> float | None:
             f"which must be one of {sorted(_PSI_LINES)}, got {which!r}"
         )
 
-    lines = _read_file_lines(f"/proc/pressure/{key}")
+    lines = _read_file_lines(os.path.join(proc_root, "pressure", key))
     if not lines:
         return None
 
@@ -226,16 +227,16 @@ def _get_core_count() -> int:
         return 1
 
 
-def _get_load_average() -> float:
+def _get_load_average(proc_root: str = "/proc") -> float:
     """Return the 1-minute load average, or 0.0 when unavailable."""
     try:
-        with open("/proc/loadavg", encoding="utf-8") as fh:
+        with open(os.path.join(proc_root, "loadavg"), encoding="utf-8") as fh:
             return float(fh.read().split()[0])
-    except (FileNotFoundError, ValueError, IndexError):
+    except (FileNotFoundError, ValueError, IndexError, OSError):
         return 0.0
 
 
-def _get_memory_info() -> dict[str, float]:
+def _get_memory_info(proc_root: str = "/proc") -> dict[str, float]:
     """Read ``/proc/meminfo`` and return memory statistics in MB."""
     result = {
         "total_mb": 0.0,
@@ -246,7 +247,7 @@ def _get_memory_info() -> dict[str, float]:
         "swap_total_mb": 0.0,
         "swap_free_mb": 0.0,
     }
-    lines = _read_file_lines("/proc/meminfo")
+    lines = _read_file_lines(os.path.join(proc_root, "meminfo"))
     if lines is None:
         return result
 
@@ -273,7 +274,7 @@ def _get_memory_info() -> dict[str, float]:
     return result
 
 
-def _get_process_counts() -> tuple[int, int]:
+def _get_process_counts(proc_root: str = "/proc") -> tuple[int, int]:
     """Count total processes and total threads.
 
     Returns ``(process_count, thread_count)``.
@@ -281,10 +282,12 @@ def _get_process_counts() -> tuple[int, int]:
     proc_count = 0
     thread_count = 0
     try:
-        for entry in os.listdir("/proc"):
+        for entry in os.listdir(proc_root):
             if entry.isdigit():
                 proc_count += 1
-                status_lines = _read_file_lines(f"/proc/{entry}/status")
+                status_lines = _read_file_lines(
+                    os.path.join(proc_root, entry, "status")
+                )
                 if status_lines:
                     for line in status_lines:
                         if line.startswith("Threads:"):
@@ -297,7 +300,7 @@ def _get_process_counts() -> tuple[int, int]:
     return proc_count, thread_count
 
 
-def _get_rss_top10() -> list[dict[str, Any]]:
+def _get_rss_top10(proc_root: str = "/proc") -> list[dict[str, Any]]:
     """Aggregate per-process RSS by **process name**, top 10 by total RSS.
 
     Each returned dict has ``name``, ``total_rss_bytes``, ``process_count``
@@ -306,11 +309,13 @@ def _get_rss_top10() -> list[dict[str, Any]]:
     aggregates: dict[str, dict[str, Any]] = {}
 
     try:
-        for entry in os.listdir("/proc"):
+        for entry in os.listdir(proc_root):
             if not entry.isdigit():
                 continue
             pid = int(entry)
-            status_lines = _read_file_lines(f"/proc/{pid}/status")
+            status_lines = _read_file_lines(
+                os.path.join(proc_root, entry, "status")
+            )
             if status_lines is None:
                 continue
             proc_name = ""
@@ -501,7 +506,9 @@ def _find_stale_lock_files(
     ]
 
 
-def _detect_stale_devices(lock_dir: str = "/var/lock") -> dict[str, Any]:
+def _detect_stale_devices(
+    lock_dir: str = "/var/lock", proc_root: str = "/proc"
+) -> dict[str, Any]:
     """Detect zombie processes and *genuinely* stale lock files.
 
     Returns ``{zombie_count, zombie_details, lock_files,
@@ -512,10 +519,12 @@ def _detect_stale_devices(lock_dir: str = "/var/lock") -> dict[str, Any]:
     zombies: list[tuple[int, str]] = []
 
     try:
-        for entry in os.listdir("/proc"):
+        for entry in os.listdir(proc_root):
             if not entry.isdigit():
                 continue
-            status_lines = _read_file_lines(f"/proc/{entry}/status")
+            status_lines = _read_file_lines(
+                os.path.join(proc_root, entry, "status")
+            )
             if status_lines is None:
                 continue
             proc_name = ""
@@ -542,14 +551,16 @@ def _detect_stale_devices(lock_dir: str = "/var/lock") -> dict[str, Any]:
     }
 
 
-def _get_runnable_count() -> int:
+def _get_runnable_count(proc_root: str = "/proc") -> int:
     """Count processes in R (runnable) or D (uninterruptible sleep) state."""
     count = 0
     try:
-        for entry in os.listdir("/proc"):
+        for entry in os.listdir(proc_root):
             if not entry.isdigit():
                 continue
-            status_lines = _read_file_lines(f"/proc/{entry}/status")
+            status_lines = _read_file_lines(
+                os.path.join(proc_root, entry, "status")
+            )
             if status_lines is None:
                 continue
             for line in status_lines:
@@ -564,11 +575,253 @@ def _get_runnable_count() -> int:
 
 
 # ---------------------------------------------------------------------------
+# Per-process sustained-CPU detection (pinned-core finding)
+# ---------------------------------------------------------------------------
+
+def _get_clock_ticks() -> int:
+    """Return the user-tick frequency (``SC_CLK_TCK``), defaulting to 100."""
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError, KeyError):
+        return 100
+
+
+def _get_proc_uptime_seconds(proc_root: str = "/proc") -> float | None:
+    """Return host uptime in seconds, or ``None`` when it cannot be derived.
+
+    Prefers ``/proc/uptime``; falls back to the ``btime`` line of
+    ``/proc/stat`` (wall clock minus boot epoch).
+    """
+    lines = _read_file_lines(os.path.join(proc_root, "uptime"))
+    if lines:
+        try:
+            value = float(lines[0].split()[0])
+            if value > 0:
+                return value
+        except (IndexError, ValueError):
+            pass
+    stat_lines = _read_file_lines(os.path.join(proc_root, "stat"))
+    if stat_lines:
+        for line in stat_lines:
+            if line.startswith("btime "):
+                try:
+                    return max(0.0, time.time() - float(line.split()[1]))
+                except (IndexError, ValueError):
+                    return None
+    return None
+
+
+def _parse_proc_stat(pid: int, proc_root: str = "/proc") -> dict[str, int] | None:
+    """Parse the ``stat`` fields needed for sustained-CPU sampling.
+
+    Returns ``{state, ppid, utime, stime, starttime}`` (tick counts and the
+    process start time in ticks since boot), or ``None`` when the file is
+    missing or unparsable. Parsing is anchored on the last ``)`` because
+    ``comm`` (field 2) may itself contain spaces or parentheses.
+    """
+    lines = _read_file_lines(os.path.join(proc_root, str(pid), "stat"))
+    if not lines:
+        return None
+    text = lines[0]
+    close = text.rfind(")")
+    if close == -1:
+        return None
+    fields = text[close + 2:].split()
+    # fields[0] is stat field 3 (state); utime/stime/starttime are fields
+    # 14/15/22, i.e. indices 11/12/19.
+    if len(fields) <= 19:
+        return None
+    try:
+        return {
+            "state": fields[0],
+            "ppid": int(fields[1]),
+            "utime": int(fields[11]),
+            "stime": int(fields[12]),
+            "starttime": int(fields[19]),
+        }
+    except ValueError:
+        return None
+
+
+def _read_cmdline(pid: int, proc_root: str = "/proc") -> str:
+    """Return the NUL-separated cmdline of *pid* joined with spaces."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"),
+                  encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except (FileNotFoundError, PermissionError, OSError):
+        return ""
+    return " ".join(token for token in text.split("\x00") if token).strip()
+
+
+def _references_missing_path(cmdline: str) -> bool:
+    """Return True when *cmdline* cites an absolute path that no longer exists.
+
+    Only plain absolute-path tokens are checked — a deleted script/binary is
+    the signal this looks for ("dead work"), not merely a process that takes
+    unusual arguments.
+    """
+    for token in cmdline.split():
+        if not token.startswith("/"):
+            continue
+        try:
+            if not os.path.exists(token):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _classify_process_cpu(
+    cpu_pct: float,
+    elapsed_minutes: float,
+    orphaned: bool,
+    missing_path: bool,
+    cfg: dict[str, Any],
+) -> str:
+    """Classify one process against the ``per_process_cpu`` thresholds.
+
+    Returns ``low``/``warning``/``critical``. A sustained warning-level
+    finding escalates to ``critical`` when the process is orphaned
+    (``PPID=1``, reparented) or references a deleted path — dead work is
+    strictly more severe than a live active process at the same CPU level.
+    """
+    th = cfg["per_process_cpu"]
+    warn_pct = float(th["warn_pct"])
+    warn_minutes = float(th["warn_minutes"])
+    crit_pct = float(th["crit_pct"])
+    crit_minutes = float(th["crit_minutes"])
+
+    # Minimum elapsed-time guard: a short-lived spike is not sustained work.
+    if cpu_pct < warn_pct or elapsed_minutes < warn_minutes:
+        return "low"
+    if cpu_pct >= crit_pct and elapsed_minutes >= crit_minutes:
+        return "critical"
+    if orphaned or missing_path:
+        return "critical"
+    return "warning"
+
+
+def _sample_per_process_cpu(
+    proc_root: str, cfg: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Sample per-PID CPU from ``/proc/<pid>/stat`` for *proc_root*.
+
+    Cumulative CPU ticks (``utime + stime``) are divided by the process's
+    elapsed wall time since ``starttime`` (field 22), measured against
+    ``/proc/uptime`` (falling back to ``btime``). No sleeping or repeated
+    polling is needed, so collection never blocks ``evaluate.py``.
+
+    Only processes meeting the warning threshold (``warning``/``critical``
+    level) are returned, sorted by level then CPU percentage descending.
+    """
+    uptime_seconds = _get_proc_uptime_seconds(proc_root)
+    if uptime_seconds is None or uptime_seconds <= 0:
+        return []
+    hz = _get_clock_ticks()
+
+    try:
+        entries = [e for e in os.listdir(proc_root) if e.isdigit()]
+    except (FileNotFoundError, PermissionError, OSError):
+        return []
+
+    flagged: list[dict[str, Any]] = []
+    for name in entries:
+        stat = _parse_proc_stat(int(name), proc_root)
+        if stat is None:
+            continue
+        elapsed_seconds = uptime_seconds - stat["starttime"] / hz
+        if elapsed_seconds <= 0:
+            continue
+        cpu_ticks = stat["utime"] + stat["stime"]
+        cpu_pct = cpu_ticks / hz / elapsed_seconds * 100.0
+        elapsed_minutes = elapsed_seconds / 60.0
+        orphaned = stat["ppid"] == 1
+        cmdline = _read_cmdline(int(name), proc_root)
+        missing_path = _references_missing_path(cmdline)
+        level = _classify_process_cpu(
+            cpu_pct, elapsed_minutes, orphaned, missing_path, cfg
+        )
+        if level == "low":
+            continue
+        flagged.append({
+            "pid": int(name),
+            "ppid": stat["ppid"],
+            "cpu_pct": round(cpu_pct, 1),
+            "elapsed_minutes": round(elapsed_minutes, 1),
+            "cmdline": cmdline,
+            "orphaned": orphaned,
+            "missing_path": missing_path,
+            "level": level,
+        })
+
+    severity = {"critical": 2, "warning": 1}
+    flagged.sort(
+        key=lambda entry: (
+            -severity.get(entry["level"], 0),
+            -entry["cpu_pct"],
+            entry["pid"],
+        )
+    )
+    return flagged
+
+
+def _build_per_process_cpu_block(
+    entries: list[dict[str, Any]], cfg: dict[str, Any]
+) -> dict[str, Any]:
+    """Render the ``per_process_cpu`` metrics block from *entries*."""
+    th = cfg["per_process_cpu"]
+    warn_pct = float(th["warn_pct"])
+    warn_minutes = float(th["warn_minutes"])
+    crit_pct = float(th["crit_pct"])
+    crit_minutes = float(th["crit_minutes"])
+    bounds = (
+        f"warn: {warn_pct:g}% for {warn_minutes:g} min, "
+        f"crit: {crit_pct:g}% for {crit_minutes:g} min"
+    )
+    if not entries:
+        return {
+            "value": [],
+            "status": "low",
+            "description": (
+                "No process above the per-process sustained-CPU thresholds "
+                f"({bounds})"
+            ),
+        }
+
+    worst = entries[0]
+    status = "critical" if any(
+        entry["level"] == "critical" for entry in entries
+    ) else "warning"
+    detail = (
+        f"PID {worst['pid']} at {worst['cpu_pct']}% CPU for "
+        f"{worst['elapsed_minutes']} min"
+    )
+    if worst["orphaned"]:
+        detail += ", orphaned"
+    if worst["missing_path"]:
+        detail += ", missing path"
+    return {
+        "value": entries,
+        "status": status,
+        "description": (
+            f"{len(entries)} process(es) above per-process sustained-CPU "
+            f"thresholds ({bounds}); worst: {detail}"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main collection function
 # ---------------------------------------------------------------------------
 
-def collect_metrics() -> dict[str, Any]:
+def collect_metrics(proc_root: str = "/proc") -> dict[str, Any]:
     """Collect and classify all system performance metrics.
+
+    Args:
+        proc_root: The procfs mount point to sample (``/proc`` by default).
+            Overridable so the per-process and aggregate collectors can be
+            exercised against synthetic fixtures without touching the host.
 
     Returns
     -------
@@ -585,7 +838,7 @@ def collect_metrics() -> dict[str, Any]:
     thread_thresholds = _multiplier_thresholds(cfg["thread_count"], cores)
 
     # --- Load average ---
-    load = _get_load_average()
+    load = _get_load_average(proc_root)
     metrics["load_average"] = {
         "value": round(load, 2),
         "status": classify_metric(load, load_thresholds)["status"],
@@ -606,7 +859,10 @@ def collect_metrics() -> dict[str, Any]:
         ("io", "io_pressure", "io_pressure", "full", "I/O stall pressure"),
     )
     for proc_key, metric_key, cfg_key, which, label in pressure_specs:
-        value = _read_proc_pressure(proc_key, which)
+        if proc_root == "/proc":
+            value = _read_proc_pressure(proc_key, which)
+        else:
+            value = _read_proc_pressure(proc_key, which, proc_root)
         if value is not None:
             metrics[metric_key] = {
                 "value": round(value, 2),
@@ -627,7 +883,7 @@ def collect_metrics() -> dict[str, Any]:
             }
 
     # --- Memory usage ---
-    mem_info = _get_memory_info()
+    mem_info = _get_memory_info(proc_root)
     used_pct = 0.0
     if mem_info["total_mb"] > 0:
         used_pct = (
@@ -674,7 +930,7 @@ def collect_metrics() -> dict[str, Any]:
     }
 
     # --- Process / thread counts (dedicated core-derived blocks) ---
-    proc_count, thread_count = _get_process_counts()
+    proc_count, thread_count = _get_process_counts(proc_root)
     metrics["process_count"] = {
         "value": proc_count,
         "status": classify_metric(proc_count, process_thresholds)["status"],
@@ -695,7 +951,7 @@ def collect_metrics() -> dict[str, Any]:
     }
 
     # --- Runnable processes ---
-    runnable = _get_runnable_count()
+    runnable = _get_runnable_count(proc_root)
     metrics["runnable_processes"] = {
         "value": runnable,
         "status": classify_metric(runnable, runnable_thresholds)["status"],
@@ -707,7 +963,7 @@ def collect_metrics() -> dict[str, Any]:
     }
 
     # --- RSS top 10 ---
-    rss_top10 = _get_rss_top10()
+    rss_top10 = _get_rss_top10(proc_root)
     total_rss = sum(item["total_rss_bytes"] for item in rss_top10)
     metrics["rss_top10"] = {
         "value": total_rss,
@@ -722,8 +978,12 @@ def collect_metrics() -> dict[str, Any]:
         "description": "Top 10 processes by RSS, grouped by name",
     }
 
+    # --- Per-process sustained CPU (pinned-core detection) ---
+    per_process = _sample_per_process_cpu(proc_root, cfg)
+    metrics["per_process_cpu"] = _build_per_process_cpu_block(per_process, cfg)
+
     # --- Stale devices ---
-    stale = _detect_stale_devices()
+    stale = _detect_stale_devices(proc_root=proc_root)
     metrics["zombie_processes"] = {
         "value": stale["zombie_count"],
         "status": classify_metric(

@@ -51,6 +51,7 @@ classified as **low** (green), **warning** (amber), or **critical** (red):
 | Thread count | `/proc` scan | — | Core-count multiplier (`thread_count`: warn `cores*160`, crit `cores*320`) |
 | Per-command RSS (top 10) | `/proc/[pid]/status` | — | Absolute RSS bytes |
 | Runnable processes | `/proc` state scan | — | Core-count multiplier (`runnable_processes`: warn `cores*2`, crit `cores*4`) |
+| Per-process sustained CPU | `/proc/[pid]/stat` (cumulative ticks vs. elapsed time since `starttime`) | — | Configurable thresholds (`per_process_cpu`: warn 95 % for 10 min, crit 99 % for 30 min; orphaned/deleted-path processes escalate to critical) |
 | Stale devices | Zombie + validated `/var/lock` scan | — | Absolute count of *genuinely* stale locks (see below) |
 
 ### Pressure stall (PSI) semantics
@@ -132,7 +133,8 @@ Thresholds are configurable via `config.yaml` in the skill directory
 its own block (`cpu_pressure`, `memory_pressure`, `io_pressure`);
 `memory_usage`/`swap_usage` are `/proc/meminfo` percentages; `process_count`,
 `thread_count`, `runnable_processes` and `load_average` are core-count
-multipliers. See the config file and
+multipliers; `per_process_cpu` holds the per-process sustained-CPU
+thresholds. See the config file and
 [docs/dev/machine-hygiene-reference.md](../../docs/dev/machine-hygiene-reference.md#configuration-detail)
 for the rationale behind each default.
 

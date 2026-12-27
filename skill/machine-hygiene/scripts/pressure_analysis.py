@@ -53,6 +53,10 @@ _PRESSURE_METRICS = (
     "runnable_processes",
     "process_count",
     "thread_count",
+    # Per-process sustained CPU (pinned-core detection): a single process
+    # above the sustained-CPU threshold is an actionable pressure even when
+    # every machine-aggregate metric is green.
+    "per_process_cpu",
     "zombie_processes",
 )
 
