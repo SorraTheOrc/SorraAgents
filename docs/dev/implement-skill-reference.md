@@ -1157,6 +1157,19 @@ overrides the automatic decision. Full contract:
 | `finish` subprocess overruns its bound inside `phase_parent` | the killed `finish` — `_invoke_implement` now maps `subprocess.TimeoutExpired` to `None` instead of propagating | `phase_parent::_run_finish` failure path → `_release_orphaned_child_claim` |
 | Unclassified exception in `phase_start` / `phase_finish` | the crashing phase (Python exits without a classified branch) | the new `except Exception` guard in each phase → `_safety_reset_if_in_progress` |
 
+The safety reset is **lock-aware** (SA-0MX9FP1FE001RFX0): the release is
+retried up to three times with a short bounded delay after reaping the
+worktree's process tree (`cleanup_worktree_processes`) — the stale store lock
+is typically held by an orphaned hook process from the failed git step, so the
+reap is what frees it and yields the normal `open`/`assignee=""` transition.
+When every attempt fails, `_safety_reset_if_in_progress` returns
+`{"released": False, "remedy": str}` and `phase_finish`'s unexpected-error path
+appends the remedy to `report["message"]`, logs it and posts a best-effort
+work-item comment: the message names the stale lock
+(`.worklog/worklog-data.jsonl.lock`) and the operator-run `wl unlock` remedy.
+Clearing a foreign process's lock is never attempted — only the remedy is
+recorded.
+
 ### `_release_orphaned_child_claim` semantics
 
 The timeout counterpart of the signal-path safety reset. It releases **only an

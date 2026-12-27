@@ -1384,7 +1384,58 @@ def _assert_terminal_status(work_item_id: str) -> dict[str, Any]:
     )
 
 
-def _safety_reset_if_in_progress(work_item_id: str) -> None:
+#: Store-lock release retry budget for the safety reset (SA-0MX9FP1FE001RFX0):
+#: bounded attempts with a short delay, so a lock released by reaping the
+#: crashed git step's process tree yields the normal ``open``/``assignee=""``
+#: transition, and a persistent lock gives up quickly instead of hanging.
+_SAFETY_RESET_MAX_ATTEMPTS = 3
+_SAFETY_RESET_RETRY_DELAYS = (0.5, 1.0)
+
+#: The worklog store mutation lock the ``wl`` CLI names when it refuses a
+#: write — the operator-visible fragment for locating the stale lock file.
+_WORKLOG_STORE_LOCK_FRAGMENT = ".worklog/worklog-data.jsonl.lock"
+
+
+def _store_lock_remedy(work_item_id: str, exc: object) -> str:
+    """Build the actionable operator message for an unreleasable claim.
+
+    Names the stale store lock and the operator-run ``wl unlock`` remedy
+    (parent AC3, SA-0MX90WZKU008BIRT). Clearing a foreign process's lock is
+    never attempted here; the operator confirms no live holder first.
+    """
+    return (
+        f"Could not release the claim on {work_item_id}: the worklog store "
+        f"write failed ({exc}). The item may still be in-progress on its "
+        f"assignee, a scheduling hold that hides it from `wl next`. Check "
+        f"for a stale store lock at {_WORKLOG_STORE_LOCK_FRAGMENT} and, once "
+        f"you have confirmed no live process holds it, clear it with "
+        f"`wl unlock`, then release the claim by re-running the reset."
+    )
+
+
+def _reap_failed_git_step_processes(work_item_id: str) -> None:
+    """Best-effort reap of the worktree's process tree before a release retry.
+
+    The incident's stale store lock was held by an orphaned hook process left
+    behind by the timed-out git step; reaping the tree is what frees it
+    (SA-0MX9FP1FE001RFX0). Fail-open: a missing worktree or a reap failure
+    never blocks the retry.
+    """
+    try:
+        worktree_path = _discover_worktree(work_item_id)
+    except Exception:  # noqa: BLE001 - reap is best-effort
+        worktree_path = None
+    if not worktree_path or not Path(worktree_path).exists():
+        return
+    try:
+        cleanup_worktree_processes(worktree_path)
+    except Exception as exc:  # noqa: BLE001 - reap is best-effort
+        LOG.warning(
+            "Could not reap worktree processes for %s: %s", work_item_id, exc
+        )
+
+
+def _safety_reset_if_in_progress(work_item_id: str) -> dict[str, Any]:
     """Reset a work item to ``open`` ONLY if it is currently in-progress.
 
     Guards against clobbering items that already reached a valid terminal
@@ -1398,24 +1449,70 @@ def _safety_reset_if_in_progress(work_item_id: str) -> None:
     timeout counterpart is :func:`_release_orphaned_child_claim`
     (SA-0MVVF75ZA007XNKB).
 
+    The release is retried (bounded attempts) after reaping the worktree's
+    process tree, because the store lock is typically held by an orphaned
+    process from the failed git step (SA-0MX9FP1FE001RFX0). When every attempt
+    fails, the returned remedy names the stale lock and the ``wl unlock``
+    remedy so callers surface it instead of swallowing the failure.
+
     Args:
         work_item_id: The work item ID.
+
+    Returns:
+        ``{"released": bool, "remedy": str, "attempts": int}``.
+        ``released`` is True when the item is not on an in-progress claim
+        (released here, or already terminal); ``remedy`` is the actionable
+        operator message when it is not.
     """
-    try:
-        data = StatusLifecycle.show(work_item_id)
-    except RuntimeError:
-        LOG.warning("Could not fetch %s; skipping safety reset", work_item_id)
-        return
-    wi = data.get("workItem", {})
-    current = wi.get("status", "")
-    if current in ("in-progress", "in_progress"):
-        # Durable-write reset: this safety path runs outside any StatusLifecycle
-        # context (signal/error unwinding), so the helper's release-by-default
-        # exit hook does not apply — the claim is released explicitly here.
-        StatusLifecycle.update_status(work_item_id, "open", assignee="")
-        LOG.info("Safety reset: %s status in-progress -> open", work_item_id)
-    else:
-        LOG.info("Safety reset skipped: %s status is %r", work_item_id, current)
+    result: dict[str, Any] = {"released": True, "remedy": "", "attempts": 0}
+    last_exc: object = "store unavailable"
+    for attempt in range(1, _SAFETY_RESET_MAX_ATTEMPTS + 1):
+        result["attempts"] = attempt
+        try:
+            data = StatusLifecycle.show(work_item_id)
+        except RuntimeError as exc:
+            last_exc = exc
+            LOG.warning(
+                "Could not fetch %s for safety reset: %s", work_item_id, exc
+            )
+        else:
+            wi = data.get("workItem", {})
+            current = wi.get("status", "")
+            if current not in ("in-progress", "in_progress"):
+                LOG.info(
+                    "Safety reset skipped: %s status is %r", work_item_id, current
+                )
+                return result
+            try:
+                # Durable-write reset: this safety path runs outside any
+                # StatusLifecycle context (signal/error unwinding), so the
+                # helper's release-by-default exit hook does not apply — the
+                # claim is released explicitly here.
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError as exc:
+                last_exc = exc
+                LOG.warning(
+                    "Safety reset release attempt %d/%d failed for %s: %s",
+                    attempt,
+                    _SAFETY_RESET_MAX_ATTEMPTS,
+                    work_item_id,
+                    exc,
+                )
+            else:
+                LOG.info(
+                    "Safety reset: %s status in-progress -> open", work_item_id
+                )
+                return result
+        if attempt < _SAFETY_RESET_MAX_ATTEMPTS:
+            _reap_failed_git_step_processes(work_item_id)
+            delay = _SAFETY_RESET_RETRY_DELAYS[
+                min(attempt - 1, len(_SAFETY_RESET_RETRY_DELAYS) - 1)
+            ]
+            time.sleep(delay)
+    result["released"] = False
+    result["remedy"] = _store_lock_remedy(work_item_id, last_exc)
+    LOG.error("%s", result["remedy"])
+    return result
 
 
 def _work_item_comment_bodies(work_item_id: str) -> list[str]:
@@ -20825,13 +20922,49 @@ def _phase_finish_locked(
             "Unexpected error during finish of %s", work_item_id,
         )
         try:
-            _safety_reset_if_in_progress(work_item_id)
-        except RuntimeError:
+            release = _safety_reset_if_in_progress(work_item_id)
+        except Exception as release_exc:  # noqa: BLE001 - never mask the crash
             LOG.error(
                 "Failed to release the claim on %s after an unexpected "
-                "error",
+                "error: %s",
                 work_item_id,
+                release_exc,
             )
+            release = {
+                "released": False,
+                "remedy": _store_lock_remedy(work_item_id, release_exc),
+                "attempts": 0,
+            }
+        report["steps"]["claim_release"] = {
+            "released": bool(release.get("released")),
+            "attempts": int(release.get("attempts") or 0),
+        }
+        if not release.get("released"):
+            # Parent AC3 (SA-0MX90WZKU008BIRT): a persistent store lock must
+            # never be a silent log line — surface the actionable remedy in
+            # the report, the log and (best-effort) a work-item comment. The
+            # comment write itself may fail while the lock is held, which is
+            # why the report and log carry the remedy unconditionally.
+            remedy = release.get("remedy") or _store_lock_remedy(
+                work_item_id, "unknown store error"
+            )
+            report["message"] = f"{report['message']} {remedy}"
+            LOG.error("%s", remedy)
+            try:
+                wl_add_comment(
+                    work_item_id,
+                    "Claim release failed after an unexpected crash: "
+                    f"{remedy}\n\nThe work item is left in-progress on its "
+                    "assignee (a scheduling hold that hides it from `wl "
+                    "next`). Clear the stale lock with `wl unlock` once no "
+                    "live process holds it, then release the claim.",
+                )
+            except Exception as comment_exc:  # noqa: BLE001 - best-effort
+                LOG.warning(
+                    "Could not record the claim-release failure on %s: %s",
+                    work_item_id,
+                    comment_exc,
+                )
         # AC2 (SA-0MVXUSJJY009HMQ0): the same retained-state record as the
         # classified path — an unexpected crash after the commit/push must
         # still name what survived and how to resume.

@@ -26,11 +26,9 @@ The contract pinned here (parent AC3):
 * a persistent lock failure never leaves the item ``in-progress`` without
   either a durable release or the actionable message.
 
-All three tests are ``xfail(strict=True)`` until the production fix
-(sibling item) lands: today the first failed release is swallowed, the
-release is never attempted again, and neither the report nor the log names
-the lock or the remedy — exactly the incident shape being pinned. When the
-fix lands the tests pass and the strict markers must be removed.
+The production fix landed in SA-0MX9FP1FE001RFX0: the release is retried
+(bounded) after reaping the git step's process tree, and a persistent lock
+failure is surfaced in the report, the log and a best-effort comment.
 
 Hermeticity: every test drives ``phase_finish`` through the
 ``_finish_harness`` pattern from ``test_finish_main_checkout_guard.py`` (all
@@ -55,8 +53,6 @@ import logging
 import sys
 from pathlib import Path
 from unittest.mock import patch
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) in sys.path:
@@ -222,14 +218,6 @@ def _assert_actionable(report, caplog) -> str:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "production fix pending (sibling item): today the first failed "
-        "release is swallowed and never retried after the git step's "
-        "process tree is reaped, leaving the item in-progress on its claim"
-    ),
-)
 def test_finish_crash_with_held_lock_releases_claim_after_process_reap(tmp_path):
     """A crash with a held store lock still ends ``open``/``assignee=""``.
 
@@ -273,14 +261,6 @@ def test_finish_crash_with_held_lock_releases_claim_after_process_reap(tmp_path)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "production fix pending (sibling item): today the swallowed release "
-        "failure names neither the stale lock nor the 'wl unlock' remedy in "
-        "the report or the log"
-    ),
-)
 def test_finish_crash_with_persistent_lock_failure_names_lock_and_remedy(
     tmp_path, caplog
 ):
@@ -305,14 +285,6 @@ def test_finish_crash_with_persistent_lock_failure_names_lock_and_remedy(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "production fix pending (sibling item): today a persistent lock "
-        "failure leaves the item in-progress with no durable release and no "
-        "actionable message — a silent swallow"
-    ),
-)
 def test_persistent_lock_failure_never_silently_leaves_item_in_progress(
     tmp_path, caplog
 ):
