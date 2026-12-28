@@ -21520,8 +21520,8 @@ def phase_cleanup(
         report["retained_other_item"] = True
         report["reason"] = f"worktree belongs to {state.work_item_id}"
         report["remedy"] = (
-            f"run cleanup for {state.work_item_id}, or pass "
-            f"--worktree-path pointing at {work_item_id}'s own worktree"
+            f"{_worktree_cleanup_command(state.work_item_id)} "
+            f"--worktree-path {path}"
         )
         report["message"] = (
             f"Refusing to remove {path}: its {STATE_FILE_NAME} belongs to "
@@ -26363,8 +26363,10 @@ def _remove_finished_worktree(
        success: ``already_absent``),
     2. a readable state file must not record a different work item — a
        foreign-owned tree belongs to that item's session and is retained
-       (``retained_other_item``); an absent or unreadable state file keeps
-       today's behaviour,
+       (``retained_other_item``) with the copy-pasteable owner cleanup
+       command (``implement.py cleanup <owner-id> --worktree-path <path>``)
+       as its remedy; an absent or unreadable state file keeps today's
+       behaviour,
     3. the tree holds no uncommitted work
        (:func:`_worktree_has_uncommitted_changes`, untracked included) —
        uncommitted work is never discarded,
@@ -26424,9 +26426,11 @@ def _remove_finished_worktree(
         result["reason"] = (
             f"worktree belongs to {state.work_item_id}, not {work_item_id}"
         )
+        # Copy-pasteable: the owner's own cleanup action, pinned to this tree
+        # (the reviewable removal path, never a raw ``git worktree remove``).
         result["remedy"] = (
-            f"run cleanup for {state.work_item_id}, or pass "
-            f"--worktree-path pointing at {work_item_id}'s own worktree"
+            f"{_worktree_cleanup_command(state.work_item_id)} "
+            f"--worktree-path {worktree_path}"
         )
         return result
 

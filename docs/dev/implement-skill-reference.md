@@ -1425,8 +1425,9 @@ name is not authoritative, the state file is.
 The same ownership rule is the single predicate behind cleanup resolution and
 removal: `_resolve_cleanup_worktree` disqualifies a candidate whose state file
 records a different item, and `_remove_finished_worktree` refuses such a tree
-(`retained_other_item: true`, remedy naming the actual owner — the token and
-semantics `phase_cleanup` already uses). When ownership cannot be established
+(`retained_other_item: true`, reason naming the actual owner and the
+copy-pasteable `implement.py cleanup <owner-id> --worktree-path <path>` remedy —
+the token and semantics `phase_cleanup` already uses). When ownership cannot be established
 discovery returns `None` so the caller starts a fresh tree; forward progress
 is never bought at the cost of touching a foreign tree.
 
@@ -1518,9 +1519,10 @@ below) — every deferred caller:
    (`already_absent: true`, `removed: false`), so a repeat run is idempotent;
 2. a readable `.implement_state.json` must not record a *different* work item
    — a foreign-owned tree belongs to that item's session, so it is retained
-   (`retained_other_item: true`) with a remedy naming the owner; an absent or
-   unreadable state file is not evidence of a foreign owner and keeps today's
-   behaviour;
+   (`retained_other_item: true`) with a reason naming the owner and the
+   copy-pasteable remedy `implement.py cleanup <owner-id> --worktree-path
+   <path>`; an absent or unreadable state file is not evidence of a foreign
+   owner and keeps today's behaviour;
 3. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
    never discarded and the tree is retained (`retained_dirty: true`);
 4. `cleanup_worktree_processes` runs first (self-exclusion contract
@@ -1586,7 +1588,7 @@ outcome rather than a crash:
 | Status is not `completed`/`in_review` (`CLEANUP_REMOVABLE_STATUSES`) | `retained_non_terminal` | Re-run once the item is finished |
 | Path resolves to the main checkout | `retained_main_checkout` | Inspect `.implement_state.json` (stale artifact) |
 | Path exists but is not a linked worktree (`.git` is not a file) | `retained_no_worktree` | `ls -la <path>/.git` |
-| State file belongs to a different item | `retained_other_item` | Run cleanup for that item |
+| State file belongs to a different item | `retained_other_item` | `implement.py cleanup <owner-id> --worktree-path <path>` |
 | `_worktree_has_uncommitted_changes` is true | `retained_dirty` | `git -C <path> status`, then commit/discard |
 
 Resolution order: a candidate (the `--worktree-path` override, then the
