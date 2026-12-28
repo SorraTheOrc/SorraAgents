@@ -30,13 +30,25 @@ without opening a second session.
   consuming the interval; a changed render emits at most once per interval
   boundary.
 
+## Progress protocol
+
+The extension reads the same session-scoped store that
+`skill/shared/job_progress.py` writes. `wait_for_job.py` publishes a watcher
+record at wait start and removes it when the wait ends; the extension matches
+it against `ctx.sessionManager.getSessionId()`, prefers the job's structured
+progress record (`steps`, per-step status and ETA) when present and falls back
+to the deterministic log/state summary otherwise. Record shape, CLI usage,
+store location and TTL cleanup are documented in the
+[background-job etiquette guide](../../skill/shared/background-job-etiquette.md);
+extension configuration lives below.
+
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PI_JOB_STATUS_INTERVAL_SECONDS` | `900` (15 min) | Update interval in seconds; shorten in tests. Invalid or non-positive values fall back to 900. |
 | `PI_JOB_STATUS_MODEL_SUMMARY` | off | Opt in to one model-generated summary per interval (`1`/`true`/`yes`/`on`). Falls back to the deterministic summary when no model is available or the call fails. |
-| `WORKLOG_JOB_PROGRESS_DIR` | `<cwd>/.worklog/tmp/job-progress` | Progress-store root (shared with `job_progress.py` / `wait_for_job.py`); useful for tests or custom layouts. |
+| `WORKLOG_JOB_PROGRESS_DIR` | `<repo-root>/.worklog/tmp/job-progress` | Progress-store root (shared with `job_progress.py` / `wait_for_job.py`); useful for tests or custom layouts. |
 
 A job opts in simply by being waited on with `PI_SESSION_ID` set (see
 `skill/shared/wait_for_job.py`): the waiter publishes the session watcher
