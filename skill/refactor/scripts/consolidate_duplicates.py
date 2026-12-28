@@ -60,6 +60,7 @@ if _SKILLS_ROOT_STR in sys.path:
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from shared import finding_identity as _finding_identity  # noqa: E402
+from refactor.workitem_creation import parse_legacy_item_identity  # noqa: E402
 
 LOG = logging.getLogger("refactor.consolidate_duplicates")
 
@@ -71,14 +72,12 @@ _AFFECTED_LINES_RE = re.compile(
     r"Refactor-Affected-Lines:[ \t]*([0-9][0-9, \t]*)", re.IGNORECASE
 )
 
-# Legacy (pre-S0-0MWE1E4GQ004E1JG) structured fields still present in the
-# duplicate backlog this tool consolidates. Both the refactor-skill field
-# style (``**Code:** ``) and the code-quality-review style (``**Code**: ``)
-# are matched.
-_LEGACY_CODE_RE = re.compile(r"\*\*Code\*\*\s*[:\s]+`?([^`\n]+)`?")
-_LEGACY_SMELL_RE = re.compile(r"^## Code Smell:\s*(\S+)", re.MULTILINE)
-_LEGACY_FILE_RE = re.compile(r"\*\*File\*\*\s*[:\s]+`?([^`\n]+)`?")
-_TITLE_IN_RE = re.compile(r"\bin\s+(.+?)\s*$", re.IGNORECASE)
+# Legacy (pre-SA-0MWE1E4GQ004E1JG) refactor-item identity parsing is
+# DELEGATED to the shared ``refactor.workitem_creation``
+# :func:`parse_legacy_item_identity` (three-source precedence: structured
+# ``**Code:**``/``**File:**`` fields, the ``## Code Smell:`` heading, the
+# ``Refactor: <smell> in <path>`` title) so this tool and the pre-creation
+# duplicate guard cannot drift (SA-0MWLLKNJU0015592).
 
 # Code-quality finding titles: ``[SEVERITY] path[:line] — message (CODE)``.
 # Shared with the code-quality producer so both the legacy line-carrying
@@ -143,25 +142,15 @@ def _item_identity(item: dict[str, Any]) -> str | None:
             )
         return identity
 
-    # Refactor-family legacy title: ``Refactor: <type> in <path>`` (the
-    # shared parser only understands code-quality titles).
-    description = item.get("description", "") or ""
-    code_match = _LEGACY_CODE_RE.search(description)
-    code = code_match.group(1).strip().strip("`") if code_match else ""
-    if not code:
-        smell_match = _LEGACY_SMELL_RE.search(description)
-        if smell_match:
-            code = smell_match.group(1).strip()
-    file_match = _LEGACY_FILE_RE.search(description)
-    path = file_match.group(1).strip().strip("`") if file_match else ""
-    if not path:
-        title = str(item.get("title") or "")
-        in_match = _TITLE_IN_RE.search(title)
-        if in_match:
-            path = in_match.group(1).strip()
-    if not code or not path:
+    # Refactor-family legacy forms (structured fields, ``## Code Smell:``
+    # heading, ``Refactor: <type> in <path>`` title) are parsed by the SHARED
+    # helper in ``refactor.workitem_creation`` — the same parser the
+    # pre-creation duplicate guard's legacy fallback uses — so the two cannot
+    # drift (SA-0MWLLKNJU0015592).
+    legacy = parse_legacy_item_identity(item)
+    if not legacy:
         return None
-    return _normalise_key(f"{code}:{path}")
+    return _normalise_key(legacy)
 
 
 # Cache of the main checkout root (git --git-common-dir always returns the

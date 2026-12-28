@@ -65,7 +65,9 @@ canonical CLI is `$(skill_path intake)/scripts/intake.py`:
   applying a draft to a refactor-created item (`Refactor` tag or existing
   markers), the item's `Refactor-Finding-Key:`, `Refactor-Fingerprint:`
   and `Refactor-Affected-Lines:` lines are carried into the new
-  description below its leading heading — preserve, never synthesise.
+  description below its leading heading — preserve, never synthesise. If
+  markers are lost anyway, the refactor duplicate guard's legacy fallback
+  still matches the rewritten item by its reconstructed identity (SA-0MWLLKNJU0015592).
 - **Autoplan pre-check** (closing step): `autoplan <work-item-id>`.
 - **Abort** (release on failure): `abort <work-item-id>` (resets `status=open` and clears the assignee).
 

@@ -156,6 +156,15 @@ fails closed to "no markers" and applies the draft unchanged. Markers are
 preserved verbatim and never synthesised or resurrected, and the marker format
 is unchanged (`skill/refactor/workitem_creation.py`).
 
+When markers **are** lost anyway — a draft rewritten before preservation was
+introduced, for example — the refactor duplicate guard still suppresses a
+repeat filing: its legacy fallback reconstructs the item's `<code>:<path>`
+identity from the structured fields, the `## Code Smell:` heading or the
+`Refactor: <smell> in <path>` title and matches **exactly** (never by
+substring, fail-open). Intake never needs to synthesise a marker to keep the
+guard working (`skill/refactor/workitem_creation.py::
+parse_legacy_item_identity`, SA-0MWLLKNJU0015592).
+
 ## Finishing output template (full)
 
 # Objective
