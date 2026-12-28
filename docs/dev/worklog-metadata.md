@@ -72,5 +72,6 @@ the parent audit rejected the backfill) removed the synonyms from 11 open
 items and assigned `task` to the two missing-type items; a fresh export then
 showed zero open items with an empty/invalid `issue type` or a synonym tag.
 The refactor producer's filing path (`skill/refactor/workitem_creation.py`)
-still emits the lower-case `refactor` tag and no `issue type`; that generator
-fix is tracked separately as a `discovered-from` item.
+now passes `--issue-type task` on every `wl create` and uses only the
+canonical `Refactor` tag (fix delivered under SA-0MY691CB3008M19O), so new
+filings no longer re-open the metadata gaps.

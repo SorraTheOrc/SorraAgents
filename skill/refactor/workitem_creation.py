@@ -991,6 +991,8 @@ def create_smell_work_item(
         description,
         "--priority",
         priority,
+        "--issue-type",
+        "task",
         "--tags",
         REFACTOR_TAG,
         "--json",

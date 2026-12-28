@@ -191,7 +191,7 @@ def _build_wl_create_cmd(title: str, description: str, priority: str) -> str:
     """Build the expected ``wl create`` command string for matching."""
     return (
         f"wl create --title {title} --description {description}"
-        f" --priority {priority} --tags Refactor --json"
+        f" --priority {priority} --issue-type task --tags Refactor --json"
     )
 
 
@@ -447,6 +447,66 @@ class TestWorklogCLIIntegration:
 
         work_item_id = create_smell_work_item(referent_high)
         assert work_item_id is not None
+
+    def test_creates_work_item_with_valid_issue_type(
+        self, monkeypatch, referent_high, mock_wl_create_json
+    ):
+        """Every filed item carries a configured issue type (SA-0MY691CB3008M19O)."""
+        from refactor.workitem_creation import create_smell_work_item
+
+        captured: list[list[str]] = []
+
+        def _fake_run(cmd, *args, **kwargs):
+            tokens = _strip_worklog_dir(cmd)
+            captured.append(tokens)
+            key = " ".join(tokens)
+            if key == FINDING_KEY_LIST_CMD:
+                return _cp(stdout='{"success":true,"workItems":[]}')
+            if key.startswith("wl create "):
+                return _cp(stdout=mock_wl_create_json)
+            raise FileNotFoundError(f"Unexpected command: {key}")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+        assert create_smell_work_item(referent_high) is not None
+
+        create_cmds = [c for c in captured if len(c) > 1 and c[1] == "create"]
+        assert len(create_cmds) == 1
+        cmd = create_cmds[0]
+        assert "--issue-type" in cmd
+        issue_type = cmd[cmd.index("--issue-type") + 1]
+        assert issue_type in {
+            "bug", "docs", "feature", "task", "epic", "chore"
+        }
+
+    def test_filed_tags_are_canonical_only(
+        self, monkeypatch, referent_high, mock_wl_create_json
+    ):
+        """The filed item uses the canonical tag only, never a synonym."""
+        from refactor.workitem_creation import create_smell_work_item
+
+        captured: list[list[str]] = []
+
+        def _fake_run(cmd, *args, **kwargs):
+            tokens = _strip_worklog_dir(cmd)
+            captured.append(tokens)
+            key = " ".join(tokens)
+            if key == FINDING_KEY_LIST_CMD:
+                return _cp(stdout='{"success":true,"workItems":[]}')
+            if key.startswith("wl create "):
+                return _cp(stdout=mock_wl_create_json)
+            raise FileNotFoundError(f"Unexpected command: {key}")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+        assert create_smell_work_item(referent_high) is not None
+
+        create_cmds = [c for c in captured if len(c) > 1 and c[1] == "create"]
+        assert len(create_cmds) == 1
+        cmd = create_cmds[0]
+        tags = cmd[cmd.index("--tags") + 1]
+        assert tags == "Refactor"
+        assert "refactor" not in tags.split(",")
 
     def test_handles_wl_cli_failure_gracefully(
         self, monkeypatch, sample_smell_low
@@ -1301,7 +1361,7 @@ class TestWorklogDuplicatePrevention:
         title = build_smell_title(smell, repo_root=str(temp_dir))
         description = build_smell_description(smell, repo_root=str(temp_dir))
         priority = severity_to_priority(smell["severity"])
-        expected_create_cmd = f"wl create --title {title} --description {description} --priority {priority} --tags Refactor --json"
+        expected_create_cmd = f"wl create --title {title} --description {description} --priority {priority} --issue-type task --tags Refactor --json"
 
         responses = {
             expected_list_cmd: subprocess.CompletedProcess(
