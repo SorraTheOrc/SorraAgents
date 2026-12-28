@@ -11,6 +11,10 @@ sibling work items under parent SA-0MW7Z1AU1006UT9C:
   (``Refactor-Repeat``) that keep a re-found smell on its existing item.
 - **SA-0MWE1ELZO004J1DY (F5)** — duplicate consolidation grouping
   (``{key, canonical, duplicates}``) used by the one-off tool.
+- **SA-0MWLLKNJU0015592 (F6)** — legacy identity fallback: a marker-less
+  legacy item (intake-rewritten, markers gone) is still matched by the
+  pre-creation guard through its reconstructed ``<code>:<path>`` identity;
+  this test-first contract is SA-0MWLLKKBL002S2FP.
 
 A test whose production helper has not landed yet skips with an explicit
 ``not yet implemented (<id>)`` reason, matching the repository's test-first
@@ -35,10 +39,17 @@ Contract summary (asserted below):
 - The consolidation helper groups non-terminal Refactor items by identity into
   ``{key, canonical, duplicates}`` records, canonical = oldest open item, and
   performs no worklog mutation in dry-run.
+- The pre-creation guard's candidate lookup covers the full ``Refactor`` tag
+  family (not only marker-carrying items), and a marker-less legacy item is
+  matched by its reconstructed identity with **exact** normalised comparison —
+  never a substring — so intake-rewritten items keep suppressing duplicates.
 
 Related work items:
 - SA-0MW7Z1AU1006UT9C (parent — dedupe substring matching files smells repeatedly)
 - SA-0MWE1DXPW00846UV (this test-first contract item)
+- SA-0MWL5PKM5005QS9C (parent — intake rewrite drops refactor identity markers)
+- SA-0MWLLKKBL002S2FP (test-first legacy identity fallback contract — F6)
+- SA-0MWLLKNJU0015592 (implementation — legacy identity fallback in the guard)
 """
 
 from __future__ import annotations
@@ -600,3 +611,484 @@ class TestConsolidationGrouping:
         assert len(groups) == 1
         assert groups[0]["canonical"]["id"] == "SA-0OPEN"
         assert groups[0]["duplicates"] == []
+
+
+# ---------------------------------------------------------------------------
+# F6: legacy identity fallback — marker-less items matched by reconstruction
+# ---------------------------------------------------------------------------
+
+
+def _legacy_fallback():
+    """Guard: the legacy identity fallback in the duplicate guard (F6).
+
+    Every test in :class:`TestLegacyIdentityFallback` probes for the helpers
+    SA-0MWLLKNJU0015592 introduces — the shared ``parse_legacy_item_identity``
+    parser and the ``_find_legacy_worklog_item`` lookup wired into
+    ``_find_existing_worklog_item`` — so the section stays skipped (and the
+    changed-scope gate stays green) until the implementation lands.
+    """
+    return _require(
+        _workitem_creation(),
+        ("parse_legacy_item_identity", "_find_legacy_worklog_item"),
+        item="SA-0MWLLKNJU0015592",
+        feature="legacy identity fallback",
+    )
+
+
+def _legacy_item(
+    item_id: str,
+    title: str,
+    *,
+    code: str | None = None,
+    file: str | None = None,
+    smell_heading: str | None = None,
+    description: str | None = None,
+    status: str = "open",
+) -> dict[str, Any]:
+    """Build a marker-less legacy refactor item (canned ``wl list`` payload).
+
+    The description is composed from the legacy structured fields and the
+    ``## Code Smell:`` heading unless an explicit *description* overrides it
+    — the shape an intake rewrite leaves behind (markers gone; structured
+    fields sometimes gone too).
+    """
+    if description is None:
+        parts: list[str] = []
+        if smell_heading:
+            parts += [f"## Code Smell: {smell_heading}", ""]
+        if file:
+            parts.append(f"- **File:** `{file}`")
+        if code:
+            parts.append(f"- **Code:** `{code}`")
+        description = "\n".join(parts)
+    return {
+        "id": item_id,
+        "title": title,
+        "description": description,
+        "status": status,
+        "issueType": "task",
+        "tags": ["Refactor"],
+        "createdAt": "2026-11-01T00:00:00.000Z",
+    }
+
+
+def _query_aware_run_factory(
+    repo_root: Path,
+    items: list[dict[str, Any]],
+    created: list[list[str]],
+    comments: list[list[str]],
+    queries: list[list[str]],
+):
+    """Build a fake ``subprocess.run`` that mirrors ``wl list`` query semantics.
+
+    Unlike :func:`_fake_run_factory`, this fake answers the two lookups the
+    duplicate guard may perform differently:
+
+    - a positional search term carrying ``Refactor-Finding-Key:`` returns only
+      the items whose title/description actually carry the marker — the real
+      ``wl list`` substring search cannot see marker-less items;
+    - ``--tags Refactor`` returns the full refactor family, marker-less items
+      included.
+
+    Every ``wl list`` argument vector is recorded in *queries* so a test can
+    assert which lookup the guard performed. ``git rev-parse`` resolves to
+    *repo_root*; ``wl create`` / ``wl comment add`` are recorded.
+    """
+
+    def fake_run(cmd, *args, **kwargs):
+        argv = list(cmd) if isinstance(cmd, (list, tuple)) else str(cmd).split()
+        prog = argv[0] if argv else ""
+        if prog == "git" and "rev-parse" in argv:
+            return _cp(stdout=str(repo_root))
+        if prog == "wl":
+            i = 1
+            while i < len(argv) and argv[i] == "--worklog-dir":
+                i += 2
+            sub = argv[i] if i < len(argv) else ""
+            if sub == "list":
+                queries.append(argv[i + 1 :])
+                if "--tags" in argv:
+                    tag_index = argv.index("--tags")
+                    tag_value = (
+                        argv[tag_index + 1] if tag_index + 1 < len(argv) else ""
+                    )
+                    tags = {t.strip() for t in tag_value.split(",")}
+                    payload = items if "Refactor" in tags else []
+                    return _cp(
+                        stdout=json.dumps({"success": True, "workItems": payload})
+                    )
+                terms = [a for a in argv[i + 1 :] if not a.startswith("-")]
+                if any("Refactor-Finding-Key:" in term for term in terms):
+                    marked = [
+                        item
+                        for item in items
+                        if "Refactor-Finding-Key:"
+                        in f"{item.get('title', '')}\n{item.get('description', '')}"
+                    ]
+                    return _cp(
+                        stdout=json.dumps({"success": True, "workItems": marked})
+                    )
+                return _cp(
+                    stdout=json.dumps({"success": True, "workItems": []})
+                )
+            if sub == "create":
+                created.append(argv)
+                return _cp(
+                    stdout=json.dumps(
+                        {
+                            "success": True,
+                            "workItem": {"id": f"SA-0MOCK{len(created):04d}X"},
+                        }
+                    )
+                )
+            if sub == "comment":
+                comments.append(argv)
+                return _cp(stdout='{"success":true}')
+            if sub in ("update", "close"):
+                return _cp(stdout='{"success":true}')
+        return _cp(stdout='{"success":true,"workItems":[]}')
+
+    return fake_run
+
+
+class TestLegacyIdentityFallback:
+    """Marker-less legacy items are matched by their reconstructed identity.
+
+    Items already rewritten by intake cannot regain their
+    ``Refactor-Finding-Key:`` markers, so the duplicate guard must
+    reconstruct ``<code>:<repository-relative path>`` from the item's
+    title/description and compare it exactly — never by substring — so the
+    damaged backlog keeps suppressing duplicate filings (SA-0MWLLKKBL002S2FP,
+    the damage-repair half of parent SA-0MWL5PKM5005QS9C AC3/AC4/AC5).
+    """
+
+    @staticmethod
+    def _probe(
+        monkeypatch,
+        tmp_path: Path,
+        items: list[dict[str, Any]],
+        smell: dict[str, Any],
+    ):
+        """Run the guard against *items*; return ``(result, queries, created)``."""
+        wic = _legacy_fallback()
+        created: list[list[str]] = []
+        comments: list[list[str]] = []
+        queries: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _query_aware_run_factory(
+                tmp_path, items, created, comments, queries
+            ),
+        )
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+        result = wic._find_existing_worklog_item(smell, str(tmp_path))
+        return result, queries, created
+
+    # -- positive matches -------------------------------------------------
+
+    def test_structured_code_and_file_fields_match(self, monkeypatch, tmp_path):
+        """AC1: ``- **Code:** `S112`` + ``- **File:** `skill/x.py`` matches."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY01",
+            "Refactor: Lint in skill/x.py",
+            code="S112",
+            file="skill/x.py",
+            smell_heading="lint",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is not None, (
+            "a marker-less legacy item with structured Code/File fields "
+            "must be returned by the duplicate guard"
+        )
+        assert result["id"] == "SA-0LEGACY01"
+
+    def test_title_only_legacy_match(self, monkeypatch, tmp_path):
+        """AC2: path from the title, rule from the recorded smell heading.
+
+        The item lost its structured ``**File:**``/``**Code:**`` fields in the
+        intake rewrite; only ``Refactor: Long Method in skill/x.py`` and the
+        ``## Code Smell:`` heading remain. A smell without a rule code
+        identifies by its ``smell_type``, so the same identity
+        ``long_method:skill/x.py`` is reconstructed from the title alone.
+        """
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY02",
+            "Refactor: Long Method in skill/x.py",
+            description=(
+                "## Code Smell: long_method\n"
+                "\n"
+                "Intake refined this brief; the structured File/Code fields "
+                "are gone but the recorded smell type remains.\n"
+            ),
+        )
+        smell = _smell("", 12, str(file_path), smell_type="long_method")
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is not None, (
+            "a title-only legacy item must be matched through the path in "
+            "its title and the rule recorded in its description"
+        )
+        assert result["id"] == "SA-0LEGACY02"
+
+    # -- negative cases: no false positives (AC3 / parent AC4) ------------
+
+    def test_different_rule_code_on_same_file_is_not_a_match(
+        self, monkeypatch, tmp_path
+    ):
+        """AC3: a different rule code on the same file remains a non-match."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY03",
+            "Refactor: Lint in skill/x.py",
+            code="F401",
+            file="skill/x.py",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None
+
+    def test_same_rule_code_on_different_file_is_not_a_match(
+        self, monkeypatch, tmp_path
+    ):
+        """AC3: the same rule code on a different file remains a non-match."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY04",
+            "Refactor: Lint in skill/y.py",
+            code="S112",
+            file="skill/y.py",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        "item_path", ["skill/x.py.bak", "others/skill/x.py"]
+    )
+    def test_substring_path_does_not_match(
+        self, monkeypatch, tmp_path, item_path
+    ):
+        """AC4: exact comparison only — a path merely containing the target
+        path as a substring must not suppress the finding."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY05",
+            f"Refactor: Lint in {item_path}",
+            code="S112",
+            file=item_path,
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None, (
+            f"{item_path!r} must not match identity S112:skill/x.py "
+            "(no substring matching)"
+        )
+
+    def test_substring_code_does_not_match(self, monkeypatch, tmp_path):
+        """AC4: a rule code containing the target code is not a match."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY06",
+            "Refactor: Lint in skill/x.py",
+            code="S1120",
+            file="skill/x.py",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None, (
+            "S1120 must not match identity S112:skill/x.py "
+            "(no substring matching)"
+        )
+
+    @pytest.mark.parametrize("status", ["completed", "deleted"])
+    def test_terminal_legacy_item_is_not_a_match(
+        self, monkeypatch, tmp_path, status
+    ):
+        """AC3: a terminal (completed/deleted) legacy item is a non-match."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY07",
+            "Refactor: Lint in skill/x.py",
+            code="S112",
+            file="skill/x.py",
+            status=status,
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None
+
+    def test_unidentifiable_legacy_item_is_not_a_match(
+        self, monkeypatch, tmp_path
+    ):
+        """AC3: an item with neither a code nor a path stays a non-match."""
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY08",
+            "Refactor: Mystery",
+            description=(
+                "## Problem\n\n"
+                "Prose without any code or file fields — identity cannot be "
+                "reconstructed.\n"
+            ),
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is None
+
+    # -- marker precedence and lookup coverage (AC4 / AC5) ----------------
+
+    def test_marker_bearing_item_takes_precedence_over_legacy(
+        self, monkeypatch, tmp_path
+    ):
+        """AC4: when both forms exist, the marker match wins.
+
+        The legacy item is listed FIRST and is older: the guard must still
+        return the marker-carrying item, proving the marker path keeps
+        precedence over any legacy reconstruction.
+        """
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY09",
+            "Refactor: Lint in skill/x.py",
+            code="S112",
+            file="skill/x.py",
+        )
+        marker = {
+            "id": "SA-0MARKER1",
+            "title": "Refactor: Lint in skill/x.py",
+            "description": (
+                "Refactor-Finding-Key: S112:skill/x.py\n"
+                "Refactor-Affected-Lines: 12\n"
+            ),
+            "status": "open",
+            "issueType": "task",
+            "tags": ["Refactor"],
+            "createdAt": "2026-11-02T00:00:00.000Z",
+        }
+        smell = _smell("S112", 42, str(file_path))
+
+        result, _queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy, marker], smell
+        )
+
+        assert result is not None
+        assert result["id"] == "SA-0MARKER1", (
+            "a marker-carrying item must take precedence over a legacy "
+            "reconstruction of the same identity"
+        )
+
+    def test_legacy_lookup_queries_full_refactor_family(
+        self, monkeypatch, tmp_path
+    ):
+        """AC5: the lookup sees marker-less items via a ``--tags Refactor`` query.
+
+        The fake only returns a marker-less item for the tag query — the
+        marker query cannot see it — so a non-``None`` result proves the
+        guard's candidate lookup covers the full refactor family, not just
+        ``Refactor-Finding-Key:`` items.
+        """
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY10",
+            "Refactor: Lint in skill/x.py",
+            code="S112",
+            file="skill/x.py",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        result, queries, _created = self._probe(
+            monkeypatch, tmp_path, [legacy], smell
+        )
+
+        assert result is not None and result["id"] == "SA-0LEGACY10", (
+            "the marker-less item is only returned by the tag query, so the "
+            f"guard must query the full Refactor family; queries={queries}"
+        )
+        tag_queries = [q for q in queries if "--tags" in q]
+        assert tag_queries, (
+            f"expected a --tags Refactor candidate query, queries={queries}"
+        )
+
+    # -- end-to-end damage-repair scenario ---------------------------------
+
+    def test_legacy_match_suppresses_duplicate_filing(self, monkeypatch, tmp_path):
+        """A repeat smell on an intake-rewritten item reuses it, no new item.
+
+        The end-to-end shape of the damage-repair contract: the item was
+        filed, intake rewrote its description (markers gone), and the next
+        scan re-finds the same smell — the guard must suppress the duplicate
+        filing and keep the repeat-comment behaviour working without a
+        ``Refactor-Affected-Lines`` set on the legacy item.
+        """
+        wic = _legacy_fallback()
+        file_path = _make_file(tmp_path)
+        legacy = _legacy_item(
+            "SA-0LEGACY11",
+            "Refactor: Lint in skill/x.py",
+            code="S112",
+            file="skill/x.py",
+        )
+        smell = _smell("S112", 42, str(file_path))
+
+        created: list[list[str]] = []
+        comments: list[list[str]] = []
+        queries: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _query_aware_run_factory(
+                tmp_path, [legacy], created, comments, queries
+            ),
+        )
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+
+        result = wic.create_smell_work_item(smell)
+
+        assert not created, (
+            f"a legacy match must suppress the duplicate filing, "
+            f"created={created}"
+        )
+        assert result == "SA-0LEGACY11", (
+            f"expected the legacy item's id, got {result!r}"
+        )
+        assert comments, (
+            "the repeat occurrence must still be recorded as a comment on "
+            "the legacy item (no Refactor-Affected-Lines to union)"
+        )
+        comment = _option(comments[0], "--comment") or ""
+        assert "Refactor-Repeat: S112 in skill/x.py" in comment
