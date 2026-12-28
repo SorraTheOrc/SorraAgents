@@ -178,7 +178,7 @@ The probe contract itself (resolution order and the additive result keys `name`,
 
 ## Finding identity and dedupe
 
-Every work item filed for a detected smell carries a **machine-readable identity** `(<rule/smell code>, <repository-relative path>)` so a later scan recognises the same smell instead of filing a clone. New items embed markers near the top of the description: `Refactor-Finding-Key: <code>:<path>`, `Refactor-Fingerprint: <sha256>`, `Refactor-Verification-Command: <exact linter command>`, `Refactor-Affected-Lines: <n>, <m>`.
+Every work item filed for a detected smell carries a **machine-readable identity** `(<rule/smell code>, <repository-relative path>)` so a later scan recognises the same smell instead of filing a clone. New items embed markers near the top of the description: `Refactor-Finding-Key: <code>:<path>`, `Refactor-Fingerprint: <sha256>`, `Refactor-Verification-Command: <exact linter command>`, `Refactor-Affected-Lines: <n>, <m>`. When `/skill:intake` later refines such an item it carries the `Refactor-Finding-Key:`, `Refactor-Fingerprint:` and `Refactor-Affected-Lines:` lines verbatim into the new description (preserve, never synthesise — see [intake marker preservation](../../docs/dev/intake-skill-reference.md#refactor-marker-preservation)).
 
 - **Duplicate prevention**: one `wl list "Refactor-Finding-Key:" --json` lookup; identity compared **exactly** (no substring matching); terminal items ignored; repeated identities in one batch grouped into a **single** item with unioned lines.
 - **Repeat findings**: never a new item — genuinely new lines append a `Refactor-Repeat:` comment via `wl comment add`; identical line sets are a silent dedupe; existing items are never mutated.

@@ -61,7 +61,11 @@ canonical CLI is `$(skill_path intake)/scripts/intake.py`:
 
 - **Claim** (before any other step): `start <work-item-id> --assignee "<AGENT>"` — sets `status=in_progress`, prevents concurrent claims.
 - **Auto-complete** (skip full intake for sufficiently defined items): `auto-complete <work-item-id>`.
-- **Finish**: `finish <work-item-id> [--description-file <path>]`.
+- **Finish**: `finish <work-item-id> [--description-file <path>]`. When
+  applying a draft to a refactor-created item (`Refactor` tag or existing
+  markers), the item's `Refactor-Finding-Key:`, `Refactor-Fingerprint:`
+  and `Refactor-Affected-Lines:` lines are carried into the new
+  description below its leading heading — preserve, never synthesise.
 - **Autoplan pre-check** (closing step): `autoplan <work-item-id>`.
 - **Abort** (release on failure): `abort <work-item-id>` (resets `status=open` and clears the assignee).
 

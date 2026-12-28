@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY6H2G5B002OXSE
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Status lifecycle script for the intake skill.
 
 Manages work-item status transitions for the intake process using the shared
@@ -54,6 +59,7 @@ import importlib.util
 import json
 import logging
 import sys
+import tempfile
 from pathlib import Path
 from types import ModuleType
 
@@ -203,8 +209,11 @@ def cmd_finish(item_id: str, description_file: str | None = None) -> dict:
         A dict with action and item_id keys.
     """
     if description_file:
+        applied_path, temp_path = _description_file_with_preserved_markers(
+            item_id, description_file
+        )
         try:
-            _run_wl_update_description(item_id, description_file)
+            _run_wl_update_description(item_id, applied_path)
         except RuntimeError:
             # The item was claimed (in_progress) by `start`; reset to open so
             # it is never left stuck in in_progress on failure, and release
@@ -216,6 +225,12 @@ def cmd_finish(item_id: str, description_file: str | None = None) -> dict:
             except RuntimeError:
                 LOG.error("Failed to reset work item %s status to open", item_id)
             raise
+        finally:
+            if temp_path is not None:
+                try:
+                    Path(temp_path).unlink()
+                except OSError:
+                    LOG.debug("Could not remove temporary description file %s", temp_path)
 
     # Direct durable write (not a StatusLifecycle exit): the assignee must be
     # released explicitly, because the helper's release-by-default only runs
@@ -636,8 +651,106 @@ def _append_autoplan_comment(
         LOG.warning("Autoplan decision comment failed for %s: %s", item_id, exc)
 
 
+
+# Documented refactor identity markers (see skill/refactor/SKILL.md). Only
+# these line-start markers identify a refactor-created item; prose may quote
+# them mid-line, which must never be treated as identity.
+_REFACTOR_MARKER_PREFIXES = (
+    "Refactor-Finding-Key:",
+    "Refactor-Fingerprint:",
+    "Refactor-Affected-Lines:",
+)
+
+
+def extract_refactor_markers(text: str) -> list[str]:
+    """Return documented refactor marker lines found at line start.
+
+    Only the documented marker set is recognised, in document order, with
+    duplicates removed. Marker strings quoted mid-line in prose are ignored.
+    """
+    markers: list[str] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        if not line.startswith(_REFACTOR_MARKER_PREFIXES):
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        markers.append(line)
+    return markers
+
+
+def merge_markers_into_draft(draft: str, markers: list[str]) -> str:
+    """Insert missing marker lines below the draft's leading heading.
+
+    Markers already present as line-start markers in the draft are never
+    duplicated, so the merge is idempotent. When the draft has no leading
+    heading the markers are placed at the very top.
+    """
+    if not markers:
+        return draft
+    existing = set(extract_refactor_markers(draft))
+    missing: list[str] = []
+    for marker in markers:
+        if marker in existing or marker in missing:
+            continue
+        missing.append(marker)
+    if not missing:
+        return draft
+    block = "".join(f"{marker}\n" for marker in missing)
+    lines = draft.splitlines(keepends=True)
+    if lines and lines[0].startswith("#"):
+        heading = lines[0] if lines[0].endswith("\n") else lines[0] + "\n"
+        return heading + block + "".join(lines[1:])
+    return block + draft
+
+
+def _description_file_with_preserved_markers(
+    item_id: str, description_file: str
+) -> tuple[str, str | None]:
+    """Return the description path to apply plus an optional temp path to clean.
+
+    For refactor-created items (``Refactor`` tag or existing markers) the
+    current description's marker lines are merged into the draft. A failed
+    ``wl show`` fails closed to "no markers" so the draft is applied untouched.
+    """
+    current_description = ""
+    tags: list[str] = []
+    try:
+        payload = run_wl(["wl", "show", item_id, "--json"])
+        work_item = (payload or {}).get("workItem") or {}
+        current_description = work_item.get("description") or ""
+        tags = work_item.get("tags") or []
+    except RuntimeError as exc:
+        LOG.warning(
+            "Could not read description markers for %s (applying draft as-is): %s",
+            item_id,
+            exc,
+        )
+    markers = extract_refactor_markers(current_description)
+    if "Refactor" not in tags and not markers:
+        return description_file, None
+    if not markers:
+        return description_file, None
+    draft = Path(description_file).read_text(encoding="utf-8")
+    merged = merge_markers_into_draft(draft, markers)
+    if merged == draft:
+        return description_file, None
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".md", delete=False
+    ) as temp_file:
+        temp_file.write(merged)
+        temp_path = temp_file.name
+    return temp_path, temp_path
+
+
 def _run_wl_update_description(item_id: str, description_file: str) -> None:
     """Run ``wl update --description-file`` to apply the intake draft.
+
+    Marker preservation is the caller's contract: ``cmd_finish`` merges the
+    item's existing refactor identity markers into a temporary file and passes
+    that merged path here; this helper applies whatever path it is given
+    without rewriting it.
 
     Args:
         item_id: The work item ID.
