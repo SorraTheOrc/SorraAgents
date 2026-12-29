@@ -193,7 +193,16 @@ def _report_text(report) -> str:
 
 
 def _assert_actionable(report, caplog) -> str:
-    """The report and the log name the stale lock and the ``wl unlock`` remedy."""
+    """The report message and the log name the stale lock and the ``wl unlock`` remedy."""
+    message = str(report.get("message") or "")
+    assert _LOCK_PATH_FRAGMENT in message, (
+        "the finish report message must name the stale lock "
+        f"{_LOCK_PATH_FRAGMENT!r}; got: {message!r}"
+    )
+    assert _REMEDY_FRAGMENT in message, (
+        "the finish report message must name the 'wl unlock' remedy; got: "
+        f"{message!r}"
+    )
     text = _report_text(report)
     assert _LOCK_PATH_FRAGMENT in text, (
         "the finish report must name the stale lock "
