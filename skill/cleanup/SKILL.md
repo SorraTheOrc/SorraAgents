@@ -32,7 +32,9 @@ deletable branches, and produce a concise report of actions and next steps.
 ## Preconditions & safety
 
 - Never rewrite history or force-push without explicit permission.
-- Protected branches: `main`, `develop` — never target for deletion.
+- Protected branches: `dev`, `main`, `master`, `develop` — never target for deletion
+  (enforced by `PROTECTED_BRANCHES` in `prune_local_branches.py` and the `protected`
+  flag in `summarize_branches.py`; the currently checked-out branch is never pruned).
 
 ## Steps
 
