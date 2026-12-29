@@ -177,6 +177,12 @@ Use `--finish-release <version>`: it verifies the merge via
 cleanup and sync `dev` — idempotently for the closure. See
 [docs/dev/release-process.md](docs/dev/release-process.md#partial-release-recovery---finish-release).
 
+Branch cleanup never prunes `dev`, `main`/`master`, `develop` or the currently
+checked-out branch, and the post-release `dev` sync is deterministic: when no
+local `dev` exists it is recreated with `git checkout -b dev --track origin/dev`,
+so a second remote advertising a `dev` branch cannot make the checkout ambiguous
+and abort the tail.
+
 Before merging, the release process runs local gates (worklog refs, audit
 readiness, critical items, producer review, and the documentation gate —
 exit 15, which blocks the merge when a release candidate item's shipped
