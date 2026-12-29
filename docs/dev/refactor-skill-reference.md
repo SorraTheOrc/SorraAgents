@@ -314,6 +314,21 @@ fail safe). The chosen directory is recorded in the `Reverify-Evidence:`
 comment, and the finding identity (`Classification.path`) stays
 repository-relative.
 
+### Curated ruff config and deterministic rule selection
+
+The project commits a root `ruff.toml` with an explicit curated
+`[lint] select` (`E4`, `E7`, `E9`, `F`) and `[lint.isort] known-first-party`
+entries, so the refactor scanner's ruff pass reads a stable rule set instead of
+whatever ruff's built-in defaults happen to enable in a given version
+(SA-0MY3W8HZT006U9QQ). When a project has **no** explicit rule selection
+(`select` / `extend-select` in `ruff.toml`, `.ruff.toml`, `pyproject.toml`
+`[tool.ruff]`, or `setup.cfg` `[ruff]`), both shipped `linter_runner` copies
+apply the deterministic fallback `--select E4,E7,E9,F`; an explicit project
+selection is never overridden, and a `per-file-ignores`-only config still
+receives the fallback so remediation-created ignores cannot re-expand the rule
+set. Without this, an unfiltered scan under ruff 0.16+ reported 413 rules and
+churned a stream of low-value false-positive chores.
+
 | Classification | Meaning | `--apply` action |
 |---|---|---|
 | `still-reproduces` | the diagnostic still fires | **untouched** |
