@@ -140,7 +140,20 @@ marker (`…`) when it exceeds the limit.
 `in_review` items via `refresh-audits.js`, then exits **without merging and
 without setting the Code Freeze marker**. Exit code 0 when nothing remains, 12
 when items still need attention. `--dry-run` reports the plan (`fresh` /
-`toRefresh` / `failing`) without invoking the audit runner. The refresh reuses
+`toRefresh` / `failing`) without invoking the audit runner.
+
+**Backlog-aware short-circuit (SA-0MY1K56MQ0051UIH).** When the refresh backlog
+(`plan.toRefresh`) exceeds `SHIP_AUDIT_REFRESH_BACKLOG_THRESHOLD` (default 5 =
+the bounded remediation item cap `SHIP_AUDIT_REMEDIATION_MAX_ITEMS`, invalid
+values fall back to the default), `refreshAudits()` returns **before creating
+the remediation budget** and invokes no audit runner, printing a remediation
+plan instead: counts by missing/stale/transient, genuine failing verdicts and
+query errors, the estimated per-item/total effort (the configured per-item
+audit timeout) and the serial drain (`audit_runner.py issue <id> --strict` /
+`audit_runner.py batch --strict`) plus pre-release-remediation steps. The exit
+code stays **12** (a short-circuited backlog is never reported as cleared). A
+backlog within the threshold refreshes as before; `--dry-run` invokes no runner
+and notes when a real run would short-circuit. The refresh reuses
 `planAuditRefresh()` / `refreshAudits()` and the bounded `RemediationBudget`, so
 it can never run unbounded. `--refresh-audits` is a wrapper-only flag (never
 forwarded to the merge script). The refresh's re-audits are **ship-triggered**

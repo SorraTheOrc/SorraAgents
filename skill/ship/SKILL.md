@@ -109,6 +109,19 @@ summary](#pre-release-preflight-summary) first to size the backlog: the refresh
 is bounded, so a large backlog is drained outside the release per
 [pre-release remediation](#pre-release-remediation).
 
+**Backlog-aware short-circuit.** When the refresh backlog (items needing a
+re-audit: missing/stale/transient) exceeds
+`SHIP_AUDIT_REFRESH_BACKLOG_THRESHOLD` (default 5, the bounded remediation
+budget's item cap `SHIP_AUDIT_REMEDIATION_MAX_ITEMS`), the refresh **exits
+without spending any budget** and prints a remediation plan instead: counts by
+missing/stale/transient and genuine failing verdicts, the estimated per-item and
+total effort (the per-item audit timeout per item), and the serial drain
+(`audit_runner.py issue <id> --strict` / `batch --strict`) and pre-release
+remediation commands. Exit code is still **12** — a short-circuited backlog is
+never reported as cleared. A backlog within the threshold refreshes as before;
+`--dry-run` still invokes no runner and also notes whether a real run would
+short-circuit.
+
 ### Narrow audit bypass (`--skip-audit-remediation`)
 
 Skips only the **in-gate** audit re-audit attempts. Every in-scope item must

@@ -414,6 +414,48 @@ counts table, per-bucket item lists and a recommended next step
 producer **along with the minor/patch bump check** before starting the full
 release.
 
+### Pre-flight audit refresh backlog short-circuit (SA-0MY1K56MQ0051UIH)
+
+`run-release.js --refresh-audits` (`refreshAudits()` /
+`runRefreshAuditsAction()` in `refresh-audits.js`) re-audits `in_review` items
+with the same bounded remediation as the gates. Because that budget clears only
+a handful of items per run — the 2026-12-22 release spent ~31 minutes
+re-auditing 2 of 51 items and reported 49 `skipped (budget)` — the refresh is
+**backlog-aware**:
+
+- **Threshold.** `assessRefreshBacklog()` compares the refresh backlog
+  (`plan.toRefresh`, i.e. missing/stale/transient items) against
+  `SHIP_AUDIT_REFRESH_BACKLOG_THRESHOLD` (default `DEFAULT_BACKLOG_THRESHOLD` =
+  the bounded remediation item cap `SHIP_AUDIT_REMEDIATION_MAX_ITEMS`, 5; invalid
+  or unset values fall back to the default). `run-release.js --refresh-audits`
+  accepts no new flag — the threshold is env-configurable.
+- **Short-circuit.** When the backlog exceeds the threshold, `refreshAudits()`
+  returns **before creating the remediation budget** and invokes no audit
+  runner: `shortCircuited: true`, `refreshed: []`, `stillFailing: []`,
+  `skipped` = the whole backlog, `hasRemaining: true`. The message is
+  `renderRemediationPlan(assessment)`: counts by missing/stale/transient,
+  genuine failing verdicts and query errors, the estimated per-item effort (the
+  configured per-item audit timeout, default 29 min) and total backlog effort,
+  and the serial drain (`audit_runner.py issue <id> --strict` /
+  `audit_runner.py batch --strict`, run serially in the background via
+  `wait_for_job.py`) plus the pre-release-remediation steps. The surfaced
+  commands carry no `--ship-triggered` marker (a manual command is an
+  independent audit).
+- **Exit code.** `runRefreshAuditsAction()` still returns **12** for a
+  short-circuited backlog — it never pretends the backlog is cleared — and 12
+  for any other remaining work; 0 only when nothing remains.
+- **Within budget / `--dry-run`.** A backlog at or below the threshold refreshes
+  as before. `--dry-run` still invokes no runner, reports the plan, and appends
+  the remediation plan (prefixed “A real run would short-circuit …”) when the
+  backlog exceeds the threshold.
+- **Injectable boundaries.** `refreshAudits()` takes `backlogThreshold` and
+  `perItemTimeoutMs`; `runRefreshAuditsAction(cliArgs, options)` forwards test
+  boundaries to `refreshAudits()`.
+
+Tests: `tests/unit/test-refresh-audits.mjs` (large-backlog short-circuit,
+small-backlog refresh, `--dry-run`, rendered plan, threshold resolution, CLI
+exit code 12).
+
 ### Version bump evaluation (SA-0MW978ONE008WMIB)
 
 The release's version is chosen from what the release actually delivers, not
