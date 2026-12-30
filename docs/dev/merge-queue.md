@@ -59,3 +59,17 @@ IMPLEMENT_MERGE_QUEUE=1 python3 skill/implement/scripts/implement.py finish <id>
 python3 skill/implement/scripts/merge_queue.py --json drain
 python3 skill/implement/scripts/merge_queue.py --json status
 ```
+
+## Deferred-test batch remediation (SA-0MY1K58OI0007OPT)
+
+For a remediation batch where the operator wants one full-suite verification at
+the end, finish every item with `IMPLEMENT_MERGE_QUEUE=1` and drain once after
+the last item. Each finish commits the item and runs only its fast
+changed-scope gate; the full-suite pre-resolution is skipped
+(`skipped_reason=merge_queue_deferred`), so no per-item full suite executes.
+The drain's merged worktree is provisioned with the main checkout's
+`node_modules` link farm (plus nested links / workspace shared build when
+applicable), its full-suite gate runs with `--fingerprint <gated-tree>` so the
+verdict is tree-keyed and reused by the pre-push hook, the push checks out an
+ephemeral non-protected branch so branch policy passes without a bypass, and
+the worklog transitions use valid `wl ... --json` calls.

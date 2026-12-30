@@ -5782,6 +5782,15 @@ def resolve_prelock_full_suite_verdict(
             tree,
         )
         return entry
+    if skip_reason == "merge_queue_deferred":
+        entry["skipped_reason"] = skip_reason
+        LOG.info(
+            "Pre-lock full-suite verdict: deferred to the merge-queue batch "
+            "lander (%s=1) — the full suite runs once against the merged "
+            "batch instead of once per item.",
+            ENV_MERGE_QUEUE,
+        )
+        return entry
 
     reused = _gate_result_bound_to_tree(reuse_result, tree, worktree_path)
     if reused:

@@ -43,6 +43,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -75,6 +76,8 @@ _GIT_IDENTITY = (
     "user.email=merge-queue@example.invalid",
 )
 
+LOG = logging.getLogger("skill.implement.merge_queue")
+
 
 class QueueError(RuntimeError):
     """Any fail-closed merge-queue error."""
@@ -88,11 +91,13 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _git_env() -> dict[str, str]:
+def _git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key in _GIT_OVERRIDE_ENV:
         env.pop(key, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -101,11 +106,12 @@ def _git(
     args: list[str],
     *,
     check: bool = False,
+    env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", *_GIT_IDENTITY, *args],
         cwd=str(cwd),
-        env=_git_env(),
+        env=_git_env(env_extra),
         capture_output=True,
         text=True,
         check=False,
@@ -248,6 +254,35 @@ def _resolve_base(repo_root: Path, base_ref: str) -> str:
     )
 
 
+def _materialise_worktree_dependencies(
+    worktree_path: Path, repo_root: Path
+) -> None:
+    """Provision gitignored dependency dirs for the detached batch worktree.
+
+    A detached temporary worktree holds no gitignored ``node_modules`` (nor a
+    workspace shared ``dist``), so the full-suite gate would die with
+    ``vitest: not found`` before running a single test. Reuse the implement
+    skill's link-farm / shared-build provisioning, best-effort like ``start``
+    (a provisioning failure leaves the gate to fail on the real cause).
+    """
+    try:
+        try:
+            from . import implement as _impl
+        except ImportError:
+            import implement as _impl
+        prepared = _impl._prepare_node_modules(str(worktree_path), str(repo_root))
+        _impl._ensure_nested_node_modules_symlinks(str(worktree_path), str(repo_root))
+        resolution = prepared.get("shared_resolution") or {}
+        if resolution.get("applicable"):
+            _impl._ensure_shared_build(str(worktree_path), str(repo_root), resolution)
+    except Exception as exc:  # noqa: BLE001 - provisioning is best-effort
+        LOG.warning(
+            "Could not materialise dependencies in merge-queue worktree %s: %s",
+            worktree_path,
+            exc,
+        )
+
+
 class _MergedWorktree:
     """A detached temporary worktree holding the merged batch result."""
 
@@ -265,6 +300,7 @@ class _MergedWorktree:
             raise QueueError(
                 f"Could not create merge-queue worktree: {proc.stderr.strip()}"
             )
+        _materialise_worktree_dependencies(self.path, repo_root)
 
     def merge(self, commit: str, label: str) -> bool:
         proc = _git(
@@ -324,24 +360,31 @@ def _build_batch(
 # ── Default production callbacks ──────────────────────────────────────────
 
 
-def run_full_suite_gate(merged_path: str | os.PathLike[str]) -> dict[str, Any]:
+def run_full_suite_gate(
+    merged_path: str | os.PathLike[str], tree: str | None = None
+) -> dict[str, Any]:
     """Default gate: run the full suite once against the merged worktree.
 
     Delegates to ``skill/test/scripts/run_tests.py --scope full --json`` with
-    ``--project-root`` set to the merged worktree so the verdict is bound to
-    the merged tree and cached tree-keyed (reusable by the pre-push hook).
+    ``--project-root`` set to the merged worktree and ``--fingerprint <tree>``
+    so the verdict is stored in the tree-keyed cache namespace; the pre-push
+    hook's ``--gate-commit`` run then serves that verdict instead of running
+    the full suite a second time inside the push.
     """
     script = Path(__file__).resolve().parents[2] / "test" / "scripts" / "run_tests.py"
+    cmd = [
+        sys.executable,
+        str(script),
+        "--project-root",
+        str(merged_path),
+        "--scope",
+        "full",
+        "--json",
+    ]
+    if tree:
+        cmd += ["--fingerprint", str(tree)]
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--project-root",
-            str(merged_path),
-            "--scope",
-            "full",
-            "--json",
-        ],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -366,10 +409,32 @@ def run_full_suite_gate(merged_path: str | os.PathLike[str]) -> dict[str, Any]:
 
 
 def _default_push(merged_path: str | os.PathLike[str], commit: str) -> dict[str, Any]:
-    proc = _git(
-        merged_path,
-        ["push", "origin", f"{commit}:refs/heads/dev"],
-    )
+    """Push the gated batch commit to ``dev`` obeying branch policy.
+
+    The merged worktree is a detached HEAD; the pre-push branch-policy gate
+    blocks a detached-HEAD push (``abbrev-ref HEAD`` is ``HEAD``). Attach an
+    ephemeral non-protected branch for the push, then detach and delete it so
+    the temp worktree cleanup leaves no branch behind. No branch-policy bypass
+    is used. Worklog sync is skipped explicitly because the push originates in
+    the throwaway batch worktree, not a worktree of a tracked item.
+    """
+    branch = f"merge-queue-landing-{commit[:12]}-{os.getpid()}"
+    checkout = _git(merged_path, ["checkout", "-q", "-B", branch, commit])
+    if checkout.returncode != 0:
+        return {
+            "success": False,
+            "stderr": checkout.stderr.strip(),
+            "stdout": checkout.stdout.strip(),
+        }
+    try:
+        proc = _git(
+            merged_path,
+            ["push", "origin", f"{branch}:refs/heads/dev"],
+            env_extra={"WORKLOG_SKIP_PRE_PUSH": "1"},
+        )
+    finally:
+        _git(merged_path, ["checkout", "-q", "--detach", commit])
+        _git(merged_path, ["branch", "-D", branch])
     return {
         "success": proc.returncode == 0,
         "stderr": proc.stderr.strip(),
@@ -402,6 +467,7 @@ def _default_mark_in_review(item_id: str, record: dict[str, Any]) -> None:
     StatusLifecycle.update_status(item_id, "completed", stage="in_review")
     run_wl(
         [
+            "wl",
             "comment",
             "add",
             item_id,
@@ -417,6 +483,7 @@ def _default_mark_in_review(item_id: str, record: dict[str, Any]) -> None:
                 f"- Gate runs in batch: {record.get('gate_runs')}\n"
                 f"- Items in batch: {', '.join(record.get('items') or [])}"
             ),
+            "--json",
         ]
     )
 
@@ -427,6 +494,7 @@ def _default_reset_item(item_id: str, record: dict[str, Any]) -> None:
     StatusLifecycle.update_status(item_id, "open")
     run_wl(
         [
+            "wl",
             "comment",
             "add",
             item_id,
@@ -441,6 +509,7 @@ def _default_reset_item(item_id: str, record: dict[str, Any]) -> None:
                 f"- Reason: {record.get('reason')}\n"
                 f"- Gate runs in batch: {record.get('gate_runs')}"
             ),
+            "--json",
         ]
     )
 
@@ -481,7 +550,7 @@ def drain(
     """
     root = Path(repo_root).resolve()
     path = Path(state_path) if state_path else default_state_path(root)
-    gate_fn = gate or (lambda merged, tree: run_full_suite_gate(merged))
+    gate_fn = gate or (lambda merged, tree: run_full_suite_gate(merged, tree))
     push_fn = push or _default_push
     verify_fn = verify_landed or _default_verify_landed
     mark_fn = mark_in_review or _default_mark_in_review

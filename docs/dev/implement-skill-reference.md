@@ -4294,8 +4294,23 @@ prefix replay/bisect and only that item is reset to `open`; the remaining items
 are re-merged, re-gated and landed. A tree mismatch fails closed: nothing is
 marked `in_review` and the entries stay queued. The same full-suite commands,
 assertions and gate verdict apply — only the number of gate runs per landing
-batch changes. Regression pins: `skill/implement/tests/test_merge_queue.py`;
-design and operator decision: `docs/dev/merge-queue.md`.
+batch changes.
+
+**Deferred-test batch remediation (SA-0MY1K58OI0007OPT).** This is the
+supported flow for landing several remediated items with one full-suite run at
+the end: run each item's `finish` with `IMPLEMENT_MERGE_QUEUE=1` (changed-scope
+validation still runs; the pre-lock full-suite resolution skips with
+`skipped_reason=merge_queue_deferred` and no per-item full suite runs), then
+run `python3 skill/implement/scripts/merge_queue.py --json drain` once. The
+lander provisions the merged batch worktree's gitignored dependencies
+(`node_modules` link farm, nested links, workspace shared build) so the test
+runner resolves, runs its gate with `--fingerprint <gated-tree>` so the verdict
+is cached tree-keyed and the pre-push hook serves it instead of re-running the
+suite, pushes from an ephemeral non-protected branch so the branch-policy gate
+passes without a bypass env var, and writes worklog transitions through valid
+`wl ... --json` invocations. Regression pins:
+`skill/implement/tests/test_merge_queue.py`; design and operator decision:
+`docs/dev/merge-queue.md`.
 
 ## A lost push race does not re-run the full suite (SA-0MWFJS9OL001ZTTC)
 

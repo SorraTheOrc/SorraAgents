@@ -306,6 +306,20 @@ session-introduced smells; pre-existing ones become REFACTOR work items
   (no push, item reset `open`), so no stale gitignored artefact such as
   `packages/shared/dist` is measured.
 
+- **Batch remediation (deferred tests, one full suite at the end):** for a
+  multi-item remediation batch, finish each item with
+  `IMPLEMENT_MERGE_QUEUE=1 python3 $(skill_path implement)/scripts/implement.py finish <work-item-id>`.
+  Each item still commits and runs its fast changed-scope validation, but does
+  **not** run the full suite or push: it is enqueued in
+  `.worklog/merge-queue.json` and keeps its status until the batch verdict.
+  After every item in the batch is enqueued, run the lander once:
+  `python3 $(skill_path implement)/scripts/merge_queue.py --json drain`. It
+  merges the queued commits in deterministic order into a dependency-provisioned
+  temporary worktree, runs the single full-suite gate bound to the merged tree
+  (tree-keyed so the pre-push gate serves the cached verdict), lands the merged
+  commit on `dev`, verifies the landed tree hash, and marks each landed item
+  `in_review`. A red batch resets only the failing item to `open` and re-gates
+  the rest. See [merge-queue.md](../../docs/dev/merge-queue.md).
 - **No-op finish:** no item-attributable commit ⇒ refusal
   (`steps.commit.reason = "no_commit_no_signal"`), item released `open`; an
   interrupted-push re-run attributes the prior-run commit. A commit-less tree

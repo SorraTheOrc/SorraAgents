@@ -322,3 +322,166 @@ def test_default_reset_uses_status_lifecycle_release(monkeypatch):
         "ITEM-0", {"batch_id": "b", "reason": "red", "gate_runs": 1}
     )
     assert calls and calls[0][0] == ("ITEM-0", "open")
+
+
+# ── Deferred-test batch remediation regressions (SA-0MY1K58OI0007OPT) ─────
+
+
+def test_merged_batch_worktree_materialises_node_modules(tmp_path: Path):
+    """Defect 1: the merged temp worktree must resolve project dependencies."""
+    repo, _remote = _make_repo(tmp_path)
+    bin_dir = repo / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    vitest = bin_dir / "vitest"
+    vitest.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    vitest.chmod(0o755)
+    sha = _add_branch(repo, "wl-item-0", "f0.txt", "0\n")
+    merge_queue.enqueue(repo, "ITEM-0", "wl-item-0", sha, now=100)
+
+    observed: dict[str, bool] = {}
+
+    def gate(merged: str, tree: str) -> dict:
+        observed["node_modules"] = (Path(merged) / "node_modules").is_dir()
+        observed["vitest"] = (
+            Path(merged) / "node_modules" / ".bin" / "vitest"
+        ).exists()
+        return {"success": True, "reason": "green"}
+
+    cb = _RecordingCallbacks()
+    result = merge_queue.drain(
+        repo, gate=gate, mark_in_review=cb.mark, reset_item=cb.reset_item
+    )
+    assert result["success"] is True
+    assert observed == {"node_modules": True, "vitest": True}
+
+
+def test_default_callbacks_invoke_valid_wl_commands(monkeypatch):
+    """Defect 2: both lander callbacks must pass ``wl`` and ``--json``."""
+    import shared.status_lifecycle as sl
+
+    monkeypatch.setattr(
+        sl.StatusLifecycle,
+        "update_status",
+        staticmethod(lambda *a, **k: None),
+    )
+    commands: list[list[str]] = []
+
+    def fake_run_wl(cmd, *a, **k):
+        commands.append(list(cmd))
+        return {"success": True}
+
+    monkeypatch.setattr(sl, "run_wl", fake_run_wl)
+    record = {
+        "batch_id": "b",
+        "gated_tree": "t",
+        "landed_tree": "t",
+        "gate_runs": 1,
+        "items": ["ITEM-0"],
+        "reason": "green",
+    }
+    merge_queue._default_mark_in_review("ITEM-0", record)
+    merge_queue._default_reset_item("ITEM-0", record)
+    assert len(commands) == 2
+    for cmd in commands:
+        assert cmd[0] == "wl"
+        assert cmd[1:3] == ["comment", "add"]
+        assert "--json" in cmd
+
+
+def test_resolve_prelock_verdict_skips_full_suite_in_merge_queue_mode(
+    monkeypatch, tmp_path: Path
+):
+    """Defect 3: finish in queue mode must not run a full suite per item."""
+    monkeypatch.setenv(implement.ENV_MERGE_QUEUE, "1")
+
+    def fail_run_tests(*args, **kwargs):
+        raise AssertionError("full suite must be deferred to the batch lander")
+
+    monkeypatch.setattr(implement, "run_tests", fail_run_tests)
+    entry = implement.resolve_prelock_full_suite_verdict(
+        str(tmp_path), {"tree": "abc123"}
+    )
+    assert entry["attempted"] is False
+    assert entry["skipped_reason"] == "merge_queue_deferred"
+
+
+def test_full_suite_gate_binds_verdict_to_gated_tree(monkeypatch, tmp_path: Path):
+    """Defect 3: the lander's gate verdict is cached tree-keyed for reuse."""
+    captured: dict[str, list[str]] = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = '{"success": true}\n'
+        stderr = ""
+
+    def fake_run(cmd, *args, **kwargs):
+        captured["cmd"] = list(cmd)
+        return _Proc()
+
+    monkeypatch.setattr(merge_queue.subprocess, "run", fake_run)
+    tree = "a" * 40
+    result = merge_queue.run_full_suite_gate(str(tmp_path), tree)
+    assert result["success"] is True
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--scope") + 1] == "full"
+    assert cmd[cmd.index("--fingerprint") + 1] == tree
+
+
+def test_drain_default_gate_receives_gated_tree(tmp_path: Path, monkeypatch):
+    """End-to-end deferred batch: one gate run, bound to the gated tree."""
+    repo, _remote = _make_repo(tmp_path)
+    for index in range(2):
+        branch = f"wl-item-{index}"
+        sha = _add_branch(repo, branch, f"f{index}.txt", f"{index}\n")
+        merge_queue.enqueue(repo, f"ITEM-{index}", branch, sha, now=100 + index)
+
+    gate_calls: list[tuple[str, str]] = []
+
+    def fake_gate(merged: str, tree: str) -> dict:
+        gate_calls.append((merged, tree))
+        return {"success": True, "reason": "green"}
+
+    monkeypatch.setattr(merge_queue, "run_full_suite_gate", fake_gate)
+    cb = _RecordingCallbacks()
+    result = merge_queue.drain(repo, mark_in_review=cb.mark, reset_item=cb.reset_item)
+    assert result["success"] is True
+    assert result["gate_runs"] == 1
+    assert len(gate_calls) == 1
+    assert gate_calls[0][1] == result["gated_tree"]
+    assert [item for item, _ in cb.landed] == ["ITEM-0", "ITEM-1"]
+
+
+def test_default_push_obeys_branch_policy_from_ephemeral_batch_branch(
+    tmp_path: Path,
+):
+    """Defect 4: the lander's push passes branch policy without env bypass."""
+    repo, _remote = _make_repo(tmp_path)
+    sha = _add_branch(repo, "wl-item-0", "f0.txt", "0\n")
+    merge_queue.enqueue(repo, "ITEM-0", "wl-item-0", sha, now=100)
+
+    hooks = tmp_path / "policy-hooks"
+    hooks.mkdir()
+    marker = tmp_path / "branch-policy-marker"
+    hook = hooks / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "branch=\"$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)\"\n"
+        "case \"$branch\" in\n"
+        "  main|master|HEAD) echo \"blocked branch $branch\" >&2; exit 1 ;;\n"
+        "esac\n"
+        f"printf '%s' \"$branch\" > {marker}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    _git(repo, "config", "core.hooksPath", str(hooks))
+
+    cb = _RecordingCallbacks()
+    result = merge_queue.drain(
+        repo, gate=_green_gate([]), mark_in_review=cb.mark, reset_item=cb.reset_item
+    )
+    assert result["success"] is True
+    assert [item for item, _ in cb.landed] == ["ITEM-0"]
+    assert marker.exists()
+    assert marker.read_text(encoding="utf-8") not in {"", "HEAD", "main", "master"}
+    assert _git(repo, "rev-parse", "origin/dev^{tree}") == result["landed_tree"]
