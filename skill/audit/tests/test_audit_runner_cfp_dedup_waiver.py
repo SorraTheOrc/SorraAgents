@@ -499,7 +499,9 @@ class TestProducerReviewGating:
     def test_preserved_review_beats_the_tracking_shortcut(self):
         """A producer review of unchanged content stays preserved (AC1)."""
         prior = {"readyToClose": True, "fingerprint": "fp",
-                 "currentFingerprint": "fp"}
+                 "currentFingerprint": "fp",
+                 "evidence_fingerprint": "ev",
+                 "currentEvidenceFingerprint": "ev"}
         decision = audit_runner._resolve_producer_review_decision(
             _ctx(entries=[_tracked_entry()], prior=prior), "yes",
         )

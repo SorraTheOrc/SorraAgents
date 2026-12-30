@@ -1632,6 +1632,22 @@ AUDIT_CONTENT_FINGERPRINT_PREFIX = AUDIT_CONTENT_FINGERPRINT_PREFIXES[
     _AUDIT_CONTENT_FINGERPRINT_SCHEMA
 ]
 
+#: Report-marker prefix for the producer-review implementation evidence
+#: fingerprint (SA-0MY1K57NU003F1X3). Separate from the zero-git content
+#: fingerprint (SA-0MVIDI8E00063OOP): this digest covers the item's NEW
+#: IMPLEMENTATION WORK — the commits attributable to the item (message
+#: references the item id, or hashes recorded in its comments) and the paths
+#: they touch plus Key Files — so a remediation commit re-arms the
+#: producer-review signal even when the title/description never changed.
+AUDIT_EVIDENCE_FINGERPRINT_PREFIXES = {
+    1: "Implementation evidence fingerprint (v1): ",
+}
+_AUDIT_EVIDENCE_FINGERPRINT_SCHEMAS = frozenset({1})
+_AUDIT_EVIDENCE_FINGERPRINT_SCHEMA = 1
+AUDIT_EVIDENCE_FINGERPRINT_PREFIX = AUDIT_EVIDENCE_FINGERPRINT_PREFIXES[
+    _AUDIT_EVIDENCE_FINGERPRINT_SCHEMA
+]
+
 #: Marker prefix used to separate commit headers from file names in
 #: ``git log --name-only`` output (SA-0MSPZDALB000S18P).
 _TOUCHED_FILES_COMMIT_MARKER = "__WL_COMMIT__"
@@ -3812,10 +3828,17 @@ def _summarise_prior_audit(audit: object) -> dict | None:
         return None
     raw_output = audit.get("rawOutput") or audit.get("summary") or ""
     declared = _extract_content_fingerprint(raw_output)
+    evidence_declared = _extract_evidence_fingerprint(raw_output)
     return {
         "readyToClose": _audit_record_passed(audit.get("readyToClose")),
         "fingerprint": declared[1] if declared is not None else None,
         "fingerprint_schema": declared[0] if declared is not None else None,
+        "evidence_fingerprint": (
+            evidence_declared[1] if evidence_declared is not None else None
+        ),
+        "evidence_fingerprint_schema": (
+            evidence_declared[0] if evidence_declared is not None else None
+        ),
         "auditedAt": audit.get("auditedAt"),
         "rawOutput": raw_output,
     }
@@ -3856,9 +3879,12 @@ def _producer_review_preserved(wi: dict | None,
     no prior audit                  False — never reviewed → flag (AC2)
     prior audit not passing         False — no passing review → flag
     fingerprint missing/legacy      False — ambiguous → fail safe → flag
+    evidence fingerprint missing    False — ambiguous → fail safe → flag
+    evidence fingerprint != current False — new implementation work → flag
     prior passing audit AND stored
-      fingerprint == current        True — producer cleared it over
-                                    unchanged content (AC1)
+      fingerprint == current AND
+      stored evidence == current    True — producer cleared it over
+                                    unchanged content and work (AC1)
     prior passing audit AND stored
       fingerprint != current        False — content changed → fresh
                                     review required (AC4)
@@ -3869,6 +3895,13 @@ def _producer_review_preserved(wi: dict | None,
     the stored schema, item-data-only sha256 over title + description +
     schema-3 AC rows), so the decision is content-scoped: a comment, a
     lifecycle flip or an unrelated commit never invalidates a review.
+
+    It also carries the stored ``evidence_fingerprint`` and the pre-audit
+    ``currentEvidenceFingerprint`` (SA-0MY1K57NU003F1X3): the implementation
+    evidence — the item's attributable commits, touched paths and Key Files.
+    A review is only preserved when BOTH digests match. A missing/legacy
+    evidence digest is ambiguous → fail safe → flag, so remediation work
+    landed after an earlier review always re-arms the producer signal.
     """
     if not isinstance(wi, dict) or not isinstance(prior_audit, dict):
         return False
@@ -3880,6 +3913,12 @@ def _producer_review_preserved(wi: dict | None,
     current = prior_audit.get("currentFingerprint")
     if not stored or not current:
         return False  # legacy/manual/ambiguous → fail safe → flag
+    stored_evidence = prior_audit.get("evidence_fingerprint")
+    current_evidence = prior_audit.get("currentEvidenceFingerprint")
+    if not stored_evidence or not current_evidence:
+        return False  # missing implementation evidence → fail safe → flag
+    if stored_evidence != current_evidence:
+        return False  # new implementation work since the review → flag
     return stored == current
 
 
@@ -3915,7 +3954,12 @@ def _producer_review_required_reason(wi: dict | None,
     if (not prior_audit.get("fingerprint")
             or not prior_audit.get("currentFingerprint")):
         return "review state unavailable (fail-safe)"
-    return "content changed since the last passing audit"
+    if (not prior_audit.get("evidence_fingerprint")
+            or not prior_audit.get("currentEvidenceFingerprint")):
+        return "implementation evidence unavailable (fail-safe)"
+    if prior_audit.get("fingerprint") != prior_audit.get("currentFingerprint"):
+        return "content changed since the last passing audit"
+    return "implementation work changed since the last producer review"
 
 
 def _passing_audit_producer_decision(
@@ -4191,6 +4235,12 @@ _FINGERPRINT_LINE_RE = re.compile(
     r"^Audit content fingerprint \(v(\d+)\): (\S+)\s*$"
 )
 
+#: Regex matching a versioned implementation-evidence metadata line
+#: (``Implementation evidence fingerprint (v<schema>): <sha256-hex>``).
+_EVIDENCE_FINGERPRINT_LINE_RE = re.compile(
+    r"^Implementation evidence fingerprint \(v(\d+)\): (\S+)\s*$"
+)
+
 
 def _content_fingerprint_prefix(schema: int) -> str:
     """Report-marker prefix for a declared fingerprint *schema*.
@@ -4227,6 +4277,24 @@ def _extract_content_fingerprint(report_text: str) -> tuple[int, str] | None:
         return None
     for line in report_text.splitlines():
         match = _FINGERPRINT_LINE_RE.match(line.strip())
+        if match:
+            return int(match.group(1)), match.group(2)
+    return None
+
+
+def _extract_evidence_fingerprint(report_text: str) -> tuple[int, str] | None:
+    """Extract the declared implementation-evidence fingerprint from a report.
+
+    The digest is stored as a versioned metadata line
+    ``Implementation evidence fingerprint (v<schema>): <sha256-hex>``. Returns
+    ``(declared_schema, digest)`` for any versioned line found (an out-of-set
+    declaration is rejected by the caller, fail-safe), or ``None`` when the
+    report carries no such line (legacy report → ambiguous → flag).
+    """
+    if not report_text:
+        return None
+    for line in report_text.splitlines():
+        match = _EVIDENCE_FINGERPRINT_LINE_RE.match(line.strip())
         if match:
             return int(match.group(1)), match.group(2)
     return None
@@ -4640,6 +4708,140 @@ def _fingerprint_text(value: object) -> str:
         return json.dumps(value, sort_keys=True)
     except (TypeError, ValueError):
         return type(value).__name__
+
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _resolve_item_commit_shas(
+    runner: Runner, issue_id: str,
+    comments: Sequence[dict] | None = None,
+) -> list[str] | None:
+    """Resolve the full SHAs of commits attributable to *issue_id*.
+
+    Two existing evidence conventions are reused (SA-0MY1K57NU003F1X3):
+
+    1. commits whose message references the work item id
+       (``git log --all --fixed-strings --grep=<id>``), the implement-skill
+       commit convention (``<WIP-id>: <summary>``);
+    2. commit hashes recorded in the item's comments
+       (``_extract_comment_commit_hashes`` — the implement skill records each
+       commit hash there), validated with ``git rev-parse`` so stray hex
+       tokens are harmless.
+
+    Returns the sorted, de-duplicated full SHAs, or ``None`` when git is
+    unavailable / the grep call fails (ambiguous → fail safe → flag).
+    """
+    issue_id = (issue_id or "").strip()
+    shas: set[str] = set()
+    if issue_id:
+        try:
+            proc = runner([
+                "git", "log", "--all", "--fixed-strings",
+                f"--grep={issue_id}", "--format=%H",
+            ])
+        except Exception:  # noqa: BLE001 -- git unavailable ⇒ ambiguous
+            return None
+        if proc is None or getattr(proc, "returncode", 1) != 0:
+            return None
+        for line in (getattr(proc, "stdout", "") or "").splitlines():
+            sha = line.strip().lower()
+            if _FULL_SHA_RE.match(sha):
+                shas.add(sha)
+    for candidate in _extract_comment_commit_hashes(comments):
+        try:
+            proc = runner([
+                "git", "rev-parse", "--verify", "--quiet",
+                f"{candidate}^{{commit}}",
+            ])
+        except Exception:  # noqa: BLE001 -- unresolvable candidate ignored
+            continue
+        if proc is None or getattr(proc, "returncode", 1) != 0:
+            continue
+        resolved = (getattr(proc, "stdout", "") or "").strip().lower()
+        if _FULL_SHA_RE.match(resolved):
+            shas.add(resolved)
+    return sorted(shas)
+
+
+def _compute_implementation_evidence_fingerprint(
+    runner: Runner, issue_id: str,
+    worklog_dir: str | None = None,
+    work_item: dict | None = None,
+    comments: Sequence[dict] | None = None,
+) -> str | None:
+    """Compute the producer-review implementation-evidence fingerprint.
+
+    Complements ``_compute_content_fingerprint`` (which stays zero-git and
+    item-data-only, SA-0MVIDI8E00063OOP): this digest covers the item's NEW
+    IMPLEMENTATION WORK so a remediation commit after an earlier producer
+    review re-arms ``needsProducerReview``.
+
+    Payload (canonical JSON, ``sort_keys=True``, sha256 hex):
+    ``{"schema": 1, "commits": [<sorted full SHAs>], "paths": [<sorted
+    touched paths + Key Files>]}``.
+
+    Only commits attributable to THIS item participate (message references
+    the id, or a hash recorded in its comments), so comments without a commit
+    citation and unrelated repository commits leave the digest untouched
+    (benign bookkeeping never re-arms a review). Paths reuse the existing
+    touched-files conventions: the changed files of those commits plus the Key
+    Files section.
+
+    Returns ``None`` (ambiguous → fail safe → flag) when the work item cannot
+    be fetched, git fails, or the payload cannot be built.
+    """
+    if work_item is None:
+        if not issue_id:
+            return None
+        try:
+            data = _run_wl(runner, ["wl", "show", issue_id, "--json"],
+                           worklog_dir=worklog_dir)
+        except Exception:  # noqa: BLE001 -- fail safe on any wl failure
+            return None
+        if not isinstance(data, dict) or data.get("success") is False:
+            return None
+        work_item = data.get("workItem")
+        if not isinstance(work_item, dict):
+            return None
+        if comments is None:
+            comments = data.get("comments") or []
+    try:
+        commits = _resolve_item_commit_shas(
+            runner, issue_id, comments=comments,
+        )
+        if commits is None:
+            return None
+        paths: set[str] = set()
+        if commits:
+            try:
+                proc = runner([
+                    "git", "log", "--no-walk", "--name-only",
+                    "--format=", *commits,
+                ])
+            except Exception:  # noqa: BLE001 -- git unavailable ⇒ ambiguous
+                return None
+            if proc is None or getattr(proc, "returncode", 1) != 0:
+                return None
+            for line in (getattr(proc, "stdout", "") or "").splitlines():
+                normalised = _normalise_repo_path(line)
+                if normalised:
+                    paths.add(normalised)
+        description = _fingerprint_text(work_item.get("description"))
+        for key_file in _extract_key_files(description):
+            normalised = _normalise_repo_path(key_file)
+            if normalised:
+                paths.add(normalised)
+        payload = {
+            "schema": _AUDIT_EVIDENCE_FINGERPRINT_SCHEMA,
+            "commits": commits,
+            "paths": sorted(paths),
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 -- payload build failure → fail safe
+        return None
 
 
 def _default_parent_timeout(n_children: int) -> int:
@@ -10516,6 +10718,7 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
                            test_skill_run_sha: str | None = None,
                            herdr_green_run_sha: str | None = None,
                            content_fingerprint: str | None = None,
+                           evidence_fingerprint: str | None = None,
                            merge_gate_evidence: str | None = None,
                            snapshot_exempt: set[str] | None = None,
                            stale_pending_ids: set[str] | None = None,
@@ -10804,6 +11007,11 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         if content_fingerprint:
             lines.append("")
             lines.append(f"{AUDIT_CONTENT_FINGERPRINT_PREFIX}{content_fingerprint}")
+        if evidence_fingerprint:
+            lines.append("")
+            lines.append(
+                f"{AUDIT_EVIDENCE_FINGERPRINT_PREFIX}{evidence_fingerprint}"
+            )
         if audit_scope:
             lines.extend(["", audit_scope])
         lines.extend(["", "## Summary", ""])
@@ -10839,6 +11047,11 @@ def _assemble_issue_report(issue: dict, ac_results: list[dict],
         if content_fingerprint:
             lines.append("")
             lines.append(f"{AUDIT_CONTENT_FINGERPRINT_PREFIX}{content_fingerprint}")
+        if evidence_fingerprint:
+            lines.append("")
+            lines.append(
+                f"{AUDIT_EVIDENCE_FINGERPRINT_PREFIX}{evidence_fingerprint}"
+            )
         if audit_scope:
             lines.extend(["", audit_scope])
         lines.extend(["", "## Summary", ""])
@@ -14588,8 +14801,9 @@ class _AuditContext:
     (SA-0MVR9B1UH002BUST, Option B+).
 
     Normalised by ``_summarise_prior_audit`` to ``{readyToClose,
-    fingerprint, fingerprint_schema, auditedAt, currentFingerprint}``;
-    ``None`` when there is no
+    fingerprint, fingerprint_schema, auditedAt, evidence_fingerprint,
+    evidence_fingerprint_schema, rawOutput}`` plus ``currentFingerprint`` and
+    ``currentEvidenceFingerprint`` attached by the gate; ``None`` when there is no
     prior audit or it could not be read (the review predicate then fails
     safe and flags the item).
     """
@@ -14624,6 +14838,7 @@ class _AuditContext:
     instead of one per fingerprint call site (SA-0MX1UQUII001SXTX). Empty on
     a prefetch failure — the fingerprint then fails open to ``None``."""
     content_fingerprint: str | None = None
+    evidence_fingerprint: str | None = None
     cq_findings: list = field(default_factory=list)
     cq_fixes_applied: int = 0
     cq_skipped_reason: str | None = None
@@ -16997,6 +17212,7 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
     original_status: str = "open"  # safe default
     original_stage: str = ""       # safe default (unknown)
     wi: dict | None = None
+    wi_comments: list = []
     try:
         item_data = _run_wl(runner, ["wl", "show", issue_id, "--json"],
                             worklog_dir=worklog_dir)
@@ -17006,6 +17222,7 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
             wi = item_data.get("workItem")
             if not isinstance(wi, dict):
                 wi = item_data
+            wi_comments = item_data.get("comments") or []
             original_status = wi.get("status", "open")
             original_stage = wi.get("stage", "")
     except RuntimeError:
@@ -17237,6 +17454,15 @@ def _phase_gate(ctx: _AuditContext, code_root: str | None = None) -> int | None:
         prior_audit["currentFingerprint"] = _compute_content_fingerprint(
             runner, issue_id, worklog_dir=worklog_dir, work_item=wi,
             schema=prior_audit.get("fingerprint_schema"),
+        )
+        # Attach the current implementation-evidence fingerprint
+        # (SA-0MY1K57NU003F1X3): a review is only preserved when the new
+        # implementation work also matches what the producer reviewed.
+        prior_audit["currentEvidenceFingerprint"] = (
+            _compute_implementation_evidence_fingerprint(
+                runner, issue_id, worklog_dir=worklog_dir, work_item=wi,
+                comments=wi_comments,
+            )
         )
     ctx.prior_audit = prior_audit
     ctx.ac_fallback_used = ac_fallback_used
@@ -20665,6 +20891,7 @@ def _phase_report(ctx: _AuditContext) -> int:
     test_skill_run_sha = ctx.test_skill_run_sha
     herdr_green_run_sha = ctx.herdr_green_run_sha
     content_fingerprint = ctx.content_fingerprint
+    evidence_fingerprint = ctx.evidence_fingerprint
     child_persist_results = ctx.child_persist_results
     audit_verdict = ctx.audit_verdict
     audit_completed = ctx.audit_completed
@@ -20789,6 +21016,7 @@ def _phase_report(ctx: _AuditContext) -> int:
                 test_skill_run_sha=test_skill_run_sha,
                 herdr_green_run_sha=herdr_green_run_sha,
                 content_fingerprint=content_fingerprint,
+                evidence_fingerprint=evidence_fingerprint,
                 merge_gate_evidence=ctx.merge_gate_evidence,
                 snapshot_exempt=ctx.snapshot_exempt_children,
                 stale_pending_ids=stale_pending_ids,
@@ -20822,6 +21050,15 @@ def _phase_report(ctx: _AuditContext) -> int:
             runner, issue_id, worklog_dir=worklog_dir, work_item=work_item,
         )
         ctx.content_fingerprint = content_fingerprint
+        # Implementation-evidence fingerprint (SA-0MY1K57NU003F1X3): persisted
+        # beside the content fingerprint so a later audit can tell whether
+        # new implementation work landed after this passing audit (producer
+        # review re-arm signal). Fail-safe None → no line → next audit flags.
+        evidence_fingerprint = _compute_implementation_evidence_fingerprint(
+            runner, issue_id, worklog_dir=worklog_dir,
+            work_item=work_item, comments=ctx.comments,
+        )
+        ctx.evidence_fingerprint = evidence_fingerprint
 
         report = _assemble_report()
 

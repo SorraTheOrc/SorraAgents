@@ -996,15 +996,15 @@ during a release — never sets it.
 
 | Verdict | Item | Review signal | `needsProducerReview` after the run |
 |---|---|---|---|
-| `Yes` | top-level | prior passing audit whose content fingerprint == current, flag `false` | **preserved** (writes no flag) |
+| `Yes` | top-level | prior passing audit whose content fingerprint AND implementation-evidence fingerprint == current, flag `false` | **preserved** (writes no flag) |
 | `Yes` | top-level | only medium/low candidate false positives already tracked by a live chore or accepted by a waiver, and this run created no new chore | **untouched** (SA-0MVZNECSD005XB42 AC2) |
 | `Yes` | top-level | the item is itself an audit-generated candidate-false-positive tracker chore | **untouched** (SA-0MVZNECSD005XB42 AC4) |
-| `Yes` | top-level | never reviewed / prior audit not passing / content changed / signal unavailable / new tracking chore created this run / `uncertain` finding present | **`yes`** |
+| `Yes` | top-level | never reviewed / prior audit not passing / content or implementation evidence changed / signal unavailable / new tracking chore created this run / `uncertain` finding present | **`yes`** |
 | `No` | top-level, independent | either | **`yes`** |
 | `No` | top-level, cascade-demotion-suppressed | either | **untouched** (producer decision Q2) |
 | `No` | child (has a parent) | either | **untouched** (SA-0MSSVKYEW008PJ9H) |
-| `Yes` | top-level, ship-triggered (`--ship-triggered`) | unchanged work: prior passing audit with the same content fingerprint, **or** never reviewed (no review baseline) | **untouched** — reason "ship-triggered audit - flag untouched" (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1 AC1) |
-| `Yes` | top-level, ship-triggered | content changed since the last review (stored fingerprint differs) | **`yes`** — the marker never swallows the change signal (SA-0MWJ8WGQD0073MG1 AC3) |
+| `Yes` | top-level, ship-triggered (`--ship-triggered`) | unchanged work: prior passing audit with the same content AND implementation-evidence fingerprints, **or** never reviewed (no review baseline) | **untouched** — reason "ship-triggered audit - flag untouched" (SA-0MW92TODX00064XQ; SA-0MWJ8WGQD0073MG1 AC1) |
+| `Yes` | top-level, ship-triggered | content or implementation evidence changed since the last review | **`yes`** — the marker never swallows the change signal (SA-0MWJ8WGQD0073MG1 AC3) |
 | `No` | top-level, ship-triggered | either (unless cascade-demotion-suppressed) | **`yes`** — the marker never swallows the failure signal (SA-0MWJ8WGQD0073MG1 AC2) |
 | any | any | infrastructure failure / unparseable verdict / tainted `No` | **untouched** (producer decision Q3) |
 
@@ -1044,21 +1044,59 @@ already-fetched work item.
 
 The pure predicate `_producer_review_preserved(wi, prior_audit)` returns `True`
 only when **all** of the following hold: the item is top-level, its
-`needsProducerReview` is falsy, the stored audit passed, and its content
+`needsProducerReview` is falsy, the stored audit passed, its content
+fingerprint equals the current one, **and** its implementation-evidence
 fingerprint equals the current one. That combination can only mean a producer
-cleared the flag after a passing audit of identical content.
+cleared the flag after a passing audit of identical content and identical
+implementation work.
 
 Because the content fingerprint hashes only the item's own `title` + `description`
-(SA-0MVIDI8E00063OOP), the signal is **content-scoped**: comments, lifecycle
-flips and unrelated commits never invalidate a review; a material content
-change does (a fresh review is then required).
++ AC rows (SA-0MVIDI8E00063OOP), it alone is **content-scoped**: comments,
+lifecycle flips and unrelated commits never invalidate a review; a material
+content change does (a fresh review is then required).
+
+### Implementation-evidence freshness (SA-0MY1K57NU003F1X3)
+
+A producer review also only covers the implementation work it reviewed. The
+content fingerprint deliberately performs **zero git invocations**, so it
+cannot see a remediation commit that lands while the item's title/description
+stay unchanged. A separate, additive fingerprint closes that gap without
+changing the content fingerprint (schema 2/3 stay byte-identical, keeping the
+ContextHub parity contract intact):
+
+- **Digest:** `Implementation evidence fingerprint (v1): <sha256>` — a sha256
+  over the canonical JSON payload `{"schema": 1, "commits": [<sorted full
+  commit SHAs>], "paths": [<sorted touched paths + Key Files>]}`.
+- **Attributable commits (reuses existing evidence conventions):** commits
+  whose message references the item id (`git log --all --fixed-strings
+  --grep=<id>`, the implement-skill `<WIP-id>: <summary>` convention) plus
+  commit hashes recorded in the item's comments
+  (`_extract_comment_commit_hashes`, validated with `git rev-parse`). Paths are
+  the changed files of those commits plus the description's Key Files section.
+- **Benign updates never re-arm:** a comment without a new commit citation, a
+  lifecycle flip, or an unrelated repository commit leaves the digest
+  unchanged (the fingerprint only sees commits attributable to *this* item).
+- **Persistence:** `_phase_report` computes the digest at persist time beside
+  the content fingerprint (`ctx.evidence_fingerprint`) and embeds the versioned
+  line in the report. `_summarise_prior_audit` extracts it into
+  `evidence_fingerprint` / `evidence_fingerprint_schema`, and `_phase_gate`
+  attaches `currentEvidenceFingerprint` for the pre-audit comparison. The
+  decision reason distinguishes `implementation work changed since the last
+  producer review` from a content change.
+- **Fail-safe:** a missing/legacy evidence fingerprint, a git failure, or an
+  unreadable work item yields `None` → ambiguous → flag (`implementation
+  evidence unavailable (fail-safe)`). Ambiguity never preserves a review.
+- **Ship-triggered:** the unchanged-pass carve-out requires both digests to
+  match; a new implementation commit after the prior review still resolves
+  `required` even on a `--ship-triggered` verification run.
 
 ### Fail-safe direction
 
 Every ambiguous case resolves to **flag**, never to preserve: no prior audit, a
-prior non-passing audit, a legacy/fingerprint-less report, or a failed
-`wl audit-show`. A spurious review request is a nuisance; a silently discarded
-review gate is a release-safety defect.
+prior non-passing audit, a legacy/fingerprint-less report, a missing
+implementation-evidence fingerprint, or a failed `wl audit-show`. A spurious
+review request is a nuisance; a silently discarded review gate is a
+release-safety defect.
 
 ### Ship-triggered runs (SA-0MW92TODX00064XQ)
 
@@ -1069,13 +1107,13 @@ final-validation sweep, and pre-flight `--refresh-audits`, all of which invoke
 the **unchanged pass** (SA-0MWJ8WGQD0073MG1 AC1/AC3):
 
 - a top-level `Yes` of unchanged work — a prior passing audit with the same
-  content fingerprint, or never-reviewed work with no review baseline —
-  resolves `PRODUCER_REVIEW_UNTOUCHED` with the reason
+  content **and implementation-evidence** fingerprints, or never-reviewed work
+  with no review baseline — resolves `PRODUCER_REVIEW_UNTOUCHED` with the reason
   `"ship-triggered audit - flag untouched"`;
-- a top-level `Yes` whose stored fingerprint differs from the current content
-  fingerprint falls through to the normal passing branch and resolves
-  `required` (AC3 — the marker is consulted only after the change signal is
-  evaluated);
+- a top-level `Yes` whose stored content fingerprint or implementation-evidence
+  fingerprint differs from the current value falls through to the normal passing
+  branch and resolves `required` (AC3 — the marker is consulted only after the
+  change signal is evaluated);
 - a top-level `No` falls through to the failing branch and resolves `required`
   (AC2 — the marker never swallows the failure signal).
 

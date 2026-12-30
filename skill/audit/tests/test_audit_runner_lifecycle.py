@@ -1513,6 +1513,8 @@ class TestProducerReviewFlagWrite:
             "readyToClose": True,
             "fingerprint": self._UNCHANGED_FINGERPRINT,
             "currentFingerprint": self._UNCHANGED_FINGERPRINT,
+            "evidence_fingerprint": "ev-unchanged-work",
+            "currentEvidenceFingerprint": "ev-unchanged-work",
         }
         runner = _LifecycleStateRunner()
         cmd = self._apply(self._ctx(runner, prior_audit=prior))

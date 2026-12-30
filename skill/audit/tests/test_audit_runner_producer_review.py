@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MYAGAAM70021YWU
+# smell: formatting
+# severity: high
+# description: Do not assign a `lambda` expression, use a `def`
+# -->
 """Regression tests for the content-scoped producer-review flag lifecycle.
 
 SA-0MVR9B1UH002BUST — the audit runner must stop re-arming
@@ -92,16 +98,45 @@ _CHANGED_FINGERPRINT = _current_fingerprint(
 )
 
 
+def _evidence_fingerprint(commits=()):
+    """The implementation-evidence fingerprint for the mocked item."""
+    def _run(cmd):
+        joined = " ".join(cmd)
+        if cmd[:1] == ["git"]:
+            if "--grep=" in joined:
+                return SimpleNamespace(
+                    returncode=0, stdout="\n".join(commits), stderr="",
+                )
+            if "--no-walk" in joined:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "rev-parse" in joined:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    return audit_runner._compute_implementation_evidence_fingerprint(
+        _run, "TEST-1", work_item=dict(_ITEM),
+    )
+
+
+_EVIDENCE = _evidence_fingerprint()
+_NEW_COMMIT = "f" * 40
+_EVIDENCE_WITH_COMMIT = _evidence_fingerprint(commits=[_NEW_COMMIT])
+
+
 def _make_runner(updates, *, status="completed", stage="in_review",
                  parent_id=None, needs_producer_review=False,
                  prior_audit_record="none", audit_show_returncode=0,
-                 post_persist_audit=False, item=None):
+                 post_persist_audit=False, item=None, item_commits=(),
+                 item_comments=()):
     """Build a stateful mock ``wl`` runner for the review-lifecycle paths.
 
     *prior_audit_record* selects the stored pre-audit record served by
     ``wl audit-show``: ``"none"`` (no prior audit), ``"reviewed"`` (a passing
-    audit of the current content), ``"changed"`` (a passing audit of content
-    that has since changed) or a ready-made ``SimpleNamespace`` response.
+    audit of the current content and implementation evidence), ``"changed"``
+    (a passing audit of content that has since changed),
+    ``"code_changed"`` (same content, older implementation evidence),
+    ``"legacy_no_evidence"`` (passing audit with no evidence fingerprint
+    line) or a ready-made ``SimpleNamespace`` response.
     With *post_persist_audit*, every ``audit-show`` after the pre-audit fetch
     serves a freshly persisted passing audit, modelling the runner's
     post-persist readback verification.
@@ -118,11 +153,24 @@ def _make_runner(updates, *, status="completed", stage="in_review",
         if prior_audit_record == "reviewed":
             return audit_show_response(
                 ready_to_close=True, fingerprint=_FINGERPRINT,
+                evidence_fingerprint=_evidence_fingerprint(item_commits),
                 work_item_id="TEST-1",
             )
         if prior_audit_record == "changed":
             return audit_show_response(
                 ready_to_close=True, fingerprint=_CHANGED_FINGERPRINT,
+                evidence_fingerprint=_evidence_fingerprint(item_commits),
+                work_item_id="TEST-1",
+            )
+        if prior_audit_record == "code_changed":
+            return audit_show_response(
+                ready_to_close=True, fingerprint=_FINGERPRINT,
+                evidence_fingerprint=_EVIDENCE,
+                work_item_id="TEST-1",
+            )
+        if prior_audit_record == "legacy_no_evidence":
+            return audit_show_response(
+                ready_to_close=True, fingerprint=_FINGERPRINT,
                 work_item_id="TEST-1",
             )
         return prior_audit_record
@@ -130,11 +178,22 @@ def _make_runner(updates, *, status="completed", stage="in_review",
     def _side_effect(cmd):
         nonlocal audit_show_calls
         cmd_str = " ".join(cmd)
+        if cmd[:1] == ["git"]:
+            if "--grep=" in cmd_str:
+                return SimpleNamespace(
+                    returncode=0, stdout="\n".join(item_commits), stderr="",
+                )
+            if "--no-walk" in cmd_str:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "rev-parse" in cmd_str:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "audit-show" in cmd_str:
             audit_show_calls += 1
             if post_persist_audit and audit_show_calls > 1:
                 return audit_show_response(
                     ready_to_close=True, fingerprint=_FINGERPRINT,
+                    evidence_fingerprint=_evidence_fingerprint(item_commits),
                     work_item_id="TEST-1",
                 )
             if audit_show_returncode:
@@ -175,7 +234,10 @@ def _make_runner(updates, *, status="completed", stage="in_review",
                 wi["parentId"] = parent_id
             return SimpleNamespace(
                 returncode=0,
-                stdout=json.dumps({"success": True, "workItem": wi}),
+                stdout=json.dumps({
+                    "success": True, "workItem": wi,
+                    "comments": [dict(c) for c in item_comments],
+                }),
                 stderr="",
             )
         return SimpleNamespace(
@@ -283,6 +345,8 @@ class TestProducerReviewPreservedPredicate:
             "readyToClose": False,
             "fingerprint": _FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         assert audit_runner._producer_review_preserved(wi, prior) is False
 
@@ -293,6 +357,8 @@ class TestProducerReviewPreservedPredicate:
             "readyToClose": True,
             "fingerprint": _FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         assert audit_runner._producer_review_preserved(wi, prior) is True
 
@@ -303,6 +369,20 @@ class TestProducerReviewPreservedPredicate:
             "readyToClose": True,
             "fingerprint": _CHANGED_FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
+        }
+        assert audit_runner._producer_review_preserved(wi, prior) is False
+
+    def test_changed_implementation_evidence_is_not_preserved(self):
+        """SA-0MY1K57NU003F1X3: new code after a review re-arms the flag."""
+        wi = {"needsProducerReview": False}
+        prior = {
+            "readyToClose": True,
+            "fingerprint": _FINGERPRINT,
+            "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE_WITH_COMMIT,
         }
         assert audit_runner._producer_review_preserved(wi, prior) is False
 
@@ -313,6 +393,8 @@ class TestProducerReviewPreservedPredicate:
             "readyToClose": True,
             "fingerprint": _FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         assert audit_runner._producer_review_preserved(wi, prior) is False
 
@@ -323,6 +405,8 @@ class TestProducerReviewPreservedPredicate:
             "readyToClose": True,
             "fingerprint": None,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         assert audit_runner._producer_review_preserved(wi, prior) is False
 
@@ -370,6 +454,51 @@ class TestProducerReviewLifecycle:
             updates, _YES_REPORT,
             runner_kwargs={
                 "prior_audit_record": "changed",
+                "needs_producer_review": False,
+            },
+        )
+        assert rc == 0
+        assert _flag_written(_last_update(updates))
+
+    def test_review_then_code_change_flags_again(self):
+        """SA-0MY1K57NU003F1X3: a remediation commit after the review
+        re-arms the producer-review signal even with unchanged text."""
+        updates = []
+        rc = _run_issue(
+            updates, _YES_REPORT,
+            runner_kwargs={
+                "prior_audit_record": "code_changed",
+                "item_commits": [_NEW_COMMIT],
+                "needs_producer_review": False,
+            },
+        )
+        assert rc == 0
+        assert _flag_written(_last_update(updates))
+
+    def test_comment_only_change_keeps_review_preserved(self):
+        """Benign bookkeeping comments never re-arm the review flag."""
+        updates = []
+        rc = _run_issue(
+            updates, _YES_REPORT,
+            runner_kwargs={
+                "prior_audit_record": "reviewed",
+                "needs_producer_review": False,
+                "item_comments": [
+                    {"comment": "Session started"},
+                    {"comment": "Lifecycle flip recorded"},
+                ],
+            },
+        )
+        assert rc == 0
+        assert "--needs-producer-review" not in _last_update(updates)
+
+    def test_legacy_missing_evidence_fails_safe_to_flag(self):
+        """A prior audit with no evidence fingerprint is ambiguous → flag."""
+        updates = []
+        rc = _run_issue(
+            updates, _YES_REPORT,
+            runner_kwargs={
+                "prior_audit_record": "legacy_no_evidence",
                 "needs_producer_review": False,
             },
         )
@@ -717,6 +846,8 @@ class TestShipTriggeredReviewDecision:
             "readyToClose": True,
             "fingerprint": _FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         ctx = _decision_ctx(prior_audit=prior, ship_triggered=True)
         decision = audit_runner._resolve_producer_review_decision(ctx, "yes")
@@ -727,6 +858,35 @@ class TestShipTriggeredReviewDecision:
             )
         assert decision["action"] == audit_runner.PRODUCER_REVIEW_UNTOUCHED
         assert decision["reason"] == _SHIP_TRIGGERED_REASON
+
+    def test_ship_triggered_code_change_requires(self):
+        """SA-0MY1K57NU003F1X3: a ship-triggered 'Yes' whose implementation
+        evidence changed since the last review still flags."""
+        prior = {
+            "readyToClose": True,
+            "fingerprint": _FINGERPRINT,
+            "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE_WITH_COMMIT,
+        }
+        ctx = _decision_ctx(prior_audit=prior, ship_triggered=True)
+        decision = audit_runner._resolve_producer_review_decision(ctx, "yes")
+        assert decision["action"] == audit_runner.PRODUCER_REVIEW_REQUIRED
+        assert decision["reason"] != _SHIP_TRIGGERED_REASON
+
+    def test_ship_triggered_legacy_no_evidence_requires(self):
+        """A legacy passing audit without the evidence fingerprint is
+        ambiguous → fail safe → flag even on a ship-triggered run."""
+        prior = {
+            "readyToClose": True,
+            "fingerprint": _FINGERPRINT,
+            "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": None,
+            "currentEvidenceFingerprint": _EVIDENCE,
+        }
+        ctx = _decision_ctx(prior_audit=prior, ship_triggered=True)
+        decision = audit_runner._resolve_producer_review_decision(ctx, "yes")
+        assert decision["action"] == audit_runner.PRODUCER_REVIEW_REQUIRED
 
     def test_ship_triggered_no_top_level_requires(self):
         """AC2 (SA-0MWJ8WGQD0073MG1): a ship-triggered independent top-level
@@ -760,6 +920,8 @@ class TestShipTriggeredReviewDecision:
             "readyToClose": True,
             "fingerprint": _CHANGED_FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         ctx = _decision_ctx(prior_audit=prior, ship_triggered=True)
         decision = audit_runner._resolve_producer_review_decision(ctx, "yes")
@@ -791,6 +953,8 @@ class TestShipTriggeredReviewDecision:
             "readyToClose": True,
             "fingerprint": _FINGERPRINT,
             "currentFingerprint": _FINGERPRINT,
+            "evidence_fingerprint": _EVIDENCE,
+            "currentEvidenceFingerprint": _EVIDENCE,
         }
         ctx = _decision_ctx(prior_audit=prior, ship_triggered=False)
         decision = audit_runner._resolve_producer_review_decision(ctx, "yes")

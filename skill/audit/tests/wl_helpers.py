@@ -216,6 +216,8 @@ def _audit_scope_block(scope_top_level, scope_code_root: str | None) -> str:
 def audit_show_response(*, ready_to_close: bool | None = None,
                         fingerprint: str | None = None,
                         schema: int = 2,
+                        evidence_fingerprint: str | None = None,
+                        evidence_schema: int = 1,
                         audited_at: str = "2026-01-01T00:00:00.000Z",
                         raw_output: str | None = None,
                         work_item_id: str | None = None,
@@ -257,6 +259,12 @@ def audit_show_response(*, ready_to_close: bool | None = None,
             if fingerprint:
                 prefix = audit_content_fingerprint_prefix(schema)
                 lines.extend(["", f"{prefix}{fingerprint}"])
+            if evidence_fingerprint:
+                lines.extend([
+                    "",
+                    "Implementation evidence fingerprint "
+                    f"(v{evidence_schema}): {evidence_fingerprint}",
+                ])
             scope_block = _audit_scope_block(scope_top_level, scope_code_root)
             if scope_block:
                 lines.extend(["", scope_block])

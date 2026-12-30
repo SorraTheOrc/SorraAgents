@@ -244,11 +244,16 @@ remediation budget (`--refresh-audits` is bounded). Complete remediation
   evidence comments, child screens) needs no commit and no test run; builds
   still run per change. Verify once with the full suite after the batch, then
   re-audit each item.
-- **Keep producer review explicit** — remediation is new work. Do not assume an
-  earlier producer review still applies: the audit content fingerprint covers
-  title + description only, so a code change can pass a previously reviewed
-  item through with the flag still `false`. Unless the producer has explicitly
-  delegated clearing a named batch **in this session**, set/keep
+- **Keep producer review explicit** — remediation is new work. The audit
+  runner's producer-review freshness signal covers implementation work too
+  (SA-0MY1K57NU003F1X3): a prior passing audit records an implementation
+  evidence fingerprint (commits attributable to the item, the paths they
+  touch, Key Files) beside the content fingerprint, so a remediation commit
+  landed after a producer review re-arms `needsProducerReview` (or is
+  reported by `preflight-summary.js`) even when title/description are
+  unchanged. Ambiguous/legacy prior audits fail safe to flagged. Do not
+  assume an earlier producer review still applies: unless the producer has
+  explicitly delegated clearing a named batch **in this session**, set/keep
   `needsProducerReview=true` on changed items and report them. When the
   producer delegates ("clear the holds whose audit is fresh and ready to
   close"), clear only items whose audit is fresh AND `readyToClose: true`,
