@@ -21,6 +21,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 _SKILL_DIR = Path(__file__).resolve().parents[1]
 
 
@@ -34,7 +36,21 @@ def _load_module(name, filename):
     return module
 
 
+def _load_fixture_module():
+    spec = importlib.util.spec_from_file_location(
+        "machine_hygiene_pinned_proc_fixture",
+        _SKILL_DIR / "tests" / "pinned_proc_fixture.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["machine_hygiene_pinned_proc_fixture"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 pa = _load_module("machine_hygiene_pressure_analysis", "pressure_analysis.py")
+metrics = _load_module("machine_hygiene_metrics", "metrics.py")
+actions = _load_module("machine_hygiene_actions", "actions.py")
+pinned_fixture = _load_fixture_module()
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +568,227 @@ class TestRankActionsDedupe(unittest.TestCase):
         keys = _dedupe_keys(ranked)
         self.assertEqual(len(keys), len(set(keys)))
         self.assertEqual(len(ranked), 3)
+
+
+# ---------------------------------------------------------------------------
+# Pinned-core pressure finding, severity escalation and kill wiring
+#
+# Authored test-first for SA-0MXF4DZ12005V3X6 before the feature exists.
+# The fixture root carries green aggregate files, so a per_process_cpu finding
+# is the only pressure it can produce.
+# ---------------------------------------------------------------------------
+
+_IMPL_DETECTION = "SA-0MXN40B020008EDX"
+_IMPL_KILL_WIRING = "SA-0MXN40F7J003MAMF"
+
+
+class _KillRecorder:
+    def __init__(self):
+        self.kills = []
+
+    def kill(self, pid, sig):
+        self.kills.append((pid, sig))
+
+
+class _PinnedCoreFixture:
+    """Shared synthetic-/proc fixture for the pinned-core pressure tests."""
+
+    UPTIME = 100000.0
+
+    def setup_method(self, method):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+        self.root = self.work / "proc"
+        pinned_fixture.write_green_aggregates(self.root, uptime=self.UPTIME)
+
+    def teardown_method(self, method):
+        self._tmp.cleanup()
+
+    def _add_orphan(self, pid, *, cpu_pct=97.0, elapsed_minutes=12.0):
+        deleted = self.work / "deleted-scripts" / "content-repro.ts"
+        assert not deleted.exists(), f"fixture path must be absent: {deleted}"
+        pinned_fixture.write_process(
+            self.root,
+            pid,
+            name="vite-node",
+            ppid=1,
+            cpu_pct=cpu_pct,
+            elapsed_minutes=elapsed_minutes,
+            uptime=self.UPTIME,
+            cmdline=f"vite-node {deleted}",
+        )
+        return pid
+
+    def _add_live(self, pid, *, cpu_pct=97.0, elapsed_minutes=12.0):
+        live = self.work / "live-scripts" / "content-repro.ts"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text("// live source\n", encoding="utf-8")
+        parent_pid = pid + 100
+        pinned_fixture.write_process(
+            self.root,
+            parent_pid,
+            name="bash",
+            ppid=1,
+            cpu_pct=0.0,
+            elapsed_minutes=30.0,
+            uptime=self.UPTIME,
+            cmdline="bash",
+            state="S",
+        )
+        pinned_fixture.write_process(
+            self.root,
+            pid,
+            name="vite-node",
+            ppid=parent_pid,
+            cpu_pct=cpu_pct,
+            elapsed_minutes=elapsed_minutes,
+            uptime=self.UPTIME,
+            cmdline=f"vite-node {live}",
+        )
+        return pid
+
+    def _ancestry_fn(self):
+        return lambda pid: pa.find_ancestry(pid, proc_root=str(self.root))
+
+    def _fixture_metrics(self):
+        # Red-first convention: xfail naming the implementation child while
+        # the detection contract is absent; once it lands the guard stops
+        # firing and the assertions run unguarded.
+        try:
+            result = metrics.collect_metrics(proc_root=str(self.root))
+        except TypeError as exc:
+            pytest.xfail(
+                "collect_metrics(proc_root=...) is not implemented yet "
+                f"({_IMPL_DETECTION}): {exc}"
+            )
+        if "per_process_cpu" not in result:
+            pytest.xfail(
+                "per_process_cpu metrics block missing "
+                f"({_IMPL_DETECTION})"
+            )
+        return result
+
+    def _per_process_pressure(self, metrics_dict):
+        pressures = pa.analyze_pressures(
+            metrics_dict, ancestry_fn=self._ancestry_fn()
+        )
+        findings = [
+            p for p in pressures if p.get("metric") == "per_process_cpu"
+        ]
+        if not findings:
+            pytest.xfail(
+                "analyze_pressures does not map per_process_cpu to a "
+                f"pressure finding yet ({_IMPL_DETECTION}): {pressures}"
+            )
+        return findings[0], pressures
+
+
+class TestPinnedCorePressureFinding(_PinnedCoreFixture):
+    def test_pinned_core_flagged_while_aggregates_green(self):
+        """AC1: pinned PID produces a per-process pressure naming it."""
+        pid = 4321
+        self._add_orphan(pid)
+        result = self._fixture_metrics()
+        for key in (
+            "load_average",
+            "cpu_pressure",
+            "memory_pressure",
+            "io_pressure",
+            "process_count",
+            "thread_count",
+        ):
+            assert result[key]["status"] == "low", f"{key} must be green"
+
+        finding, _ = self._per_process_pressure(result)
+        assert str(pid) in finding["summary"], (
+            f"the finding must name PID {pid}: {finding}"
+        )
+        assert finding["status"] in {"warning", "critical"}, finding
+
+
+class TestPinnedCoreSeverity(_PinnedCoreFixture):
+    def test_orphaned_deleted_path_outranks_live_active(self):
+        """AC2: orphaned + deleted path is strictly more severe."""
+        orphan_pid = 5001
+        live_pid = 5002
+        self._add_orphan(orphan_pid)
+        self._add_live(live_pid)
+        result = self._fixture_metrics()
+        finding, _ = self._per_process_pressure(result)
+        entries = {
+            e["pid"]: e for e in result["per_process_cpu"]["value"]
+        }
+        assert orphan_pid in entries and live_pid in entries, entries
+        orphan = entries[orphan_pid]
+        live = entries[live_pid]
+        severity = {"low": 0, "warning": 1, "critical": 2}
+        assert orphan["level"] == "critical", orphan
+        assert live["level"] == "warning", live
+        assert severity[orphan["level"]] > severity[live["level"]]
+        assert finding["status"] == "critical", finding
+
+    def test_live_active_pinned_process_stays_warning(self):
+        """AC2 control: same CPU/duration without orphan/missing-path."""
+        live_pid = 5010
+        self._add_live(live_pid)
+        result = self._fixture_metrics()
+        finding, _ = self._per_process_pressure(result)
+        entries = {
+            e["pid"]: e for e in result["per_process_cpu"]["value"]
+        }
+        assert entries[live_pid]["level"] == "warning", entries[live_pid]
+        assert finding["status"] == "warning", finding
+
+
+class TestPinnedCoreKillProposal(_PinnedCoreFixture):
+    """AC3: fixture-driven kill proposal, still behind the approval gate."""
+
+    def _proposal(self, pid):
+        self._add_orphan(pid)
+        result = self._fixture_metrics()
+        _, pressures = self._per_process_pressure(result)
+        proposals = pa.propose_remediations_from_metrics(result, pressures)
+        kills = [
+            a
+            for a in proposals
+            if a.get("action") == "kill"
+            and pid in ((a.get("target") or {}).get("pids") or [])
+        ]
+        if not kills:
+            pytest.xfail(
+                "propose_remediations_from_metrics does not emit a kill for "
+                f"the critical per-process finding yet ({_IMPL_KILL_WIRING}): "
+                f"{proposals}"
+            )
+        return kills[0]
+
+    def test_proposal_contains_kill_for_flagged_pid(self):
+        pid = 4321
+        action = self._proposal(pid)
+        assert (action.get("target") or {}).get("pids") == [pid], action
+        evidence = (
+            action.get("ancestry")
+            or (action.get("target") or {}).get("ancestry")
+        )
+        assert isinstance(evidence, dict) and evidence, (
+            f"kill action must carry ancestry verification evidence: {action}"
+        )
+
+    def test_approval_gate_blocks_kill_without_explicit_approval(self):
+        pid = 4322
+        action = self._proposal(pid)
+        recorder = _KillRecorder()
+        outcome = actions.execute_actions(
+            [],
+            [action],
+            dry_run=False,
+            operator_uid=1000,
+            kill_fn=recorder.kill,
+            ancestry_fn=self._ancestry_fn(),
+        )
+        assert recorder.kills == [], "declined kill must never execute"
+        assert outcome["executed"] == []
+        assert outcome["declined_count"] == 1
 
 
 if __name__ == "__main__":

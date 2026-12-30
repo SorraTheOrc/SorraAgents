@@ -54,6 +54,17 @@ If multiple candidates, prefer most recently updated.
 
 ## Behavior
 
+- **Ownership resolution before creating:** a work item is created in the
+  repository [whose code its acceptance criteria will change](../../docs/dev/work-item-ownership.md),
+  never blindly in the cwd store. `check_or_create.py` resolves the owning
+  store through the shared
+  [`resolve_creation_target`](../shared/work_item_ownership.py) helper
+  (`parent_work_item_id` — a child created under `--parent` inherits the parent
+  item's repository — then the owning path, then the prefix-to-sibling scan;
+  unresolved ownership falls back to the current repository's store with a
+  warning) and passes `--worklog-dir`. Record `discovered-from:<origin-id>` on
+  an item discovered in another repository's work. Procedure:
+  [work-item-ownership.md](../../docs/dev/work-item-ownership.md).
 - Conservative matching: return the existing issue id if any heuristic matches
 - No match: create a new `critical` issue from the template with assignee `Build`
 - Route test execution through the test skill (`/skill:test`) — the Test execution policy in AGENTS_GLOBAL.md prohibits direct test-command invocation by agents

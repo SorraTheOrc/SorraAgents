@@ -37,6 +37,7 @@ All scripts below are internal implementation details — they are not exposed a
 | `./skill/ship/scripts/release/merge-dev-to-main.sh` | Canonical release merge script |
 | `./skill/ship/scripts/release/assert-build.mjs` | Fatal build/type-check gate on the merged dev→main tree (`readBuildScript`, `assertBuild`) — blocks the release on a build failure, independent of the non-fatal derived-file regeneration (SA-0MWKQ5TXL005CLX5) |
 | `./skill/ship/scripts/release/changelog-merge.js` | CHANGELOG.md dev→main merge helper and post-merge release-section guard (`extractReleaseSection`, `insertReleaseSection`, `mergeReleaseSection`, `guardReleaseSection`; SA-0MVXY0VPC002B0MO) |
+| `./skill/ship/scripts/release/generate-changelog.js` | CHANGELOG.md generator (LLM player descriptions, release focus, shared LLM caller and the prior-release digest / wording-rule helpers) — see [Changelog de-duplication and wording rules](#changelog-de-duplication-and-wording-rules-sa-0mx915uar004cll5) |
 | `./skill/ship/scripts/release/doc-gate.js` | Release documentation gate (`runDocGate`, `classifyItemVerdict`, `resolveAuthorModel`, `guardWorklogImmutability`, `DOC_GATE_EXIT_CODE = 15`) — per-item verdicts from the doc-review completeness stage, then the doc-review editing pass; injectable worklog/git/filesystem/doc-review boundaries (SA-0MXN5RUOQ001KYE1) |
 | `./skill/ship/scripts/release/bump-preflight.js` | Version-bump preflight (read-only): gathers `stage: in_review` release candidates, enriches each with `## Impact`/user story, type, priority and a description excerpt, and renders the review packet with the `patch`/`minor`/`major` outcomes computed by `bump-version.js` (`gatherReleaseCandidates`, `enrichCandidate`, `renderReviewPacket`, `runBumpPreflight`; SA-0MWFVQWGN006G4KA) |
 | `./skill/ship/scripts/release/preflight-summary.js` | Pre-release preflight summary (read-only, always exit 0): combines the bump review packet with release readiness — audit backlog counts (`planAuditRefresh`: fresh / missing / stale / transient / genuine failing / errors) and top-level candidates not yet producer reviewed (`getTopLevelCandidateItems` + `checkProducerReviewStatus`, `needsProducerReview` true/unknown) — (`summariseAuditPlan`, `summariseProducerReview`, `gatherReadiness`, `renderPreflightSummary`, `runPreflightSummary`) |
@@ -383,7 +384,7 @@ the shared `runVerifiedPostReleaseTail()` helper.
 9. **Discord release notification (non-blocking)** — `sendReleaseNotification({version, prUrl, projectRoot})` (SA-0MSQ6K7Z1002H14Z): posts release details + changelog to a configured Discord channel. Runs only after Step 8 (merge verification) succeeds — never on `--dry-run` or failed releases. See [Discord release notification](#discord-release-notification) below.
 10. **Close work items (non-blocking)** — `closeWorkItemsAfterRelease(version)`: closes `in_review`/`completed` items with `needsProducerReview === false`. A child with `needsProducerReview = true` whose nearest `in_review` ancestor is audit-ready (`readyToClose === true`) is **overridden**: the flag is cleared (`wl update <child> --needs-producer-review false`), an explanatory comment naming the authorising parent is recorded, and the child is closed (SA-0MUJLWPB10038Z8Q AC1). The override is authorised **only** by the parent's passing audit — never by status alone (AC3). Items with `needsProducerReview = null`/`undefined`, or `true`-but-uncovered, are skipped and logged as "Skipped (needs producer review)". Candidates whose `--force` close would sweep descendants **outside** the candidate set are **refused** and reported (SA-0MU2OY1N9000XL2H AC9/AC10). Under `--dry-run` no override/close mutation is performed (AC4). Logs warnings on individual close failures. **Close verification (SA-0MUXA5ZNZ0019QY5):** every attempted close is re-read through the injectable `getCloseStateFn` boundary (default `getItemLifecycle`); an item is counted as closed only when the persisted lifecycle is `status: completed` **and** `stage: done`. A close that exits 0 but does not persist — the concurrent-`wl sync` lost-update race (WL-0MUXA5RI2009EUTJ) — is retried exactly once and re-verified; if still not terminal (or the read throws/returns `null` — fail-safe) the item is listed in `unclosedCount`/`unclosedItems`, `success` is `false`, and the summary never claims blanket success. The step remains non-blocking.
 11. **Post-release branch cleanup (non-blocking)** — `runPostReleaseCleanup()` prunes merged local branches and stale remote branches; failures are logged as warnings and never change the release exit code.
-12. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch, checkout `dev`, merge `origin/main`, push. Runs **after** the verified tail so the only network-dependent step can never suppress the notification, closure or cleanup: a failure logs a loud `⚠️` warning naming the error and the exact recovery command `git push origin dev`, and leaves the exit code at 0. Exit code 5 is **reserved** and no longer emitted by a full release. **Transport retry (SA-0MWXMTQ4Q001N0WJ, parent SA-0MWXIY8D2001DGZ0 AC3):** transport-class failures (connection reset / closed by remote host, `RPC failed`, early EOF, TLS/proxy, DNS resolution, timeouts) are retried with exponential backoff — default 3 attempts, 500 ms then 1 000 ms, with `attempts`/`backoffMs`/`sleep` injectable for tests — and every retry replays the whole fetch → checkout → merge → push sequence from a fresh `git fetch origin --prune`. The classifier is a strict allowlist (`TRANSPORT_ERROR_PATTERNS`, `isTransportError()`) because `git merge`/`git push` are not idempotent: deterministic failures (merge conflict, non-fast-forward `[rejected]`, missing ref) and anything unrecognised abort on the first attempt. The returned `{ success, message, attempts }` names the attempt count and the last error, and the tail logs how many attempts a successful sync needed.
+12. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch, checkout `dev` deterministically (`resolveDevCheckoutCommand()` probes the local ref: `git checkout dev` when it exists, else `git checkout -b dev --track origin/dev` — a missing local `dev`, e.g. pruned by cleanup, is recreated unambiguously even when a second remote also advertises `dev`, SA-0MX9P7BTP005IHM6), merge `origin/main`, push. Runs **after** the verified tail so the only network-dependent step can never suppress the notification, closure or cleanup: a failure logs a loud `⚠️` warning naming the error and the exact recovery command `git push origin dev`, and leaves the exit code at 0. Exit code 5 is **reserved** and no longer emitted by a full release. **Transport retry (SA-0MWXMTQ4Q001N0WJ, parent SA-0MWXIY8D2001DGZ0 AC3):** transport-class failures (connection reset / closed by remote host, `RPC failed`, early EOF, TLS/proxy, DNS resolution, timeouts) are retried with exponential backoff — default 3 attempts, 500 ms then 1 000 ms, with `attempts`/`backoffMs`/`sleep` injectable for tests — and every retry replays the whole fetch → checkout → merge → push sequence from a fresh `git fetch origin --prune`. The classifier is a strict allowlist (`TRANSPORT_ERROR_PATTERNS`, `isTransportError()`) because `git merge`/`git push` are not idempotent: deterministic failures (merge conflict, non-fast-forward `[rejected]`, missing ref) and anything unrecognised abort on the first attempt. The returned `{ success, message, attempts }` names the attempt count and the last error, and the tail logs how many attempts a successful sync needed.
     > Release ops run from **main checkout**, not worktrees.
 
 ### Pre-release preflight summary
@@ -518,6 +519,73 @@ version when the `## v<version>` section is absent, so a lost section is
 visible in the release log instead of silently producing an embed with no
 release focus and no changelog body (still non-blocking — the notification
 continues).
+
+### Changelog de-duplication and wording rules (SA-0MX915UAR004CLL5)
+
+`release/generate-changelog.js` feeds previously published changelog text into
+both LLM changelog prompts so a new entry extends earlier releases instead of
+restating them, and applies one shared wording rule to every generated entry
+and release focus.
+
+**Prior-release digest (`extractPriorReleaseSummaries`).** A pure, exported
+helper — no filesystem, subprocess, network or LLM access — derives a bounded
+digest from the published `## v<version>` sections of `CHANGELOG.md` (for
+example `## v2.2.0 (2026-12-10)`):
+
+- **Source and order.** Sections are read in document order, newest first; any
+  other level-2 heading ends the current release section. Each run reads
+  `CHANGELOG.md` once (`readChangelogForDigest`) and reuses that text for the
+  digest and for prepending the new section.
+- **Collected text.** From each section the helper collects its
+  `> **Release focus:** …` paragraph (contiguous blockquote continuation lines
+  folded into one line) and its bullet entries (`- ` or `* ` lines); other
+  text is ignored. Each release is emitted as a `## v<version>` heading with
+  `Release focus: <focus>` and `- <bullet>` entries, with blocks separated by
+  a blank line. A section with no focus still contributes its bullets; a
+  section with neither contributes nothing.
+- **ID-suffix stripping.** A trailing ` (SA-…)` work-item ID suffix is stripped
+  from every collected focus paragraph and bullet entry before it enters the
+  digest.
+- **Fixed bounds.** Most-recent-first, at most the **5 releases**
+  (`PRIOR_RELEASE_DIGEST_MAX_SECTIONS = 5`) and at most **1 200 total
+  characters** including release headings and line breaks
+  (`PRIOR_RELEASE_DIGEST_MAX_CHARS = 1200`). Entries are added whole until the
+  next would exceed the character cap, so truncation is deterministic and
+  never splits a line mid-entry. Callers and tests may lower either bound via
+  the optional `opts.maxSections` / `opts.maxChars` (invalid or missing values
+  fall back to the exported constants; non-positive bounds yield `''`).
+- **Empty / missing-changelog degradation.** A missing (`undefined`/`null`),
+  empty, whitespace-only, non-string or unparseable changelog returns `''` —
+  the digest never contains an interpolated `undefined` or `null`. In the run
+  itself a missing `CHANGELOG.md` yields an empty digest (and the file may be
+  created); an unreadable file logs a warning, yields an empty digest and is
+  **not** overwritten (previous releases are preserved).
+
+The digest is logged once (`Prior-release digest: N entries, M characters`)
+and passed as `priorReleaseDigest` to both generators — `categorizeItems()` →
+`generatePlayerDescription()` for the per-entry description prompt, and
+`generateReleaseFocus()` for the release-focus prompt. When non-empty,
+`buildPriorReleaseInstructions()` adds an `Already published — do not restate
+the work below:` block carrying the digest and instructing the model to either
+differentiate restated work by focus area or state explicitly that the new
+change extends/builds on the earlier one. When the digest is empty the prompts
+are unchanged (no prior-work block).
+
+**Wording rule (`CHANGELOG_WORDING_RULES`).** One exported constant holds the
+wording rule and is interpolated verbatim into both prompts (no duplicated
+literal): name the area that changed and express the outcome as intent instead
+of opening with an absolute outcome/status claim such as "Prevent bar from
+crashing", "X no longer fails" or "now always works". The rule carries one
+contrasting before/after example — `"Prevent bar from crashing…"` →
+`"Hardened foo to prevent bar from crashing when …"` — and requires UK English
+spelling.
+
+**Non-blocking contract.** Digest extraction and prompt enrichment are
+advisory: no `CHANGELOG.md`, an empty digest, or an LLM failure (no configured
+key, HTTP/network error, timeout or malformed response) degrades to the
+previous behaviour — the prompts run without the prior-work block, a missing
+LLM falls back to the raw item title and omits the release focus — and never
+fails a release.
 
 ### Version source convention (SA-0MVN2B0DJ00135W0)
 

@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.4.1 (2026-12-30)
+> **Release focus:** This release focuses on making the work-item and audit pipeline more reliable, routing new items to the right project, flagging environment issues correctly, and preventing audits, syncs, and releases from getting stuck or producing false failures. It also improves visibility with periodic status updates on long jobs, clearer critical marking for failed audits, and a cleaner backlog free of duplicates and outdated items.
+### Features
+- New work items now go to the project that will actually deliver them, so nothing gets lost or moved between backlogs. (SA-0MXBVZNLJ006BRIG)
+- Broken Rust toolchains are now correctly flagged as environment issues, not code bugs. (SA-0MXI9UIT2007DY13)
+- Tests now wait for your computer to cool down before running, so heavy test loads no longer freeze your machine. (SA-0MXIV59PR008683O)
+- Audits can now fix small in-scope gaps on the spot, so items pass review in one pass. (SA-0MXLP0BJ9000E00Y)
+- Work that fails audit is now marked critical, so it jumps the queue and blocks release until fixed. (SA-0MX3B6NEU0000HIK)
+- Release notes now focus on what's new in each update instead of repeating earlier changes. (SA-0MX915UAR004CLL5)
+- Now flags runaway processes that hog a single core, even when overall system stats look healthy. (SA-0MXF4DZ12005V3X6)
+- Long jobs now post a status update every 15 minutes, showing done, current, remaining steps and ETAs. (SA-0MXGQ6IQT0081OLO)
+- Audits now set up your declared paths, so cold-cache runs give true results instead of false failures. (SA-0MX4KM3UH009QG5N)
+- Code-quality audits now use a consistent rule set, so you'll see fewer noisy false-positive reports. (SA-0MY3W8HZT006U9QQ)
+- Cache-miss notices no longer clutter your worklog with unactionable items. (SA-0MY9C05O1005X92B)
+### Bug Fixes
+- Refining a refactor item no longer causes duplicate work items to be filed. (SA-0MWL5PKM5005QS9C)
+- Closed work items no longer hide live code smells, so every real issue gets filed again. (SA-0MXC9YGNH0034CTE)
+- Finishing a task now reports when approved lint fixes are reverted instead of silently discarding them. (SA-0MXAHATHG002FZ32)
+- Releases now keep your latest scripts, settings, and license info instead of dropping them. (SA-0MXCF749C003S2S5)
+- Abandoned tasks no longer stay stuck in the queue just because the game keeps syncing. (SA-0MXI1DEIE003TBUQ)
+- Audits no longer wrongly fail when a work item touches a shared config file, so releases aren't blocked. (SA-0MY136N8A008ZRZJ)
+- Audits stay reliable under heavy load, with parent screens always admitted before child screens. (SA-0MY4SIC6G000X0AQ)
+- Release version-bump rules now stay in sync with the documented workflow, so releases remain predictable. (SA-0MY5PN5MT005YI8L)
+- Fixed a flaky test timeout so false failures no longer block development. (SA-0MY6DFC3Y002Q77I)
+- Fixed a test timeout that could falsely flag regressions on busy machines, keeping the test suite green. (SA-0MY7IRRFX0062ZZY)
+- The task list now shows only real remaining work, with duplicate and outdated items cleared out. (SA-0MX61PRVY002DCNU)
+- Finishing a work item no longer hangs or leaves it stuck claimed when a background sync stalls. (SA-0MX90WZKU008BIRT)
+- Child tasks now always use their own worktree, so they can no longer edit or delete another task's files. (SA-0MX3DNVAQ0094JCB)
+- Releases now finish cleanly without manual fixes, and your dev branch is never deleted. (SA-0MX9P7BTP005IHM6)
+- Newly filed refactor tasks now carry proper issue types and consistent tags, keeping the backlog clean. (SA-0MY691CB3008M19O)
+### Other
+- Stray writes no longer block other items from finishing. (SA-0MXDAIX4K001TFY5)
+- Post-push checks now confirm the latest update passed all tests, with no gameplay changes. (SA-0MXT0V4TV0010QGN)
+- Cuts hundreds of repetitive formatting tasks from the backlog so fixes stay meaningful. (SA-0MY4F94HH008NMZI)
+
 ## v0.4.0 (2026-12-24)
 > **Release focus:** This release focuses on making task tracking, audits, and release checks more reliable, so epics and work items only advance when work is truly complete and audits return consistent verdicts. It also hardens the release pipeline with better documentation checks, clearer failure reporting, and fewer false failures from caching, timeouts, and stray artifacts. Alongside this, large multi-file tasks and small work items finish faster, and blocking tasks are now sequenced automatically.
 ### Features

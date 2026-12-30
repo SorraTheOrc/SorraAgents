@@ -253,6 +253,84 @@ RUFF_NON_PYTHON_EXCLUDE = ",".join(
     )
 )
 
+#: Deterministic fallback rule selection for the ruff scan when a project has
+#: no explicit ruff rule selection configured. Ruff's long-standing stable
+#: default (the installed ruff 0.16.0 instead enables 413 rules by default,
+#: including stylistic I001/ISC004/B023), so pinning it keeps audit results
+#: independent of the ruff binary version (SA-0MY3W8HZT006U9QQ).
+RUFF_DEFAULT_SELECT = "E4,E7,E9,F"
+
+
+def _ruff_config_rule_selection_configured(root: Path) -> bool:
+    """Return True when *root*'s ruff config sets an explicit rule selection.
+
+    Only an explicit ``select`` / ``extend-select`` counts; a config that
+    carries only ``per-file-ignores`` (created by audit remediation) does not,
+    so the deterministic fallback still applies. A config that exists but
+    cannot be parsed is treated as configured (fail open — never override a
+    project's rules on a parse error).
+    """
+    root = Path(root)
+    for name in ("ruff.toml", ".ruff.toml"):
+        cfg = root / name
+        if not cfg.is_file():
+            continue
+        try:
+            data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return True
+        sections = [data]
+        lint = data.get("lint")
+        if isinstance(lint, dict):
+            sections.append(lint)
+        return any(
+            sec.get("select") is not None or sec.get("extend-select") is not None
+            for sec in sections
+        )
+
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return True
+        tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+        ruff = tool.get("ruff") if isinstance(tool.get("ruff"), dict) else {}
+        lint = ruff.get("lint") if isinstance(ruff.get("lint"), dict) else {}
+        return any(
+            sec.get(key) is not None
+            for sec in (ruff, lint)
+            for key in ("select", "extend-select")
+        )
+
+    setup_cfg = root / "setup.cfg"
+    if setup_cfg.is_file():
+        try:
+            text = setup_cfg.read_text(encoding="utf-8")
+        except OSError:
+            return True
+        in_ruff = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                in_ruff = line[1:-1].strip().lower() == "ruff"
+                continue
+            if in_ruff and line:
+                normalised = line.replace(" ", "")
+                if normalised.startswith(
+                    ("select=", "extend-select=", "extend_select=")
+                ):
+                    return True
+        return False
+
+    return False
+
+
+def _append_deterministic_ruff_select(cmd: list[str], root: Path) -> None:
+    """Append the fallback ``--select`` when the project has none configured."""
+    if not _ruff_config_rule_selection_configured(root):
+        cmd.extend(["--select", RUFF_DEFAULT_SELECT])
+
 
 def _classify_ruff(code: str) -> str:
     """Classify a ruff rule code (e.g. ``F841``, ``E302``) to severity.
@@ -614,6 +692,7 @@ def _run_ruff_check(
                "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
                "--force-exclude",
                "--output-format", "json", "--quiet"]
+    _append_deterministic_ruff_select(cmd, root)
     result = _invoke_pinned(runner, cmd, root)
 
     if result.returncode not in (0, 1):
@@ -914,25 +993,31 @@ def _run_ruff_fix_mode(
 
     def fix_cmd(root: Path) -> list[str]:
         if _py_files:
-            return [command, "check", *[str(f) for f in _py_files], "--fix",
-                    "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
-                    "--force-exclude",
-                    "--output-format", "json", "--quiet"]
-        return [command, "check", str(root), "--fix",
-                "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
-                "--force-exclude",
-                "--output-format", "json", "--quiet"]
+            cmd = [command, "check", *[str(f) for f in _py_files], "--fix",
+                   "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
+                   "--force-exclude",
+                   "--output-format", "json", "--quiet"]
+        else:
+            cmd = [command, "check", str(root), "--fix",
+                   "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
+                   "--force-exclude",
+                   "--output-format", "json", "--quiet"]
+        _append_deterministic_ruff_select(cmd, root)
+        return cmd
 
     def rescan_cmd(root: Path) -> list[str]:
         if _py_files:
-            return [command, "check", *[str(f) for f in _py_files],
-                    "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
-                    "--force-exclude",
-                    "--output-format", "json", "--quiet"]
-        return [command, "check", str(root),
-                "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
-                "--force-exclude",
-                "--output-format", "json", "--quiet"]
+            cmd = [command, "check", *[str(f) for f in _py_files],
+                   "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
+                   "--force-exclude",
+                   "--output-format", "json", "--quiet"]
+        else:
+            cmd = [command, "check", str(root),
+                   "--extend-exclude", RUFF_NON_PYTHON_EXCLUDE,
+                   "--force-exclude",
+                   "--output-format", "json", "--quiet"]
+        _append_deterministic_ruff_select(cmd, root)
+        return cmd
 
     def fixes_detected(result: Any, output: str) -> bool:
         if result.returncode == 1:

@@ -136,6 +136,33 @@ thread_count:
   critical_multiplier: 320.0  # critical = cores * 320
 
 # ---------------------------------------------------------------------------
+# Per-Process Sustained CPU (pinned-core detection)
+#   Catches a single process pegging a core for minutes even when every
+#   machine-aggregate metric (load, PSI, process/thread counts) is green.
+#
+#   Sampling method: per-PID cumulative CPU ticks (utime + stime) are read
+#   from /proc/<pid>/stat and divided by the process's elapsed wall time
+#   since its starttime (field 22) against /proc/uptime (falling back to
+#   btime in /proc/stat). No sleeping or repeated polling is needed, so
+#   evaluate.py never blocks. Processes younger than warn_minutes are never
+#   flagged (minimum elapsed-time guard).
+#
+#   Thresholds (100 % = one fully pinned core):
+#     warn_pct / warn_minutes   - warning when both are met (default 95 % for 10 min)
+#     crit_pct / crit_minutes   - critical when both are met (default 99 % for 30 min)
+#   Severity escalation: a warning-level finding escalates to critical when
+#   the process is orphaned (PPID=1, reparented) or its cmdline references a
+#   path that no longer exists (deleted script/binary — dead work).
+#   All four keys must be numeric and > 0, with crit_pct >= warn_pct and
+#   crit_minutes >= warn_minutes; invalid values are rejected by config.py.
+# ---------------------------------------------------------------------------
+per_process_cpu:
+  warn_pct: 95.0       # per-process CPU % sustained for warn_minutes -> warning
+  warn_minutes: 10.0   # minimum elapsed time before a process can be flagged
+  crit_pct: 99.0       # per-process CPU % sustained for crit_minutes -> critical
+  crit_minutes: 30.0   # duration for the critical CPU level
+
+# ---------------------------------------------------------------------------
 # Stale-lock detection (/var/lock)
 #   A regular file in /var/lock counts as stale only when ALL of these hold:
 #     1. it is not a known kernel-owned boot lock (asound.state.lock,

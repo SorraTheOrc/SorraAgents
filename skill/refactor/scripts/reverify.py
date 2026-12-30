@@ -143,10 +143,12 @@ _AUDIT_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Code-quality title: ``[SEVERITY] <path>:<line> — <message> (<CODE>)``.
+# Code-quality title: ``[SEVERITY] <path>[:<line>] — <message> (<CODE>)``.
+# The line suffix is optional: new titles exclude the line (it is not part of
+# the finding identity, SA-0MX61QKFQ0063C93 AC1) while legacy items carry it.
 _QUALITY_TITLE_RE = re.compile(
-    r"^\[[^\]]+\]\s+(?P<path>.+?):(?P<line>\d+)\s+—\s+.*"
-    r"\((?P<code>[A-Za-z0-9_]+)\)\s*$"
+    r"^\[[^\]]+\]\s+(?P<path>.+?)(?::(?P<line>\d+))?\s+—\s+.*"
+    r"\((?P<code>[A-Za-z0-9_-]+)\)\s*$"
 )
 
 # Legacy (pre-marker) structured fields for older Refactor items.

@@ -105,9 +105,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 try:
-    from .claim_release import should_release_assignee
+    from .claim_release import record_claim_activity, should_release_assignee
 except ImportError:  # pragma: no cover - top-level module layout fallback
-    from claim_release import should_release_assignee  # type: ignore[no-redef]
+    from claim_release import (  # type: ignore[no-redef]
+        record_claim_activity,
+        should_release_assignee,
+    )
 
 LOG = logging.getLogger("skill.shared.status_lifecycle")
 
@@ -836,7 +839,11 @@ class StatusLifecycle:
         if needs_producer_review is not None:
             npr_value = "yes" if needs_producer_review else "no"
             cmd.extend(["--needs-producer-review", npr_value])
-        return _run_wl_with_runner(r, cmd)
+        result = _run_wl_with_runner(r, cmd)
+        StatusLifecycle._record_claim_activity_anchor(
+            work_item_id, result, explicit_assignee=assignee, runner=r
+        )
+        return result
 
     @staticmethod
     def _auto_release_requested(
@@ -878,6 +885,37 @@ class StatusLifecycle:
             return False
         item = data.get("workItem") if isinstance(data, dict) else None
         return should_release_assignee(item if isinstance(item, dict) else {})
+
+    @staticmethod
+    def _record_claim_activity_anchor(
+        work_item_id: str,
+        update_result: object,
+        *,
+        explicit_assignee: str | None,
+        runner: Runner,
+    ) -> None:
+        """Refresh the immutable claim-activity anchor after a lifecycle write.
+
+        The holder is read from the ``wl update --json`` response's
+        ``workItem`` (no extra command), so a release leaves no anchor and a
+        status/stage change on a claimed item does. The anchor is what the
+        stale-claim reaper measures idle time from, so a merge's ``updatedAt``
+        re-stamp can no longer reset the clock (SA-0MXI1DEIE003TBUQ). Best
+        effort — a write without a ``workItem`` payload or a failed marker
+        comment never fails the transition.
+        """
+        updated = (
+            update_result.get("workItem")
+            if isinstance(update_result, dict)
+            else None
+        )
+        if not isinstance(updated, dict):
+            return
+        holder = str(updated.get("assignee") or "").strip()
+        if not holder:
+            return
+        event = "claim" if explicit_assignee else "transition"
+        record_claim_activity(work_item_id, holder, event=event, runner=runner)
 
     @staticmethod
     def require_claimed(

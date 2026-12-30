@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 # Resolve the skill directory relative to this test file so the tests run
 # both from the installed global skill directory and from a repo worktree.
 _SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -257,6 +259,107 @@ class TestLoadConfig(unittest.TestCase):
         cfg = load_config()
         self.assertIsInstance(cfg, dict)
         self.assertEqual(cfg["cpu_pressure"]["warning"], 70)
+
+
+# ---------------------------------------------------------------------------
+# per_process_cpu config block (red-first for SA-0MXN40B020008EDX)
+# ---------------------------------------------------------------------------
+
+_IMPL_DETECTION = "SA-0MXN40B020008EDX"
+
+
+class TestPerProcessCpuConfig:
+    """AC4: the per_process_cpu block loads and rejects invalid values."""
+
+    EXPECTED_KEYS = ("warn_pct", "warn_minutes", "crit_pct", "crit_minutes")
+
+    def _require_defaults(self):
+        # Red-first convention: xfail naming the implementation child while
+        # the block is absent; once it lands the guard stops firing and the
+        # assertions run unguarded.
+        if "per_process_cpu" not in _DEFAULTS:
+            pytest.xfail(
+                f"per_process_cpu config defaults missing ({_IMPL_DETECTION})"
+            )
+        return _DEFAULTS["per_process_cpu"]
+
+    def test_defaults_expose_all_four_thresholds(self):
+        cfg = self._require_defaults()
+        for key in self.EXPECTED_KEYS:
+            assert key in cfg, f"per_process_cpu missing {key}"
+        assert cfg["warn_pct"] == 95.0
+        assert cfg["warn_minutes"] == 10.0
+        assert cfg["crit_pct"] == 99.0
+        assert cfg["crit_minutes"] == 30.0
+
+    def test_shipped_config_matches_defaults(self):
+        self._require_defaults()
+        import yaml
+
+        with open(_SKILL_DIR / "config.yaml", encoding="utf-8") as fh:
+            shipped = yaml.safe_load(fh)
+        assert "per_process_cpu" in shipped
+        assert shipped["per_process_cpu"] == _DEFAULTS["per_process_cpu"]
+
+    @mock.patch("machine_hygiene_config._config_path")
+    def test_file_overrides_per_process_cpu(self, mock_path):
+        self._require_defaults()
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".yaml", delete=False
+        ) as fh:
+            fh.write(
+                "per_process_cpu:\n"
+                "  warn_pct: 90\n"
+                "  warn_minutes: 5\n"
+                "  crit_pct: 98\n"
+                "  crit_minutes: 20\n"
+            )
+            temp_path = fh.name
+        try:
+            mock_path.return_value = temp_path
+            cfg = load_config()
+            assert cfg["per_process_cpu"] == {
+                "warn_pct": 90,
+                "warn_minutes": 5,
+                "crit_pct": 98,
+                "crit_minutes": 20,
+            }
+        finally:
+            os.unlink(temp_path)
+
+    @mock.patch("machine_hygiene_config._config_path")
+    def test_invalid_values_rejected(self, mock_path):
+        self._require_defaults()
+        invalid = {
+            "negative warn_pct": "per_process_cpu:\n  warn_pct: -1\n",
+            "zero warn_minutes": "per_process_cpu:\n  warn_minutes: 0\n",
+            "negative crit_minutes": "per_process_cpu:\n  crit_minutes: -5\n",
+            "crit_pct below warn_pct": (
+                "per_process_cpu:\n  warn_pct: 95\n  crit_pct: 90\n"
+            ),
+            "crit_minutes below warn_minutes": (
+                "per_process_cpu:\n  warn_minutes: 20\n  crit_minutes: 10\n"
+            ),
+            "non-numeric warn_pct": "per_process_cpu:\n  warn_pct: hot\n",
+        }
+        for label, content in invalid.items():
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".yaml", delete=False
+            ) as fh:
+                fh.write(content)
+                temp_path = fh.name
+            try:
+                mock_path.return_value = temp_path
+                try:
+                    load_config()
+                except ValueError:
+                    pass
+                else:
+                    pytest.fail(
+                        f"invalid per_process_cpu ({label}) was not rejected"
+                    )
+            finally:
+                os.unlink(temp_path)
 
 
 if __name__ == "__main__":

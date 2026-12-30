@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY5YPDBS0031OHZ
+# smell: formatting
+# severity: high
+# description: Ambiguous variable name: `l`
+# -->
+
 # <!-- REFACTOR-SA-0MVF58V4Z003V59S
 # smell: simplification
 # severity: medium
@@ -22,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -29,6 +36,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -60,6 +69,19 @@ def _spawn_job(script, script_args=()):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_watcher_env(tmp_path, monkeypatch):
+    """Keep watcher records out of the live store and off the live session.
+
+    The wait helper inherits the ambient environment; strip the launching Pi
+    session id and redirect the progress store to a temp dir so existing tests
+    never register a watcher into the real store. Watcher tests opt in by
+    setting ``PI_SESSION_ID`` / ``WORKLOG_JOB_PROGRESS_DIR`` explicitly.
+    """
+    monkeypatch.delenv("PI_SESSION_ID", raising=False)
+    monkeypatch.setenv("WORKLOG_JOB_PROGRESS_DIR", str(tmp_path / "job-progress"))
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +696,183 @@ class TestLiveOutput:
             assert output_events, payloads
             joined = "\n".join(e.get("message", "") for e in output_events)
             assert "alpha line" in joined and "beta line" in joined
+
+
+# ---------------------------------------------------------------------------
+# Watcher linkage: register at wait start + remove on every terminal path
+# (SA-0MXN52VIY0065RDP)
+# ---------------------------------------------------------------------------
+
+
+def _wait_until(predicate, deadline_seconds=10.0):
+    """Poll *predicate* until true or *deadline_seconds* elapse (test helper)."""
+    deadline = time.monotonic() + deadline_seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+def _watcher_env(store: Path, session_id):
+    """Build a subprocess env with an isolated progress store and session id."""
+    env = dict(os.environ)
+    env["WORKLOG_JOB_PROGRESS_DIR"] = str(store)
+    if session_id is None:
+        env.pop("PI_SESSION_ID", None)
+    else:
+        env["PI_SESSION_ID"] = session_id
+    return env
+
+
+class TestWatcherLinkage:
+    def test_watcher_record_written_at_wait_start_and_removed_on_completion(self):
+        """AC1/AC2: a wait with PI_SESSION_ID registers a record naming the job,
+        session, markers/logs, timeout, start time and progress path; it is
+        removed once the wait completes."""
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "progress"
+            session = "sess-register"
+            marker = Path(td) / "job.marker"
+            log = Path(td) / "job.log"
+            log.write_text("job running\n")
+            job = _spawn_job(
+                "import sys,time; time.sleep(2); open(sys.argv[1],'w').close()",
+                [str(marker)],
+            )
+            env = _watcher_env(store, session)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, str(_HELPER), "--marker", str(marker),
+                     "--log", str(log), "--job-id", "job-xyz",
+                     "--timeout", "30", "--interval", "1",
+                     "--message", "watched job"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env=env,
+                )
+                watcher = store / session / "_watcher.json"
+                assert _wait_until(watcher.exists), "watcher record not written"
+                record = json.loads(watcher.read_text())
+                assert record["record_type"] == "watcher"
+                assert record["job_id"] == "job-xyz"
+                assert record["session_id"] == session
+                assert record["timeout"] == 30
+                assert record["message"] == "watched job"
+                assert record["markers"], "no markers recorded"
+                assert str(marker) in json.dumps(record["markers"])
+                assert str(log) in record["logs"]
+                assert record["started_at"]
+                assert record["progress_path"].endswith(
+                    f"{session}/job-xyz.json"
+                ), record["progress_path"]
+                proc.communicate(timeout=30)
+                assert proc.returncode == EXIT_COMPLETED, proc.stderr
+                assert not watcher.exists(), "watcher record not removed on completion"
+            finally:
+                job.wait(timeout=15)
+
+    def test_job_id_defaults_when_not_given(self):
+        """AC1: omitting --job-id still names a derived job id in the record."""
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "progress"
+            session = "sess-default"
+            marker = Path(td) / "myjob.marker"
+            job = _spawn_job(
+                "import sys,time; time.sleep(2); open(sys.argv[1],'w').close()",
+                [str(marker)],
+            )
+            env = _watcher_env(store, session)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, str(_HELPER), "--marker", str(marker),
+                     "--timeout", "30", "--interval", "1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env=env,
+                )
+                watcher = store / session / "_watcher.json"
+                assert _wait_until(watcher.exists), "watcher record not written"
+                record = json.loads(watcher.read_text())
+                assert record["job_id"] == "myjob"  # Path(marker).stem
+                assert record["progress_path"].endswith(f"{session}/myjob.json")
+                proc.communicate(timeout=30)
+                assert proc.returncode == EXIT_COMPLETED, proc.stderr
+            finally:
+                job.wait(timeout=15)
+
+    def test_watcher_removed_on_timeout(self):
+        """AC2: the watcher record is removed when the wait times out (exit 1)."""
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "progress"
+            session = "sess-timeout"
+            never = Path(td) / "never.marker"
+            env = _watcher_env(store, session)
+            proc = subprocess.Popen(
+                [sys.executable, str(_HELPER), "--marker", str(never),
+                 "--timeout", "3", "--interval", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=env,
+            )
+            watcher = store / session / "_watcher.json"
+            assert _wait_until(watcher.exists), "watcher record not written"
+            proc.communicate(timeout=30)
+            assert proc.returncode == EXIT_TIMEOUT
+            assert not watcher.exists(), "watcher record not removed on timeout"
+
+    def test_watcher_removed_on_interruption(self):
+        """AC2: the watcher record is removed when the wait is interrupted (130)."""
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "progress"
+            session = "sess-interrupt"
+            never = Path(td) / "never.marker"
+            env = _watcher_env(store, session)
+            proc = subprocess.Popen(
+                [sys.executable, str(_HELPER), "--marker", str(never),
+                 "--timeout", "60", "--interval", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=env,
+            )
+            watcher = store / session / "_watcher.json"
+            assert _wait_until(watcher.exists), "watcher record not written"
+            proc.send_signal(signal.SIGINT)
+            proc.communicate(timeout=30)
+            assert proc.returncode == 130
+            assert not watcher.exists(), "watcher record not removed on interrupt"
+
+    def test_no_session_id_skips_registration_silently(self):
+        """AC3: without PI_SESSION_ID nothing is registered and behaviour is unchanged."""
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "progress"
+            marker = Path(td) / "done.marker"
+            marker.write_text("ok")
+            env = _watcher_env(store, None)
+            assert "PI_SESSION_ID" not in env
+            result = _run(["--marker", str(marker), "--timeout", "10"], env=env)
+            assert result.returncode == EXIT_COMPLETED, result.stderr
+            assert not store.exists() or not list(store.rglob("*.json"))
+            assert "watcher" not in (result.stderr or "").lower()
+
+    def test_watcher_write_failure_is_best_effort(self):
+        """A registration write failure is ignored with a stderr note; wait still works."""
+        with tempfile.TemporaryDirectory() as td:
+            # Parent of the store is a regular file, so the store cannot be created.
+            blocker = Path(td) / "blocker"
+            blocker.write_text("not a dir")
+            store = blocker / "progress"
+            marker = Path(td) / "done.marker"
+            marker.write_text("ok")
+            env = _watcher_env(store, "sess-fail")
+            result = _run(["--marker", str(marker), "--timeout", "10"], env=env)
+            assert result.returncode == EXIT_COMPLETED, result.stderr
+            assert "watcher" in (result.stderr or "").lower(), result.stderr
+
+    def test_help_documents_progress_linkage(self):
+        """AC4: --help documents the PI_SESSION_ID watcher/progress linkage."""
+        result = _run(["--help"])
+        assert result.returncode == 0, result.stderr
+        out = result.stdout
+        assert "PI_SESSION_ID" in out, out
+        assert "watcher" in out.lower(), out
+        assert "--job-id" in out, out
 
 
 # ---------------------------------------------------------------------------

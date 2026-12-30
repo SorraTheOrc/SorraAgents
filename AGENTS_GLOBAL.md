@@ -89,6 +89,7 @@ and relevant context.
 ## Important Rules
 
 - wl is the primary source of truth; only source code is more authoritative. Always use `--json` for programmatic use. New work items discovered during work → `wl create`: child if blocking (`--parent <current-id>`), else `discovered-from:<current-id>` in the description. Check `wl next` before asking what to work on.
+- **Work-item repository ownership:** a work item is created in the repository whose code its acceptance criteria will change — never in the repository whose checkout merely discovered it. A discovered item that belongs to another repository is created in **that** repository's worklog with `discovered-from:<origin-id>` recorded for traceability, never in the discovering repository. The shared ownership-resolution helper (`skill/shared/work_item_ownership.py`, `resolve_creation_target`) is the source of truth for resolving the owning repository; follow the [cross-repository creation procedure](/home/rgardler/projects/SorraAgents/docs/dev/work-item-ownership.md) (`wl sync` before and after creation from inside the target repository root, guarded by `assertDataFileInCwdRepo`).
 
 ## Recovering from a wiped/corrupt worklog database
 

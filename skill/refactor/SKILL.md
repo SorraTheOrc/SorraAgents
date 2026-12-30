@@ -53,6 +53,17 @@ Full detail: [refactor-skill-reference](../../docs/dev/refactor-skill-reference.
 
 `wl sync --if-idle` runs first via the shared `worklog_sync` helper: **lock-aware** (another sync in progress → skip, exit 0), **non-fatal** (offline, unborn-HEAD, author-gate or lock-contention failures log a warning and continue; exit-code semantics unchanged), skipped gracefully when no `.worklog` context resolves. Pass `--no-sync` to skip (offline or deterministic runs).
 
+**Ownership:** every filed work item is created in the repository [whose code
+its acceptance criteria will change](../../docs/dev/work-item-ownership.md) —
+never blindly in the cwd store. Work-item creation resolves the owning store
+through the shared [`resolve_creation_target`](../shared/work_item_ownership.py)
+helper (from the finding's repository root or owning file path) and passes
+`--worklog-dir`; unresolved ownership falls back to the current repository's
+store with a warning. A child created under `--parent` inherits the parent
+item's repository, and an item discovered in another repository's work records
+`discovered-from:<origin-id>`. Procedure:
+[work-item-ownership.md](../../docs/dev/work-item-ownership.md).
+
 ## When To Use
 
 - Post-implementation quality check in the implement workflow.
@@ -167,9 +178,9 @@ The probe contract itself (resolution order and the additive result keys `name`,
 
 ## Finding identity and dedupe
 
-Every work item filed for a detected smell carries a **machine-readable identity** `(<rule/smell code>, <repository-relative path>)` so a later scan recognises the same smell instead of filing a clone. New items embed markers near the top of the description: `Refactor-Finding-Key: <code>:<path>`, `Refactor-Fingerprint: <sha256>`, `Refactor-Verification-Command: <exact linter command>`, `Refactor-Affected-Lines: <n>, <m>`.
+Every work item filed for a detected smell carries a **machine-readable identity** `(<rule/smell code>, <repository-relative path>)` so a later scan recognises the same smell instead of filing a clone. New items embed markers near the top of the description: `Refactor-Finding-Key: <code>:<path>`, `Refactor-Fingerprint: <sha256>`, `Refactor-Verification-Command: <exact linter command>`, `Refactor-Affected-Lines: <n>, <m>`. When `/skill:intake` later refines such an item it carries the `Refactor-Finding-Key:`, `Refactor-Fingerprint:` and `Refactor-Affected-Lines:` lines verbatim into the new description (preserve, never synthesise — see [intake marker preservation](../../docs/dev/intake-skill-reference.md#refactor-marker-preservation)).
 
-- **Duplicate prevention**: one `wl list "Refactor-Finding-Key:" --json` lookup; identity compared **exactly** (no substring matching); terminal items ignored; repeated identities in one batch grouped into a **single** item with unioned lines.
+- **Duplicate prevention**: one `wl list "Refactor-Finding-Key:" --json` lookup, then one `wl list --tags Refactor --json` **legacy-fallback** lookup (a marker-only query can never return a marker-less item). A marker-less candidate — e.g. one `/skill:intake` rewrote and whose markers are gone — is matched through its reconstructed `<code>:<path>` identity from, in precedence order: the structured `- **Code:**` / `- **File:**` fields, the `## Code Smell:` heading plus `- **File:**`, and the `Refactor: <smell> in <path>` title; both halves must be established or the candidate is a non-match. The reconstructed identity is compared **exactly** (no substring matching anywhere); a marker-carrying item is always matched via its marker and legacy items are matched but **never rewritten** to add markers (read-only); terminal items ignored; the legacy lookup is best-effort — a failing or slow `wl` call logs and reports no match (fail-open, so a genuinely new finding is still filed); repeated identities in one batch grouped into a **single** item with unioned lines. The legacy parser is shared with `consolidate_duplicates.py` (`parse_legacy_item_identity`) so the guard and the tool cannot drift.
 - **Repeat findings**: never a new item — genuinely new lines append a `Refactor-Repeat:` comment via `wl comment add`; identical line sets are a silent dedupe; existing items are never mutated.
 - **Re-verify stale findings**: `python3 $(skill_path refactor)/scripts/reverify.py [--apply|--json]` (dry-run default) re-runs the recorded verification command and closes only provably stale findings (`no-longer-reproduces`, `target-gone`); `unverifiable` and `still-reproduces` are reported/untouched; attribution-only; never silent; idempotent; cron-safe. Each command runs from the **finding's project root** — the nearest ancestor of the target carrying a project marker (`pyproject.toml`, `ruff.toml`, `.ruff.toml`, `setup.cfg`, `setup.py`), falling back to the repository root — and the target argument is translated to an absolute path so a nested sub-project's `--isolated` first-party detection matches where the finding was filed; the chosen directory is recorded in the `Reverify-Evidence:` comment.
 - **Backlog consolidation**: `python3 $(skill_path refactor)/scripts/consolidate_duplicates.py [--apply]` collapses legacy clones onto the oldest open canonical (unions affected lines, comments `superseded by <canonical>`, closes); audit `needsProducerReview` chores are reported and cross-referenced, never auto-closed.

@@ -12,6 +12,10 @@ Provides:
   - group_smells_by_identity(): Group smells by finding identity.
   - build_finding_key() / parse_finding_key(): Build and parse the exact
     ``<code>:<repo-relative-path>`` identity carried in each item.
+  - parse_legacy_item_identity(): Reconstruct the ``<code>:<path>`` identity
+    of a marker-less legacy refactor item from its structured fields, the
+    ``## Code Smell:`` heading or the ``Refactor: <smell> in <path>`` title
+    (shared with ``scripts/consolidate_duplicates.py``).
   - compute_content_fingerprint(): sha256 of the target file content + rule.
   - build_verification_command(): exact linter command that reproduces a
     finding (recorded so a later sweep can re-verify it).
@@ -44,7 +48,20 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
+
+# Make the shared identity helpers importable when this module is loaded
+# directly (e.g. by path in an isolated test) as well as as
+# ``refactor.workitem_creation``. Appending keeps the repository root and the
+# caller's search order ahead of the skills root.
+_SKILLS_ROOT = Path(__file__).resolve().parents[1]
+if str(_SKILLS_ROOT) not in sys.path:
+    sys.path.append(str(_SKILLS_ROOT))
+
+from shared import finding_identity as _finding_identity  # noqa: E402
+from shared.work_item_ownership import resolve_creation_target  # noqa: E402
 
 LOG = logging.getLogger("refactor.workitem_creation")
 
@@ -99,9 +116,9 @@ _RUFF_CODE_RE = re.compile(r"^[A-Z]{1,6}[0-9]{1,4}$")
 
 # Local parser for the identity marker, mirroring the audit-side
 # ``CFP-Chore-Key`` precedent: one ``wl list`` call, then a regex parse here.
-_FINDING_KEY_RE = re.compile(
-    r"Refactor-Finding-Key:[ \t]*(\S+)", re.IGNORECASE
-)
+# Shared with the code-quality producer so both families' keys parse through
+# the same path (SA-0MX61QKFQ0063C93 AC6).
+_FINDING_KEY_RE = _finding_identity.FINDING_KEY_RE
 
 # Local parser for the affected-line list marker. Used to decide whether a
 # repeat finding observes genuinely new lines (append an occurrence comment)
@@ -109,6 +126,19 @@ _FINDING_KEY_RE = re.compile(
 _AFFECTED_LINES_RE = re.compile(
     r"Refactor-Affected-Lines:[ \t]*([0-9][0-9, \t]*)", re.IGNORECASE
 )
+
+# Legacy (pre-identity-dedupe) forms that still carry a marker-less refactor
+# item's identity — the shapes an intake rewrite leaves behind, and the
+# backlog the consolidation tool collapses. Parsed only by the shared
+# :func:`parse_legacy_item_identity` so the duplicate guard and
+# ``scripts/consolidate_duplicates.py`` cannot drift (SA-0MWLLKNJU0015592).
+# Both field styles in the backlog are matched: the refactor-skill style
+# ``- **Code:** `S112` `` (colon inside the bold span) and the
+# code-quality-review style ``- **Code**: S112`` (colon after it).
+_LEGACY_CODE_RE = re.compile(r"\*\*Code:?\*\*[:\s]+`?([^`\n]+)`?")
+_LEGACY_SMELL_RE = re.compile(r"^## Code Smell:\s*(\S+)", re.MULTILINE)
+_LEGACY_FILE_RE = re.compile(r"\*\*File:?\*\*[:\s]+`?([^`\n]+)`?")
+_LEGACY_TITLE_IN_RE = re.compile(r"\bin\s+(.+?)\s*$", re.IGNORECASE)
 
 # Statuses that no longer track a finding. A completed/deleted item must not
 # suppress a fresh filing (SA-0MWE1E4GQ004E1JG AC3).
@@ -185,11 +215,14 @@ def build_finding_key(
 
 
 def parse_finding_key(key: str) -> dict[str, str]:
-    """Parse a ``<code>:<repository-relative path>`` finding key.
+    """Parse a ``<rule>:<repository-relative path>`` finding key.
 
-    The key is split on the first colon only. File paths containing a colon
-    are out of scope (matching the audit-side ``CFP-Chore-Key`` precedent,
-    documented in ``skill/refactor/SKILL.md``).
+    Accepts both the refactor smell key and the code-quality key format —
+    both serialise ``(rule, repository-relative path)`` as
+    ``<rule>:<path>`` — so one parse path serves both families
+    (SA-0MX61QKFQ0063C93 AC6). The key is split on the first colon only;
+    file paths containing a colon are out of scope (matching the audit-side
+    ``CFP-Chore-Key`` precedent, documented in ``skill/refactor/SKILL.md``).
 
     Args:
         key: An identity string. A value without a colon is treated as a code
@@ -198,12 +231,7 @@ def parse_finding_key(key: str) -> dict[str, str]:
     Returns:
         ``{"code": <code>, "path": <path>}``.
     """
-    text = str(key or "").strip()
-    if ":" in text:
-        code, path = text.split(":", 1)
-    else:
-        code, path = text, ""
-    return {"code": code.strip(), "path": path.strip()}
+    return _finding_identity.parse_finding_key(key)
 
 
 def _normalise_finding_key(key: str, repo_root: str | None = None) -> str:
@@ -213,6 +241,71 @@ def _normalise_finding_key(key: str, repo_root: str | None = None) -> str:
     path = parsed["path"]
     normalised_path = _repo_relative_path(path, repo_root) if path else ""
     return f"{code}:{normalised_path}"
+
+
+def parse_legacy_item_identity(item: dict[str, Any]) -> str | None:
+    """Reconstruct the identity of a marker-less legacy refactor item.
+
+    Legacy items — the pre-identity-dedupe backlog, or items intake rewrote
+    and whose ``Refactor-Finding-Key:`` markers are gone — still carry their
+    identity in structured fields, the smell heading or the title. The three
+    sources are consulted in precedence order:
+
+    1. the structured ``- **Code:**`` / ``- **File:**`` description fields;
+    2. the ``## Code Smell:`` heading (the recorded rule/smell) together
+       with the ``- **File:**`` field;
+    3. the ``Refactor: <smell> in <path>`` title — the path from the title's
+       ``in <path>`` suffix, the code from the recorded rule/smell (source
+       1's field, else source 2's heading).
+
+    Both halves must be established: when either the code or the path cannot
+    be determined the item is unidentifiable and ``None`` is returned
+    (fail open — a genuinely new finding is still filed).
+
+    The result is the RAW ``<code>:<path>`` (not path-normalised); callers
+    normalise it against their target repository root and compare **exactly**
+    — never by substring (SA-0MWLLKNJU0015592).
+
+    Shared with ``skill/refactor/scripts/consolidate_duplicates.py`` so the
+    duplicate guard and the consolidation tool parse legacy items through
+    one single source and cannot drift.
+
+    Args:
+        item: A work item dict (``title`` / ``description`` keys).
+
+    Returns:
+        The raw ``<code>:<path>`` identity string, or ``None`` when the
+        identity cannot be reconstructed.
+    """
+    if not isinstance(item, dict):
+        return None
+    description = str(item.get("description") or "")
+    title = str(item.get("title") or "")
+
+    # Source 1: the structured Code field; else source 2: the smell heading.
+    code = ""
+    code_match = _LEGACY_CODE_RE.search(description)
+    if code_match:
+        code = code_match.group(1).strip().strip("`")
+    if not code:
+        smell_match = _LEGACY_SMELL_RE.search(description)
+        if smell_match:
+            code = smell_match.group(1).strip()
+
+    # Source 1: the structured File field; else source 3: the title's
+    # ``in <path>`` suffix.
+    path = ""
+    file_match = _LEGACY_FILE_RE.search(description)
+    if file_match:
+        path = file_match.group(1).strip().strip("`")
+    if not path:
+        title_match = _LEGACY_TITLE_IN_RE.search(title)
+        if title_match:
+            path = title_match.group(1).strip()
+
+    if not code or not path:
+        return None
+    return f"{code}:{path}"
 
 
 def compute_content_fingerprint(
@@ -471,18 +564,75 @@ def build_repeat_comment(
     return f"Refactor-Repeat: {code} in {path}"
 
 
-def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
-    """Check if a source file already has a REFACTOR comment for a smell type.
+def _non_terminal_refactor_ids() -> set[str] | None:
+    """Return IDs of non-terminal items carrying a refactor identity marker.
 
-    Prevents duplicate work items for the same code smell.
+    One batched ``wl list "Refactor-Finding-Key:" --json`` call (the same
+    contract as Guard 3's ``_find_existing_worklog_item``) resolves the
+    lifecycle of every REFACTOR marker referenced in a source file, avoiding
+    one ``wl show`` per marker (SA-0MXCBATQ60052WAA AC3).
+
+    Returns:
+        The set of non-terminal work item IDs, or ``None`` when the lookup
+        itself fails so callers can fail open (file the smell) instead of
+        suppressing it.
+    """
+    if not shutil.which("wl"):
+        return None
+
+    try:
+        result = subprocess.run(  # noqa: PLW1510
+            ["wl", "list", FINDING_KEY_MARKER, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+
+    if result.returncode != 0:
+        return None
+
+    try:
+        data = json.loads(result.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+    work_items = data.get("workItems", data.get("data", []))
+    if not isinstance(work_items, list):
+        return None
+
+    live_ids: set[str] = set()
+    for item in work_items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "") or "").strip().lower()
+        if status in FINDING_KEY_TERMINAL_STATUSES:
+            continue
+        item_id = str(item.get("id", "") or "").strip()
+        if item_id:
+            live_ids.add(item_id)
+    return live_ids
+
+
+def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
+    """Check for a live REFACTOR comment tracking a smell type.
+
+    A ``REFACTOR-<id>`` marker only suppresses a new work item while the
+    referenced work item is non-terminal. Markers pointing at completed,
+    deleted or unknown items no longer track a live smell and return
+    ``False`` so the smell is filed again (SA-0MXCBATQ60052WAA AC1/AC2).
+    The lifecycle of every referenced ID is resolved with one batched
+    ``wl list`` call; when that lookup fails the check fails open
+    (returns ``False`` — file the smell, AC4).
 
     Args:
         file_path: Path to the source file to check.
         smell_type: The smell type to look for (e.g. ``"security"``).
 
     Returns:
-        ``True`` if a REFACTOR comment with the given smell type exists,
-        ``False`` otherwise.
+        ``True`` only if a REFACTOR comment with the given smell type points
+        to a non-terminal work item, ``False`` otherwise.
     """
     if not os.path.isfile(file_path):
         return False
@@ -496,13 +646,19 @@ def has_existing_smell_comment(file_path: str, smell_type: str) -> bool:
     if not content.strip():
         return False
 
-    # Check for REFACTOR comments matching the smell type
-    for match in REFACTOR_COMMENT_PATTERN.finditer(content):
-        matched_smell_type = match.group(2).strip().lower()
-        if matched_smell_type == smell_type.lower():
-            return True
+    # Collect the work item IDs of matching REFACTOR comments (group(1)).
+    marker_ids = [
+        match.group(1).strip()
+        for match in REFACTOR_COMMENT_PATTERN.finditer(content)
+        if match.group(2).strip().lower() == smell_type.lower()
+    ]
+    if not marker_ids:
+        return False
 
-    return False
+    live_ids = _non_terminal_refactor_ids()
+    if not live_ids:
+        return False
+    return any(marker_id in live_ids for marker_id in marker_ids)
 
 
 # Prefix (relative to the repository root) denoting ephemeral implement
@@ -663,6 +819,98 @@ def _find_existing_audit_twin(
     return None
 
 
+def _find_legacy_worklog_item(
+    smell: dict[str, Any], repo_root: str | None = None
+) -> dict[str, Any] | None:
+    """Find a live marker-less legacy refactor item tracking this identity.
+
+    A marker-only ``wl list`` query can never return a marker-less item, so
+    the fallback queries the whole refactor family with one
+    ``wl list --tags Refactor --json`` call (tag-gated, so an unrelated
+    description mentioning a file path cannot suppress a real finding).
+    Each candidate without a ``Refactor-Finding-Key:`` marker (marker-carrying
+    items are always matched via their marker; the reconstruction is only a
+    fallback and never overrides a parsed marker) is parsed by the shared
+    :func:`parse_legacy_item_identity` and compared to the smell's identity
+    **exactly** after normalisation, never by substring.
+    Terminal (``completed`` / ``deleted``) items remain non-matches, and a
+    candidate whose code or path cannot be reconstructed is a non-match
+    (fail open — a genuinely new finding is still filed)
+    (SA-0MWLLKNJU0015592).
+
+    The lookup is best-effort: a failing or slow ``wl`` call is logged and
+    returns ``None`` rather than raising, preserving the guard's fail-open
+    behaviour. Legacy items are matched but never rewritten — matching is
+    read-only, no markers are ever added.
+
+    Args:
+        smell: A smell finding dict.
+        repo_root: Optional repository root used to normalise absolute paths.
+
+    Returns:
+        The matching legacy item dict, or ``None`` when no live legacy item
+        tracks the identity (including when the lookup itself fails).
+    """
+    if not shutil.which("wl"):
+        return None
+
+    target_key = build_finding_key(smell, repo_root)
+    if not parse_finding_key(target_key)["path"]:
+        return None
+
+    try:
+        result = subprocess.run(  # noqa: PLW1510
+            ["wl", "list", "--tags", REFACTOR_TAG, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        LOG.warning("Legacy identity lookup failed; no legacy match: %s", exc)
+        return None
+
+    if result.returncode != 0:
+        LOG.warning(
+            "Legacy identity lookup failed (code %d); no legacy match: %s",
+            result.returncode,
+            result.stderr.strip(),
+        )
+        return None
+
+    try:
+        data = json.loads(result.stdout)
+    except (json.JSONDecodeError, ValueError):
+        LOG.warning(
+            "Legacy identity lookup returned unparseable output; "
+            "no legacy match"
+        )
+        return None
+
+    work_items = data.get("workItems", data.get("data", []))
+    if not isinstance(work_items, list):
+        return None
+
+    for item in work_items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "") or "").strip().lower()
+        if status in FINDING_KEY_TERMINAL_STATUSES:
+            continue
+        haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
+        # A marker-carrying item is always matched via its marker (the
+        # marker lookup above owns it); the legacy reconstruction never
+        # overrides or contradicts a parsed marker (SA-0MWLLKNJU0015592).
+        if _finding_identity.FINDING_KEY_RE.search(haystack):
+            continue
+        identity = parse_legacy_item_identity(item)
+        if not identity:
+            continue
+        if _normalise_finding_key(identity, repo_root) == target_key:
+            return item
+
+    return None
+
+
 def _existing_affected_lines(item: dict[str, Any]) -> set[int]:
     """Parse the ``Refactor-Affected-Lines`` marker out of an item."""
     haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
@@ -715,13 +963,25 @@ def _find_existing_worklog_item(
 ) -> dict[str, Any] | None:
     """Find the non-terminal work item tracking this exact finding identity.
 
-    Uses the audit-side ``CFP-Chore-Key`` precedent: one ``wl list
-    "Refactor-Finding-Key:" --json`` call returns every item carrying a
-    refactor identity marker, each marker is parsed locally, and the match is
-    an **exact** key comparison after path normalisation. There is no
-    substring matching anywhere, so line numbers, title truncation and
-    worktree prefixes cannot create false positives or false negatives
-    (SA-0MWE1E4GQ004E1JG AC3).
+    Two lookups, in order:
+
+    1. **Marker lookup** — the audit-side ``CFP-Chore-Key`` precedent: one
+       ``wl list "Refactor-Finding-Key:" --json`` call returns every item
+       carrying a refactor identity marker, each marker is parsed locally,
+       and the match is an **exact** key comparison after path normalisation
+       (SA-0MWE1E4GQ004E1JG AC3).
+    2. **Legacy fallback** — a marker-only query can never return a
+       marker-less item, so one ``wl list --tags Refactor --json`` call over
+       the whole refactor family matches marker-less legacy items (e.g.
+       intake-rewritten, markers gone) through their reconstructed
+       ``<code>:<path>`` identity (:func:`_find_legacy_worklog_item`,
+       SA-0MWLLKNJU0015592). The fallback runs only when the marker lookup
+       found nothing, so a marker-carrying item is always matched via its
+       marker.
+
+    There is no substring matching anywhere in either lookup, so line
+    numbers, title truncation and worktree prefixes cannot create false
+    positives or false negatives.
 
     Args:
         smell: A smell finding dict.
@@ -729,8 +989,8 @@ def _find_existing_worklog_item(
 
     Returns:
         The matching work item dict, or ``None`` when no live item tracks the
-        identity (including when the lookup itself fails — fail-open, so a
-        transient ``wl`` problem never silently drops a finding).
+        identity (including when the lookups themselves fail — fail-open, so
+        a transient ``wl`` problem never silently drops a finding).
     """
     if not shutil.which("wl"):
         return None
@@ -739,6 +999,36 @@ def _find_existing_worklog_item(
     if not parse_finding_key(target_key)["path"]:
         return None
 
+    marked = _find_marked_worklog_item(target_key, repo_root)
+    if marked is not None:
+        return marked
+
+    # Legacy fallback: marker-less items (intake-rewritten, markers gone)
+    # are matched through their reconstructed identity. Best-effort and
+    # read-only — a failing lookup returns None, never raises
+    # (SA-0MWLLKNJU0015592).
+    return _find_legacy_worklog_item(smell, repo_root)
+
+
+def _find_marked_worklog_item(
+    target_key: str, repo_root: str | None = None
+) -> dict[str, Any] | None:
+    """Find a non-terminal marker-carrying item matching *target_key* exactly.
+
+    One ``wl list "Refactor-Finding-Key:" --json`` call; each marker is
+    parsed locally and compared to *target_key* after path normalisation —
+    an exact comparison, never a substring (SA-0MWE1E4GQ004E1JG AC3). Any
+    failure returns ``None`` so callers fail open.
+
+    Args:
+        target_key: The already-built ``<code>:<repo-relative path>``
+            identity to match.
+        repo_root: Optional repository root used to normalise absolute paths.
+
+    Returns:
+        The matching work item dict, or ``None`` when no live marker-carrying
+        item tracks the identity.
+    """
     try:
         result = subprocess.run(  # noqa: PLW1510
             ["wl", "list", FINDING_KEY_MARKER, "--json"],
@@ -768,9 +1058,17 @@ def _find_existing_worklog_item(
         if status in FINDING_KEY_TERMINAL_STATUSES:
             continue
         haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
-        for found in _FINDING_KEY_RE.findall(haystack):
-            if _normalise_finding_key(found, repo_root) == target_key:
-                return item
+        # The shared parse path accepts the Refactor-Finding-Key marker and
+        # the code-quality identity formats (title with/without a line, or
+        # the structured File/Code fields) so a legacy code-quality item's
+        # identity is recognised too (SA-0MX61QKFQ0063C93 AC6).
+        identity = _finding_identity.extract_identity_from_text(
+            haystack, repo_root
+        )
+        if identity and _normalise_finding_key(
+            identity, repo_root
+        ) == target_key:
+            return item
 
     return None
 
@@ -795,10 +1093,20 @@ def create_smell_work_item(
        items with the same (file, line, code) combination as a secondary
        safety net.
 
+    Ownership: the target worklog store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper — from
+    *repo_root* when supplied, else the smell file's git top-level — and
+    passed as ``--worklog-dir``. An item is created in the repository whose
+    code its acceptance criteria will change (``discovered-from:<origin-id>``
+    marks cross-repository discovery; see ``docs/dev/work-item-ownership.md``).
+    Unresolved ownership falls back safely to the current repository's store
+    with a warning, never a foreign store.
+
     Args:
         smell: A smell finding dict.
         repo_root: Optional repository root used to normalise an absolute
-            ``file`` path to a repository-relative identity.
+            ``file`` path to a repository-relative identity and to resolve
+            the owning worklog store.
 
     Returns:
         The work item ID if creation succeeded, or ``None`` if it was
@@ -880,9 +1188,18 @@ def create_smell_work_item(
     description = build_smell_description(smell, repo_root)
     priority = severity_to_priority(smell.get("severity", "medium"))
 
-    # Build the wl create command
-    cmd = [
-        "wl",
+    # Resolve the owning repository's store through the shared helper. The
+    # explicit repo_root wins; otherwise the smell file's git top-level is
+    # used. Unresolved ownership falls back to the current repo with a warning.
+    owner = resolve_creation_target(
+        repo_root=repo_root, owning_path=file_path or None
+    )
+
+    # Build the wl create command targeting the owning store.
+    cmd = ["wl"]
+    if owner.worklog_dir is not None:
+        cmd.extend(["--worklog-dir", str(owner.worklog_dir)])
+    cmd.extend([
         "create",
         "--title",
         title,
@@ -890,10 +1207,12 @@ def create_smell_work_item(
         description,
         "--priority",
         priority,
+        "--issue-type",
+        "task",
         "--tags",
         REFACTOR_TAG,
         "--json",
-    ]
+    ])
 
     try:
         result = subprocess.run(  # noqa: PLW1510

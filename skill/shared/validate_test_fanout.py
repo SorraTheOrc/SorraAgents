@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY7GJ5NU002KAFF
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """F7-style load-validation harness for the test-run semaphore (SA-0MVF790HW005M0P3).
 
 Sibling of ``validate_fanout.py`` (which is audit-only and is being migrated
@@ -353,6 +358,10 @@ def run_batch(
 
     # Generous bound: a full batch drains in ceil(n / ceiling) waves of
     # suite_seconds, plus per-invocation startup and slot queueing.
+    # Callers (e.g. tests driving this harness via subprocess) must allow
+    # strictly more wall time than this bound: on expiry the harness still
+    # needs sampler join, collect() snapshots and report writing before it
+    # can emit its JSON report (SA-0MY6DFC3Y002Q77I).
     timeout_seconds = max(
         120.0, (n / ceiling) * (suite_seconds + 10.0) + 60.0
     )

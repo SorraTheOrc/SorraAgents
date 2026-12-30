@@ -173,3 +173,73 @@ class TestFinishLockAndVerifiedSyncDocs:
             "scripts/install_pi.sh",
         ):
             assert token in doc, f"reference doc is missing {token!r}"
+
+
+# ── Finish git steps, hooks and the store lock (SA-0MX9FP2TU007LTEP) ─────────
+
+_WORKLOG_SYNC_DOC = _REPO_ROOT / "docs" / "dev" / "worklog-sync.md"
+
+
+class TestFinishGitStepHookBypassDocs:
+    """The finish-side hook-bypass, timeout-reap and store-lock contract
+    (SA-0MX90WZKU008BIRT fix slices) must stay documented, so the prose
+    cannot silently disappear."""
+
+    def test_reference_doc_documents_hooks_disabled_hygiene_steps(self) -> None:
+        doc = _normalised(_REFERENCE_DOC)
+        assert "Hook-free main-checkout hygiene" in doc
+        for token in (
+            "core.hooksPath=/dev/null",
+            "_git_hooks_disabled_cmd",
+            "WORKLOG_SKIP_POST_PULL",
+            "WORKLOG_SKIP_POST_CHECKOUT",
+            "_fast_forward_local_dev_for_push",
+            "_sync_parent_branch",
+            "_restore_repo_state",
+        ):
+            assert token in doc, f"reference doc is missing {token!r}"
+
+    def test_reference_doc_excludes_the_push_step_from_the_bypass(self) -> None:
+        doc = _normalised(_REFERENCE_DOC)
+        assert "The push is explicitly excluded" in doc, (
+            "the bypass section must state that the push keeps its hooks"
+        )
+        assert "pre-push" in doc, (
+            "the exclusion must name the pre-push gate it must not bypass"
+        )
+
+    def test_reference_doc_documents_the_timeout_reap_contract(self) -> None:
+        doc = _normalised(_REFERENCE_DOC)
+        for token in (
+            "Timed-out hygiene step reaping",
+            "GitStepTimeoutError",
+            "_kill_process_group",
+            "process group",
+        ):
+            assert token in doc, f"reference doc is missing {token!r}"
+
+    def test_reference_doc_documents_the_store_lock_remedy(self) -> None:
+        doc = _normalised(_REFERENCE_DOC)
+        assert ".worklog/worklog-data.jsonl.lock" in doc, (
+            "the remedy must name the stale store lock file"
+        )
+        assert "wl unlock" in doc, (
+            "the remedy must name the operator-run wl unlock command"
+        )
+
+    def test_worklog_sync_doc_documents_the_finish_bypass(self) -> None:
+        """worklog-sync.md must state that finish's main-checkout hygiene
+        steps bypass the post-pull sync, and that the bypass is not a
+        licence to skip the pre-push gate (SA-0MX9FP2TU007LTEP AC2)."""
+        content = _normalised(_WORKLOG_SYNC_DOC)
+        assert "Hook-free main-checkout hygiene" in content, (
+            "worklog-sync.md must document finish's main-checkout hygiene "
+            "bypass of the post-pull sync"
+        )
+        for token in (
+            "WORKLOG_SKIP_POST_PULL",
+            "core.hooksPath=/dev/null",
+            "not a licence",
+            "pre-push",
+        ):
+            assert token in content, f"worklog-sync.md is missing {token!r}"

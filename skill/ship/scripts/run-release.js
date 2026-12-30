@@ -1565,13 +1565,50 @@ export const TRANSPORT_ERROR_PATTERNS = Object.freeze([
   /timeout was reached|operation timed out|timed out|curl 28/i,
 ]);
 
-/** The full sync sequence; every attempt replays all of it from the fetch. */
-const SYNC_COMMANDS = Object.freeze([
-  'git fetch origin --prune',
-  'git checkout dev',
-  'git merge origin/main',
-  'git push origin dev',
-]);
+/** The full sync sequence; every attempt replays all of it from the fetch.
+ * The checkout step is resolved per attempt by `resolveDevCheckoutCommand()`
+ * so a second remote advertising `dev` can never make the checkout ambiguous
+ * (SA-0MX9P7BTP005IHM6). */
+const SYNC_COMMANDS = Object.freeze({
+  fetch: 'git fetch origin --prune',
+  merge: 'git merge origin/main',
+  push: 'git push origin dev',
+});
+
+/** Local-ref probe deciding how to check out `dev` (local-only; no network). */
+const DEV_LOCAL_REF_PROBE = 'git show-ref --verify --quiet refs/heads/dev';
+/** Plain checkout — safe only when the local `dev` branch already exists. */
+const DEV_CHECKOUT_COMMAND = 'git checkout dev';
+/** Explicit recreate — unambiguous even when several remotes advertise `dev`. */
+const DEV_CHECKOUT_CREATE_TRACKING_COMMAND = 'git checkout -b dev --track origin/dev';
+
+/**
+ * Resolve an unambiguous checkout command for `dev`.
+ *
+ * The v0.3.0 release tail (SA-0MX9P7BTP005IHM6) proved a plain
+ * `git checkout dev` is unsafe: post-release cleanup pruned the local `dev`
+ * branch while a stray remote (`denial-wiring`) also advertised a `dev`
+ * branch, so git's DWIM aborted with
+ * `fatal: 'dev' matched multiple (2) remote tracking branches`. Probing the
+ * local ref first removes the ambiguity: when no local `dev` exists we
+ * create it explicitly tracking `origin/dev`; otherwise the local branch is
+ * unique and a plain checkout cannot DWIM.
+ *
+ * A probe failure is treated as "local dev missing" — if the recreate then
+ * fails too (e.g. `origin/dev` absent), that failure is deterministic and
+ * the sync aborts on the first attempt, as designed.
+ *
+ * @param {(cmd: string) => string} run - Command runner (the sync's `run`).
+ * @returns {string} The checkout command for this attempt.
+ */
+export function resolveDevCheckoutCommand(run) {
+  try {
+    run(DEV_LOCAL_REF_PROBE);
+    return DEV_CHECKOUT_COMMAND;
+  } catch {
+    return DEV_CHECKOUT_CREATE_TRACKING_COMMAND;
+  }
+}
 
 const DEFAULT_SYNC_ATTEMPTS = 3;
 const DEFAULT_SYNC_BACKOFF_MS = 500;
@@ -1621,7 +1658,11 @@ function defaultSyncSleep(ms) {
  *
  * Steps (replayed in full on every attempt):
  * 1. Fetch latest from origin
- * 2. Checkout `dev` (switches from the release branch back to dev)
+ * 2. Checkout `dev` deterministically (see `resolveDevCheckoutCommand()`):
+ *    `git checkout dev` when the local branch exists, else
+ *    `git checkout -b dev --track origin/dev` — so a missing local `dev`
+ *    (e.g. pruned by cleanup) is recreated unambiguously even when a second
+ *    remote also advertises `dev` (SA-0MX9P7BTP005IHM6)
  * 3. Merge `origin/main` into `dev` (fast-forward)
  * 4. Push `dev` to origin
  *
@@ -1668,9 +1709,10 @@ export function syncDevWithMain(options = {}) {
   let lastErrorText = '';
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      for (const command of SYNC_COMMANDS) {
-        run(command);
-      }
+      run(SYNC_COMMANDS.fetch);
+      run(resolveDevCheckoutCommand(run));
+      run(SYNC_COMMANDS.merge);
+      run(SYNC_COMMANDS.push);
 
       const message = attempt === 1
         ? 'dev branch is now in sync with main and pushed to origin (1 attempt).'

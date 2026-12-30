@@ -39,6 +39,37 @@ GUARD_MODULE = REPO_ROOT / "skill" / "shared" / "live_repo_guard.py"
 RUN_TESTS = REPO_ROOT / "skill" / "test" / "scripts" / "run_tests.py"
 MARKER_ENV = "LIVE_REPO_GUARD_ACTIVE"
 
+#: Outer wall-time ceiling for every nested subprocess in this module. It must
+#: stay strictly above the *internal* bound a nested run can wait out, or the
+#: proof dies as ``TimeoutExpired`` instead of reporting the mutation
+#: (SA-0MY7IRRFX0062ZZY). ``_NESTED_PACING_ENV`` holds that bound to
+#: ``NESTED_LOCK_TIMEOUT_SECONDS`` so the arithmetic leaves real headroom for
+#: the nested pytest startup plus the suite itself.
+NESTED_RUN_TIMEOUT_SECONDS = 180
+
+#: Bounded slot wait a nested run may take (seconds) — see ``_child_env``.
+NESTED_LOCK_TIMEOUT_SECONDS = 30
+
+#: Host-pacing overrides a nested run must carry (SA-0MY7IRRFX0062ZZY).
+#:
+#: ``TEST_CPU_THRESHOLD`` above 100 is the runner's documented escape hatch:
+#: host CPU usage is reported on a 0-100 scale, so the availability gate
+#: (SA-0MXIV59PR008683O) returns immediately without sampling. Without it a
+#: nested ``run_tests.py`` on a busy host waits up to ``TEST_CPU_WAIT_TIMEOUT``
+#: (default 1800 s) for CPU headroom — ten times this module's outer ceiling,
+#: hence the observed ``TimeoutExpired`` flake. ``TEST_LOCK_TIMEOUT`` bounds
+#: the semaphore wait to a fraction of the outer ceiling; the isolated
+#: namespace above means it is normally instant.
+#:
+#: Neither override weakens a production guarantee: concurrency and CPU pacing
+#: are covered by their own suites (``skill/test/tests/test_run_tests_cpu_gate.py``,
+#: ``skill/shared/tests/test_wait_for_cpu.py``), and the guard behaviour under
+#: proof here is orthogonal to them.
+_NESTED_PACING_ENV = {
+    "TEST_CPU_THRESHOLD": "101",
+    "TEST_LOCK_TIMEOUT": str(NESTED_LOCK_TIMEOUT_SECONDS),
+}
+
 
 def _child_env() -> dict[str, str]:
     """Environment for a nested run: no repo overrides, no guard marker, and
@@ -54,11 +85,17 @@ def _child_env() -> dict[str, str]:
     own ``git add``/``commit`` in throwaway repositories can never stage into an
     inherited ``GIT_INDEX_FILE`` — the finish gate's temporary index
     (SA-0MVWQ4FZ4003S0GE).
+
+    ``_NESTED_PACING_ENV`` is applied **last** so an ambient host-pacing
+    variable (``TEST_CPU_THRESHOLD``, ``TEST_LOCK_TIMEOUT``) can never stall a
+    nested run past ``NESTED_RUN_TIMEOUT_SECONDS`` — see its comment for the
+    timeout-flake this removes (SA-0MY7IRRFX0062ZZY).
     """
     env = gs.fixture_git_env()
     env.pop(MARKER_ENV, None)
     if "PI_SEMAPHORE_DIR" in os.environ:
         env["PI_SEMAPHORE_DIR"] = os.environ["PI_SEMAPHORE_DIR"]
+    env.update(_NESTED_PACING_ENV)
     return env
 
 
@@ -123,7 +160,7 @@ def _run_nested_pytest(repo: Path, *args: str) -> subprocess.CompletedProcess:
         env=_child_env(),
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=NESTED_RUN_TIMEOUT_SECONDS,
         check=False,
     )
 
@@ -184,6 +221,32 @@ class TestConftestGuardFires:
 # ---------------------------------------------------------------------------
 
 
+def _run_configured_suite(repo: Path) -> subprocess.CompletedProcess:
+    """Run the repository's configured suite through ``run_tests.py``.
+
+    A single invocation point so every nested runner call in this module shares
+    one outer wall-time ceiling (``NESTED_RUN_TIMEOUT_SECONDS``) and one child
+    environment (``_child_env``, including the host-pacing overrides).
+    """
+    return subprocess.run(
+        [
+            sys.executable,
+            str(RUN_TESTS),
+            "--project-root",
+            str(repo),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        cwd=str(repo),
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=NESTED_RUN_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
 class TestRunTestsGuardFires:
     def test_configured_command_mutating_a_ref_fails_the_run(self, tmp_path):
         repo = _init_guard_repo(tmp_path)
@@ -200,23 +263,7 @@ class TestRunTestsGuardFires:
             "def test_ok():\n    assert True\n", encoding="utf-8"
         )
 
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(RUN_TESTS),
-                "--project-root",
-                str(repo),
-                "--scope",
-                "full",
-                "--json",
-            ],
-            cwd=str(repo),
-            env=_child_env(),
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        proc = _run_configured_suite(repo)
 
         combined = proc.stdout + proc.stderr
         assert proc.returncode != 0, combined
@@ -232,25 +279,60 @@ class TestRunTestsGuardFires:
         (repo / "noop.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (repo / "noop.sh").chmod(0o755)
 
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(RUN_TESTS),
-                "--project-root",
-                str(repo),
-                "--scope",
-                "full",
-                "--json",
-            ],
-            cwd=str(repo),
-            env=_child_env(),
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        proc = _run_configured_suite(repo)
 
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+class TestNestedRunPacingIsolation:
+    """Host-pacing immunity of the nested runner (SA-0MY7IRRFX0062ZZY).
+
+    A nested ``run_tests.py`` gates on host CPU availability before it takes a
+    concurrency slot, bounded by ``TEST_CPU_WAIT_TIMEOUT`` (default 1800 s).
+    On a busy host that bound is ten times this module's outer ceiling, so the
+    guard proof died as ``TimeoutExpired`` from ``communicate()`` rather than
+    reporting the mutation — the flake this class pins. Both bounds are
+    overridden in ``_child_env``; these tests keep it that way.
+    """
+
+    def test_child_env_pins_the_host_pacing_overrides(self):
+        """The nested environment overrides both bounds, well under the ceiling."""
+        env = _child_env()
+
+        # Above 100 is the runner's documented "gate disabled" threshold.
+        assert float(env["TEST_CPU_THRESHOLD"]) > 100.0
+        lock_timeout = float(env["TEST_LOCK_TIMEOUT"])
+        assert 0.0 < lock_timeout < NESTED_RUN_TIMEOUT_SECONDS
+
+    def test_hostile_ambient_pacing_still_reports_the_mutation(self, tmp_path, monkeypatch):
+        """An ambient hostile threshold cannot stall the guard proof.
+
+        The ambient values here are deliberately pathological (every CPU reading
+        is at or above the threshold, with a one-second bound and no slot wait),
+        so a nested run honouring them fails *fast but blind* — a CPU/slot
+        notice, never ``live-repo mutation``. The override in ``_child_env`` must
+        win, leaving the mutation itself as the only failure.
+        """
+        monkeypatch.setenv("TEST_CPU_THRESHOLD", "0")
+        monkeypatch.setenv("TEST_CPU_WAIT_TIMEOUT", "1")
+        monkeypatch.setenv("TEST_LOCK_TIMEOUT", "0")
+
+        repo = _init_guard_repo(tmp_path)
+        (repo / ".pi").mkdir()
+        (repo / ".pi" / "test-config.json").write_text(
+            json.dumps({"suiteCommands": ["bash mutate.sh"]}), encoding="utf-8"
+        )
+        (repo / "mutate.sh").write_text(
+            "#!/bin/sh\ngit branch intruder\n", encoding="utf-8"
+        )
+        (repo / "mutate.sh").chmod(0o755)
+
+        proc = _run_configured_suite(repo)
+        combined = proc.stdout + proc.stderr
+
+        assert proc.returncode != 0, combined
+        assert "live-repo mutation" in combined, combined
+        assert "refs/heads/intruder" in combined, combined
 
 
 class TestGuardedRunAllOwnership:

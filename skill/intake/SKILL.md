@@ -61,7 +61,13 @@ canonical CLI is `$(skill_path intake)/scripts/intake.py`:
 
 - **Claim** (before any other step): `start <work-item-id> --assignee "<AGENT>"` — sets `status=in_progress`, prevents concurrent claims.
 - **Auto-complete** (skip full intake for sufficiently defined items): `auto-complete <work-item-id>`.
-- **Finish**: `finish <work-item-id> [--description-file <path>]`.
+- **Finish**: `finish <work-item-id> [--description-file <path>]`. When
+  applying a draft to a refactor-created item (`Refactor` tag or existing
+  markers), the item's `Refactor-Finding-Key:`, `Refactor-Fingerprint:`
+  and `Refactor-Affected-Lines:` lines are carried into the new
+  description below its leading heading — preserve, never synthesise. If
+  markers are lost anyway, the refactor duplicate guard's legacy fallback
+  still matches the rewritten item by its reconstructed identity (SA-0MWLLKNJU0015592).
 - **Autoplan pre-check** (closing step): `autoplan <work-item-id>`.
 - **Abort** (release on failure): `abort <work-item-id>` (resets `status=open` and clears the assignee).
 
@@ -151,9 +157,9 @@ note the check and proceed. Idempotent: never re-close/re-rewrite a closed item.
 ### 3. Work Item prep (agent responsibility)
 
 - If `<work-item-id>` was provided: review `issueType`; update if it doesn't match: `wl update <work-item-id> --issue-type <correct-type> --json`.
-- If no id was provided: extract a working title, infer the issue type (guide below), and create:
+- If no id was provided: extract a working title, infer the issue type (guide below), determine the owning repository first, and create the item in **that** repository's worklog (`--worklog-dir <owning>/.worklog`). A work item is created in the repository [whose code its acceptance criteria will change](../../docs/dev/work-item-ownership.md); an item discovered in another repository's work is filed there with `discovered-from:<origin-id>` recorded, never in the discovering repository. Resolve the owning store with the shared [`resolve_creation_target`](../shared/work_item_ownership.py) helper; a child created under `--parent` inherits the parent item's repository. Procedure: [work-item-ownership.md](../../docs/dev/work-item-ownership.md).
   ```bash
-  wl create --stage idea --status in_progress --title "<title>" --description "<seed-context>" --issue-type <type> --assignee Intake --json
+  wl create --worklog-dir <owning>/.worklog --stage idea --status in_progress --title "<title>" --description "<seed-context>" --issue-type <type> --assignee Intake --json
   ```
   (Creation is not a status transition — the initial status is set at creation.) Remember the returned id.
 

@@ -33,6 +33,7 @@ METRIC_ORDER = [
     "runnable_processes",
     "process_count",
     "thread_count",
+    "per_process_cpu",
     "rss_top10",
     "zombie_processes",
     "stale_lock_files",

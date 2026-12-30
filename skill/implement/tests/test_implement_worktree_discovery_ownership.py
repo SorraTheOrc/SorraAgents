@@ -329,6 +329,11 @@ def test_remove_finished_worktree_refuses_a_foreign_owner(repo: Path):
     assert result.get("retained_other_item") is True
     evidence = f"{result.get('reason', '')} {result.get('remedy', '')}"
     assert OTHER_ID in evidence, "the refusal must name the actual owner"
+    remedy = result.get("remedy", "")
+    assert remedy == (
+        "python3 skill/implement/scripts/implement.py cleanup "
+        f"{OTHER_ID} --worktree-path {foreign}"
+    ), "the remedy must be a copy-pasteable cleanup command for the owner"
     assert foreign.exists(), "the foreign tree must be retained"
     assert (foreign / implement.STATE_FILE_NAME).exists()
 

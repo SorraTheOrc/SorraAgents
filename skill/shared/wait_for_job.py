@@ -43,6 +43,15 @@ the previous poll, capped at ``--tail-lines`` (default 10). Every poll also
 prints a compact ``progress:`` line with process vitals (state/cpu/rss/
 threads/children/elapsed), so an unreadable (pipe/socket) stdout still shows
 liveness. ``--no-tail`` disables output tailing.
+
+Progress linkage: when ``PI_SESSION_ID`` is set (a wait launched from a Pi
+session), the helper publishes a *watcher record* under the session-scoped
+job-progress store (``skill/shared/job_progress.py``) naming the job id
+(``--job-id``), markers/log paths, timeout, start time and the progress-record
+path. The in-session Pi extension reads it to inject periodic status updates
+and stops once the record disappears. The record is removed when the wait ends
+(completion, timeout or interruption). With no ``PI_SESSION_ID`` the
+registration is skipped silently and the wait is unchanged.
 """
 
 from __future__ import annotations
@@ -60,6 +69,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    # Same-directory sibling module; best-effort so a missing module never
+    # breaks a wait (the watcher is an optional status-reporting side channel).
+    import job_progress
+except ImportError:  # pragma: no cover - only when run outside skill/shared
+    job_progress = None
+
 #: Default poll interval (seconds) — the heartbeat cadence and check frequency.
 DEFAULT_INTERVAL = 60
 #: Exit codes.
@@ -71,6 +87,8 @@ EXIT_USAGE = 2
 HERDR_SOURCE = "wait_for_job"
 #: Env var that opts into a desktop notification on completion (fail-closed).
 NOTIFY_ENV = "WAIT_NOTIFY"
+#: Env var carrying the launching Pi session id (set when run from a Pi session).
+SESSION_ID_ENV = "PI_SESSION_ID"
 
 
 def utc_now() -> str:
@@ -404,6 +422,77 @@ class CompletionNotifier:
 
 
 # ---------------------------------------------------------------------------
+# Session watcher linkage (SA-0MXN52VIY0065RDP) — best-effort, fail-soft
+# ---------------------------------------------------------------------------
+
+
+class WatcherLink:
+    """Publishes/removes the session watcher record for a wait (best-effort).
+
+    With ``PI_SESSION_ID`` set (a wait launched from a Pi session), registers a
+    watcher record under the session-scoped job-progress store so the in-session
+    Pi extension can inject status updates. Absent the session id the link is
+    disabled and every call is a silent no-op. Any write/remove failure is
+    swallowed with a stderr note so the wait itself never breaks.
+    """
+
+    def __init__(
+        self,
+        env=None,
+        *,
+        job_id: str = "",
+        markers=None,
+        logs=None,
+        timeout: float = 0.0,
+        message: str = "",
+    ):
+        env = os.environ if env is None else env
+        self.env = env
+        self.session_id = (env.get(SESSION_ID_ENV) or "").strip()
+        self.job_id = job_id
+        self.markers = list(markers or [])
+        self.logs = list(logs or [])
+        self.timeout = timeout
+        self.message = message
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.session_id and job_progress is not None)
+
+    def register(self) -> None:
+        """Write the watcher record (silent no-op when disabled)."""
+        if not self.enabled:
+            return
+        try:
+            progress_path = str(
+                job_progress.record_path(self.job_id, self.session_id, self.env)
+            )
+            job_progress.register_watcher(
+                self.job_id,
+                self.session_id,
+                markers=self.markers,
+                logs=self.logs,
+                timeout=self.timeout,
+                progress_path=progress_path,
+                message=self.message,
+                env=self.env,
+            )
+        except Exception as exc:  # best-effort: never break the wait
+            print(f"wait_for_job: watcher registration skipped: {exc}",
+                  file=sys.stderr)
+
+    def remove(self) -> None:
+        """Remove the watcher record (silent no-op when disabled)."""
+        if not self.enabled:
+            return
+        try:
+            job_progress.remove_watcher(self.session_id, self.env)
+        except Exception as exc:  # best-effort: never break the wait
+            print(f"wait_for_job: watcher cleanup skipped: {exc}",
+                  file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # The wait loop
 # ---------------------------------------------------------------------------
 
@@ -419,13 +508,16 @@ def wait_for_job(
     notifier: CompletionNotifier | None = None,
     output: JobOutputTail | None = None,
     vitals: ProcessVitals | None = None,
+    watcher: "WatcherLink | None" = None,
 ) -> int:
     """Wait until any *markers* completes, the *timeout* elapses, or SIGINT.
 
     Emits a timestamped heartbeat at least once per poll *interval* while
     waiting. Returns the process exit code (0 completed / 1 timeout / 130
     interrupted). On completion/timeout/interrupt a terminal bell and (when
-    opted in) a desktop notification announce the end of the wait.
+    opted in) a desktop notification announce the end of the wait. When a
+    *watcher* link is supplied it registers a watcher record at wait start and
+    removes it in the ``finally`` path for every terminal outcome.
     """
     reporter = reporter or HerdrReporter()
     notifier = notifier or CompletionNotifier(json_output=json_output)
@@ -459,6 +551,8 @@ def wait_for_job(
     old_int = signal.signal(signal.SIGINT, interrupted)
     old_term = signal.signal(signal.SIGTERM, interrupted)
     try:
+        if watcher is not None:
+            watcher.register()
         if reporter.enabled:
             emit("herdr_status",
                  f"herdr reporting enabled (pane {reporter.pane_id})",
@@ -520,6 +614,8 @@ def wait_for_job(
                          f"wait interrupted after {time.monotonic() - start:.1f}s")
         return 130
     finally:
+        if watcher is not None:
+            watcher.remove()
         signal.signal(signal.SIGINT, old_int)
         signal.signal(signal.SIGTERM, old_term)
 
@@ -546,7 +642,10 @@ def build_parser() -> argparse.ArgumentParser:
                "Herdr: set HERDR_SOCKET_PATH + HERDR_PANE_ID to report "
                "working/blocked to the sidebar (silently optional).\n"
                "Notification: the final line is followed by a terminal bell; "
-               f"set {NOTIFY_ENV}=1 (with notify-send on PATH) for a desktop notification.",
+               f"set {NOTIFY_ENV}=1 (with notify-send on PATH) for a desktop notification.\n"
+               "Progress: set PI_SESSION_ID to publish a session watcher record "
+               "(job id, markers/logs, timeout, progress-record path) that the "
+               "in-session Pi extension reads; removed when the wait ends.",
     )
     parser.add_argument("--pid", type=int, action="append", default=[],
                         help="wait until this process exits (repeatable)")
@@ -566,6 +665,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="hard timeout in seconds (required)")
     parser.add_argument("--message", default="",
                         help="human-readable job description for the heartbeat")
+    parser.add_argument("--job-id", default="",
+                        help="job identifier linking this wait to a progress "
+                             "record in the watcher record (default: derived "
+                             "from --pid/--marker/--log)")
     parser.add_argument("--tail-lines", type=int, default=DEFAULT_TAIL_LINES,
                         help=f"show at most this many new job-output lines per poll "
                              f"(default {DEFAULT_TAIL_LINES})")
@@ -574,6 +677,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true",
                         help="emit newline-delimited JSON progress lines")
     return parser
+
+
+def _default_job_id(args) -> str:
+    """Derive a stable job id when ``--job-id`` is omitted."""
+    if args.pid:
+        return f"pid-{args.pid[0]}"
+    if args.marker:
+        return Path(args.marker[0]).stem
+    if args.log:
+        return Path(args.log[0]).stem
+    return "wait_for_job"
+
+
+def _watcher_logs(args, output) -> list:
+    """Log paths recorded in the watcher record: explicit --log + resolved tail."""
+    logs = list(args.log)
+    if output is not None and output.source is not None:
+        source = str(output.source)
+        if source not in logs:
+            logs.append(source)
+    return logs
 
 
 def main(argv=None) -> int:
@@ -612,6 +736,15 @@ def main(argv=None) -> int:
         args.log, args.pid, tail_lines=args.tail_lines)
     vitals = ProcessVitals(args.pid[0]) if args.pid else None
 
+    job_id = args.job_id or _default_job_id(args)
+    watcher = WatcherLink(
+        job_id=job_id,
+        markers=[m.describe() for m in markers],
+        logs=_watcher_logs(args, output),
+        timeout=args.timeout,
+        message=args.message,
+    )
+
     return wait_for_job(
         markers,
         timeout=args.timeout,
@@ -620,6 +753,7 @@ def main(argv=None) -> int:
         json_output=args.json,
         output=output,
         vitals=vitals,
+        watcher=watcher,
     )
 
 

@@ -52,9 +52,14 @@ pytestmark = pytest.mark.skipif(
 #: The documented CLI flags (AC2 of SA-0MVF78Y3J004MGPM).
 DOCUMENTED_FLAGS = ("--ceiling", "--n", "--out", "--suite-seconds", "--dry-run")
 
-#: Generous ceiling for a single synthetic invocation (well under the 30 s
-#: unit-test budget in practice; startup dominates a one-suite batch).
-SINGLE_RUN_TIMEOUT_SECONDS = 120
+#: Generous ceiling for a single synthetic invocation. Must stay strictly
+#: above the harness's own worst-case wall time: the internal per-invocation
+#: bound ``max(120.0, (n / ceiling) * (suite_seconds + 10.0) + 60.0)`` in
+#: ``run_batch`` (120 s for a one-suite batch) plus harness overhead (load
+#: sampler ``join(10)``, ``collect()`` snapshots, report writing). The old
+#: 120 s value left zero headroom and raised ``TimeoutExpired`` under host
+#: load (SA-0MY6DFC3Y002Q77I); 180 s covers the internal bound plus overhead.
+SINGLE_RUN_TIMEOUT_SECONDS = 180
 
 
 def _run(*args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:

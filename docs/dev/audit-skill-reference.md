@@ -306,7 +306,7 @@ The item's integration evidence is derived from the item itself:
 
 - **Verify:** `git fetch origin dev` (best-effort), then `git merge-base --is-ancestor <candidate> origin/dev` for each candidate (branch first). Command + result are recorded; ANY positive ancestor check makes the item merged.
 - **No baseline:** an owning repo with neither `origin/dev` nor a local `dev` has no integration target — recorded as non-blocking (never an integration trigger).
-- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); provision the owning repo's root **and** vendored `node_modules` (`_provision_worktree_dependencies` — link-only, never npm-install inside a worktree; see *Vendored dependency provisioning + infrastructure classification* below); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
+- **Integrate (when evidence exists, not merged, baseline present):** fetch `dev`; fresh detached worktree at `origin/dev`; merge `--no-ff` the feature branch (or cherry-pick each candidate NOT already in `dev`); populate tracked submodules (`_ensure_worktree_submodules`, fail-open — **before** the `node_modules` symlink and the build, SA-0MW7Z6WRO00242Z3); materialise the audited commit's declared `ignoreDirtyPaths` (`materialise_expected_dirty_paths` — same shared helper as the execution worktree, ordered **after** submodule init and **before** the root `node_modules` symlink and build, fail-open; shared contract in [worktree-bootstrap.md](worktree-bootstrap.md)); provision the owning repo's root **and** vendored `node_modules` (`_provision_worktree_dependencies` — link-only, never npm-install inside a worktree; see *Vendored dependency provisioning + infrastructure classification* below); build (`npm run build`, **skipped when the repo has no `scripts.build` entry** — docs-only/Python-only repos, SA-0MT9607Q5009JA2V); run the project test suite (test-skill runner, `run_suite("all")`); then push `HEAD:refs/heads/dev` — NEVER `main`. Post-merge the pushed sha is re-verified as an ancestor of `origin/dev`.
 - **Integration-worktree submodules (SA-0MW7Z6WRO00242Z3):** `git worktree add` never populates a tracked gitlink, so a repo that vendors a submodule (e.g. tce-the-rising's `core/`) built against an **empty** directory and the gate reported a false-negative `Integration failed: build failed` on a tree that builds green in the populated checkout. `_integrate_into_dev` now calls the shared `_ensure_worktree_submodules` — the same fail-open helper the F3 execution worktree uses (SA-0MW4ZRLSI005PHL6) — after the commits are integrated and **before** the `node_modules` symlink/build (ordering hazard SA-0MVTOR53E003IIEQ). It runs `git -c protocol.file.allow=always submodule update --init --recursive` (600 s timeout, repository-overriding git env scrubbed) and appends `submodules initialised in integration worktree` (or `submodule initialisation skipped/failed (best-effort)`) to the integration evidence. **Fail-open is mandatory:** a repo without `.gitmodules` is unaffected (the helper is a no-op) and any init failure logs the best-effort note without aborting the audit.
 - **Conditional build (SA-0MT9607Q5009JA2V):** `_has_build_script()` reads the root `package.json` directly (no npm needed) and skips the build step when the file is missing or has no `scripts.build` entry, recording "No build script … — skipped" as a non-blocking evidence note. Malformed JSON or a non-object `scripts` value counts as "no build script" (fail-open — a broken manifest never blocks the gate). A repo WITH a build script runs `npm run build` unchanged and still fails the gate on a non-zero exit. Mirrors the implement skill's `run_build()` / `_has_build_script()` convention (SA-0MSM6JHG9002CZA1).
 - **Fail closed (AC3):** when integration cannot complete (fetch/ref failure, conflicts, build/test failure, push failure, or any unexpected error after evidence resolution) the gate emits "Ready to close: No" (+ `--needs-producer-review yes` via the independent no-verdict branch — a cascade-demotion-suppressed `No` leaves the flag untouched, see *Producer-review flag lifecycle*) — the pipeline never proceeds past Phase 1 with unmerged work. No rest of Phase 1 screening and no Phase 2 run (assessment would be misleading against unmerged code).
@@ -331,7 +331,7 @@ The stale-audit-base guard above only flags the **behind** case (delivered on `o
 
 Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 
-1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3 — *before* provisioning the shared **root and vendored** `node_modules` (`_provision_worktree_dependencies`; see *Vendored dependency provisioning + infrastructure classification* below; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. Teardown runs on every exit path (see *Teardown on every exit path* below). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
+1. **Fresh origin/dev execution worktree (AC1)** — before F3 suite execution, `_phase_gate` calls `_create_execution_worktree(owning_root, runner, issue_id, code_root=…)`: it fetches `origin/dev`, creates a **detached** worktree at the latest `origin/dev` (`<host>/.worklog/worktrees/audit-exec-<id>`), initialises git submodules via the shared fail-open `_ensure_worktree_submodules` — the same helper the integration worktree uses, SA-0MW7Z6WRO00242Z3 — materialises the audited commit's declared `ignoreDirtyPaths` (`materialise_expected_dirty_paths` — after submodule init, before the root `node_modules` symlink and build, fail-open; shared contract in [worktree-bootstrap.md](worktree-bootstrap.md)) and then provisions the shared **root and vendored** `node_modules` (`_provision_worktree_dependencies`; see *Vendored dependency provisioning + infrastructure classification* below; ordering hazard SA-0MVTOR53E003IIEQ; conventions SA-0MSN52GGN002B0AZ / SA-0MSGS763C006SM1B), and sets `ctx.execution_worktree`. The worktree is hosted on `_execution_worktree_host(code_root, owning_root)` — the **code root** for a `--code-root` audit (a worktree of the code repository belongs inside it; hosting it under the worklog owner made in-suite repo-root/`wl` resolution reach the wrong project, SA-0MWO59J9T002IQ63) and the owning root otherwise; the shared `node_modules` symlink follows the same host root. Both F3 `_run_tests_via_test_skill` calls use `ctx.execution_root` (the worktree, else `per_audit_root`), so **the suite never executes from the launch checkout**. Teardown runs on every exit path (see *Teardown on every exit path* below). The green-cache query (`_auto_green_run_outcome`) stays at `per_audit_root`, so a clean launch with a populated cache still skips execution (AC5); a cache miss executes fresh at the clean base — a cold worktree cache is **expected**, not a regression (cache keys are cwd-scoped, `test_cache.py`; SA-0MVCTZRZD004CE3L). A mocked/garbage runner that answers git with a JSON blob is rejected: `_looks_like_sha` validates `origin/dev` and ahead-commit output, and the worktree path must exist with a `.git` file, so unit-test fakes fail open rather than fabricating a worktree.
 2. **Ahead/divergent guard (AC2)** — `_launch_checkout_divergence(owning_root, runner, launch_root)` returns divergent when `git rev-list origin/dev..HEAD` is non-empty, i.e. local `HEAD` contains commits absent from `origin/dev`. `_phase_gate` evaluates it **right after owning-root resolution and before F3 auto-execution**, so a contaminated suite never runs (and never triages spurious `test-failure` children). It is also applied belt-and-braces inside `_audit_base_freshness` (the merge-gate evidence), marking the base stale. **Scope (AC5):** only fires when the launch checkout IS the owning repo's main checkout (`launch_root.resolve() == owning_root.resolve()`); a feature-worktree launch legitimately sits ahead of `origin/dev` and is unaffected. Fail-open on any git error or an unresolvable `origin/dev`.
 
 **Pre-flight validation (SA-0MWZAU93A0076S3D).** Immediately after `_create_execution_worktree` — and before any F3 suite execution — `_phase_gate` calls `_validate_execution_worktree(path, runner)`, which fails open with a diagnostic when: the worktree path is missing, its `.git` file is missing, `git -C <path> ls-files` is empty (a registered-but-unpopulated tree), or `full_suite_commands(path)` yields no command (a zero-command run). A broken tree is never executed against and never triaged: `ctx.execution_worktree` stays set (so `cmd_issue`'s finally still removes it), but `ctx.execution_worktree_invalid` is `True`, so `ctx.execution_root` falls back to `per_audit_root` and both F3 `_run_tests_via_test_skill` call sites are skipped. The diagnostic names the path and the failed check in the merge-gate evidence (and on stderr); the audit continues to a fail-open partial verdict. This closes the 2026-11-27T15:45–16:10Z incident where a partially populated `audit-exec-SA-0MWI3MT6L004K1L7` worktree made pytest import its `tests/` but not the package under test, and that execution-environment failure was triaged into a phantom critical `test-failure` child.
@@ -347,7 +347,13 @@ Two complementary mechanisms (both in `audit_runner.py`) close the gap:
 `_link_submodule_node_modules(worktree, host_root)` immediately after
 `_ensure_worktree_submodules` — never before it, because a `node_modules` link
 inside a still-empty gitlink blocks `git submodule update --init`
-(SA-0MVTOR53E003IIEQ). For every `.gitmodules` path whose submodule is checked
+(SA-0MVTOR53E003IIEQ). Both audit worktrees (execution and merge-gate
+integration) materialise the audited commit's declared `ignoreDirtyPaths`
+(`shared.worktree_deps.materialise_expected_dirty_paths(worktree, host_root)`, SA-0MX4LVFSZ000G2B9 / SA-0MX4LVKHZ007EPNW)
+at the same ordering point — after submodule init, before the root
+`node_modules` symlink and build, fail-open with the helper's evidence lines
+appended to their evidence; the shared contract is
+[worktree-bootstrap.md](worktree-bootstrap.md). For every `.gitmodules` path whose submodule is checked
 out in the worktree and whose `node_modules` exists in the host checkout, it
 symlinks `<worktree>/<path>/node_modules` to `<host>/<path>/node_modules`
 (`core/node_modules` for tce-the-rising's `core` submodule). This mirrors
@@ -367,7 +373,10 @@ checkout but not in either worktree. The provisioning contract is therefore
 **all** dependency trees, in this order:
 
 1. **Submodules** (`_ensure_worktree_submodules`) — never before this point.
-2. **Root and vendored `node_modules`** (`_provision_worktree_dependencies(worktree,
+2. **Declared expected-dirty paths** (`materialise_expected_dirty_paths`) —
+   link-only from the host checkout, after submodule init; see
+   [worktree-bootstrap.md](worktree-bootstrap.md).
+3. **Root and vendored `node_modules`** (`_provision_worktree_dependencies(worktree,
    host)`), called by both `_create_execution_worktree` and `_integrate_into_dev`.
    It symlinks the host's root `node_modules` **and** every nested
    `.pi/packages/*/node_modules` the host checkout materialises. The nested
@@ -1596,10 +1605,18 @@ content from the worklog by supplying an explicit **code-repository root**:
     (`_path_is_outside_root` — symlink-resolving, same-repository worktrees
     inside),
   - a touched path held by a sibling project root (`_sibling_project_roots`
-    / `_sibling_repo_holds_path`), or
+    / `_sibling_repo_holds_path`) **and absent from the audited root** —
+    repo-local paths shared with sibling checkouts (every checkout carries
+    `.worklog/config.yaml`; SA-0MY136N8A008ZRZJ) are evidence *for* the
+    audited root, never against it, or
   - a commit sha named by the item that the audited repository cannot resolve
     to a commit object (`_AuditContext.integration_absent_shas`, retained by
-    `_resolve_item_integration_evidence` instead of being dropped).
+    `_resolve_item_integration_evidence` instead of being dropped). Only
+    tokens `_is_commit_sha_reference` accepts as plausible commit citations
+    count: decimal runs, `label:`/`label=` glued marker values and run-ID
+    tokens introduced by a `run id(s)` label or `run_id=` marker (quoted
+    `AUDIT_RELIABILITY_SUMMARY` run IDs) are never commit references
+    (SA-0MXYX5J1B000YE9E, SA-0MY136N8A008ZRZJ).
 
   It **fails closed only on positive evidence**: a path that is merely missing
   or unresolvable is *no* evidence and keeps today's fail-open, so a same-repo
@@ -1613,8 +1630,12 @@ content from the worklog by supplying an explicit **code-repository root**:
   **zero** `pi` calls, no persisted report, pre-audit lifecycle restored and
   `needsProducerReview` untouched (a scope error is a launch error, not a
   producer decision). Its message names the touched paths, the audited root,
-  the likely owning repository(ies) and the suggested `--code-root <repo>`
-  re-run. When the guard lets a run proceed but the scope stayed unresolved,
+  the likely owning repository(ies) and — only when no `--code-root` was
+  supplied — the suggested `--code-root <repo>` re-run; when an explicit code
+  root was already given it instead directs the operator to verify that
+  repository holds the item's files and that the commit reference(s) are
+  correct (SA-0MY136N8A008ZRZJ). When the guard lets a run proceed but the
+  scope stayed unresolved,
   the report still records it — see the *unresolved-scope statement* under
   *Audit Scope in the report* below.
 
@@ -2224,7 +2245,23 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    `--fix` mode). As defence in depth, the epic creator drops any
    Python-only-linter finding on a non-Python file, so such a finding can
    never become a work item.
-8. **Cwd-independent linter invocation** (WL-0MWVZEZXC00748QD,
+8. **Identity-based filing is idempotent** (SA-0MX61QKFQ0063C93): a
+   code-quality finding's identity is `(rule, repository-relative path)` —
+   the line number is excluded from the identity and from the child title.
+   `create_quality_epics` carries it in a `Refactor-Finding-Key:` marker
+   (immediately below the description heading), so the same identity is
+   recognised across line drift and worktree prefixes. Findings are
+   re-validated against the current tree before filing (a ruff rule is
+   re-run with `ruff check --isolated --select <RULE>` and a missing target
+   file is definitive; indeterminate cases fail open), and filing is skipped
+   when a non-deleted item already covers the identity in any status —
+   open **or** completed — unless the finding explicitly reports a
+   regression (`regression: true` or an identity in `regressions`), which
+   files a fresh item recording the completed item it re-opens. Several
+   instances of one identity in a scan produce one item. Both
+   `create_quality_epics.py` paths share this one implementation (the
+   hyphenated `skill/code-review/scripts/` path is a re-export shim).
+9. **Cwd-independent linter invocation** (WL-0MWVZEZXC00748QD,
    WL-0MWVZF57Y005VOKN): every linter call site funnels through
    `_invoke_pinned(runner, cmd, root)` in `linter_runner.py`, which invokes the
    child process with `cwd=<project_root>` (ruff check and `--fix`/rescan,
@@ -2254,6 +2291,29 @@ Runner performs code quality checks before AC verification (invokes `../code_rev
    work items in the launch repo's worklog. Keep the `cwd` keyword when adding
    or changing a runner wrapper; the seam is pinned by
    `tests/test_linter_runner_cwd.py`.
+
+9. **Deterministic ruff rule selection** (SA-0MY3W8HZT006U9QQ): ruff's
+   built-in default rule set is not stable across versions — ruff 0.16.0
+   enables 413 rules (including stylistic `I001`/`ISC004`/`B023`), far beyond
+   the long-standing `E4/E7/E9/F` baseline — and a repo with no committed ruff
+   config inherits it. Every unfiltered scan therefore churned a stream of
+   low-value false-positive producer-decision chores.
+   `_run_ruff_check` and the fix-mode builders (both shipped `linter_runner`
+   copies) now append `--select E4,E7,E9,F` when the project has no explicit
+   rule selection (`select` / `extend-select` in `ruff.toml`,
+   `.ruff.toml`, `pyproject.toml` `[tool.ruff]`, or `setup.cfg` `[ruff]`); an
+   explicit project selection is never overridden, and a
+   `per-file-ignores`-only config (from the remediation loop) still receives
+   the fallback. This repository commits a root `ruff.toml` with that curated
+   selection and `[lint.isort] known-first-party`, so the non-isolated scan
+   reads it directly. `ruff.toml` also carries a test-scoped
+   `[lint.per-file-ignores]` E402 exemption (`skill/*/tests/*.py`,
+   `tests/*.py`) — the producer-approved relaxation for the test `sys.path`
+   bootstrap (`SA-0MY4F94HH008NMZI`, Option A), deliberately narrower than the
+   SA-0MY3W8HZT006U9QQ "no sweeping rule ignores" constraint so production
+   E402 findings stay visible. The generated `Audit-Verification-Command` keeps
+   `--isolated` (used by `reverify` to reproduce a diagnostic independent of
+   config) — only the non-isolated scan changes here.
 
 - Persist from stdin: `cat report.md | python3 ./scripts/persist_audit.py --issue-id SA-123`
 - Persist from a file: `python3 ./scripts/persist_audit.py --issue-id SA-123 --file report.md`
@@ -2397,6 +2457,59 @@ surgical ruff config change, then re-scanned:
 Outcomes surface in the report as `#### Remediation loop` and in
 `_build_issue_json` under `code_quality.remediation`.
 
+## Bounded gap remediation (SA-0MXLP0BJ9000E00Y)
+
+The audit is read-only, so an unmet acceptance criterion used to leave the item
+stuck red until an operator ran a separate implement session (the out-of-band
+pattern recorded in SA-0MSLSHK9600667FO). The audit now carries a **bounded**
+remediation authority: on a `Ready to close: No` verdict whose cause is an
+unmet or partial AC, it may close that gap itself, inside the audited item's own
+area of influence.
+
+### Authority and trigger
+
+- **Standing permission.** No per-run operator confirmation for an in-scope gap;
+  the closing sentence (`_CLOSING_NOT_READY` in `audit_runner.py`) is an offer,
+  not a gate, and names the remediation path.
+- **Trigger.** `Ready to close: No` caused by unmet/partial ACs on the audited
+  item (or a child it owns). Blocking findings, a failing suite, a failed merge
+  gate or an inactive child are **not** gap-remediation triggers.
+- **Verdict authority is unchanged.** The runner's verdict stays canonical;
+  remediation is a follow-on action on a `No` verdict and never rewrites it. A
+  re-audit (subject to the freshness gate) is what moves the item forward.
+
+### Scope boundary
+
+The permission stops at the audited item's **own area of influence**:
+
+1. its acceptance criteria;
+2. its `Key Files`;
+3. its owning repository/worktree.
+
+A gap needing a file, module or behaviour outside that boundary is recorded as a
+`discovered-from` work item (`wl create … --deps discovered-from:<id>`) and is
+explicitly **not** implemented by the audit. Unrelated improvements noticed while
+remediating follow the same rule — they are linked items, never scope.
+
+### Hand-off to the implement skill
+
+Remediation reuses the implement skill rather than duplicating it: the audit
+follows `skill/implement/SKILL.md` for the **same** work item, so the worktree
+lifecycle (`implement.py start <id>` → build → test → `implement.py finish <id>`)
+and its confinement checks are the ones already defined there. The audit never
+edits the main checkout and never restates the implement steps — see
+[docs/dev/worktree-isolation.md](worktree-isolation.md) for the isolation
+invariant and [docs/dev/implement-skill-reference.md](implement-skill-reference.md)
+for the lifecycle detail.
+
+### Why not a new skill
+
+The audit skill already delegates to the implement skill's scripts and the
+implement skill already knows how to close an audit-identified gap on an
+already-implemented item (its steps 4.2/4.3, SA-0MSRK7AE1004AA31). The change is
+therefore documentation plus operator-facing guidance — no new skill, no copied
+procedure.
+
 ## Chore work-item creation (SA-0MST01PQQ009T0CI)
 
 The ONLY relaxation of the audit's no-create rule, for tracking false positives:
@@ -2421,7 +2534,11 @@ The ONLY relaxation of the audit's no-create rule, for tracking false positives:
   `python3 skill/audit/scripts/audit_waiver.py add <id> --rule <code> --file
   <path> [--line <n>] --justification "<why>"`, which comments a
   `AUDIT-FP-WAIVER: {"rule", "file", "line", "justification"}` marker on the
-  audited item (`--line` omitted accepts the rule for the whole file). The
+  audited item (`--line` omitted accepts the rule for the whole file). `<id>`
+  is always the **audited item** — the item whose audit run reported the
+  finding — never the tracking chore that carries the recipe text; the chore
+  description labels it "the audited item" for that reason
+  (RISE-0MXN61L3000515XZ). The
   worklog's `auditWaiver` column is a single-slot audit-gap waiver object the CLI
   cannot extend to a per-finding list, so the comment marker is the transport;
   `_collect_audit_waivers` also honours a `findings` list on `auditWaiver` should
@@ -2623,7 +2740,9 @@ The re-verification sweep re-runs the verification command and closes the chore
 once the finding stops reproducing. A finding the producer accepted once is
 recorded with `audit_waiver.py add <id> --rule <code> --file <path> [--line
 <n>] --justification "<why>"` (an `AUDIT-FP-WAIVER:` comment marker) and never
-creates a chore or blocks again.
+creates a chore or blocks again. `<id>` is the **audited item** (the item the
+waiver applies to and whose title the finding was reported under), not the
+tracking chore: the chore description says so explicitly next to the recipe.
 
 ### Per-project suite extension (F2) — configuration shape
 

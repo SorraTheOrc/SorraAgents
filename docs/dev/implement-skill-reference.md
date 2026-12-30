@@ -34,6 +34,12 @@ a delimited block in human mode.
   {"ignoreDirtyPaths": [".llm-wiki/"]}
   ```
 
+  - **Materialised into harness worktrees.** The declaration also drives the
+    shared worktree bootstrap: `implement.py start` (nested-`node_modules`
+    discovery) and both audit worktrees (`materialise_expected_dirty_paths`)
+    reproduce the declared expected-dirty link farm from the host checkout
+    (symlink-only, after submodule init, fail-open) — see
+    [worktree-bootstrap.md](worktree-bootstrap.md).
   - `git_has_dirty_files(status_output, expected_dirty=..., repo_root=...)`
     skips a dirty path matching a declared prefix. It defaults to no
     exemption, so callers that do not opt in keep the original behaviour.
@@ -1072,6 +1078,57 @@ attributable at both guards; no lock / stale lock / same-session lock ⇒ still
 attributable; the exemption is logged. Cross-reference:
 [worktree isolation — concurrent drives](worktree-isolation.md#concurrent-drives-in-one-checkout).
 
+## Concurrent foreign-worktree churn is never evidence (AH-0MXSU0QKW0040NWP)
+
+A driven child can finish while **another** session working another item in
+its own tagged worktree commits and starts a rebase there. The baseline
+comparison alone cannot tell that churn from a stray write: every path that
+appeared on the sibling since the child's baseline was attributed to the
+child, and the drive reset the child's worktree — discarding real work
+(incident 2026-12-18, child `AH-0MXF0K6AM006CZ2D` while
+`AH-0MXCE2HH9004ZEHJ`'s session committed and rebased).
+
+Attribution is therefore **evidence-based**: `_sibling_attribution_evidence`
+exempts a sibling surface whose post-baseline churn proves another git session
+produced it, and `_attributable_foreign_paths` (the single attribution seam)
+applies that evidence for both placement guards.
+
+| Evidence | Effect |
+|---|---|
+| Every commit the sibling gained since the baseline `HEAD` is subject-tagged for a **different** work item (`<OTHER-ID>: …`) | the paths those commits touch are exempt, and a commit gain that is entirely another item's is not reported as this child's (`ahead_added` cleared) |
+| An in-progress `rebase` / `merge` / `cherry-pick` / `revert` marker in the sibling's git dir | the whole sibling surface is exempt — a file-write stray can never create such a marker |
+
+Fail-closed everywhere else:
+
+- **No baseline** — the evidence filter does not apply at all; the legacy
+guard reports every non-excluded path.
+- **Untagged or ambiguous commit subjects**, and commits tagged for *this*
+child, stay attributable.
+- **Untagged worktree directories / unreadable commit ranges / git failures**
+stay attributable (no evidence ⇒ no exemption).
+- **Path-scoped** — an unrelated plain dirty path that coexists with a foreign
+commit is still refused; the exemption never becomes a blanket surface
+amnesty.
+- **Logged** — every exemption is reported by one informational log line naming
+the surface, the paths and the evidence.
+
+**Fresh baseline after a reset.** The reset-to-dev recovery discards the
+child's WIP, so its `<worktree>/.worklog/session-baseline.json` (describing the
+pre-reset ambient state) is stale: the very next parent-phase scan would
+re-attribute the foreign churn against it and abort the drive with
+`sessions_spawned=0`. `_reset_child_worktree` clears the record
+(`baseline_cleared`; `git clean -fd` never removes it — `.worklog/` is
+gitignored) and the drive records a fresh ambient one via
+`_refresh_session_baseline_after_reset` (`baseline_refreshed`), both reported
+on the `reset-for-retry` entry.
+
+Regression coverage:
+`skill/implement/tests/test_drive_sibling_worktree_stray.py`
+(`TestConcurrentForeignWorktreeChurn`) and
+`tests/test_implement_drive_recovery.py` (`TestNonTerminalResetForRetry`).
+Cross-reference:
+[worktree isolation — the placement guard](worktree-isolation.md#the-placement-guard).
+
 ## Assignee release when a kill cannot run an exit hook (SA-0MVVF75ZA007XNKB)
 
 A non-empty `assignee` is a **scheduling hold** (see the
@@ -1099,6 +1156,19 @@ overrides the automatic decision. Full contract:
 | Per-child session timeout (`drive --child-timeout`) | the killed child session — `subprocess.run(timeout=…)` is a `SIGKILL`, so no Python exit hook runs | the **surviving** driver: `_release_orphaned_child_claim` in `phase_drive`'s spawn-failure path |
 | `finish` subprocess overruns its bound inside `phase_parent` | the killed `finish` — `_invoke_implement` now maps `subprocess.TimeoutExpired` to `None` instead of propagating | `phase_parent::_run_finish` failure path → `_release_orphaned_child_claim` |
 | Unclassified exception in `phase_start` / `phase_finish` | the crashing phase (Python exits without a classified branch) | the new `except Exception` guard in each phase → `_safety_reset_if_in_progress` |
+
+The safety reset is **lock-aware** (SA-0MX9FP1FE001RFX0): the release is
+retried up to three times with a short bounded delay after reaping the
+worktree's process tree (`cleanup_worktree_processes`) — the stale store lock
+is typically held by an orphaned hook process from the failed git step, so the
+reap is what frees it and yields the normal `open`/`assignee=""` transition.
+When every attempt fails, `_safety_reset_if_in_progress` returns
+`{"released": False, "remedy": str}` and `phase_finish`'s unexpected-error path
+appends the remedy to `report["message"]`, logs it and posts a best-effort
+work-item comment: the message names the stale lock
+(`.worklog/worklog-data.jsonl.lock`) and the operator-run `wl unlock` remedy.
+Clearing a foreign process's lock is never attempted — only the remedy is
+recorded.
 
 ### `_release_orphaned_child_claim` semantics
 
@@ -1230,12 +1300,12 @@ until the terminal write):
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
    `not_applicable` permit the transition; `red` / `missing` **refuse** it —
-   the item is released to `open`, the failure is routed to triage, and the
+   the item is released to `open`, the failure is routed, and the
    pushed commit is retained, never reverted (SA-0MVXUSJ2P009T97H AC4).
-   Triage classification is decided on the verification **entries** (a `red`
-   entry ⇒ critical blocking `test-failure`; no `red` entry ⇒ high-priority
-   `gate-artefact` attached `discovered-from`), see
-   [triage-routing.md](triage-routing.md)
+   Routing is decided on the verification **entries** (a `red` entry ⇒ critical
+   blocking `test-failure` item; no `red` entry ⇒ no worklog item — a ledger
+   line in `.worklog/logs/gate-artefacts.jsonl` plus a comment on the reporting
+   item, SA-0MY9C05O1005X92B), see [triage-routing.md](triage-routing.md)
 4. worktree removal (deferred when the tree is a driven child's cwd or
    `--keep-worktree` was passed — ownership passes to the driver/caller, so
    the deferred cleanup is **not** a remaining lifecycle step)
@@ -1355,8 +1425,9 @@ name is not authoritative, the state file is.
 The same ownership rule is the single predicate behind cleanup resolution and
 removal: `_resolve_cleanup_worktree` disqualifies a candidate whose state file
 records a different item, and `_remove_finished_worktree` refuses such a tree
-(`retained_other_item: true`, remedy naming the actual owner — the token and
-semantics `phase_cleanup` already uses). When ownership cannot be established
+(`retained_other_item: true`, reason naming the actual owner and the
+copy-pasteable `implement.py cleanup <owner-id> --worktree-path <path>` remedy —
+the token and semantics `phase_cleanup` already uses). When ownership cannot be established
 discovery returns `None` so the caller starts a fresh tree; forward progress
 is never bought at the cost of touching a foreign tree.
 
@@ -1448,9 +1519,10 @@ below) — every deferred caller:
    (`already_absent: true`, `removed: false`), so a repeat run is idempotent;
 2. a readable `.implement_state.json` must not record a *different* work item
    — a foreign-owned tree belongs to that item's session, so it is retained
-   (`retained_other_item: true`) with a remedy naming the owner; an absent or
-   unreadable state file is not evidence of a foreign owner and keeps today's
-   behaviour;
+   (`retained_other_item: true`) with a reason naming the owner and the
+   copy-pasteable remedy `implement.py cleanup <owner-id> --worktree-path
+   <path>`; an absent or unreadable state file is not evidence of a foreign
+   owner and keeps today's behaviour;
 3. `_worktree_has_uncommitted_changes` must be false — uncommitted work is
    never discarded and the tree is retained (`retained_dirty: true`);
 4. `cleanup_worktree_processes` runs first (self-exclusion contract
@@ -1516,7 +1588,7 @@ outcome rather than a crash:
 | Status is not `completed`/`in_review` (`CLEANUP_REMOVABLE_STATUSES`) | `retained_non_terminal` | Re-run once the item is finished |
 | Path resolves to the main checkout | `retained_main_checkout` | Inspect `.implement_state.json` (stale artifact) |
 | Path exists but is not a linked worktree (`.git` is not a file) | `retained_no_worktree` | `ls -la <path>/.git` |
-| State file belongs to a different item | `retained_other_item` | Run cleanup for that item |
+| State file belongs to a different item | `retained_other_item` | `implement.py cleanup <owner-id> --worktree-path <path>` |
 | `_worktree_has_uncommitted_changes` is true | `retained_dirty` | `git -C <path> status`, then commit/discard |
 
 Resolution order: a candidate (the `--worktree-path` override, then the
@@ -1859,7 +1931,7 @@ sentinel is preserved: a failure (parsed report or not) still returns
 
 | `(step, reason)` | kind |
 |---|---|
-| `local_dev_fast_forward` + `local_dev_diverged` / `commit_not_based_on_remote_tip` / `fetch_failed` / `checkout_failed` / `no_remote_tracking_ref` | `infrastructure` |
+| `local_dev_fast_forward` + `local_dev_diverged` / `commit_not_based_on_remote_tip` / `fetch_failed` / `checkout_failed` / `no_remote_tracking_ref` / `git_step_timeout` | `infrastructure` |
 | `main_checkout_lock` refusal (`lock_held`) | `infrastructure` |
 | `main_checkout_guard` verdict `fail` | `infrastructure` |
 | `push` + `timeout` / `connection_closed` / `transport` | `infrastructure` |
@@ -2464,6 +2536,34 @@ surface (`.worklog/` — `wl` comments, status and cache writes are never
 composition, so a concurrent bookkeeping write is never mistaken for build
 churn and restored).
 
+#### Refactor-revert report (SA-0MXAHB7AE002Z12X)
+
+The optional refactor step runs before the build and stays **advisory**
+(report-only): its `success` semantics are unchanged and no new abort source
+is introduced. To make a reverted change visible rather than silent, `finish`
+snapshots the session-authored change set immediately **before** the refactor
+step (`_session_change_baseline`) and compares it afterwards
+(`_detect_refactor_reverts`). The snapshot covers tracked dirty paths
+(`_tracked_dirty_paths`) plus untracked files from the change set
+(`_worktree_change_set_paths`), each fingerprinted with `_path_state_token`;
+`.worklog/` bookkeeping stays excluded.
+
+Report shape (`report["steps"]["refactor"]`, alongside the refactor step's own
+`success`/`report` payload):
+
+| Key | Meaning |
+| --- | --- |
+| `reverted_paths` | Tracked paths dirty before the refactor step and clean/`HEAD` after it (restored or reverted). |
+| `changed_paths` | Tracked paths still dirty whose content token changed (modified, not reverted). |
+| `removed_untracked` | Untracked session files the refactor step deleted. |
+
+When the commit gate would otherwise refuse `no_commit_no_signal` and the
+refactor step reverted or removed session-authored paths, those paths are
+named in `report["steps"]["commit"]["refactor_reverted_paths"]`, in the
+refusal message and in the work log refusal comment (a
+`- Refactor step reverted/removed session paths: <paths>` line), so the
+revert is never silent.
+
 #### The composed engine SHA in every verdict (SA-0MVZE164P0048306 AC4)
 
 `_composed_engine_state()` resolves, for every gitlink recorded by the tree
@@ -2896,6 +2996,71 @@ A push timeout never silently loses work:
 4. Status is reset to `open` (not abandoned).
 5. The agent or operator can push manually with the posted instruction.
 
+## Hook-free main-checkout hygiene (SA-0MX9FOYP2003I05Z)
+
+`finish`'s main-checkout git hygiene steps must never block on a worklog
+`post-checkout` / `post-merge` network sync. Incident SA-0MX90WZKU008BIRT:
+`_fast_forward_local_dev_for_push` ran `git checkout dev` in the main
+checkout; its `post-checkout` hook ran `wl sync`, which blocked in `git
+fetch` for >9 minutes and tripped `run_cmd`'s 300 s timeout. `_sync_parent_branch`
+(Step 8, `git merge --ff-only`) and the abort path's `_restore_repo_state`
+(`git checkout` / `git pull`) carried the same exposure.
+
+Contract:
+
+- **Hooks disabled at the git level.** Every main-checkout hygiene git call
+  (`_fast_forward_local_dev_for_push`'s `checkout` and both `merge --ff-only`
+  steps, `_sync_parent_branch`'s `merge --ff-only`, and `_restore_repo_state`'s
+  `checkout` / `pull`) is built with `_git_hooks_disabled_cmd(args)` —
+  `git -c core.hooksPath=/dev/null <args>` — so a hook is impossible to run,
+  even one that ignores any bypass variable.
+- **Bypass environment too.** The same calls pass
+  `env={**_HOOK_BYPASS_ENV}` (`WORKLOG_SKIP_POST_PULL=1`,
+  `WORKLOG_SKIP_POST_CHECKOUT=1`), neutralising a hook reached from a
+  non-`core.hooksPath` location.
+- **The push is explicitly excluded.** `git_push_to_dev` is unchanged: its
+  `pre-push` hook is the dev gate and must keep running.
+- **Refusal contract unchanged.** A failing checkout still returns
+  `checkout_failed`; a diverged fast-forward still returns `local_dev_diverged`
+  with its own `own_churn` attribution.
+- **Regression pin:** `skill/implement/tests/test_finish_git_step_hook_bypass.py`
+  installs unconditional hanging hooks (marker file + `exec sleep`) and proves
+  both steps finish well inside their budget, run no hook, and still
+  fast-forward local `dev`.
+
+### Timed-out hygiene step reaping (SA-0MX9FP00F005SB0F)
+
+Every main-checkout hygiene git step in `_fast_forward_local_dev_for_push`,
+`_sync_parent_branch` and `_restore_repo_state` runs through
+`_run_hygiene_git_step` → `run_cmd(..., start_new_session=True,
+reap_process_group_on_timeout=True)`. The step therefore owns its own process
+group, and on `TimeoutExpired` the wrapper calls `_kill_process_group(proc.pid)`
+plus `proc.wait()` and then waits (bounded, `_wait_for_process_group_exit`)
+until the whole group is gone **before** raising `GitStepTimeoutError`: no
+hook / `wl sync` child can survive reparented to PID 1 still holding
+`.worklog/worklog-data.jsonl.lock` (incident SA-0MX90WZKU008BIRT).
+
+The timeout is reported as a classified, actionable refusal:
+
+- `_fast_forward_local_dev_for_push` returns `method="refused"`,
+  `reason="git_step_timeout"` and a warning naming the command, timeout,
+  commit and retained worktree (classified `infrastructure` in the
+  finish-failure vocabulary).
+- `_sync_parent_branch` returns `method="skipped"`,
+  `reason="git_step_timeout"` with the same actionable warning (fail-open).
+- `_restore_repo_state` logs the reaped timeout and continues.
+- A `GitStepTimeoutError` escaping to `phase_finish` is a classified failure
+  (`report["steps"]["finish"]["reason"] = "git_step_timeout"`, message naming
+  the command, timeout, retained commit/branch/worktree) that still releases
+  the claim (`open`, empty assignee) — never the generic
+  `Unexpected error during finish` message.
+
+- **Regression pin:** `skill/implement/tests/test_finish_git_step_timeout_reap.py`
+  hangs a hygiene `git checkout` (git shim on PATH with a lock-holding child
+  in the step's process group) and proves the timed-out step leaves no
+  surviving process (none in the killed group), the store lock is released, a
+  later worklog-style mutation lands, and the refusal is classified.
+
 ## Terminal-status read-back (no-op-push guarantee) (OSL-0MVME1PI5005WU58)
 
 `implement.py finish` must never report success while the main-checkout store
@@ -2966,6 +3131,13 @@ attributable to the item (SA-0MW98UNVB0085LFA AC1):
 | clean tree, no commit | `--verification-only` **or** `verification_only` in the state file | Verification-only finalisation: no-op push, terminal write; report and completion comment say “no changes / no commit” and never name a hash |
 | clean tree, no new commit, an **attributable commit already on `origin/<parent_branch>`** whose tree carries a green tree-keyed full-suite verdict | — | **Post-rebase convergence** (`already_pushed_rebase_recovery`, WL-0MXWTSNRC000TWB6): the published commit is named in the report and completion comment, the push step short-circuits `already_pushed` (no re-push) and the item is finalised |
 | clean tree, no commit, no attributable commit | neither | **Refused**: `success: false`, `steps.commit.reason = "no_commit_no_signal"`, no push, no terminal write, no completion comment; the item is released to `open` and the retained worktree is named with the exact opt-in |
+
+**Refactor-reverted paths in the refusal (SA-0MXAHB7AE002Z12X).** When the
+refactor step reverted or removed session-authored paths and the commit gate
+would otherwise refuse `no_commit_no_signal`, the refusal message and the work
+log comment name those paths (a `- Refactor step reverted/removed session
+paths: <paths>` line) and `report["steps"]["commit"]` carries
+`refactor_reverted_paths` — see the refactor-revert report section above.
 
 **Interrupted-push re-run (SA-0MW98UNVB0085LFA).** A finish interrupted during
 its push leaves a clean worktree whose commit already exists on the branch and
@@ -4225,7 +4397,9 @@ that survives the rebuild is diagnosed as a build/resolution problem naming
 `packages/shared/dist`, never attributed to the pushed change set.
 
 The post-push fast-forward of the main checkout's local parent branch is
-**main-checkout hygiene only** (it keeps the next worktree's base up to date),
+**main-checkout hygiene only** (it keeps the next worktree's base up to date;
+its git steps run hooks-disabled — see
+[Hook-free main-checkout hygiene](#hook-free-main-checkout-hygiene-sa-0mx9foyp2003i05z)),
 never the gate subject, and may be skipped safely while the push and the
 ancestry assertion remain authoritative. Crucially (WL-0MWFKDH78002T2CR
 AC1/AC2) it runs **only after ``git push`` reports success**: advancing local
@@ -4267,8 +4441,10 @@ inside the per-repository lock where the push runs:
   and hashes, and a machine-readable `reason`: `fetch_failed`,
   `no_remote_tracking_ref`, `checkout_failed`, `local_dev_diverged` (local
   `dev` carries commits the remote does not have, or cannot fast-forward to
-  the remote tip) and `commit_not_based_on_remote_tip` (a sibling landed
-  first). A refusal never fails the finish: the post-push ancestry assertion
+  the remote tip), `commit_not_based_on_remote_tip` (a sibling landed
+  first) and `git_step_timeout` (a hygiene git step timed out; its process
+  tree was killed and reaped — see
+  [Timed-out hygiene step reaping](#timed-out-hygiene-step-reaping-sa-0mx9fp00f005sb0f)). A refusal never fails the finish: the post-push ancestry assertion
   remains authoritative, and the Step-8 parent-branch sync is a safe-skip
   backstop.
 - **Deferred after the recovery rebase (WL-0MWFKDH78002T2CR AC1).** When a
@@ -6145,7 +6321,11 @@ Guards (deterministic, in `phase_parent`):
   [stale worktree debris](#stale-worktree-debris-is-never-evidence-wl-0mwqlhdos006caih)),
   and neither is a sibling whose owning item holds a live child lock from a
   different session (a concurrent drive; MS-0MX65PZJN008S1BM — see
-  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)).
+  [concurrent drives](#concurrent-drives-in-one-checkout-ms-0mx65pzjn008s1bm)),
+  nor a sibling whose post-baseline churn proves another git session produced
+  it — a commit subject-tagged for a different work item, or an in-progress
+  rebase/merge (`_sibling_attribution_evidence`, AH-0MXSU0QKW0040NWP — see
+  [concurrent foreign-worktree churn](#concurrent-foreign-worktree-churn-is-never-evidence-ah-0mxsu0qkw0040nwp)).
   A child whose last session died before producing any work is exempt: the
   driver's recorded spawn-failure evidence
   (`<worktree>/.worklog/spawn-failure.json`) makes the foreign dirt

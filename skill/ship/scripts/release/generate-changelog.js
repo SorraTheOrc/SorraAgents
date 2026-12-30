@@ -196,30 +196,91 @@ export function enrichWithDescriptions(items) {
 // ── LLM-based player description generation ─────────────────────────────────
 
 /**
+ * Build the "already published — do not restate" instruction block inserted
+ * into changelog prompts when a prior-release digest is available
+ * (SA-0MX9HJ29X007SXE7).
+ *
+ * The block instructs the model to either differentiate restated work by
+ * focus area or state explicitly that the new change extends/builds on the
+ * earlier one. Returns `''` for a missing, non-string, or whitespace-only
+ * digest, so both prompts are unchanged in that case (no prior-work section
+ * and no `undefined` text).
+ *
+ * @param {unknown} priorReleaseDigest Bounded digest of previously published
+ *   changelog text, as returned by {@link extractPriorReleaseSummaries}.
+ * @returns {string} Instruction block, or `''` when there is nothing to add.
+ */
+/**
+ * Shared wording rules for generated changelog text, included verbatim in both
+ * the per-entry (`generatePlayerDescription`) and release-focus
+ * (`generateReleaseFocus`) prompts (SA-0MX9HJ59D007CEHO).
+ *
+ * Generated entries must lead with the area that changed and express the
+ * outcome as intent, instead of opening with an absolute outcome/status claim
+ * such as "Prevent bar from crashing", "X no longer fails" or "now always
+ * works". A single contrasting before/after example makes the framing rule
+ * concrete for the model, and holding the whole rule in one exported constant
+ * keeps the two prompts identical (no duplicated literal).
+ *
+ * @type {string}
+ */
+export const CHANGELOG_WORDING_RULES =
+  'Wording rules: name the area that changed and express the outcome as intent ' +
+  'instead of opening with an absolute outcome/status claim ' +
+  '(for example, do not start with "Prevent bar from crashing", ' +
+  '"X no longer fails" or "now always works"). ' +
+  'For example: "Prevent bar from crashing…" → ' +
+  '"Hardened foo to prevent bar from crashing when …". ' +
+  'Use UK English spelling.';
+
+function buildPriorReleaseInstructions(priorReleaseDigest) {
+  const digest = typeof priorReleaseDigest === 'string' ? priorReleaseDigest.trim() : '';
+  if (!digest) return '';
+  return (
+    'Already published — do not restate the work below:\n\n' +
+    `${digest}\n\n` +
+    'When a new entry would restate already-published work, either differentiate ' +
+    'it by focus area or state explicitly that the new change extends/builds on ' +
+    'the earlier one.'
+  );
+}
+
+/**
  * Generate a player-focused description for a work item using an LLM.
  *
  * Uses the DeepSeek API (OpenAI-compatible) if the DEEPSEEK_API_KEY
  * environment variable is set; otherwise falls back to the raw title.
  *
  * @param {{id:string, title:string, issueType:string, description:string}} item
+ * @param {{fetchFn?:Function, priorReleaseDigest?:string,
+ *   maxTokens?:number, temperature?:number}} [opts]
+ *   Optional LLM boundary/sampling overrides (used by tests) and an optional
+ *   `priorReleaseDigest` — a bounded digest of previously published changelog
+ *   text. When non-empty, the prompt carries an "Already published — do not
+ *   restate" instruction block telling the model to differentiate restated
+ *   work by focus area or to say the change extends/builds on the earlier
+ *   one. When empty/absent the prompt is unchanged.
  * @returns {Promise<string>} A player-friendly description.
  */
-export async function generatePlayerDescription(item) {
+export async function generatePlayerDescription(item, opts = {}) {
+  const priorInstructions = buildPriorReleaseInstructions(opts && opts.priorReleaseDigest);
   const prompt = `
 You are a changelog writer for a game. Convert the following work item into a short, player-friendly description.
 
 Focus on WHY this change matters to players, not technical implementation details.
 Keep it concise (under 100 characters). Do NOT include the work item ID, technical jargon, or markdown formatting.
 
+${CHANGELOG_WORDING_RULES}
+
 Title: ${escapeForPrompt(item.title)}
 Description: ${escapeForPrompt(item.description || 'No additional description.')}
 
-Player-facing description:`;
+${priorInstructions ? `${priorInstructions}\n\n` : ''}Player-facing description:`;
 
   const content = await callLlm([
     { role: 'system', content: 'You are a helpful changelog writer. Always respond with a single line — the player-friendly description. No extra text, no quotes, no ID references.' },
     { role: 'user', content: prompt.trim() },
-  ]);
+  ], opts);
 
   if (content === null) {
     // No LLM API available: fall back to the raw title (backward compatible)
@@ -353,9 +414,12 @@ export function toCategory(issueType) {
  * attention in stderr.
  *
  * @param {{id:string, title:string, issueType:string, description:string}} item
+ * @param {{fetchFn?:Function, maxTokens?:number, temperature?:number}} [opts]
+ *   Optional LLM boundary/sampling overrides forwarded to `callLlm` (used by
+ *   tests and by `categorizeItems`).
  * @returns {Promise<{type:'feature'|'bug'|'other', flagged:boolean, note:string}>}
  */
-export async function reviewClassification(item) {
+export async function reviewClassification(item, opts = {}) {
   const keywordType = toCategory(checkMiscategorization(item));
 
   const prompt = `
@@ -370,7 +434,7 @@ Respond with ONLY the word 'feature', 'bug', or 'other' — nothing else.`;
   const content = await callLlm([
     { role: 'system', content: 'You are a changelog classifier. Always respond with exactly one word: feature, bug, or other.' },
     { role: 'user', content: prompt.trim() },
-  ], { maxTokens: 10, temperature: 0.1 });
+  ], { maxTokens: 10, temperature: 0.1, ...opts });
 
   if (content === null) {
     // No LLM API available: keyword-based classification stands
@@ -434,17 +498,23 @@ async function mapWithConcurrency(items, limit, fn) {
  * used — backward-compatible behaviour.
  *
  * @param {Array} items
+ * @param {{fetchFn?:Function, priorReleaseDigest?:string}} [opts]
+ *   Optional context forwarded to `generatePlayerDescription` (and the LLM
+ *   boundary overrides to `reviewClassification`). `priorReleaseDigest` is a
+ *   bounded digest of previously published changelog text; when non-empty it
+ *   is included in every item's description prompt so entries stop restating
+ *   earlier releases.
  * @returns {Promise<{features:string[], bugFixes:string[], other:string[]}>}
  */
-export async function categorizeItems(items) {
+export async function categorizeItems(items, opts = {}) {
   const features = [];
   const bugFixes = [];
   const other = [];
 
   const parents = enrichWithDescriptions(getParentsOnly(items));
   const processed = await mapWithConcurrency(parents, 4, async (item) => {
-    const description = await generatePlayerDescription(item);
-    const review = await reviewClassification(item);
+    const description = await generatePlayerDescription(item, opts);
+    const review = await reviewClassification(item, opts);
     return { item, description, ...review };
   });
 
@@ -466,6 +536,199 @@ export async function categorizeItems(items) {
   }
 
   return { features, bugFixes, other };
+}
+
+// ── Prior-release digest extraction ────────────────────────────────────────
+
+/**
+ * Maximum number of most-recent published releases folded into the
+ * prior-release digest. Releases are read newest-first in document order, so
+ * the oldest releases beyond this cap are omitted.
+ */
+export const PRIOR_RELEASE_DIGEST_MAX_SECTIONS = 5;
+
+/**
+ * Maximum total characters of the prior-release digest (including release
+ * headings and line breaks). Entries are added whole until the next one would
+ * exceed this cap; truncation is therefore deterministic and never splits a
+ * line mid-entry.
+ */
+export const PRIOR_RELEASE_DIGEST_MAX_CHARS = 1200;
+
+/** Matches a published release heading, e.g. `## v2.2.0 (2026-12-10)`. */
+const RELEASE_HEADING_RE = /^##\s+v([^\s]+)/;
+
+/** Matches any level-2 heading (ends the current release section). */
+const ANY_H2_HEADING_RE = /^##\s+/;
+
+/** Matches the `> **Release focus:**` marker line. */
+const RELEASE_FOCUS_RE = /^\s*>\s*\*\*Release focus:\*\*\s*(.*)$/;
+
+/** Matches a bullet line (`- ` or `* `). */
+const BULLET_RE = /^\s*[-*]\s+(.*\S)\s*$/;
+
+/** Matches a trailing ` (SA-…)` work-item ID suffix on a collected entry. */
+const ID_SUFFIX_RE = /\s*\(SA-[A-Za-z0-9]+\)\s*$/;
+
+/**
+ * Strip a trailing ` (SA-…)` work-item ID suffix and surrounding whitespace.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function stripIdSuffix(text) {
+  return String(text).replace(ID_SUFFIX_RE, '').trim();
+}
+
+/**
+ * Parse published `## v<version>` sections from changelog Markdown, in
+ * document order (newest first for a `CHANGELOG.md` generated by this tool).
+ *
+ * Each section captures its `> **Release focus:**` paragraph (including any
+ * contiguous blockquote continuation lines) and its bullet lines. Text that
+ * is neither a release heading, a focus marker, nor a bullet is ignored.
+ *
+ * @param {string} markdown
+ * @returns {Array<{version:string, focus:string, bullets:string[]}>}
+ */
+function parseReleaseSections(markdown) {
+  const lines = markdown.split(/\r?\n/);
+  const sections = [];
+  let current = null;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const heading = RELEASE_HEADING_RE.exec(line);
+
+    if (heading) {
+      current = { version: heading[1], focus: '', bullets: [] };
+      sections.push(current);
+      i++;
+      continue;
+    }
+
+    if (ANY_H2_HEADING_RE.test(line)) {
+      // A non-release level-2 heading ends the current release section.
+      current = null;
+      i++;
+      continue;
+    }
+
+    if (!current) {
+      i++;
+      continue;
+    }
+
+    const focusMatch = RELEASE_FOCUS_RE.exec(line);
+    if (focusMatch) {
+      const parts = [focusMatch[1].trim()];
+      i++;
+      // Fold contiguous blockquote continuation lines into the paragraph.
+      while (i < lines.length) {
+        const next = lines[i];
+        if (!/^\s*>/.test(next) || /^\s*>\s*$/.test(next)) break;
+        parts.push(next.replace(/^\s*>\s?/, '').trim());
+        i++;
+      }
+      current.focus = parts.filter(Boolean).join(' ').trim();
+      continue;
+    }
+
+    const bullet = BULLET_RE.exec(line);
+    if (bullet) {
+      current.bullets.push(bullet[1].trim());
+    }
+    i++;
+  }
+
+  return sections;
+}
+
+/**
+ * Extract a bounded digest of previously published release text from
+ * `CHANGELOG.md` for use in the changelog generator prompts
+ * (SA-0MX9HJ1CT0091XWO).
+ *
+ * The helper is **pure**: it performs no filesystem, subprocess, network or
+ * LLM access — the caller passes the changelog Markdown it already read.
+ *
+ * Contract:
+ * - Walks published `## v<version>` sections newest-first in document order,
+ *   capped at {@link PRIOR_RELEASE_DIGEST_MAX_SECTIONS} releases.
+ * - Collects each section's `> **Release focus:**` paragraph and bullet
+ *   lines, stripping trailing ` (SA-…)` work-item ID suffixes.
+ * - A section with no focus paragraph still contributes its bullets; a
+ *   section with neither contributes nothing.
+ * - Total output is capped at {@link PRIOR_RELEASE_DIGEST_MAX_CHARS}
+ *   characters. Entries are added whole until the next would exceed the cap,
+ *   so truncation is deterministic.
+ * - Degrades to `''` for a missing (`undefined`/`null`), empty, whitespace-only
+ *   or unparseable changelog (including a non-string). The digest never
+ *   contains `undefined` or `null` interpolated from absent data.
+ *
+ * Optional `opts.maxSections` / `opts.maxChars` lower the respective bound for
+ * callers/tests; invalid or missing values fall back to the exported
+ * constants. Non-positive bounds yield `''`.
+ *
+ * @param {string} changelog Published CHANGELOG.md Markdown.
+ * @param {{maxSections?:number, maxChars?:number}} [opts]
+ * @returns {string} Bounded digest, or `''` when nothing is extractable.
+ */
+export function extractPriorReleaseSummaries(changelog, opts = {}) {
+  if (typeof changelog !== 'string') return '';
+  if (changelog.trim() === '') return '';
+
+  const options = opts || {};
+  const maxSections = Number.isFinite(options.maxSections)
+    ? Math.floor(options.maxSections)
+    : PRIOR_RELEASE_DIGEST_MAX_SECTIONS;
+  const maxChars = Number.isFinite(options.maxChars)
+    ? Math.floor(options.maxChars)
+    : PRIOR_RELEASE_DIGEST_MAX_CHARS;
+  if (maxSections <= 0 || maxChars <= 0) return '';
+
+  const sections = parseReleaseSections(changelog).slice(0, maxSections);
+  const blocks = [];
+  let truncated = false;
+
+  for (const section of sections) {
+    if (truncated) break;
+
+    const entries = [];
+    if (section.focus) {
+      const focus = stripIdSuffix(section.focus);
+      if (focus) entries.push(`Release focus: ${focus}`);
+    }
+    for (const bullet of section.bullets) {
+      const cleaned = stripIdSuffix(bullet);
+      if (cleaned) entries.push(`- ${cleaned}`);
+    }
+    if (entries.length === 0) continue;
+
+    const heading = `## v${section.version}`;
+    let blockLines = null;
+
+    for (const entry of entries) {
+      const candidateLines = blockLines === null
+        ? [heading, entry]
+        : [...blockLines, entry];
+      const candidateBlock = candidateLines.join('\n');
+      const candidateBlocks = [...blocks, candidateBlock];
+      if (candidateBlocks.join('\n\n').length <= maxChars) {
+        blockLines = candidateLines;
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+
+    if (blockLines !== null) {
+      blocks.push(blockLines.join('\n'));
+    }
+  }
+
+  return blocks.join('\n\n');
 }
 
 // ── Release focus generation ───────────────────────────────────────────────
@@ -500,8 +763,14 @@ function clampSentences(text, max = RELEASE_FOCUS_MAX_SENTENCES) {
  * (focus AC3).
  *
  * @param {{features:string[], bugFixes:string[], other:string[]}} categorized
- * @param {{fetchFn?:Function, maxTokens?:number, temperature?:number}} [opts]
- *   Injectable LLM boundary and sampling overrides (used by unit tests).
+ * @param {{fetchFn?:Function, maxTokens?:number, temperature?:number,
+ *   priorReleaseDigest?:string}} [opts]
+ *   Injectable LLM boundary and sampling overrides (used by unit tests), plus
+ *   an optional `priorReleaseDigest` — a bounded digest of previously published
+ *   changelog text. When non-empty, the prompt carries an "Already published —
+ *   do not restate" instruction block telling the model to differentiate
+ *   restated work by focus area or to say the change extends/builds on the
+ *   earlier one. When empty/absent the prompt is unchanged.
  * @returns {Promise<string|null>}
  */
 export async function generateReleaseFocus(categorized, opts = {}) {
@@ -513,6 +782,7 @@ export async function generateReleaseFocus(categorized, opts = {}) {
 
   if (entries.length === 0) return null;
 
+  const priorInstructions = buildPriorReleaseInstructions(opts && opts.priorReleaseDigest);
   const content = await callLlm([
     {
       role: 'system',
@@ -523,6 +793,8 @@ export async function generateReleaseFocus(categorized, opts = {}) {
     {
       role: 'user',
       content: `Release notes:\n${entries.map((e) => `- ${e}`).join('\n')}\n\n` +
+        `${CHANGELOG_WORDING_RULES}\n\n` +
+        (priorInstructions ? `${priorInstructions}\n\n` : '') +
         'Release focus (1-3 sentences):',
     },
   ], { maxTokens: 200, temperature: 0.3, ...opts });
@@ -613,11 +885,16 @@ function getTodaysDate() {
  * If it exists, the new section is inserted after the first heading block.
  *
  * @param {string} newSection  Markdown section to prepend
+ * @param {string} [preloadedContent] Existing CHANGELOG.md text already read
+ *   by `main()` (so a run reads the file only once). When omitted the file is
+ *   read here, preserving the historical behaviour.
  */
-function updateChangelog(newSection) {
+function updateChangelog(newSection, preloadedContent = undefined) {
   let existingContent = '';
 
-  if (existsSync(CHANGELOG_PATH)) {
+  if (preloadedContent !== undefined) {
+    existingContent = preloadedContent;
+  } else if (existsSync(CHANGELOG_PATH)) {
     existingContent = readFileSync(CHANGELOG_PATH, 'utf-8');
   }
 
@@ -642,6 +919,43 @@ function updateChangelog(newSection) {
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────
+
+/**
+ * Read CHANGELOG.md once for digest extraction, degrading to an empty digest
+ * when the file is missing or unreadable — a digest is advisory and must
+ * never fail the release. The `readable` flag distinguishes a missing file
+ * (safe to create) from an unreadable one (must not be overwritten, or the
+ * previous releases would be lost).
+ *
+ * @returns {{text:string, readable:boolean}} Existing changelog Markdown and
+ *   whether the file could be read (or is absent and safe to create).
+ */
+function readChangelogForDigest() {
+  try {
+    if (!existsSync(CHANGELOG_PATH)) return { text: '', readable: true };
+    return { text: readFileSync(CHANGELOG_PATH, 'utf-8'), readable: true };
+  } catch (err) {
+    console.error(
+      `Warning: could not read CHANGELOG.md for prior-release digest: ${describeExecError(err)}`,
+    );
+    return { text: '', readable: false };
+  }
+}
+
+/**
+ * Count the digest entries (non-heading lines) in a prior-release digest, for
+ * the release-traceability log line.
+ *
+ * @param {string} digest
+ * @returns {number}
+ */
+function countDigestEntries(digest) {
+  if (!digest) return 0;
+  return digest
+    .split('\n')
+    .filter((line) => line.trim() !== '' && !/^##\s/.test(line))
+    .length;
+}
 
 function printUsage() {
   console.error(`
@@ -683,14 +997,27 @@ async function main() {
   const parentItems = getParentsOnly(allItems);
   console.error(`Of those, ${parentItems.length} parent item(s) will appear in the changelog`);
 
-  const categorized = await categorizeItems(parentItems);
+  // Read CHANGELOG.md once per run: derive the bounded prior-release digest
+  // used by both generators and reuse the same text when prepending the new
+  // section. Missing/unreadable/empty degrades to an empty digest (no
+  // prior-work prompt section).
+  const changelogSource = readChangelogForDigest();
+  const existingChangelog = changelogSource.text;
+  const priorReleaseDigest = extractPriorReleaseSummaries(existingChangelog);
+  const digestEntries = countDigestEntries(priorReleaseDigest);
+  console.error(
+    `Prior-release digest: ${digestEntries} entr` +
+    `${digestEntries === 1 ? 'y' : 'ies'}, ${priorReleaseDigest.length} characters`,
+  );
+
+  const categorized = await categorizeItems(parentItems, { priorReleaseDigest });
   console.error(
     `Categorised: ${categorized.features.length} feature(s), ` +
     `${categorized.bugFixes.length} bug fix(es), ` +
     `${categorized.other.length} other`,
   );
 
-  const focus = await generateReleaseFocus(categorized);
+  const focus = await generateReleaseFocus(categorized, { priorReleaseDigest });
   if (focus) {
     console.error(`Release focus: ${focus}`);
   } else {
@@ -704,10 +1031,15 @@ async function main() {
     console.error(`CTA resolved: ${cta}`);
   }
 
-  const newSection = generateReleaseSection(version, date, categorized, focus, cta);
-  updateChangelog(newSection);
-
-  console.error(`CHANGELOG.md updated at ${CHANGELOG_PATH}`);
+  if (changelogSource.readable) {
+    const newSection = generateReleaseSection(version, date, categorized, focus, cta);
+    updateChangelog(newSection, existingChangelog);
+    console.error(`CHANGELOG.md updated at ${CHANGELOG_PATH}`);
+  } else {
+    console.error(
+      'Warning: CHANGELOG.md not updated because the existing file is unreadable.',
+    );
+  }
 }
 
 // Allow both ESM import and direct CLI execution

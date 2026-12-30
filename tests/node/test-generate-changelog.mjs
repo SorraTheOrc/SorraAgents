@@ -26,7 +26,10 @@ import {
   generatePlayerDescription,
   reviewClassification,
   categorizeItems,
+  generateReleaseFocus,
+  CHANGELOG_WORDING_RULES,
 } from '../../skill/ship/scripts/release/generate-changelog.js';
+import { createLlmPromptStub } from '../helpers/llm-prompt-stub.mjs';
 
 // ── Load script functions by importing the module ──────────────────────────
 
@@ -495,6 +498,134 @@ asyncTest('categorizeItems lazily fetches descriptions for skinny parent items (
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+console.log('\nprior-release digest — both prompts carry the do-not-restate block (SA-0MX9HJ29X007SXE7)\n');
+
+const PRIOR_DIGEST_SAMPLE = '## v2.2.0\nRelease focus: Faster releases.\n- Release notes explain player impact.';
+const PRIOR_DIGEST_MARKER = 'Already published — do not restate';
+
+// Explicit `apiKey` (not the env var) keeps these stub tests independent of
+// the concurrent env-mutating asyncTests in this script.
+const STUB_API_KEY = 'test-key';
+
+function userPromptOf(call) {
+  return call.messages.find((m) => m.role === 'user').content;
+}
+
+asyncTest('generatePlayerDescription carries the digest block when supplied', async () => {
+  const { fetchFn, calls } = createLlmPromptStub('Play co-op with friends.');
+  const desc = await generatePlayerDescription(
+      { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Play with friends' },
+      { fetchFn, apiKey: STUB_API_KEY, priorReleaseDigest: PRIOR_DIGEST_SAMPLE },
+    );
+  assert.equal(desc, 'Play co-op with friends.');
+  const prompt = userPromptOf(calls[0]);
+  assert.ok(prompt.includes(PRIOR_DIGEST_MARKER), 'already-published block present');
+  assert.ok(prompt.includes(PRIOR_DIGEST_SAMPLE), 'digest text present');
+  assert.match(prompt, /differentiate it by focus area/i);
+  assert.match(prompt, /extends\/builds on the earlier one/i);
+});
+
+asyncTest('generatePlayerDescription omits the digest block when the digest is empty', async () => {
+  const { fetchFn, calls } = createLlmPromptStub('Play co-op with friends.');
+  await generatePlayerDescription(
+      { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Play with friends' },
+      { fetchFn, apiKey: STUB_API_KEY, priorReleaseDigest: '' },
+    );
+  const prompt = userPromptOf(calls[0]);
+  assert.ok(!prompt.includes(PRIOR_DIGEST_MARKER), 'no prior-work section');
+  assert.ok(!prompt.includes('undefined'), 'no undefined text');
+});
+
+asyncTest('generateReleaseFocus carries the digest block when supplied and omits it when empty', async () => {
+  const categorized = {
+      features: ['- Add co-op mode (SA-1)'],
+      bugFixes: ['- Fix login crash (SA-2)'],
+      other: ['- Update dependencies (SA-3)'],
+    };
+  const withDigest = createLlmPromptStub('Co-op mode lands.');
+  await generateReleaseFocus(categorized, {
+      fetchFn: withDigest.fetchFn,
+      apiKey: STUB_API_KEY,
+      priorReleaseDigest: PRIOR_DIGEST_SAMPLE,
+    });
+  const prompt = userPromptOf(withDigest.calls[0]);
+  assert.ok(prompt.includes(PRIOR_DIGEST_MARKER), 'already-published block present');
+  assert.ok(prompt.includes(PRIOR_DIGEST_SAMPLE), 'digest text present');
+
+  const emptyDigest = createLlmPromptStub('Co-op mode lands.');
+  await generateReleaseFocus(categorized, {
+      fetchFn: emptyDigest.fetchFn,
+      apiKey: STUB_API_KEY,
+      priorReleaseDigest: '   ',
+    });
+  const emptyPrompt = userPromptOf(emptyDigest.calls[0]);
+  assert.ok(!emptyPrompt.includes(PRIOR_DIGEST_MARKER), 'no prior-work section');
+  assert.ok(!emptyPrompt.includes('undefined'), 'no undefined text');
+});
+
+asyncTest('categorizeItems forwards the digest to every description prompt', async () => {
+  const { fetchFn, calls } = createLlmPromptStub('Player-facing line.');
+    await categorizeItems(
+      [
+        { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Play with friends', parentId: null },
+        { id: 'SA-P2', title: 'Fix login crash', issueType: 'bug', description: 'Stop the crash', parentId: null },
+      ],
+      { fetchFn, apiKey: STUB_API_KEY, priorReleaseDigest: PRIOR_DIGEST_SAMPLE },
+    );
+  const descriptionPrompts = calls
+    .filter((c) => c.messages.some((m) => m.role === 'system' && /changelog writer/i.test(m.content)))
+    .map(userPromptOf);
+  assert.equal(descriptionPrompts.length, 2, 'one description prompt per item');
+  for (const prompt of descriptionPrompts) {
+    assert.ok(prompt.includes(PRIOR_DIGEST_MARKER), 'digest block forwarded');
+    assert.ok(prompt.includes(PRIOR_DIGEST_SAMPLE), 'digest text forwarded');
+    }
+});
+
+asyncTest('no-LLM fallbacks are unchanged even when a digest is supplied', async () => {
+  await withoutApiKey(async () => {
+    const desc = await generatePlayerDescription(
+      { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Implement co-op support' },
+      { priorReleaseDigest: PRIOR_DIGEST_SAMPLE },
+    );
+    assert.equal(desc, 'Add co-op mode', 'raw title fallback unchanged');
+    const focus = await generateReleaseFocus(
+      { features: ['- Add co-op mode (SA-1)'], bugFixes: [], other: [] },
+      { priorReleaseDigest: PRIOR_DIGEST_SAMPLE },
+    );
+    assert.equal(focus, null, 'focus omitted without an LLM');
+  });
+});
+
+
+console.log('\nshared changelog wording rules (SA-0MX9HJ59D007CEHO)\n');
+
+const WORDING_EXAMPLE_PAIR =
+  '"Prevent bar from crashing…" → "Hardened foo to prevent bar from crashing when …"';
+
+asyncTest('both prompts carry the shared wording rules and contrasting example', async () => {
+  const item = { id: 'SA-P1', title: 'Add co-op mode', issueType: 'feature', description: 'Play with friends' };
+  const categorized = {
+    features: ['- Add co-op mode (SA-1)'],
+    bugFixes: [],
+    other: [],
+  };
+
+  const description = createLlmPromptStub('Play co-op with friends.');
+  await generatePlayerDescription(item, { fetchFn: description.fetchFn, apiKey: STUB_API_KEY });
+  const descriptionPrompt = userPromptOf(description.calls[0]);
+  assert.ok(descriptionPrompt.includes(CHANGELOG_WORDING_RULES), 'description prompt carries rule');
+  assert.ok(descriptionPrompt.includes(WORDING_EXAMPLE_PAIR), 'description prompt carries example');
+  assert.ok(descriptionPrompt.includes('under 100 characters'), 'length cap preserved');
+  assert.ok(descriptionPrompt.includes('Do NOT include the work item ID'), 'no work-item IDs preserved');
+
+  const focus = createLlmPromptStub('Co-op mode lands.');
+  await generateReleaseFocus(categorized, { fetchFn: focus.fetchFn, apiKey: STUB_API_KEY });
+  const focusPrompt = userPromptOf(focus.calls[0]);
+  assert.ok(focusPrompt.includes(CHANGELOG_WORDING_RULES), 'focus prompt carries rule');
+  assert.ok(focusPrompt.includes(WORDING_EXAMPLE_PAIR), 'focus prompt carries example');
 });
 
 console.log('\n--- All generate-changelog logic tests complete ---\n');

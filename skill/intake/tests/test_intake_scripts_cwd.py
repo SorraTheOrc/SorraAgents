@@ -206,15 +206,21 @@ class TestIntakeCwdIndependence:
                 return_value=[],
             ),
         ):
-            m.side_effect = [
-                subprocess.CompletedProcess(
+            def _wl_side_effect(cmd, *args, **kwargs):
+                # ``wl show`` reads the current description (marker
+                # preservation, SA-0MWLLKJ9K002P09V); an empty item means
+                # "no markers", so the draft is applied as-is and the
+                # description update below fails with "bad draft".
+                if "show" in cmd or "--description-file" not in cmd:
+                    return _ok_proc(["wl"])
+                return subprocess.CompletedProcess(
                     ["wl"],
                     1,
                     stdout=json.dumps({"success": False, "error": "bad draft"}),
                     stderr="",
-                ),
-                _ok_proc(["wl"]),  # reset
-            ]
+                )
+
+            m.side_effect = _wl_side_effect
             with pytest.raises(RuntimeError, match="bad draft"):
                 intake.cmd_finish("TEST-123", description_file="/tmp/draft.md")
             cmds = [c.args[0] for c in m.call_args_list]

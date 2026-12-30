@@ -375,6 +375,31 @@ await sendReleaseNotification({ version, prUrl, projectRoot }, { preRunTags });
 
 **Script:** `scripts/discord-notify.js`
 
+### Changelog de-duplication and wording rules (SA-0MX915UAR004CLL5)
+
+`release/generate-changelog.js` produces the `> **Release focus:** …` marker
+and the per-item changelog entries. Both LLM prompts receive:
+
+- a **bounded prior-release digest** derived from the published
+  `## v<version>` sections of `CHANGELOG.md` — most-recent-first, capped at 5
+  releases (`PRIOR_RELEASE_DIGEST_MAX_SECTIONS`) and 1 200 total characters
+  (`PRIOR_RELEASE_DIGEST_MAX_CHARS`) — collecting each section's
+  `> **Release focus:**` paragraph and bullet entries with trailing ` (SA-…)`
+  work-item ID suffixes stripped. A section with no focus still contributes
+  its bullets; a missing, unreadable, empty or unparseable changelog degrades
+  to an empty digest, leaving the prompts unchanged; and
+- the shared **wording rule** (`CHANGELOG_WORDING_RULES`): name the area that
+  changed and express the outcome as intent instead of an absolute
+  outcome/status claim — `"Prevent bar from crashing…"` → `"Hardened foo to
+  prevent bar from crashing when …"` — in UK English.
+
+A non-empty digest adds the "Already published — do not restate the work
+below:" instruction block, telling the model to differentiate restated work by
+focus area or state that the change extends/builds on the earlier one. The
+whole path is non-blocking: no changelog, an empty digest or an LLM failure
+degrades to the previous behaviour and never fails a release. See the
+[full prior-release digest contract](../../../../docs/dev/ship-skill-reference.md#changelog-de-duplication-and-wording-rules-sa-0mx915uar004cll5).
+
 ## API — `discord-notify.js`
 
 ### `sendReleaseNotification(release, options)`
@@ -596,6 +621,7 @@ Verifying the full suite before promotion uses the test skill's cached runner
 | `check-worklog-refs.js` | Validate worklog references (JS gate used by `run-release.js`) |
 | `release/worklog-ref-gate.sh` | Shell worklog-ref gate used by `release/merge-dev-to-main.sh`; applies the identical content rule (see below) |
 | `discord-notify.js` | Post-release Discord notification |
+| `release/generate-changelog.js` | Lightweight CHANGELOG.md generator: LLM player descriptions, the `> **Release focus:**` marker, prior-release digest and wording rules |
 | `remediate-spurious-closes.js` | Idempotent close-comment remediation |
 | `timing.js` | Timer / timing utilities |
 

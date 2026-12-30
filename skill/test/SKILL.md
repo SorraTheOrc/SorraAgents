@@ -198,6 +198,18 @@ Both use `TEST_LOCK_TIMEOUT` (600 s) as their bounded wait. Results report
 `elapsed_seconds` (execution), so a queue-delayed run is never mistaken for a
 slow suite. Ceilings: [docs/dev/test-ceiling-validation.json](../../docs/dev/test-ceiling-validation.json).
 
+**CPU availability gate.** Before a slot is acquired, an actual execution
+waits until host CPU usage drops below `TEST_CPU_THRESHOLD` (default 80%), so
+a queued run never holds a slot while idle-waiting and a herd of concurrent
+agents cannot saturate the host (SA-0MXIV59PR008683O). The wait is bounded by
+`TEST_CPU_WAIT_TIMEOUT` (default 1800 s) and fails with a clear
+`test cpu wait timed out:` notice on expiry — a permanently-busy host is
+reported, never waited on forever. While waiting, a heartbeat line
+`Waiting for CPU availability to run tests (x minutes)` is emitted every
+60 s. Cache hits bypass the gate, exactly like the semaphore. Shared helper:
+[`wait_for_cpu.py`](../shared/wait_for_cpu.py) (injectable sampler; a broken
+sampler fails open rather than blocking runs).
+
 Query a cached run without executing:
 
 ```bash
