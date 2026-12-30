@@ -21,10 +21,17 @@ Coverage:
   pushed tree carries a green tree-keyed full-suite verdict finalises
   (``completed``/``in_review``) as ``already_pushed_rebase_recovery`` without
   re-pushing.
-- ``test_already_pushed_commit_without_green_verdict_still_refuses`` — AC1
-  (fail-closed): the same shape **without** a green tree-keyed entry still
-  refuses ``no_commit_no_signal`` — convergence is evidence-gated, never a
-  blanket "it is on dev so it must be fine".
+- ``test_already_pushed_commit_missing_verdict_converges_with_notice`` —
+  SA-0MXT6B09B004PNSH AC1: the same shape with **no** tree-keyed entry
+  converges with a recorded missing-verdict notice (the dev-push gate ran when
+  the commit landed; audit re-verifies, F3).
+- ``test_already_pushed_commit_red_tree_verdict_still_refuses`` —
+  SA-0MXT6B09B004PNSH AC3 (fail-closed): a **red** tree-keyed verdict for the
+  commit's exact tree still refuses ``no_commit_no_signal``.
+- ``test_verdict_keyed_on_another_tree_does_not_count_green`` /
+  ``test_change_set_entry_does_not_count_as_tree_verdict`` — AC4 (fail-closed
+  evidence): an entry keyed on another tree or a change-set mirror never
+  counts as the commit tree's green verdict.
 - ``test_worktree_without_any_attributable_commit_still_refuses`` — AC2: a
   clean worktree with no attributable commit anywhere (ahead of *or* on
   ``origin/dev``) still refuses ``no_commit_no_signal``; an ambient commit on
@@ -171,6 +178,26 @@ def _seed_green_tree_verdict(main: Path, commit: str, monkeypatch) -> str:
         stdout="1 passed\n",
         stderr="",
         exit_code=0,
+        scope="full",
+        fingerprint_kind=test_cache.FINGERPRINT_KIND_TREE,
+    )
+    monkeypatch.setattr(
+        implement, "_resolve_full_suite_commands", lambda cwd: [command]
+    )
+    return tree
+
+
+def _seed_red_tree_verdict(main: Path, commit: str, monkeypatch) -> str:
+    """Record a red tree-keyed full-suite verdict for *commit*'s tree."""
+    tree = _git(main, "rev-parse", f"{commit}^{{tree}}").strip()
+    command = implement.PYTEST_CMD
+    test_cache.store(
+        command,
+        tree,
+        cwd=str(main),
+        stdout="1 failed\n",
+        stderr="",
+        exit_code=1,
         scope="full",
         fingerprint_kind=test_cache.FINGERPRINT_KIND_TREE,
     )
@@ -414,6 +441,9 @@ def test_already_pushed_item_commit_converges_when_tree_green(
     assert commit_step["attributed"] == "already_pushed_rebase_recovery"
     assert commit_step["hash"] == full
     assert commit_step["green_tree_verdict"] is True
+    assert commit_step["tree_verdict"] == "green"
+    assert commit_step["missing_verdict_notice"] == ""
+    assert implement._pushed_tree_verdict_state(str(main), full) == "green"
 
     # The commit was already published: no re-push, and the push step records
     # the remote-verified already_pushed outcome.
@@ -505,19 +535,21 @@ def test_already_pushed_commit_behind_dev_tip_converges(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# AC1 (fail-closed) — no green tree-keyed verdict: still refused
+# AC1 — missing tree-keyed verdict converges with a recorded notice
 # ---------------------------------------------------------------------------
 
 
-def test_already_pushed_commit_without_green_verdict_still_refuses(
+def test_already_pushed_commit_missing_verdict_converges_with_notice(
     tmp_path, monkeypatch
 ):
-    """AC1: convergence is evidence-gated on a green tree-keyed verdict.
+    """SA-0MXT6B09B004PNSH AC1: a *missing* tree-keyed verdict converges.
 
     The item commit is published on ``origin/dev`` but its tree has **no**
-    green tree-keyed full-suite entry (the documented recovery has not run
-    yet): the run must still refuse ``no_commit_no_signal`` rather than
-    finalise unverified work.
+    tree-keyed full-suite cache entry (the post-push verification could not
+    find one): a plain ``finish`` re-run must converge as
+    ``already_pushed_rebase_recovery`` naming the commit, record the
+    missing-verdict notice in the commit step, the report and the completion
+    comment, skip the re-push and write the terminal transition.
     """
     main, worktree, full = _sandbox(tmp_path, item_commit=True)
     # Resolve the deterministic suite command but seed no cache entry.
@@ -526,7 +558,70 @@ def test_already_pushed_commit_without_green_verdict_still_refuses(
         "_resolve_full_suite_commands",
         lambda cwd: [implement.PYTEST_CMD],
     )
+    assert implement._pushed_tree_verdict_state(str(main), full) == "missing"
     assert implement._pushed_tree_green_verdict_present(str(main), full) is False
+
+    with _finish_harness(worktree, main) as harness:
+        report = harness.run()
+
+    assert report["success"] is True, report["message"]
+
+    commit_step = report["steps"]["commit"]
+    assert commit_step["created"] is False, "the recovery must not create a commit"
+    assert commit_step["attributed"] == "already_pushed_rebase_recovery"
+    assert commit_step["hash"] == full
+    assert commit_step["tree_verdict"] == "missing"
+    assert commit_step["green_tree_verdict"] is False
+    notice = commit_step["missing_verdict_notice"]
+    assert notice, commit_step
+    assert full in notice
+    assert any(notice in notice_text for notice_text in commit_step.get("notices", []))
+
+    # Already published: no re-push, the push step records already_pushed.
+    harness.push.assert_not_called()
+    assert report["steps"]["push"]["outcome"] == "already_pushed"
+
+    # The notice is carried by the completion comment and the terminal
+    # transition is written and read back.
+    completion = _with_prefix(
+        harness.comments, implement.COMPLETION_COMMENT_MARKER
+    )
+    assert len(completion) == 1, completion
+    assert full in completion[0]
+    assert "Missing tree-keyed full-suite verdict" in completion[0]
+    assert any(
+        kwargs.get("status") == "completed"
+        and kwargs.get("stage") == "in_review"
+        for _args, kwargs in harness.updates
+    )
+    assert report["steps"]["status_readback"]["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# AC1 (fail-closed) — a red tree-keyed verdict still refuses
+# ---------------------------------------------------------------------------
+
+
+def test_already_pushed_commit_red_tree_verdict_still_refuses(
+    tmp_path, monkeypatch
+):
+    """SA-0MXT6B09B004PNSH AC3: a *red* tree-keyed verdict still refuses.
+
+    The item commit is published on ``origin/dev`` and its exact tree carries
+    a red tree-keyed full-suite verdict: a known-red tree is never finalised —
+    no terminal write, no completion comment, no re-push, and the ordinary
+    ``no_commit_no_signal`` refusal applies.
+    """
+    main, worktree, full = _sandbox(tmp_path, item_commit=True)
+    tree = _seed_red_tree_verdict(main, full, monkeypatch)
+    assert tree == _git(main, "rev-parse", f"{full}^{{tree}}").strip()
+    assert implement._pushed_tree_verdict_state(str(main), full) == "red"
+    assert (
+        implement._already_pushed_commit_convergence(
+            str(main), str(worktree), _ITEM_ID, "dev"
+        )
+        is None
+    )
 
     with _finish_harness(worktree, main) as harness:
         report = harness.run()
@@ -540,6 +635,88 @@ def test_already_pushed_commit_without_green_verdict_still_refuses(
     assert not any(
         kwargs.get("status") == "completed" for _args, kwargs in harness.updates
     )
+
+
+# ---------------------------------------------------------------------------
+# AC4 (fail-closed evidence) — other-tree and change-set entries never count
+# ---------------------------------------------------------------------------
+
+
+def test_verdict_keyed_on_another_tree_does_not_count_green(
+    tmp_path, monkeypatch
+):
+    """SA-0MXT6B09B004PNSH AC4: a green verdict for a *different* tree is a miss.
+
+    A green tree-keyed verdict seeded for the base commit's tree (not the
+    item commit's tree) must not be treated as the published commit's green
+    proof: the state is ``missing`` (converges with the notice), never green.
+    """
+    main, worktree, full = _sandbox(tmp_path, item_commit=True)
+    base = _git(main, "rev-parse", "dev~1").strip()
+    base_tree = _git(main, "rev-parse", f"{base}^{{tree}}").strip()
+    item_tree = _git(main, "rev-parse", f"{full}^{{tree}}").strip()
+    assert base_tree != item_tree
+    command = implement.PYTEST_CMD
+    test_cache.store(
+        command,
+        base_tree,
+        cwd=str(main),
+        stdout="1 passed\n",
+        stderr="",
+        exit_code=0,
+        scope="full",
+        fingerprint_kind=test_cache.FINGERPRINT_KIND_TREE,
+    )
+    monkeypatch.setattr(
+        implement, "_resolve_full_suite_commands", lambda cwd: [command]
+    )
+
+    assert implement._pushed_tree_verdict_state(str(main), full) == "missing"
+    assert implement._pushed_tree_green_verdict_present(str(main), full) is False
+
+    convergence = implement._already_pushed_commit_convergence(
+        str(main), str(worktree), _ITEM_ID, "dev"
+    )
+    assert convergence is not None, convergence
+    assert convergence["tree_verdict"] == "missing"
+    assert convergence["missing_verdict_notice"]
+
+
+def test_change_set_entry_does_not_count_as_tree_verdict(
+    tmp_path, monkeypatch
+):
+    """SA-0MXT6B09B004PNSH AC4: a change-set mirror never counts as the tree key.
+
+    A green full-suite entry stored under the *change-set* fingerprint kind
+    (even keyed on the commit's tree value) is not a direct tree-keyed
+    full-suite verdict: the state stays ``missing`` (converges with notice).
+    """
+    main, worktree, full = _sandbox(tmp_path, item_commit=True)
+    tree = _git(main, "rev-parse", f"{full}^{{tree}}").strip()
+    command = implement.PYTEST_CMD
+    test_cache.store(
+        command,
+        tree,
+        cwd=str(main),
+        stdout="1 passed\n",
+        stderr="",
+        exit_code=0,
+        scope="full",
+        fingerprint_kind=test_cache.FINGERPRINT_KIND_CHANGE_SET,
+    )
+    monkeypatch.setattr(
+        implement, "_resolve_full_suite_commands", lambda cwd: [command]
+    )
+
+    assert implement._pushed_tree_verdict_state(str(main), full) == "missing"
+    assert implement._pushed_tree_green_verdict_present(str(main), full) is False
+
+    convergence = implement._already_pushed_commit_convergence(
+        str(main), str(worktree), _ITEM_ID, "dev"
+    )
+    assert convergence is not None, convergence
+    assert convergence["tree_verdict"] == "missing"
+    assert convergence["missing_verdict_notice"]
 
 
 # ---------------------------------------------------------------------------

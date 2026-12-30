@@ -3129,7 +3129,7 @@ attributable to the item (SA-0MW98UNVB0085LFA AC1):
 | a commit was created | — | Fast-forward, push, ancestry assertions, terminal write (unchanged) |
 | clean tree, no new commit, an **attributable commit ahead of `origin/<parent_branch>`** | — | **Prior-run attribution**: the existing commit is named in the report, the completion comment and the retained-state interruption record, then fast-forwarded, pushed and finalised exactly like a fresh commit |
 | clean tree, no commit | `--verification-only` **or** `verification_only` in the state file | Verification-only finalisation: no-op push, terminal write; report and completion comment say “no changes / no commit” and never name a hash |
-| clean tree, no new commit, an **attributable commit already on `origin/<parent_branch>`** whose tree carries a green tree-keyed full-suite verdict | — | **Post-rebase convergence** (`already_pushed_rebase_recovery`, WL-0MXWTSNRC000TWB6): the published commit is named in the report and completion comment, the push step short-circuits `already_pushed` (no re-push) and the item is finalised |
+| clean tree, no new commit, an **attributable commit already on `origin/<parent_branch>`** whose tree does not carry a red tree-keyed full-suite verdict | — | **Post-rebase convergence** (`already_pushed_rebase_recovery`, WL-0MXWTSNRC000TWB6 / SA-0MXT6B09B004PNSH): the published commit is named in the report and completion comment, the push step short-circuits `already_pushed` (no re-push) and the item is finalised. A green tree-keyed verdict converges silently; a **missing** verdict converges with a recorded notice; a **red** verdict still refuses `no_commit_no_signal` |
 | clean tree, no commit, no attributable commit | neither | **Refused**: `success: false`, `steps.commit.reason = "no_commit_no_signal"`, no push, no terminal write, no completion comment; the item is released to `open` and the retained worktree is named with the exact opt-in |
 
 **Refactor-reverted paths in the refusal (SA-0MXAHB7AE002Z12X).** When the
@@ -3153,28 +3153,38 @@ refused (`no_commit_no_signal`). The refusal wording states that no commit is
 attributable to the item — it never falsely claims “nothing was committed or
 pushed”.
 
-**Already-pushed re-run (WL-0MXWTSNRC000TWB6).** When a dev-push is rejected as
-non-fast-forward, `finish` rebases and retries; the post-push verification is
-keyed on the pushed commit's tree, so a rebased tree has no cached verdict and
-the run refuses `push_landed_but_unverified` while the commit stays on
-`origin/dev`. Once the pushed tree has a green tree-keyed full-suite cache
-entry (`run_tests.py --scope full --type full --gate-commit <sha>`), re-running
-`finish` converges instead of refusing `no_commit_no_signal`: the commit is no
-longer *ahead* of `origin/<parent_branch>`, so
-`_already_pushed_commit_convergence` finds the newest commit reachable from
-`HEAD` whose message references the item, remote-verifies it as an ancestor of
-`origin/<parent_branch>` and requires a **green tree-keyed** full-suite verdict
-for its tree (`_pushed_tree_green_verdict_present`). The lookup is over the
-worktree's branch history, so the attributable commit may be the tip of
-`origin/<parent_branch>` **or an ancestor behind a tip that has since
-advanced** — both converge as `already_pushed` naming the commit hash. It is
-evidence-gated: a published commit with no green tree-keyed entry still
-refuses, and a worktree with no attributable commit anywhere is still refused.
+**Already-pushed re-run (WL-0MXWTSNRC000TWB6, SA-0MXT6B09B004PNSH).** When a
+dev-push is rejected as non-fast-forward, `finish` rebases and retries; the
+post-push verification is keyed on the pushed commit's tree, so a rebased tree
+has no cached verdict and the run refuses `push_landed_but_unverified` while
+the commit stays on `origin/dev`. Re-running `finish` converges instead of
+refusing `no_commit_no_signal`: the commit is no longer *ahead* of
+`origin/<parent_branch>`, so `_already_pushed_commit_convergence` finds the
+newest commit reachable from `HEAD` whose message references the item,
+remote-verifies it as an ancestor of `origin/<parent_branch>` and classifies
+the **tree-keyed** full-suite cache evidence for its tree
+(`_pushed_tree_verdict_state`: `green` / `missing` / `red`). The lookup is
+over the worktree's branch history, so the attributable commit may be the tip
+of `origin/<parent_branch>` **or an ancestor behind a tip that has since
+advanced** — both converge as `already_pushed` naming the commit hash.
+
+The rule is one consistent rule (also stated under *The commit already landed*
+below): a **green** tree-keyed full-suite verdict converges silently; a
+**missing** verdict converges with a recorded notice (the dev-push gate ran
+when the commit landed; the audit re-verifies, F3); a **red** verdict for the
+commit's exact tree still refuses `no_commit_no_signal` (no terminal write, no
+re-push) so a known-red tree is never finalised. The load-bearing bounds are
+fail-closed: the commit must be remote-verified as an ancestor of
+`origin/<parent_branch>` **and** its message must reference this item, and the
+verdict lookup is keyed on the commit's exact tree with
+`fingerprint_kind="tree"` (a change-set mirror or another tree's entry never
+counts). A worktree with no attributable commit anywhere is still refused.
 
 Regression pin: `skill/implement/tests/test_finish_already_pushed_convergence.py`
-covers the tip-of-origin case and the behind-the-tip case (dev advanced past
-the item's published commit), the missing-verdict refusal and the work-less
-refusal.
+covers the tip-of-origin case, the behind-the-tip case (dev advanced past the
+item's published commit), missing-verdict convergence with its recorded
+notice, the red-verdict refusal, the not-landed / foreign-item / other-tree
+refusals and the work-less refusal.
 
 `start <id> --verification-only` records the flag in
 `.implement_state.json` (the single source of truth `drive` also reads);
@@ -6879,11 +6889,14 @@ remote-verified (fetch first — never a stale remote-tracking ref) to already
 be an ancestor of `origin/dev`, `finish` treats the push as satisfied, skips
 the re-push and proceeds straight to the terminal transition — so an item
 whose commit landed in an earlier run is completed by a plain re-run, and a
-transport failure can never take a landed item back to `open`. If the
-read-only full-suite cache cannot prove a green verdict for that already-landed
-tree, the run proceeds with a recorded notice (the dev-push gate ran when the
-commit landed; the audit re-verifies, F3); a *red* cached verdict still
-refuses (`push_landed_but_unverified`).
+transport failure can never take a landed item back to `open`. The tree-keyed
+full-suite cache evidence for that already-landed tree is classified green /
+missing / red (see *Already-pushed re-run* above): a green verdict converges
+silently, a missing verdict converges with a recorded notice in the commit
+step, the report and the completion comment (the dev-push gate ran when the
+commit landed; the audit re-verifies, F3), and a *red* cached verdict for the
+commit's exact tree still refuses (`push_landed_but_unverified` /
+`no_commit_no_signal`, no terminal write, no re-push).
 
 **Ancestry assertion refused.** The worktree and the feature branch are
 **retained**, the work item stays `open` (never `in_review`), and a comment

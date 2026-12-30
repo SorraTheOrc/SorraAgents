@@ -13399,6 +13399,63 @@ def _concurrent_finish_convergence(
     return {"commit": commit, "already_pushed": landed}
 
 
+def _pushed_tree_verdict_state(repo_root: str, commit: str) -> str:
+    """Classify the tree-keyed full-suite cache evidence for *commit*'s tree.
+
+    Read-only evidence check returning one of ``"green"``, ``"missing"`` or
+    ``"red"`` (SA-0MXT6B09B004PNSH):
+
+    * the pushed commit's tree (``git rev-parse <commit>^{tree}``) is queried
+      under exactly the tree key (``fingerprint_kind="tree"``) for the
+      repo's full-suite command set;
+    * a direct green full-scope verdict
+      (:func:`test_cache._entry_is_direct_green_verdict`) whose exit code is
+      zero is ``"green"``;
+    * a full-scope entry with a non-zero exit code (the same key, a known-red
+      tree) is ``"red"`` — checked across every command and **before** a green
+      short-circuit, so a known-red tree is never finalised;
+    * anything else (no entry, a change-set mirror, an entry keyed on another
+      tree, an unresolvable tree or command set, a cache query error) is
+      ``"missing"``. Fail-soft: evidence plumbing never crashes a run.
+    """
+    tree = _resolve_commit_tree(repo_root, commit)
+    if not tree:
+        return "missing"
+    try:
+        commands = _resolve_full_suite_commands(repo_root) or []
+    except Exception:  # noqa: BLE001 - evidence plumbing never decides a run
+        return "missing"
+    saw_green = False
+    for command in commands:
+        try:
+            entry = query_cached(
+                command,
+                cwd=repo_root,
+                fingerprint=tree,
+                fingerprint_kind=FINGERPRINT_KIND_TREE,
+            )
+        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
+            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("scope", "full") != "full":
+            continue
+        origin = str(entry.get("verdict_origin") or "")
+        measured = str(entry.get("measured_tree") or tree)
+        if origin and measured != tree:
+            continue
+        try:
+            exit_code = int(entry.get("exit_code"))
+        except (TypeError, ValueError):
+            continue
+        if exit_code != 0:
+            return "red"
+        if _entry_is_direct_green_verdict(entry, tree):
+            saw_green = True
+    return "green" if saw_green else "missing"
+
+
 def _pushed_tree_green_verdict_present(
     repo_root: str, commit: str
 ) -> bool:
@@ -13412,27 +13469,7 @@ def _pushed_tree_green_verdict_present(
     missing entry never counts. Fail-soft: an unresolvable tree, no resolvable
     full-suite command or a cache query error is a miss, never a crash.
     """
-    tree = _resolve_commit_tree(repo_root, commit)
-    if not tree:
-        return False
-    try:
-        commands = _resolve_full_suite_commands(repo_root) or []
-    except Exception:  # noqa: BLE001 - evidence plumbing never decides a run
-        return False
-    for command in commands:
-        try:
-            entry = query_cached(
-                command,
-                cwd=repo_root,
-                fingerprint=tree,
-                fingerprint_kind=FINGERPRINT_KIND_TREE,
-            )
-        except Exception as exc:  # noqa: BLE001 - a corrupt entry is a miss
-            LOG.debug("Full-suite cache query failed for %r: %s", command, exc)
-            continue
-        if _entry_is_direct_green_verdict(entry, tree):
-            return True
-    return False
+    return _pushed_tree_verdict_state(repo_root, commit) == "green"
 
 
 def _already_pushed_commit_convergence(
@@ -13453,13 +13490,16 @@ def _already_pushed_commit_convergence(
     ``origin/<parent_branch>`` so the ordinary :func:`_commit_attribution`
     reports nothing and the no-commit refusal strands the item at ``open``.
 
-    Returns ``{"commit": <sha>, "already_pushed": <verdict>, "tree": <sha>}``
+    Returns ``{"commit": <sha>, "already_pushed": <verdict>, "tree": <sha>,
+    "tree_verdict": <"green"|"missing">, "missing_verdict_notice": <str|""}``
     only when the worktree's history holds a commit whose message references
     *work_item_id*, that commit is remote-verified as an ancestor of
-    ``origin/<parent_branch>`` and its tree carries a green tree-keyed
-    full-suite verdict. ``None`` otherwise, so a genuinely work-less worktree
-    — or a pushed tree with no green verdict — still refuses
-    ``no_commit_no_signal`` (AC2).
+    ``origin/<parent_branch>`` and its tree does **not** carry a known-red
+    tree-keyed full-suite verdict (SA-0MXT6B09B004PNSH): a green verdict
+    converges silently, a **missing** verdict converges with a recorded
+    notice (the dev-push gate ran when the commit landed; audit re-verifies,
+    F3). ``None`` otherwise, so a genuinely work-less worktree — or a pushed
+    tree with a **red** verdict — still refuses ``no_commit_no_signal`` (AC2).
     """
     wt = Path(worktree_path)
     log = run_cmd(
@@ -13486,26 +13526,53 @@ def _already_pushed_commit_convergence(
     if not landed.get("verified"):
         return None
     tree = _resolve_commit_tree(repo_root, commit)
-    if not tree or not _pushed_tree_green_verdict_present(repo_root, commit):
+    if not tree:
+        return None
+    tree_verdict = _pushed_tree_verdict_state(repo_root, commit)
+    if tree_verdict == "red":
         LOG.info(
             "Commit %s attributable to %s is already on origin/%s but its "
-            "tree has no green tree-keyed full-suite verdict — the no-commit "
+            "tree has a RED tree-keyed full-suite verdict — the no-commit "
             "refusal still applies.",
             commit,
             work_item_id,
             parent_branch,
         )
         return None
-    LOG.info(
-        "Already-pushed commit %s attributable to %s is on origin/%s with a "
-        "green tree-keyed full-suite verdict (tree %s) — converging as "
-        "already_pushed_rebase_recovery.",
-        commit,
-        work_item_id,
-        parent_branch,
-        tree,
-    )
-    return {"commit": commit, "already_pushed": landed, "tree": tree}
+    missing_verdict_notice = ""
+    if tree_verdict == "missing":
+        missing_verdict_notice = (
+            f"Missing tree-keyed full-suite verdict for already-pushed "
+            f"commit {commit} (tree {tree}); converging as already_pushed "
+            f"because the dev-push gate ran when the commit landed and the "
+            f"audit re-verifies the tree (F3)."
+        )
+        LOG.info(
+            "Already-pushed commit %s attributable to %s is on origin/%s "
+            "with NO tree-keyed full-suite verdict (tree %s) — converging "
+            "with a recorded notice.",
+            commit,
+            work_item_id,
+            parent_branch,
+            tree,
+        )
+    else:
+        LOG.info(
+            "Already-pushed commit %s attributable to %s is on origin/%s "
+            "with a green tree-keyed full-suite verdict (tree %s) — "
+            "converging as already_pushed_rebase_recovery.",
+            commit,
+            work_item_id,
+            parent_branch,
+            tree,
+        )
+    return {
+        "commit": commit,
+        "already_pushed": landed,
+        "tree": tree,
+        "tree_verdict": tree_verdict,
+        "missing_verdict_notice": missing_verdict_notice,
+    }
 
 
 def _assert_commit_on_origin_dev(
@@ -19664,6 +19731,12 @@ def _phase_finish_locked(
                 # for the report and the terminal path exactly as the ordinary
                 # commit path does (WL-0MXWTSNRC000TWB6 AC1).
                 commit_hash = pushed_convergence["commit"]
+                pushed_tree_verdict = (
+                    pushed_convergence.get("tree_verdict") or "green"
+                )
+                pushed_missing_notice = str(
+                    pushed_convergence.get("missing_verdict_notice") or ""
+                )
                 report["steps"]["commit"] = {
                     "success": True,
                     "committed": True,
@@ -19672,14 +19745,21 @@ def _phase_finish_locked(
                     "message": commit_msg,
                     "attributed": "already_pushed_rebase_recovery",
                     "already_pushed": pushed_convergence["already_pushed"],
-                    "green_tree_verdict": True,
+                    "tree_verdict": pushed_tree_verdict,
+                    "green_tree_verdict": pushed_tree_verdict == "green",
+                    "missing_verdict_notice": pushed_missing_notice,
                 }
+                if pushed_missing_notice:
+                    report["steps"]["commit"].setdefault("notices", []).append(
+                        pushed_missing_notice
+                    )
                 LOG.info(
                     "No new commit; the item's commit %s is already on "
-                    "origin/%s with a green tree-keyed full-suite verdict "
-                    "(tree %s) — converging as already_pushed_rebase_recovery.",
+                    "origin/%s (%s tree-keyed full-suite verdict, tree %s) — "
+                    "converging as already_pushed_rebase_recovery.",
                     commit_hash,
                     parent_branch,
+                    pushed_tree_verdict,
                     pushed_convergence.get("tree") or "",
                 )
             else:
@@ -20869,6 +20949,19 @@ def _phase_finish_locked(
                 f"- Branch: {branch}\n- Worktree: {worktree_path}\n"
                 f"{verdict_lines}"
             )
+            missing_verdict_notice = str(
+                (report["steps"].get("commit") or {}).get(
+                    "missing_verdict_notice"
+                )
+                or ""
+            )
+            if missing_verdict_notice:
+                # SA-0MXT6B09B004PNSH: an already-pushed convergence on a
+                # missing tree-keyed verdict is never silent — record the
+                # notice on the work item with the completion comment.
+                completion_comment += (
+                    f"\n- {missing_verdict_notice}"
+                )
             verification_step = report["steps"].get(
                 "post_push_verification") or {}
             verification_verdict = verification_step.get("verdict")
