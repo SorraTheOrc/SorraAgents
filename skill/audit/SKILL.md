@@ -286,6 +286,8 @@ Automatically added by the runner; do NOT construct manually (empty: `No code qu
 ### Verdict guidance
 
 - **met** — satisfied (both phases confirm); **unmet** — not satisfied, blocks closure; **partial** — partially satisfied, blocks closure; **adjusted** — adapted but satisfies intent, does **not** block closure.
+- **Behavioural criteria vs Key Files:** an unchanged listed Key File is **not** by itself evidence that a behavioural criterion is `partial`. Verify the observable behaviour in the accepted file scope and cite the evidence wherever it lives in scope; return `partial`/`unmet` only when the behaviour itself is missing or unverified. (`_KEY_FILE_EVIDENCE_RULE` carries this into every audit prompt.)
+- **Non-verifiable AC wording:** at re-audit time run the advisory lint `python3 $(skill_path shared)/ac_verifiability.py --work-item-id <id> --json` to flag `bare-path`, `retired-symbol` and `red-first` rows. Wording artefacts never change the verdict vocabulary: judge the underlying behavioural intent where clear, and treat red-first/test-first evidence as a recorded comment, not a post-hoc observable criterion.
 - **Boundary rule (partial vs adjusted):** when a criterion's stated requirement is not literally satisfied but its underlying intent is, the verdict is 'partial'; 'adjusted' is permitted only when the audit emits an explicit variance justification (something beyond a restatement of the evidence) for the difference. An unjustified `adjusted` verdict is downgraded to `partial` by the assembler before closure (see [audit skill reference](../../docs/dev/audit-skill-reference.md#verdict-boundary-downgrade-wl-0mxmggpzc009v7rs-ac2ac5)).
 
 ## Success Criteria

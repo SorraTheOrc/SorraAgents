@@ -106,6 +106,32 @@ the description's Key Files section.
   in-progress work.
 - No stash, commit, or revert is ever performed on the dirty files.
 
+## Verifiable acceptance criteria and red-first evidence (SA-0MY1K5AP50053DHL)
+
+Implementation targets the **observable behaviour** each acceptance criterion
+describes, not the literal presence of a file or symbol:
+
+- **Key Files are hints, not criteria.** Touching a listed Key File never
+  satisfies a behavioural AC by itself, and an untouched listed file is not a
+  gap when the behaviour is delivered and evidenced elsewhere in scope.
+- **Red-first/test-first evidence is a comment.** After writing a failing test
+  first, record the evidence that it failed before the implementation as a
+  work-item comment (e.g. `Red-first evidence: <test> failed at <commit>`). Do
+  not add a "test fails before implementation" acceptance criterion: it is
+  unobservable after the implementation lands and audits reject it as a literal
+  partial. See the [plan reference](plan-skill-reference.md#verifiable-acceptance-criteria-sa-0my1k5ap50053dhl).
+- **Lint before finishing.** Run the advisory, read-only lint to flag
+  `bare-path`, `retired-symbol` and `red-first` AC rows:
+
+  ```bash
+  python3 skill/shared/ac_verifiability.py --work-item-id <id> --json
+  ```
+
+  Findings are advisory (exit 0 unless `--fail-on-findings`); reword flagged
+  rows to observable outcomes before `finish`. The audit verdict guidance
+  treats an unchanged listed Key File as no evidence of a partial behavioural
+  criterion (`_KEY_FILE_EVIDENCE_RULE` in `skill/audit/scripts/audit_runner.py`).
+
 ## Why driven child sessions run with extensions disabled (SA-0MUY9PYBD009Y7J5)
 
 The ``implement.py drive`` child spawner (``_default_session_spawner``) builds

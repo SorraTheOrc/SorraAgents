@@ -567,6 +567,39 @@ A `modified` table row keeps its `adjusted` mapping and is subject to the same
 predicate: a missing or evidence-restating justification downgrades it exactly
 like any other unjustified `adjusted` verdict.
 
+## Key-file/manifest evidence rule and AC verifiability lint (SA-0MY1K5AP50053DHL)
+
+The audit verdict must judge the **behaviour** a criterion describes, not the
+presence or modification of a listed file. An unchanged Key File is not by
+itself evidence that a behavioural criterion is `partial`: the evidence may
+live elsewhere in the accepted file scope. The rule is defined once in
+`audit_runner._KEY_FILE_EVIDENCE_RULE` and interpolated verbatim into every
+verdict-eliciting prompt that carries a FILE SCOPE manifest —
+`_phase1_review_children_batched`, `_phase1_review_child_acs`,
+`_phase1_parent_screening`, `_run_batch_phase2`,
+`_run_phase2_deep_analysis` and `_deep_analyze_child` — and stated in
+`skill/audit/SKILL.md` § Verdict guidance. The prompt-contract test
+`skill/audit/tests/test_audit_runner_key_file_evidence.py` asserts the constant
+appears at each site, so a future edit cannot silently drop it from one phase.
+Verdict vocabulary and ready-to-close semantics are unchanged: `partial` still
+blocks, but only when the behaviour itself is missing or unverified.
+
+**AC verifiability lint at audit time.** Acceptance criteria written as bare
+paths, retired-symbol requirements or red-first phrasing are wording artefacts,
+not observable behaviour. The advisory, read-only lint
+`skill/shared/ac_verifiability.py` flags them
+(`bare-path`, `retired-symbol`, `red-first`) and is run at re-audit time:
+
+```bash
+python3 skill/shared/ac_verifiability.py --work-item-id <id> --json
+```
+
+Findings never change the verdict vocabulary or gate closure (exit 0 by
+default; `--fail-on-findings` opts into exit 1). Judge the underlying
+behavioural intent where it is clear, and treat red-first/test-first evidence
+as a recorded comment rather than a post-hoc observable criterion (see the
+[plan reference](plan-skill-reference.md#verifiable-acceptance-criteria-sa-0my1k5ap50053dhl)).
+
 ## Freshness Gate
 
 Short-circuits item-level audits when a recent, valid audit exists to avoid unnecessary model calls.

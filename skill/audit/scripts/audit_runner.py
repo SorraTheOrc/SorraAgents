@@ -5157,6 +5157,19 @@ _VERDICT_BOUNDARY_RULE = (
     f"{_VERDICT_BOUNDARY_RULE_PARTIAL}; {_VERDICT_BOUNDARY_RULE_ADJUSTED}."
 )
 
+#: Key-file/manifest evidence rule (SA-0MY1K5AP50053DHL AC2). Interpolated
+#: verbatim into every verdict-eliciting prompt that carries a FILE SCOPE
+#: manifest and stated in ``skill/audit/SKILL.md`` § Verdict guidance, so an
+#: unchanged listed Key File can never be treated as a partial behavioural
+#: criterion when the behaviour is evidenced elsewhere in the accepted scope.
+_KEY_FILE_EVIDENCE_RULE = (
+    "KEY-FILE/MANIFEST EVIDENCE: an unchanged listed file is not by itself "
+    "evidence that a behavioural criterion is partial; verify the observable "
+    "behaviour in the accepted file scope and cite the evidence wherever it "
+    "lives in scope. Mark 'partial' only when the behaviour itself is missing "
+    "or unverified, never merely because a listed file was untouched."
+)
+
 
 def _resolve_parent_timeout(cli_value: int | None) -> int | None:
     """Resolve an explicit cumulative elapsed-time guard override (seconds).
@@ -13171,6 +13184,7 @@ def _phase1_review_children_batched(
         f"{_SCANNING_BLOCK}"
         f"{green_run_block or ''}"
         f"{_VERDICT_BOUNDARY_RULE}\n"
+        f"{_KEY_FILE_EVIDENCE_RULE}\n"
         f"State the variance justification in the evidence field when the "
         f"verdict is 'adjusted'.\n\n"
         f"Criteria: {json.dumps(entries)}"
@@ -13346,6 +13360,7 @@ def _phase1_review_child_acs(ci: int, child: dict, phase1_model: str,
             f"{_SCANNING_BLOCK}"
             f"{green_run_block or ''}"
             f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"{_KEY_FILE_EVIDENCE_RULE}\n"
             f"State the variance justification in the evidence field when the "
             f"verdict is 'adjusted'.\n\n"
             f"Criteria: {child_ac_list}"
@@ -14006,7 +14021,8 @@ def _deep_analyze_child(
         f"{_max_citations_prompt_snippet(max_citations_per_ac)}"
         "For each criterion, read the actual implementation files and verify "
         "the code genuinely satisfies the stated requirements. "
-        "Use the same verdict guidance as the parent deep analysis.\n\n"
+        "Use the same verdict guidance as the parent deep analysis.\n"
+        f"{_KEY_FILE_EVIDENCE_RULE}\n\n"
         f"Criteria: {child_ac_list}"
     )
 
@@ -14316,7 +14332,8 @@ def _run_batch_phase2(
         "Verdict guidance: 'met' only if the code genuinely satisfies the "
         "criterion; 'unmet' if not satisfied at all; 'partial' if partially "
         "satisfied.\n"
-        f"{_VERDICT_BOUNDARY_RULE}\n\n"
+        f"{_VERDICT_BOUNDARY_RULE}\n"
+        f"{_KEY_FILE_EVIDENCE_RULE}\n\n"
         f"Criteria: {json.dumps(ac_list)}"
     )
 
@@ -14608,6 +14625,7 @@ def _run_phase2_deep_analysis(
             "- Use 'unmet' if the criterion is not satisfied at all.\n"
             "- Use 'partial' if the criterion is partially satisfied (e.g., documented but not implemented, or implemented with gaps).\n"
             f"- {_VERDICT_BOUNDARY_RULE}\n"
+            f"- {_KEY_FILE_EVIDENCE_RULE}\n"
             "- Evidence MUST include a file path and line number. If no line number is available, state why.\n"
             "- If a criterion says 'X is implemented' but the code only has scaffolding/stubs, use 'partial' not 'met'.\n\n"
             f"Criteria: {ac_list_json}"
@@ -19908,6 +19926,7 @@ def _phase1_parent_screening(ctx: _AuditContext) -> None:
             f"Evaluate criteria against user story intent and actual implementation quality, "
             f"not just literal matching of the original specification. "
             f"{_VERDICT_BOUNDARY_RULE}\n"
+            f"{_KEY_FILE_EVIDENCE_RULE}\n"
             f"State the variance justification in the evidence field when the "
             f"verdict is 'adjusted'.\n\n"
             f"FILE SCOPE — Read ONLY the files listed in the manifest below. "

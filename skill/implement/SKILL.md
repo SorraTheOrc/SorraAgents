@@ -217,6 +217,11 @@ hint, not the completion test.
 - **Write tests first** (TDD preferred) — at least one test file before
   editing implementation code; minimal, focused changes. External constraints
   prevent complete tests → harnesses/mocks/placeholders, documented.
+- **Verifiable ACs:** satisfy the observable behaviour each criterion
+  describes; never treat touching a listed file as meeting a behavioural AC,
+  and record red-first/test-first evidence as a work-item comment (not an AC).
+  Run the advisory lint `python3 $(skill_path shared)/ac_verifiability.py --work-item-id <id> --json`
+  to flag bare-path, retired-symbol or red-first rows.
 - **A clean, commit-less worktree is unfinished work** — `finish` refuses the
   terminal write, so produce the work the ACs require and re-run it.
 - Open blockers/dependencies first; discovered work → resolve ownership first:

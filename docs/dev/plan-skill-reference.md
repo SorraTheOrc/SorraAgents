@@ -183,6 +183,56 @@ status is `met` is never reported as an uncovered gap (status can only remove a
 gap), and a `modified` row is reported with its original wording and
 justification. The completion test remains the criteria themselves.
 
+## Verifiable acceptance criteria (SA-0MY1K5AP50053DHL)
+
+An acceptance criterion must state an **observable outcome or behaviour** so an
+audit can verify it from the delivered code, independent of where the code
+happens to live after a refactor. Wording rules (enforced by the plan skill's
+hard requirements and review stage 5):
+
+- **Behaviour, not paths.** Never make a bare file path or a
+  file-modification list an acceptance criterion — a Key File that ends up
+  untouched (or renamed) would otherwise read as a partial criterion. Name the
+  file in `**Key Files:**`, state the observable behaviour in the AC.
+- **No retired-symbol requirements.** A criterion requiring a named symbol to
+  be removed, renamed or present turns false after the next refactor. State the
+  behaviour the symbol change delivers (or the absence of the observable
+  symptom).
+- **No red-first phrasing.** "Every new test fails before implementation" is
+  test-first *evidence*, not a post-hoc observable criterion, and cannot be
+  observed once the implementation has landed. Record red-first/test-first
+  evidence as a work-item comment instead (see the
+  [implement reference](implement-skill-reference.md#verifiable-acceptance-criteria-and-red-first-evidence-sa-0my1k5ap50053dhl)).
+
+**Offending examples** (each is flagged by the lint and pinned by
+`skill/shared/tests/test_ac_verifiability.py`):
+
+<!-- ac-verifiability-examples:start -->
+- `src/scenes/core/enemyFire.ts`
+- Every new test fails against the current implementation
+- `legacyFireHelper` is removed
+<!-- ac-verifiability-examples:end -->
+
+Rewrites that state observable behaviour: "Enemy fire is emitted from the
+entity seam when a hostile entity attacks"; "An audit report marks each
+criterion met, partial or unmet with file:line evidence"; "Running the CLI
+prints a JSON summary of every verdict".
+
+**Lightweight lint (advisory, read-only).**
+`skill/shared/ac_verifiability.py` flags the three categories
+(`bare-path`, `retired-symbol`, `red-first`) at plan time:
+
+```bash
+python3 skill/shared/ac_verifiability.py --work-item-id <id> --json
+python3 skill/shared/ac_verifiability.py --description-file <path> --json
+python3 skill/shared/ac_verifiability.py --text "<criterion>" --json
+```
+
+JSON payload: `success`, `ok`, `source`, `criteria_count`, `count`, and
+`findings` (`index`, `text`, `rule`, `reason`). Exit 0 by default (advisory);
+`--fail-on-findings` exits 1. The pure API is `lint_acceptance_criterion(text)`
+and `lint_acceptance_criteria(texts)`.
+
 ## AC coverage review: whole criteria and the mapping convention
 
 `extract_acceptance_criteria` (in `skill/shared/tree_coverage.py`) extracts each

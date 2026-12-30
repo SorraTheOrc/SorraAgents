@@ -24,6 +24,7 @@ relocated implementation detail lives in the
 ## Hard requirements
 
 - Use **Acceptance Criteria** as the canonical term; **Success Criteria** is an accepted synonym for legacy references.
+- **Verifiable acceptance criteria**: state an observable outcome or behaviour — never a bare file path or file-modification list, never a retired-symbol requirement, and never "test fails before implementation" phrasing (record red-first/test-first evidence as a work-item comment). Run the AC lint before finishing: `python3 $(skill_path shared)/ac_verifiability.py --work-item-id <work-item-id> --json` (advisory) and reword flagged rows. Full rules: [reference](../../docs/dev/plan-skill-reference.md#verifiable-acceptance-criteria-sa-0my1k5ap50053dhl).
 - Do not create a work item for the planning process itself.
 - Each feature must be deliverable as a minimal end-to-end slice (code, tests, docs, infra, observability).
 - Identify existing implementations that can be reused.
@@ -208,7 +209,7 @@ on `false`, proceed to steps 5-6. Semantics:
    2. **Completeness review** — every feature has all required fields; validate ``**Key Files:**`` (`validate_key_files_format()`: syntactic validity, completeness, accuracy); reflect corrections.
    3. **Sequencing & dependencies review** — dependencies coherent and actionable; ensure test tasks appear before implementation tasks.
    4. **Scope sizing review** — features sized as deliverable increments.
-   5. **Acceptance & testability review** — ACs pass/fail and testable.
+   5. **Acceptance & testability review** — ACs pass/fail and testable. Run the advisory AC lint (`python3 $(skill_path shared)/ac_verifiability.py --work-item-id <work-item-id> --json`) and reword rows flagged as `bare-path`, `retired-symbol` or `red-first` into observable behavioural criteria.
    6. **Polish & handoff review** — plan copy-pasteable and easy to execute.
 
    **AC coverage review (final step — verdict-only gate):**
