@@ -51,8 +51,10 @@ against that tree.
 - **Possible causes:** the pre-push gate was bypassed (`WORKLOG_SKIP_PRE_PUSH=1`), the cache key ignores worktree/
   environment identity (SA-0MVCTZRZD004CE3L), the pre-push gate verdict is not keyed on the pushed tree
   (SA-0MVXUCGPK003G2KV), or an entry expired.
-- **Filed as:** a non-critical `[gate-artefact] …` item tagged `gate-artefact` — **never** a critical
-  `[test-failure] … — failing test`. Its acceptance criteria are agent-satisfiable (populate the cache, re-run finish).
+- **Recorded as (no work item):** the occurrence is appended as one JSON line to `.worklog/logs/gate-artefacts.jsonl`
+  (timestamp, repo, tree, commit, reporting item id, missing commands) and commented on the reporting work item — **no**
+  `[gate-artefact]` or `[test-failure]` item is filed (SA-0MY9C05O1005X92B). Filing such items left never-closing
+  `[gate-artefact]` clutter that outlived releases; a `category: gate_artefact` request to the triage helper is rejected.
 - **Remediation (agent-satisfiable):** run the full suite through the test skill, then re-run `finish`:
 
   ```
@@ -62,10 +64,11 @@ against that tree.
 
   The no-diff finish path converges: once a valid green entry exists for the pushed tree, the verification passes and the
   item advances. No source change is implied, so do not look for a failing test or a product defect.
-- **Dedupe:** an identical signature is matched across **all priorities** and both triage tags, so a recurring cache miss
-  adds a comment to the existing item instead of filing a new one (SA-0MWOTZ17K005RH8P).
+- **Recurrence counting:** count ledger lines in `.worklog/logs/gate-artefacts.jsonl`; the root causes are tracked in the
+  cache-key items (SA-0MVXUCGPK003G2KV, SA-0MVCTZRZD004CE3L, SA-0MXT66PDA001PCFU).
 - **Contrast with a real failure:** a `verdict=red` refusal names the failing test from the cached suite output and files
-  a **critical** `[test-failure]` item — treat that as a genuine regression.
+  a **critical** `[test-failure]` item (enhanced across all priorities and both triage tags, SA-0MWOTZ17K005RH8P) —
+  treat that as a genuine regression.
 
 PR unblock guidance
 -------------------

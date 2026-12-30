@@ -8871,15 +8871,95 @@ def _post_push_failure_test_name(verification: dict[str, Any]) -> str:
     return "post-push full-suite verification: no valid full-suite cache entry"
 
 
+def _gate_artefact_ledger_path(work_item_id: str) -> Path:
+    """Return the JSONL ledger path for cache-miss gate artefacts.
+
+    The ledger lives beside the owning worklog store
+    (``.worklog/logs/gate-artefacts.jsonl``) so recurrences stay countable
+    without filing a work item (SA-0MY9C05O1005X92B). Falls back to the cwd
+    ``.worklog`` when the owning store cannot be resolved.
+    """
+    wl_dir: Path | None = None
+    try:
+        wl_dir = resolve_worklog_dir(work_item_id)
+    except Exception:  # noqa: BLE001 -- best-effort ledger resolution
+        wl_dir = None
+    if wl_dir is None:
+        wl_dir = Path.cwd() / ".worklog"
+    return Path(wl_dir) / "logs" / "gate-artefacts.jsonl"
+
+
+def _record_gate_artefact(
+    verification: dict[str, Any], commit_hash: str, work_item_id: str
+) -> dict[str, Any]:
+    """Record a cache-miss refusal without filing a work item.
+
+    A post-push verification with no ``red`` entry is a fail-closed,
+    self-remediating refusal (run the full suite, re-run ``finish``), not
+    actionable work: filing a ``[gate-artefact]`` item left clutter that
+    outlived releases (SA-0MY9C05O1005X92B). Instead the occurrence is
+    appended to ``.worklog/logs/gate-artefacts.jsonl`` for recurrence
+    counting and recorded as a comment on the reporting work item.
+    """
+    entries = verification.get("entries") or []
+    missing_commands = [
+        entry.get("command") or ""
+        for entry in entries
+        if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+    ]
+    ledger_path = _gate_artefact_ledger_path(work_item_id)
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "repo": str(ledger_path.parent.parent.parent),
+        "tree": verification.get("tree"),
+        "commit": commit_hash or None,
+        "reporting_item_id": work_item_id or None,
+        "missing_commands": missing_commands,
+    }
+    ledger_written = False
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        ledger_written = True
+    except OSError as exc:  # noqa: BLE001 -- fail-soft, never mask the refusal
+        LOG.warning("Failed to write gate-artefact ledger %s: %s", ledger_path, exc)
+    comment_added = False
+    if work_item_id:
+        lines = [
+            "Post-push cache miss recorded (no triage work item filed).",
+            "- Signature: post-push full-suite verification: no valid full-suite cache entry",
+            f"- Commit: {commit_hash or '(not available)'}",
+            f"- Tree: {verification.get('tree') or '(not available)'}",
+        ]
+        if missing_commands:
+            lines.append("- Missing commands: " + ", ".join(missing_commands))
+        lines += [
+            "- Remediation: run the full suite, then re-run finish:",
+            "  python3 skill/test/scripts/run_tests.py --scope full",
+            f"  python3 skill/implement/scripts/implement.py finish {work_item_id}",
+            f"- Ledger: {ledger_path}",
+        ]
+        comment_added = wl_add_comment(work_item_id, "\n".join(lines))
+    return {
+        "success": True,
+        "category": "gate_artefact",
+        "recorded": True,
+        "comment_added": comment_added,
+        "ledger": str(ledger_path),
+        "ledger_written": ledger_written,
+    }
+
+
 def _route_post_push_failure_to_triage(
     verification: dict[str, Any], commit_hash: str, work_item_id: str
 ) -> dict[str, Any]:
-    """File a red/missing post-push verification through the triage helper.
+    """Route a red/missing post-push verification refusal.
 
     Fail-soft by design: a triage hiccup must never mask the verification
-    refusal that is being reported. The helper is the skill's canonical
-    ``check_or_create.py``, so an existing matching item is enhanced instead of
-    duplicated.
+    refusal that is being reported. A red verification is filed through the
+    triage helper (the skill's canonical ``check_or_create.py``), so an
+    existing matching item is enhanced instead of duplicated.
 
     **Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
     aggregate verdict is computed "red wins over missing", so a verification
@@ -8894,10 +8974,9 @@ def _route_post_push_failure_to_triage(
       verification are forwarded as ``supporting_evidence`` only, never as the
       signature;
     * no ``red`` entry (aggregate ``missing`` or any mixed state without a
-      ``red`` entry) is a gate/cache artefact: category ``gate_artefact``
-      (``[gate-artefact]``, high, agent-satisfiable ACs) attached
-      ``discovered-from`` the reporting item — never as a blocking child of it
-      (SA-0MWOTZ17K005RH8P, SA-0MX2HBO4E009UWGO AC3).
+      ``red`` entry) is a cache-miss gate artefact: it files **no** worklog
+      item and instead records a ledger line plus a comment on the reporting
+      item (:func:`_record_gate_artefact`, SA-0MY9C05O1005X92B).
     """
     excerpt_parts: list[str] = []
     stack_trace = ""
@@ -8926,26 +9005,21 @@ def _route_post_push_failure_to_triage(
     has_red_entry = any(
         entry.get("verdict") == POST_PUSH_VERDICT_RED for entry in entries
     )
-    if has_red_entry:
-        payload["category"] = "test_failure"
-        payload["parent_work_item_id"] = work_item_id
-        cache_gaps = [
-            f"No valid full-suite cache entry for: {entry.get('command')}"
-            for entry in entries
-            if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
-        ]
-        if cache_gaps:
-            # Mixed verification: the cache gap is supporting evidence only —
-            # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
-            payload["supporting_evidence"] = cache_gaps
-    else:
-        payload["category"] = "gate_artefact"
-        # Attach ``discovered-from`` the reporting item instead of parenting it:
-        # a blocking child of a feature child surfaces to ``phase_parent`` as
-        # an epic grandchild and gets offered to the driver as the next child
-        # (SA-0MX2HBO4E009UWGO AC3).
-        if work_item_id:
-            payload["discovered_from_work_item_id"] = work_item_id
+    if not has_red_entry:
+        # Cache-miss refusal: record it, never file a worklog item
+        # (SA-0MY9C05O1005X92B).
+        return _record_gate_artefact(verification, commit_hash, work_item_id)
+    payload["category"] = "test_failure"
+    payload["parent_work_item_id"] = work_item_id
+    cache_gaps = [
+        f"No valid full-suite cache entry for: {entry.get('command')}"
+        for entry in entries
+        if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+    ]
+    if cache_gaps:
+        # Mixed verification: the cache gap is supporting evidence only —
+        # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
+        payload["supporting_evidence"] = cache_gaps
     # A verification that observed a moving checkout is a mixed-tree verdict:
     # forward the explicit signal so the triage helper suppresses it instead
     # of minting a phantom critical item (WL-0MVSPZ1FH000RWET AC3). The

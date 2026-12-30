@@ -1300,12 +1300,12 @@ until the terminal write):
 3. **read-only post-push verification** — resolve the full-suite verdict for
    the pushed tree from the test cache; never executes a suite. `green` /
    `not_applicable` permit the transition; `red` / `missing` **refuse** it —
-   the item is released to `open`, the failure is routed to triage, and the
+   the item is released to `open`, the failure is routed, and the
    pushed commit is retained, never reverted (SA-0MVXUSJ2P009T97H AC4).
-   Triage classification is decided on the verification **entries** (a `red`
-   entry ⇒ critical blocking `test-failure`; no `red` entry ⇒ high-priority
-   `gate-artefact` attached `discovered-from`), see
-   [triage-routing.md](triage-routing.md)
+   Routing is decided on the verification **entries** (a `red` entry ⇒ critical
+   blocking `test-failure` item; no `red` entry ⇒ no worklog item — a ledger
+   line in `.worklog/logs/gate-artefacts.jsonl` plus a comment on the reporting
+   item, SA-0MY9C05O1005X92B), see [triage-routing.md](triage-routing.md)
 4. worktree removal (deferred when the tree is a driven child's cwd or
    `--keep-worktree` was passed — ownership passes to the driver/caller, so
    the deferred cleanup is **not** a remaining lifecycle step)

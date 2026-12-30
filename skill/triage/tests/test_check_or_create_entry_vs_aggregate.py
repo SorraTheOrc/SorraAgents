@@ -1,19 +1,18 @@
 """Entry-vs-aggregate triage routing for post-push verification refusals.
 
-Regression coverage for SA-0MX2HBO4E009UWGO. A post-push full-suite cache gap
-was filed as a critical ``[test-failure]`` **blocking child** of the
-implementing feature item (observed on Phonon as ``PH-0MX2AVP130013SJV``):
+Regression coverage for SA-0MX2HBO4E009UWGO and SA-0MY9C05O1005X92B. A
+post-push full-suite cache gap was filed as a critical ``[test-failure]``
+**blocking child** of the implementing feature item (observed on Phonon as
+``PH-0MX2AVP130013SJV``):
 
-* the ``[gate-artefact]`` / ``[test-failure]`` decision is made from the
-  verification's **entries** (any ``red`` entry ⇒ critical test-failure),
-  never from the aggregate verdict alone;
-* a cache gap carries agent-satisfiable acceptance criteria and never a
-  "the test passes" criterion naming a test that does not exist;
-* a gate/cache artefact is attached ``discovered-from`` the reporting item —
-  never as a blocking child, so ``phase_parent`` never surfaces it as an epic
-  grandchild;
+* the routing decision is made from the verification's **entries** (any
+  ``red`` entry ⇒ critical test-failure), never from the aggregate verdict
+  alone;
+* a cache gap is no longer filed as any work item: a ``gate_artefact``
+  category request is rejected and creates nothing;
 * a genuine red regression still files a critical ``test-failure`` item that
-  blocks the reporting item.
+  blocks the reporting item, with any cache gap recorded as supporting evidence
+  only.
 """
 
 from __future__ import annotations
@@ -82,12 +81,12 @@ def _without_worklog_target(args: list[str]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# AC1 — the observed payload files a [gate-artefact], not a [test-failure]
+# AC3 — gate_artefact requests are rejected and file nothing
 # ---------------------------------------------------------------------------
 
 
-def test_observed_cache_gap_payload_files_gate_artefact(monkeypatch):
-    """The exact observed incident payload yields title/tags/priority per AC1."""
+def test_observed_cache_gap_payload_is_rejected(monkeypatch):
+    """The observed incident payload now files no work item at all."""
     calls, fake_run_wl = _recording_run_wl()
     monkeypatch.setattr(cc, "run_wl", fake_run_wl)
 
@@ -101,17 +100,9 @@ def test_observed_cache_gap_payload_files_gate_artefact(monkeypatch):
         }
     )
 
-    assert result["created"] is True
-    create_args = calls["create"][0]
-    assert _arg(create_args, "--title") == f"[gate-artefact] {GATE_SIGNATURE}"
-    assert _arg(create_args, "--tags") == "gate-artefact"
-    assert _arg(create_args, "--priority") == "high"
-    body = _arg(create_args, "--description")
-    assert OBSERVED_EXCERPT in body
-    assert OBSERVED_COMMIT in body
-    # AC2: no acceptance criterion names a nonexistent test.
-    assert f"The test `{GATE_SIGNATURE}` passes" not in body
-    assert "run_tests.py --scope full" in body
+    assert "error" in result
+    assert calls["create"] == []
+    assert calls["comment"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -156,12 +147,12 @@ def test_mixed_signature_names_red_entry_and_gap_is_supporting_evidence(monkeypa
 
 
 # ---------------------------------------------------------------------------
-# AC3 — attached discovered-from, never a blocking child of the feature item
+# AC3 — gate_artefact never becomes a child or dependency of the reporter
 # ---------------------------------------------------------------------------
 
 
-def test_gate_artefact_attaches_discovered_from_not_blocking_parent(monkeypatch):
-    """A gate artefact is linked discovered-from, never via --parent/dep add."""
+def test_gate_artefact_with_discovered_from_is_rejected(monkeypatch):
+    """A gate artefact request with a reporter is rejected, not filed."""
     calls, fake_run_wl = _recording_run_wl()
     monkeypatch.setattr(cc, "run_wl", fake_run_wl)
 
@@ -175,18 +166,13 @@ def test_gate_artefact_attaches_discovered_from_not_blocking_parent(monkeypatch)
         }
     )
 
-    assert result["created"] is True
-    create_args = calls["create"][0]
-    # Not a child of the implementing feature item.
-    assert "--parent" not in create_args
-    # Relationship direction: the new item was discovered-from the reporter.
-    body = _arg(create_args, "--description")
-    assert "discovered-from: SA-FEATURE" in body
+    assert "error" in result
+    assert calls["create"] == []
     assert calls["dep"] == []
 
 
-def test_gate_artefact_never_parents_even_if_parent_work_item_id_supplied(monkeypatch):
-    """Defence: a gate artefact converts a supplied parent into discovered-from."""
+def test_gate_artefact_with_parent_work_item_id_is_rejected(monkeypatch):
+    """A gate artefact request never parents or depends on the reporter."""
     calls, fake_run_wl = _recording_run_wl()
     monkeypatch.setattr(cc, "run_wl", fake_run_wl)
 
@@ -200,11 +186,8 @@ def test_gate_artefact_never_parents_even_if_parent_work_item_id_supplied(monkey
         }
     )
 
-    assert result["created"] is True
-    create_args = calls["create"][0]
-    assert "--parent" not in create_args
-    body = _arg(create_args, "--description")
-    assert "discovered-from: SA-FEATURE" in body
+    assert "error" in result
+    assert calls["create"] == []
     assert calls["dep"] == []
 
 
