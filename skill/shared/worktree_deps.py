@@ -12,7 +12,15 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
+from shared.expected_dirty import expected_dirty_paths_best_effort
+
 LOG = logging.getLogger("skill.shared.worktree_deps")
+
+#: Evidence line emitted when the prepared worktree declares nothing to
+#: materialise (greppable contract, SA-0MX4LV06N007FJYA).
+NO_DECLARATION_EVIDENCE = (
+    "no expected-dirty declaration — nothing to materialise"
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -358,3 +366,103 @@ def ensure_nested_node_modules_symlinks(
     if created:
         LOG.info("Created %d nested node_modules symlink(s).", created)
     return created
+
+
+def materialise_expected_dirty_paths(
+    worktree_root: str | Path, host_root: str | Path
+) -> list[str]:
+    """Link the declared ``ignoreDirtyPaths`` into a prepared worktree.
+
+    Declaration-driven companion to
+    :func:`ensure_nested_node_modules_symlinks` (SA-0MX4LV06N007FJYA, epic
+    SA-0MX4KM3UH009QG5N): the declaration is read from the **worktree being
+    prepared** (it carries the audited commit's
+    ``.pi/skills_extensions/implement/extension.json``), never from the host
+    checkout, so a stale host declaration cannot mask a changed one.
+
+    For each declared path, when the host checkout has a **directory** at that
+    path, ``<worktree>/<path>`` is created as a symlink to
+    ``<host>/<path>``. A pre-existing symlink whose target has moved (or is
+    dangling) is reconciled; a pre-existing real file/directory at the target
+    is **never** overwritten. Symlinks only — nothing is copied, installed or
+    package-managed.
+
+    Best-effort and never raises: every outcome is one greppable evidence line
+    (callers append these to their evidence log):
+
+    - ``declared path linked: <path>``
+    - ``declared path skipped: <path> (<reason>)`` — ``absent in host``,
+      ``not a directory in host``, ``target already exists``,
+      ``already linked``, ``invalid declaration entry``
+    - ``declared path materialisation failed: <path> (<err>)``
+    - ``no expected-dirty declaration — nothing to materialise`` when the
+      declaration is absent or malformed (a malformed declaration is warned by
+      :func:`shared.expected_dirty.expected_dirty_paths_best_effort`, not fatal).
+
+    Args:
+        worktree_root: Absolute path to the worktree being prepared. The
+            declaration is read from here.
+        host_root: Absolute path to the host (main) checkout supplying the
+            materialised directories.
+
+    Returns:
+        One evidence line per declared path (or the single no-declaration
+        line), in declaration order.
+    """
+    worktree = Path(worktree_root)
+    host = Path(host_root)
+
+    declared = expected_dirty_paths_best_effort(worktree)
+    if not declared:
+        return [NO_DECLARATION_EVIDENCE]
+
+    evidence: list[str] = []
+    for rel in declared:
+        try:
+            # Refuse absolute or escaping entries — a declaration must never
+            # widen beyond the repository tree.
+            rel_norm = rel.strip().replace("\\", "/").strip("/")
+            if not rel_norm or rel_norm.startswith("..") or "/../" in f"/{rel_norm}/":
+                evidence.append(
+                    f"declared path skipped: {rel} (invalid declaration entry)"
+                )
+                continue
+            host_src = host / rel_norm
+            wt_target = worktree / rel_norm
+            if not os.path.lexists(host_src):
+                evidence.append(
+                    f"declared path skipped: {rel_norm} (absent in host)"
+                )
+                continue
+            if not host_src.is_dir():
+                evidence.append(
+                    f"declared path skipped: {rel_norm} (not a directory in host)"
+                )
+                continue
+            if os.path.lexists(wt_target):
+                if wt_target.is_symlink():
+                    try:
+                        same = os.path.realpath(wt_target) == os.path.realpath(
+                            host_src
+                        )
+                    except OSError:
+                        same = False
+                    if same:
+                        evidence.append(
+                            f"declared path skipped: {rel_norm} (already linked)"
+                        )
+                        continue
+                    # Reconcile: the link's target moved or dangles.
+                    os.unlink(wt_target)
+                else:
+                    evidence.append(
+                        f"declared path skipped: {rel_norm} (target already exists)"
+                    )
+                    continue
+            os.symlink(str(host_src), str(wt_target), target_is_directory=True)
+            evidence.append(f"declared path linked: {rel_norm}")
+        except (OSError, NotImplementedError) as exc:
+            evidence.append(
+                f"declared path materialisation failed: {rel} ({exc})"
+            )
+    return evidence

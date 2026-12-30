@@ -152,6 +152,25 @@ For smells that existed before the current session, the refactor step:
 This comment serves as a persistent marker so that the same smell is not
 reported again in future refactor runs.
 
+**Legacy items keep suppressing duplicates.** The duplicate guard's
+marker lookup (`wl list "Refactor-Finding-Key:" --json`) can never return
+an item that lost its markers — e.g. one `/skill:intake` rewrote — so it
+follows up with one `wl list --tags Refactor --json` lookup over the whole
+refactor family. A marker-less candidate is matched through its
+reconstructed `<code>:<repository-relative path>` identity, taken in
+precedence order from the structured `- **Code:**` / `- **File:**`
+description fields, the `## Code Smell:` heading plus `- **File:**`, and
+the `Refactor: <smell> in <path>` title; both halves must be present or
+the candidate is a non-match. The comparison is **exact** (never a
+substring, so `skill/x.py.bak` does not match `skill/x.py`), terminal
+items stay non-matches, and the lookup is best-effort: a failing or slow
+`wl` call logs and reports no match (fail-open) rather than dropping the
+finding. Legacy items are matched but **never rewritten** to add markers —
+matching is read-only, and repairing the historical backlog remains the
+consolidation tool's job. The parser is shared with
+`scripts/consolidate_duplicates.py` (`parse_legacy_item_identity`) so the
+guard and the tool cannot drift (SA-0MWLLKNJU0015592).
+
 **Work items carry a repository-relative identity.** The file path recorded in
 a work item's title and description is always relative to the repository (or
 worktree) root, never an absolute path — so the same source file scanned from
@@ -171,6 +190,10 @@ looks the identity up once (`wl list "Refactor-Finding-Key:" --json`) and
 compares it **exactly**, so a re-found smell at a new line, from a different
 worktree, or with a truncated title matches its existing item.
 
+- **Legacy items keep matching**: when the marker lookup finds nothing, one
+  `wl list --tags Refactor --json` lookup matches marker-less items (e.g.
+  intake-rewritten) by their reconstructed `<code>:<path>` identity — exact
+  comparison, fail-open, never rewritten to add markers (see § 4 above).
 - **Repeats** never open a second item: genuinely new lines append a
   `Refactor-Repeat:` comment; identical re-scans are a silent dedupe.
 - **Stale findings** are pruned by `scripts/reverify.py` (dry-run by default;

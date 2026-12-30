@@ -69,6 +69,71 @@ collect result**
   are set the helper reports `working`/`blocked` to the sidebar; without them
   it silently degrades with identical behaviour.
 
+## Progress protocol
+
+Long-running jobs can publish a structured **progress record** so the launching
+Pi session (and any other watcher) reports accurate, step-level progress
+instead of parsing ad-hoc logs. The protocol lives in
+[`job_progress.py`](job_progress.py).
+
+**Record shape.** Each record is a small JSON document under the
+session-scoped store:
+
+- `schema_version` (currently `1`), `job_id`, `session_id`
+- `message` — a human-readable status line; `status` — the overall status
+- `steps` — an ordered list, each step with `id`, `label`, `status`
+  (`pending`, `running`, `done` or `failed`), `eta_seconds` and `eta_source`
+  (`job` for a job-supplied estimate, `extrapolated` for a derived one)
+- `started_at`, `updated_at`, `completed_at` (null until complete)
+
+Writes are atomic (temp file + replace) and a missing or corrupt record reads
+back as `{}`.
+
+**CLI.** Shell launchers can publish without importing Python:
+
+```bash
+python3 skill/shared/job_progress.py set --job-id J --session-id S --message "starting" --json
+python3 skill/shared/job_progress.py step --job-id J --session-id S \
+  --step-id build --label Build --status running --eta-seconds 300 --eta-source job --json
+python3 skill/shared/job_progress.py update --job-id J --session-id S --message "halfway" --json
+python3 skill/shared/job_progress.py complete --job-id J --session-id S --json
+python3 skill/shared/job_progress.py show --job-id J --session-id S --json
+```
+
+`set` creates the record, `step` adds or updates a step, `update` changes the
+message/status, `complete` marks it terminal and `show` reads it back.
+
+**Where records live.** Under the progress store — by default
+`.worklog/tmp/job-progress/<session>/<job>.json` relative to the repository
+root; override the store root with `WORKLOG_JOB_PROGRESS_DIR` (tests and
+custom layouts).
+
+**TTL cleanup.** `cleanup_stale(max_age_seconds)` removes records whose last
+update is older than the TTL. **Watcher records** (`_watcher.json`, written by
+`wait_for_job.py`) are exempt: they are lifecycle-managed by the waiter and
+removed when the wait ends, so an active wait never loses its watcher
+mid-run.
+
+**Opting a job in.** A wait launched inside a Pi session already carries
+`PI_SESSION_ID` (injected into the bash tool environment): `wait_for_job.py`
+registers the session **watcher record** at wait start (naming the job id from
+`--job-id`, the markers/logs, timeout, start time and progress-record path)
+and removes it when the wait ends. An instrumented job additionally exports
+`WORKLOG_JOB_ID` alongside `PI_SESSION_ID` — `linkage_from_env()` returns
+`(job_id, session_id)` only when both are set, and a standalone run publishes
+nothing. With no `PI_SESSION_ID`, neither the watcher nor the store is touched
+and the wait is unchanged.
+
+**Automatic 15-minute in-session update.** The `job-status-updates` Pi
+extension watches the session's watcher record and injects a four-part
+update — completed steps, current step, remaining steps and an ETA per
+remaining step — into the launching session every 15 minutes (default
+`PI_JOB_STATUS_INTERVAL_SECONDS=900`), stopping when the wait ends. The
+structured progress record is used when the job is instrumented; otherwise
+the extension falls back to a deterministic log/state summary. See the
+[extension README](../../pi-client/job-status-updates/README.md) for
+configuration and the injection channel.
+
 ## Deprecated: fixed-length `sleep N` polling
 
 Fixed-length `sleep N` polling of a background process —

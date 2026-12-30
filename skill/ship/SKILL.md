@@ -262,8 +262,8 @@ priority, `## Impact`/user story, description excerpt), the current version and
 the exact bump outcomes — gather/render only, no judgement or mutation. An
 empty/unreadable set reports `patch` with a warning and never blocks.
 
-Judge from content — `## Impact`, user story, description — never from
-`issueType`, a label or a mechanical classifier:
+Judge content-based — from the items' **content** (`## Impact`, user story,
+description) — and never from `issueType`, a label or a mechanical classifier:
 
 | Bump | When the release… | Typical evidence |
 | --- | --- | --- |
@@ -278,9 +278,9 @@ between patch and minor, propose minor — the producer can decline.
 - **Patch** → no producer interaction; run the release normally.
 - **Minor/major** → print the justification (each contributing item's id, title
   and why; the proposed `old → new` version; the evidence), then **ask the
-  producer in this session** and wait. Until the answer arrives, apply **no**
-  git mutation: no merge, tag, PR, worklog close or `run-release.js`
-  invocation. **Approved** → `run-release.js --bump <approved>`. **Declined** →
+  producer in this session** and wait. Until the answer arrives, apply **no** git mutation:
+  no merge, tag, PR, worklog close or `run-release.js` invocation.
+  **Approved** → `run-release.js --bump <approved>`. **Declined** →
   record the decision and the producer's preferred bump in the session output
   and a `wl comment add` (when a release item exists), then release with the
   preferred bump. **No producer available (headless)** → never self-approve;
@@ -288,9 +288,10 @@ between patch and minor, propose minor — the producer can decline.
   item (or comment and stop), and **stop** without mutation.
 
 The pure rules (`shouldAskProducer`, `buildJustification`, `resolveApproval`)
-live in `release/bump-decision.js`. An explicit `--bump` overrides the
-evaluation; `--skip-checks` bypasses only the branch/critical gates (never the
-evaluation or its approval gate); `--refresh-audits` exits before any bump.
+live in `release/bump-decision.js`. An explicit `--bump <type>` overrides the
+evaluation; `--skip-checks` bypasses only the branch/critical gates — it does
+not bypass the evaluation or its approval gate; `--refresh-audits` exits
+before any bump.
 
 ## Gating
 
@@ -394,7 +395,7 @@ overrides it. No git mutation happens before the choice is settled.
 
 0. **Locate the release script (fail-fast)** — resolves the canonical script
    before gating; exits 2 immediately if absent.
-1. **Unmerged branches** — abort if branches pending; `--skip-checks` bypasses.
+1. **Unmerged branches check** — abort if branches pending; `--skip-checks` bypasses.
 2. **Pre-flight checks** — verify `gh`, `wl`, clean worktree.
 3. **Critical-priority items** — exit 7 if non-terminal critical items exist.
 4. **Final validation sweep** — exit 12 (see Gating check 6).
@@ -436,12 +437,16 @@ overrides it. No git mutation happens before the choice is settled.
     nothing.
 12. **Branch cleanup (non-blocking)** — prunes merged local/stale remote
     branches.
-13. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch/checkout
-    `dev`, merge `origin/main`, push; runs after the verified tail so network
-    failure can never suppress notification/closure/cleanup (loud warning +
-    `git push origin dev`, exit 0). Exit 5 reserved. Runs from the main
-    checkout, not worktrees. Transport-class failures retry with exponential
-    backoff (3 attempts); deterministic failures abort on the first attempt.
+13. **Sync dev with main (LAST, non-fatal)** — `syncDevWithMain()`: fetch,
+    checkout `dev` deterministically (`git checkout dev` when the local branch
+    exists, else `git checkout -b dev --track origin/dev` — a missing local
+    `dev` is recreated unambiguously even when a second remote advertises
+    `dev`, SA-0MX9P7BTP005IHM6), merge `origin/main`, push; runs after the
+    verified tail so network failure can never suppress
+    notification/closure/cleanup (loud warning + `git push origin dev`,
+    exit 0). Exit 5 reserved. Runs from the main checkout, not worktrees.
+    Transport-class failures retry with exponential backoff (3 attempts);
+    deterministic failures abort on the first attempt.
 
 Steps 9-13 are the shared `runVerifiedPostReleaseTail({ version, prUrl,
 projectRoot, dryRun })` helper, reused verbatim by `--finish-release`.

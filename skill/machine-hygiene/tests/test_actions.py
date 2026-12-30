@@ -129,6 +129,24 @@ class TestExecuteActions(unittest.TestCase):
         self.assertEqual(len(outcome["dry_run"]), 1)
         self.assertEqual(recorder.calls, [])
 
+    def test_per_process_cpu_kill_proposal_is_gated(self):
+        """SA-0MXN40F7J003MAMF AC2: declined pinned-core kill never executes."""
+        proposal = {
+            "action": "kill",
+            "target": {"name": "vite-node", "pids": [4321]},
+            "reason": "PID 4321 sustained 97% CPU for 12 min (orphaned)",
+            "ancestry": _safe_ancestry(4321),
+        }
+        recorder = _KillRecorder()
+        outcome = actions.execute_actions(
+            [], [proposal], dry_run=False, operator_uid=1000,
+            kill_fn=recorder, ancestry_fn=_safe_ancestry,
+        )
+        self.assertEqual(recorder.calls, [])
+        self.assertEqual(outcome["executed"], [])
+        self.assertEqual(outcome["declined_count"], 1)
+        self.assertEqual(outcome["declined"], [proposal])
+
     def test_declined_actions_are_reported_not_executed(self):
         recorder = _KillRecorder()
         approved = [{"action": "pace", "target": {"scope": "x"}}]

@@ -1,16 +1,17 @@
-"""Triage helper: gate/cache-artefact routing and cross-priority dedupe.
+"""Triage helper: cross-priority dedupe and gate-artefact rejection.
 
-Regression coverage for SA-0MWOTZ17K005RH8P. Two defects are pinned here:
+Regression coverage for SA-0MWOTZ17K005RH8P and SA-0MY9C05O1005X92B. Two
+behaviours are pinned here:
 
 1. **Cross-priority dedupe.** ``list_critical_issues()`` used to query only
    ``--priority critical``, so an identical failure signature already filed on
    a ``high``-priority item was invisible and a second (critical) item was
-   created. The candidate scan now unions the ``test-failure`` and
+   created. The candidate scan unions the ``test-failure`` and legacy
    ``gate-artefact`` tags across every priority, keeping "enhance, never
    duplicate".
-2. **Gate/cache-artefact routing.** A post-push ``verdict=missing`` refusal is
-   not a test regression, so it is filed as a ``[gate-artefact]`` item with an
-   agent-satisfiable remediation, never as ``[test-failure] … — failing test``.
+2. **Gate/cache-artefact rejection.** A post-push cache miss is no longer filed
+   as a work item: a ``category: gate_artefact`` request is rejected and
+   creates nothing (SA-0MY9C05O1005X92B).
 
 A red regression must keep its existing behaviour (critical ``test-failure``
 item naming the failing test); that path is covered in the implement skill's
@@ -83,7 +84,7 @@ def test_high_priority_signature_is_matched_not_duplicated(monkeypatch):
         {
             "test_name": GATE_SIGNATURE,
             "stdout_excerpt": "no valid full-suite cache entry",
-            "category": "gate_artefact",
+            "category": "test_failure",
         }
     )
 
@@ -142,12 +143,12 @@ def test_duplicate_candidates_are_collapsed_by_id(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# AC1 — gate-artefact routing for a ``verdict=missing`` refusal
+# AC3 — gate-artefact category is rejected, creating nothing
 # ---------------------------------------------------------------------------
 
 
-def test_missing_verdict_creates_gate_artefact_not_test_failure(monkeypatch):
-    """A cache-miss signature is filed as a ``[gate-artefact]`` item."""
+def test_gate_artefact_category_is_rejected_without_creating_an_item(monkeypatch):
+    """A cache-miss request is rejected; no item, comment or dep is written."""
     calls, fake_run_wl = _recording_run_wl([])
     monkeypatch.setattr(cc, "run_wl", fake_run_wl)
 
@@ -160,27 +161,11 @@ def test_missing_verdict_creates_gate_artefact_not_test_failure(monkeypatch):
         }
     )
 
-    assert result["created"] is True
-    assert result["issueId"] == "SA-NEW"
-    create_args = calls["create"][0]
-
-    title = create_args[create_args.index("--title") + 1]
-    tags = create_args[create_args.index("--tags") + 1]
-    priority = create_args[create_args.index("--priority") + 1]
-    body = create_args[create_args.index("--description") + 1]
-
-    # AC1: gate-artefact title prefix/tag, never the test-failure mislabel.
-    assert title.startswith("[gate-artefact]")
-    assert "— failing test" not in title
-    assert "test-failure" not in tags
-    assert "gate-artefact" in tags
-    # A remedyable artefact is never filed as a critical blocker.
-    assert priority != "critical"
-
-    # AC1: the acceptance criteria are satisfiable by an agent (remediation).
-    assert "run_tests.py --scope full" in body
-    assert "finish" in body
-    assert "abc1234" in body
+    assert "error" in result
+    assert "gate_artefact" in result["error"]
+    assert calls["create"] == []
+    assert calls["comment"] == []
+    assert calls["list"] == []
 
 
 def test_default_category_still_creates_a_critical_test_failure(monkeypatch):

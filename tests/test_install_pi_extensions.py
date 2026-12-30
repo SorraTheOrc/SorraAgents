@@ -75,6 +75,14 @@ class TestExtensionSymlinkWiring:
         extensions_dir = sandbox_home / ".pi" / "agent" / "extensions"
         assert (extensions_dir / "proxy-sse-signals").is_symlink()
 
+    def test_job_status_updates_extension_is_symlinked(self, sandbox_home):
+        """SA-0MXN5377D0005LUA: pi-client/* glob installs the new extension."""
+        _run_install(sandbox_home)
+        link = sandbox_home / ".pi" / "agent" / "extensions" / "job-status-updates"
+        assert link.is_symlink(), f"job-status-updates extension not symlinked at {link}"
+        assert Path(os.path.realpath(link)) == REPO_ROOT / "pi-client" / "job-status-updates"
+        assert (link / "index.ts").is_file()
+
     def test_wiring_is_idempotent(self, sandbox_home):
         _run_install(sandbox_home)
         link = sandbox_home / ".pi" / "agent" / "extensions" / "voice-input"

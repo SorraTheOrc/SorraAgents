@@ -40,6 +40,20 @@ actions = _load("machine_hygiene_actions", "actions.py")
 metrics = _load("machine_hygiene_metrics", "metrics.py")
 
 
+def _load_fixture():
+    spec = importlib.util.spec_from_file_location(
+        "machine_hygiene_pinned_proc_fixture",
+        _SKILL_DIR / "tests" / "pinned_proc_fixture.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["machine_hygiene_pinned_proc_fixture"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pinned_fixture = _load_fixture()
+
+
 def _safe_ancestry(pid):
     return {"pid": pid, "name": "grep", "ppid": 1, "uid": 1000, "session": 5,
             "systemd_unit": "session-5.scope", "ancestors": [], "available": True}
@@ -322,6 +336,75 @@ class TestSingleRenderPerRun(unittest.TestCase):
         )
         self.assertEqual(len(payload["actions"]), 3)
         self.assertEqual(payload["approved_count"], 3)
+
+
+class TestPinnedCoreOrphanIntegration(unittest.TestCase):
+    """SA-0MXN40F7J003MAMF: pinned-core orphan fixture → evaluate → gated kill."""
+
+    UPTIME = 100000.0
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+        self.root = self.work / "proc"
+        pinned_fixture.write_green_aggregates(self.root, uptime=self.UPTIME)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, pid, response):
+        deleted = self.work / "deleted-scripts" / "content-repro.ts"
+        assert not deleted.exists(), f"fixture path must be absent: {deleted}"
+        pinned_fixture.write_process(
+            self.root, pid, name="vite-node", ppid=1, cpu_pct=97.0,
+            elapsed_minutes=12.0, uptime=self.UPTIME,
+            cmdline=f"vite-node {deleted}", uid=1000,
+        )
+        return evaluate.run_workflow(
+            metrics_fn=lambda: metrics.collect_metrics(proc_root=str(self.root)),
+            ancestry_fn=lambda p: pa.find_ancestry(p, proc_root=str(self.root)),
+            input_fn=lambda prompt: response,
+            output_fn=lambda text: None,
+            auto_approve=False,
+            dry_run=True,
+        )
+
+    def _kill_for(self, result, pid):
+        return [
+            a for a in result["actions"]
+            if a.get("action") == "kill"
+            and pid in ((a.get("target") or {}).get("pids") or [])
+        ]
+
+    def test_orphan_fixture_proposes_gated_kill(self):
+        """AC3: a declined pinned-core kill is proposed with evidence, not run."""
+        pid = 4321
+        result = self._run(pid, response="none")
+        kills = self._kill_for(result, pid)
+        self.assertEqual(len(kills), 1, result["actions"])
+        evidence = kills[0].get("ancestry") or {}
+        self.assertTrue(evidence.get("available"), evidence)
+        self.assertEqual(evidence.get("ppid"), 1)
+        self.assertEqual(result["outcome"]["approved_count"], 0)
+        self.assertEqual(result["outcome"]["executed"], [])
+        self.assertTrue(any(
+            a.get("action") == "kill" for a in result["declined"]
+        ))
+
+    def test_approved_pinned_core_kill_is_only_dry_run(self):
+        """AC3: even approved, dry-run never executes the kill."""
+        pid = 4322
+        with mock.patch("os.getuid", return_value=1000):
+            result = self._run(pid, response="all")
+        self.assertEqual(
+            result["outcome"]["approved_count"], len(result["actions"])
+        )
+        self.assertEqual(result["outcome"]["executed"], [])
+        self.assertTrue(any(
+            r.get("action") == "kill" and r.get("status") == "dry-run"
+            and r.get("pid") == pid
+            for r in result["outcome"]["dry_run"]
+        ), result["outcome"]["dry_run"])
 
 
 class TestImportSideEffects(unittest.TestCase):

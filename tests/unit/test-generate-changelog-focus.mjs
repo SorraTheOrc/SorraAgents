@@ -15,6 +15,8 @@ import { describe, test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { createLlmPromptStub } from '../helpers/llm-prompt-stub.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = join(dirname(__filename), '..', '..');
@@ -175,5 +177,99 @@ describe('generateReleaseSection - focus marker placement and structure', () => 
 
     assert.ok(!section.includes('Release focus'), 'no marker when focus is absent');
     assert.ok(section.startsWith('## v0.2.0 (2026-10-06)\n### Features'), 'heading followed straight by sections');
+  });
+});
+
+describe('shared changelog wording rules (SA-0MX9HJ59D007CEHO)', () => {
+  const ITEM = {
+    id: 'SA-P1',
+    title: 'Add co-op mode',
+    issueType: 'feature',
+    description: 'Play with friends',
+  };
+  const EXAMPLE_PAIR =
+    '"Prevent bar from crashing…" → "Hardened foo to prevent bar from crashing when …"';
+
+  function userPrompt(call) {
+    return call.messages.find((m) => m.role === 'user').content;
+  }
+
+  test('exports one shared wording-rules constant with the framing rule and one example pair', async () => {
+    const { CHANGELOG_WORDING_RULES } = await import(MODULE_PATH);
+
+    assert.equal(typeof CHANGELOG_WORDING_RULES, 'string');
+    assert.match(CHANGELOG_WORDING_RULES, /name the area that changed/i);
+    assert.match(CHANGELOG_WORDING_RULES, /outcome as intent/i);
+    assert.match(CHANGELOG_WORDING_RULES, /absolute outcome\/status claim/i);
+    for (const forbidden of ['"Prevent bar from crashing"', '"X no longer fails"', '"now always works"']) {
+      assert.ok(
+        CHANGELOG_WORDING_RULES.includes(forbidden),
+        `names the forbidden shape ${forbidden}`,
+      );
+    }
+    assert.ok(CHANGELOG_WORDING_RULES.includes(EXAMPLE_PAIR), 'carries the contrasting example pair');
+    assert.equal((CHANGELOG_WORDING_RULES.match(/Hardened foo/g) || []).length, 1,
+      'exactly one contrasting example');
+    assert.equal((CHANGELOG_WORDING_RULES.match(/→/g) || []).length, 1,
+      'exactly one before/after arrow');
+  });
+
+  test('module defines the example once and both prompts use the shared constant', async () => {
+    const source = readFileSync(MODULE_PATH, 'utf-8');
+
+    assert.equal((source.match(/Hardened foo/g) || []).length, 1,
+      'example literal is not duplicated in the module');
+    assert.equal((source.match(/export const CHANGELOG_WORDING_RULES/g) || []).length, 1,
+      'exactly one exported wording-rules constant');
+    assert.equal((source.match(/\$\{CHANGELOG_WORDING_RULES\}/g) || []).length, 2,
+      'constant interpolated into both prompts');
+  });
+
+  test('generatePlayerDescription prompt carries the rule, example and existing text constraints', async () => {
+    process.env.DEEPSEEK_API_KEY = 'test-key';
+    const { generatePlayerDescription, CHANGELOG_WORDING_RULES } = await import(MODULE_PATH);
+    const { fetchFn, calls } = createLlmPromptStub('Play co-op with friends.');
+
+    await generatePlayerDescription(ITEM, { fetchFn });
+
+    const prompt = userPrompt(calls[0]);
+    assert.ok(prompt.includes(CHANGELOG_WORDING_RULES), 'rule text present verbatim');
+    assert.ok(prompt.includes(EXAMPLE_PAIR), 'contrasting example present');
+    assert.ok(prompt.includes('player-friendly'), 'player-facing wording preserved');
+    assert.ok(prompt.includes('under 100 characters'), 'length cap preserved');
+    assert.ok(prompt.includes('Do NOT include the work item ID'), 'no work-item IDs preserved');
+    assert.ok(prompt.includes('UK English'), 'UK English constraint present');
+  });
+
+  test('generateReleaseFocus prompt carries the same rule, example and focus instruction', async () => {
+    process.env.DEEPSEEK_API_KEY = 'test-key';
+    const { generateReleaseFocus, CHANGELOG_WORDING_RULES } = await import(MODULE_PATH);
+    const { fetchFn, calls } = createLlmPromptStub('Co-op mode lands.');
+
+    await generateReleaseFocus(CATEGORIZED, { fetchFn });
+
+    const prompt = userPrompt(calls[0]);
+    assert.ok(prompt.includes(CHANGELOG_WORDING_RULES), 'rule text present verbatim');
+    assert.ok(prompt.includes(EXAMPLE_PAIR), 'contrasting example present');
+    assert.ok(prompt.includes('Release focus (1-3 sentences):'), 'focus instruction preserved');
+  });
+
+  test('preserves UK English spelling and the 1–3 sentence focus clamp', async () => {
+    process.env.DEEPSEEK_API_KEY = 'test-key';
+    const {
+      generateReleaseFocus, CHANGELOG_WORDING_RULES, RELEASE_FOCUS_MAX_SENTENCES,
+    } = await import(MODULE_PATH);
+
+    assert.doesNotMatch(
+      CHANGELOG_WORDING_RULES,
+      /\b(behavior|color|organi[sz]e|summari[sz]e|recogni[sz]e)\b/i,
+      'shared rule uses UK English spelling',
+    );
+    assert.equal(RELEASE_FOCUS_MAX_SENTENCES, 3, 'focus sentence cap unchanged');
+
+    const focus = await generateReleaseFocus(CATEGORIZED, {
+      fetchFn: stubFetch('One. Two. Three. Four. Five.'),
+    });
+    assert.equal(focus, 'One. Two. Three.', 'focus clamp unchanged');
   });
 });

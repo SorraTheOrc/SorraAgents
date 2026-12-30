@@ -25,7 +25,15 @@ repo (`wl` CLI source):
 
 - **Repo-context guard** (`assertDataFileInCwdRepo`) — `wl sync
   --worklog-dir <this>/.worklog` run from inside a different git repo fails
-  loudly before any merge/push.
+  loudly before any merge/push. Because of this guard, the cross-repository
+  creation procedure runs `wl sync` before and after creating an item from
+  inside the target repository root — see the
+  [work-item repository ownership](work-item-ownership.md) rule.
+- **Work-item repository ownership rule** — prevention at creation time: a
+  work item belongs in the repository whose code its acceptance criteria will change.
+  A discovered item for another repository is created in that
+  repository's worklog with `discovered-from:<origin-id>`, following the
+  [cross-repository creation procedure](work-item-ownership.md).
 - **Sync prefix filter** (SA-0MSC0BM1V0032UYT) — `wl sync` never imports work
   items whose ID prefix does not match this project's prefix (`SA`), dropping
   their comments/edges/audits too. Defense-in-depth against stale/daemon

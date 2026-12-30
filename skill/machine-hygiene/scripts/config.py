@@ -83,6 +83,18 @@ _DEFAULTS: dict[str, Any] = {
         "warning_multiplier": 160.0,
         "critical_multiplier": 320.0,
     },
+    # Per-process sustained-CPU detection (SA-0MXN40B020008EDX). Catches a
+    # single process pegging one core for minutes even when every
+    # machine-aggregate metric is green. ``warn_pct``/``crit_pct`` are the
+    # per-process CPU percentages (100 % = one full core) and
+    # ``warn_minutes``/``crit_minutes`` the sustained duration each must be
+    # held before the finding escalates.
+    "per_process_cpu": {
+        "warn_pct": 95.0,
+        "warn_minutes": 10.0,
+        "crit_pct": 99.0,
+        "crit_minutes": 30.0,
+    },
 }
 
 
@@ -93,6 +105,48 @@ def _config_path() -> str:
     installed global skill directory and from a repo worktree.
     """
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.yaml")
+
+
+def _validate_per_process_cpu(cfg: dict[str, Any]) -> None:
+    """Validate the ``per_process_cpu`` block of a merged config.
+
+    Raises ``ValueError`` when any threshold is missing, non-numeric, not
+    strictly positive, or inconsistent (``crit_pct``/``crit_minutes`` below
+    their warning counterparts).
+    """
+    block = cfg.get("per_process_cpu")
+    if not isinstance(block, dict):
+        raise ValueError(
+            "per_process_cpu must be a mapping of thresholds, got "
+            f"{block!r}"
+        )
+    required = ("warn_pct", "warn_minutes", "crit_pct", "crit_minutes")
+    values: dict[str, float] = {}
+    for key in required:
+        if key not in block:
+            raise ValueError(f"per_process_cpu is missing {key}")
+        value = block[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"per_process_cpu.{key} must be numeric, got {value!r}"
+            )
+        value = float(value)
+        if value <= 0:
+            raise ValueError(
+                f"per_process_cpu.{key} must be > 0, got {value}"
+            )
+        values[key] = value
+    if values["crit_pct"] < values["warn_pct"]:
+        raise ValueError(
+            "per_process_cpu.crit_pct "
+            f"({values['crit_pct']}) must be >= warn_pct ({values['warn_pct']})"
+        )
+    if values["crit_minutes"] < values["warn_minutes"]:
+        raise ValueError(
+            "per_process_cpu.crit_minutes "
+            f"({values['crit_minutes']}) must be >= warn_minutes "
+            f"({values['warn_minutes']})"
+        )
 
 
 def load_config() -> dict[str, Any]:
@@ -112,6 +166,9 @@ def load_config() -> dict[str, Any]:
         When PyYAML is not installed.
     OSError
         When the config file cannot be read.
+    ValueError
+        When the ``per_process_cpu`` thresholds are missing, non-numeric,
+        not strictly positive, or inconsistent with each other.
     """
     # Lazy import to avoid hard dependency at import time
     import yaml
@@ -143,4 +200,5 @@ def load_config() -> dict[str, Any]:
         else:
             cfg[key] = file_val
 
+    _validate_per_process_cpu(cfg)
     return cfg

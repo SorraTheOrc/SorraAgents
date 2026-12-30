@@ -1,27 +1,25 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY5YHFH0004XC72
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """check_or_create_critical_issue — triage helper.
 
 Searches Worklog for matching incomplete triage issues and creates a new one
 (using the repository template) when none exists. Returns structured JSON to
 stdout.
 
-Two categories are filed:
+One category is filed:
 
 * ``test_failure`` (default) — a real regression: a critical ``[test-failure]``
   item naming the failing test.
-* ``gate_artefact`` — a gate/cache artefact such as a post-push ``verdict=missing``
-  refusal (no full-suite cache entry for the pushed tree): a ``[gate-artefact]``
-  item with an agent-satisfiable remediation, never mislabelled as a failing
-  test (SA-0MWOTZ17K005RH8P).
 
-**Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
-caller decides the category from the verification's *entries* — a real
-regression requires at least one ``red`` entry; a cache gap with no ``red``
-entry is always a gate artefact. This helper honours the requested
-``category``, and only ``test_failure`` items may become blocking children of
-the reporting work item. A ``gate_artefact`` item is attached
-``discovered-from: <reporting-id>`` (never ``--parent``): a blocking child of
-a feature child would surface to ``phase_parent`` as an epic grandchild.
+A post-push cache-miss refusal (``verdict=missing`` with no ``red`` entry) is
+**not** filed as a work item: the implement skill records it as a ledger line
+plus a comment on the reporting item (SA-0MY9C05O1005X92B). A request with
+``category: gate_artefact`` is therefore rejected and creates nothing.
+
 An optional ``supporting_evidence`` list (the cache-gap entries of a genuinely
 mixed verification) is rendered under ``## Supporting Evidence`` so it is
 recorded as evidence only, never as the failure signature.
@@ -46,13 +44,13 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-#: Tags the triage helper owns. A candidate scan unions both so a signature
-#: filed under either tag at any priority is matched (SA-0MWOTZ17K005RH8P).
+#: Tags the triage helper scans. ``gate-artefact`` is retained in the scan so
+#: legacy items are still matched across every priority (SA-0MWOTZ17K005RH8P);
+#: no new gate-artefact items are created (SA-0MY9C05O1005X92B).
 _TRIAGE_TAGS = ("test-failure", "gate-artefact")
 
-#: Payload ``category`` values. ``test_failure`` is the default (a real
-#: regression); ``gate_artefact`` is a gate/cache artefact (a ``verdict=missing``
-#: refusal, SA-0MWOTZ17K005RH8P).
+#: Payload ``category`` value: ``test_failure`` is the default (a real
+#: regression). A ``gate_artefact`` request is rejected (SA-0MY9C05O1005X92B).
 CATEGORY_TEST_FAILURE = "test_failure"
 CATEGORY_GATE_ARTEFACT = "gate_artefact"
 
@@ -64,6 +62,7 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from scripts.failure_notice import FailureNotice
 from shared.test_infra import INFRA_NOTICE_CODE
+from shared.work_item_ownership import resolve_creation_target
 from test_runner import canonicalize_quiet_pytest_command
 
 # ---------------------------------------------------------------------------
@@ -225,8 +224,25 @@ def run_wl(args: list[str]) -> str | None:
         return None
 
 
-def list_critical_issues() -> list[dict[str, Any]]:
+def _with_worklog_dir(
+    args: list[str], worklog_dir: str | None
+) -> list[str]:
+    """Target the owning store by appending ``--worklog-dir`` when resolved.
+
+    ``wl`` accepts its global ``--worklog-dir`` option on every subcommand;
+    appending keeps the subcommand first in the argument list (the shape the
+    triage helpers and their tests build on).
+    """
+    if not worklog_dir:
+        return args
+    return [*args, "--worklog-dir", str(worklog_dir)]
+
+
+def list_critical_issues(worklog_dir: str | None = None) -> list[dict[str, Any]]:
     """List incomplete triage issues across **every** priority.
+
+    Queries the owning store when *worklog_dir* is supplied (resolved by
+    :func:`shared.work_item_ownership.resolve_creation_target`).
 
     The heuristics only accept ``open``/``in_progress`` items
     (:func:`_is_incomplete`), so the query filters by those statuses directly
@@ -237,17 +253,17 @@ def list_critical_issues() -> list[dict[str, Any]]:
     heuristics blind to an identical signature already filed on a
     ``high``-priority item, so every recurrence created a duplicate. It also
     unions both triage tags (:data:`_TRIAGE_TAGS`) so a signature filed as
-    either a ``test-failure`` or a ``gate-artefact`` item is matched. A row
-    carrying both tags is returned by both tag queries, so results are
+    either a ``test-failure`` or a legacy ``gate-artefact`` item is matched. A
+    row carrying both tags is returned by both tag queries, so results are
     de-duplicated by id.
     """
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for status in ("open", "in-progress"):
         for tag in _TRIAGE_TAGS:
-            out = run_wl([
+            out = run_wl(_with_worklog_dir([
                 "list", "--tags", tag, "--status", status, "--json",
-            ])
+            ], worklog_dir))
             if not out:
                 continue
             try:
@@ -281,14 +297,23 @@ def create_issue(
     *,
     tags: tuple[str, ...] = ("test-failure",),
     priority: str = "critical",
+    worklog_dir: str | None = None,
 ) -> dict[str, Any] | None:
-    """Create a triage work item via wl create.
+    """Create a triage work item via wl create in the owning store.
 
-    If parent_id is provided, the created issue will be a child of the parent.
-    *tags*/*priority* distinguish a real regression (critical ``test-failure``)
-    from a gate/cache artefact (``gate-artefact``, non-critical), per
-    SA-0MWOTZ17K005RH8P.
+    Ownership is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper (a child
+    under *parent_id* inherits the parent item's repository) and passed as
+    ``--worklog-dir``; unresolved ownership falls back to the current
+    repository's store with a warning. If parent_id is provided, the created
+    issue will be a child of the parent. *tags*/*priority* default to a real
+    regression (critical ``test-failure``).
     """
+    if worklog_dir is None:
+        owner = resolve_creation_target(parent_id=parent_id)
+        worklog_dir = (
+            str(owner.worklog_dir) if owner.worklog_dir is not None else None
+        )
     args = [
         "create",
         "--title",
@@ -307,7 +332,7 @@ def create_issue(
     if parent_id:
         args.extend(["--parent", parent_id])
     args.append("--json")
-    out = run_wl(args)
+    out = run_wl(_with_worklog_dir(args, worklog_dir))
     if not out:
         return None
     try:
@@ -316,29 +341,41 @@ def create_issue(
         return None
 
 
-def add_comment(issue_id: str, comment: str) -> None:
-    """Attach a comment to an existing work item."""
+def add_comment(
+    issue_id: str, comment: str, *, worklog_dir: str | None = None
+) -> None:
+    """Attach a comment to an existing work item in the owning store."""
     run_wl(
-        [
-            "comment",
-            "add",
-            issue_id,
-            "--comment",
-            comment,
-            "--author",
-            "triage-bot",
-            "--json",
-        ]
+        _with_worklog_dir(
+            [
+                "comment",
+                "add",
+                issue_id,
+                "--comment",
+                comment,
+                "--author",
+                "triage-bot",
+                "--json",
+            ],
+            worklog_dir,
+        )
     )
 
 
-def add_dependency(parent_id: str, child_id: str) -> None:
+def add_dependency(
+    parent_id: str, child_id: str, *, worklog_dir: str | None = None
+) -> None:
     """Add a blocking dependency: parent depends on child being completed.
 
     This ensures the parent work item cannot be closed until the child
-    (test-failure fix) is completed.
+    (test-failure fix) is completed. Targets the owning store when
+    *worklog_dir* is supplied.
     """
-    run_wl(["dep", "add", parent_id, child_id, "--json"])
+    run_wl(
+        _with_worklog_dir(
+            ["dep", "add", parent_id, child_id, "--json"], worklog_dir
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -438,80 +475,6 @@ Failing test detected by agent during automated run. May block PR creation for t
 
 - Runbook: skill/triage/resources/runbook-test-failure.md
 - CI artifacts: {ci_line}
-"""
-
-
-def render_gate_artefact_template(
-    signature: str,
-    stdout_excerpt: str,
-    stack_trace: str,
-    commit_hash: str | None,
-    ci_url: str | None,
-) -> str:
-    """Render the gate/cache-artefact template with an agent-satisfiable remedy.
-
-    Used for a post-push ``verdict=missing`` refusal, which is *not* a failing
-    test: nothing regressed, the pre-push gate simply left no valid full-suite
-    cache entry for the pushed tree (SA-0MWOTZ17K005RH8P). The acceptance
-    criteria an agent can satisfy are to populate the cache and re-run
-    ``finish``; no source change is implied.
-    """
-    commit_line = commit_hash or "(not available)"
-    ci_line = ci_url or "(not available)"
-    excerpt = stdout_excerpt[:1000] if stdout_excerpt else "(no output captured)"
-    trace_block = (
-        f"\n```\n{stack_trace}\n```\n" if stack_trace else "\n(no stack trace)\n"
-    )
-    return f"""## Gate/Cache Artefact Signature
-
-- Signature: {signature}
-- Failing commit: {commit_line}
-- CI job: {ci_line}
-
-## Evidence
-
-- Short stderr/stdout excerpt (first 1k characters):
-
-```
-{excerpt}
-```
-- Stack trace / stderr:{trace_block}
-
-## Steps To Reproduce
-
-1. Checkout the pushed commit: `git checkout {commit_line}`
-2. Inspect the post-push verification decision for that tree (finish reports the
-   verdict and the cache roots it checked).
-
-## Impact
-
-The pushed commit could not be proven green by the post-push verification
-because no valid full-suite cache entry exists for its tree. This is a
-gate/cache artefact, **not** a test regression — no test failed. It is
-remediable by re-running the full suite and finishing again.
-
-## Acceptance Criteria
-
-1. A valid full-suite cache entry exists for the pushed tree: run
-   `python3 skill/test/scripts/run_tests.py --scope full`.
-2. Re-running finish on the reporting work item records a green post-push
-   verification: `python3 skill/implement/scripts/implement.py finish <work-item-id>`.
-3. No source change is required; close once the re-run records a green verdict
-   (or the cache entry is verified present for the pushed tree).
-
-## Remediation
-
-The refusal is fail-closed by design. Populate the cache and re-run finish:
-
-```
-python3 skill/test/scripts/run_tests.py --scope full
-python3 skill/implement/scripts/implement.py finish <work-item-id>
-```
-
-## Links
-
-- Runbook: skill/triage/resources/runbook-test-failure.md (Gate/cache artefacts)
-- Root-cause tracking: SA-0MVXUCGPK003G2KV, SA-0MVCTZRZD004CE3L
 """
 
 
@@ -655,6 +618,14 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
     Returns a structured dict with issueId, created, matchedId, reason.
 
     Supports parent_work_item_id to create child work items for test failures.
+
+    Ownership: the item is created in the repository whose code its acceptance
+    criteria will change (see ``docs/dev/work-item-ownership.md``); the owning
+    store is resolved through
+    :func:`shared.work_item_ownership.resolve_creation_target` (a child
+    created under ``--parent`` inherits the parent item's repository) and
+    passed as ``--worklog-dir``; `discovered-from:<origin-id>` records
+    cross-repository provenance.
     """
     # Suppression runs before any lookup or creation: a mixed-tree verdict or
     # an execution-environment failure must never mint (or enhance) a critical
@@ -714,25 +685,36 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
     discovered_from_work_item_id = payload.get("discovered_from_work_item_id")
     supporting_evidence = payload.get("supporting_evidence") or []
     category = payload.get("category") or CATEGORY_TEST_FAILURE
-    if category not in (CATEGORY_TEST_FAILURE, CATEGORY_GATE_ARTEFACT):
+    if category == CATEGORY_GATE_ARTEFACT:
+        # Cache-miss gate artefacts are recorded as a ledger line plus a
+        # reporting-item comment, never filed as work items
+        # (SA-0MY9C05O1005X92B).
+        return {
+            "error": (
+                "gate_artefact category is no longer filed as a work item: "
+                "cache-miss refusals are recorded as a ledger line and a "
+                "comment on the reporting item"
+            )
+        }
+    if category != CATEGORY_TEST_FAILURE:
         # Unknown categories fail safe as a real test failure rather than
         # silently dropping the evidence.
         category = CATEGORY_TEST_FAILURE
-    if category == CATEGORY_GATE_ARTEFACT and parent_work_item_id:
-        # A gate/cache artefact is never a blocking child of the reporting
-        # work item (SA-0MX2HBO4E009UWGO AC3): convert any supplied parent into
-        # a discovered-from link so the relationship is traceable without
-        # surfacing the artefact as an epic grandchild.
-        discovered_from_work_item_id = (
-            discovered_from_work_item_id or parent_work_item_id
-        )
-        parent_work_item_id = None
 
     if not test_name:
         return {"error": "test_name is required"}
 
+    # Resolve the owning store once: a parented item inherits the parent's
+    # repository; unresolved ownership falls back safely to the current repo.
+    owner = resolve_creation_target(
+        parent_id=parent_work_item_id or discovered_from_work_item_id
+    )
+    worklog_dir = (
+        str(owner.worklog_dir) if owner.worklog_dir is not None else None
+    )
+
     # Fetch candidates
-    candidates = list_critical_issues()
+    candidates = list_critical_issues(worklog_dir=worklog_dir)
 
     # Run heuristics in order
     heuristic_name = None
@@ -767,12 +749,16 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             comment_lines += ["", "Stack trace:", "```", stack_trace, "```"]
         if commit_hash:
             comment_lines.append(f"\nFailing commit: {commit_hash}")
-        add_comment(issue_id, "\n".join(comment_lines))
+        add_comment(
+                issue_id, "\n".join(comment_lines), worklog_dir=worklog_dir
+            )
 
         # If parent_work_item_id is provided, add dependency so the existing
         # issue blocks the parent work item (ensures it gets fixed)
         if parent_work_item_id:
-            add_dependency(parent_work_item_id, issue_id)
+            add_dependency(
+                parent_work_item_id, issue_id, worklog_dir=worklog_dir
+            )
             emit_event(
                 "triage.issue.blocking_child",
                 {"issueId": issue_id, "parentWorkItemId": parent_work_item_id, "heuristic": heuristic_name}
@@ -786,7 +772,10 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
         # dependency edge are both recorded before the item leaves idea (AC2).
         current_stage = _get_field(match, "stage")
         if not current_stage or current_stage == "idea":
-            run_wl(["update", issue_id, "--stage", "intake_complete", "--json"])
+            run_wl(_with_worklog_dir(
+                ["update", issue_id, "--stage", "intake_complete", "--json"],
+                worklog_dir,
+            ))
 
         return {
             "issueId": issue_id,
@@ -795,36 +784,24 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": f"matched_existing ({heuristic_name})",
         }
 
-    # No match — create a new issue using the category's template.
-    if category == CATEGORY_GATE_ARTEFACT:
-        title = f"[gate-artefact] {test_name}"
-        body = render_gate_artefact_template(
-            signature=test_name,
-            stdout_excerpt=stdout_excerpt,
-            stack_trace=stack_trace,
-            commit_hash=commit_hash,
-            ci_url=ci_url,
-        )
-        tags = ("gate-artefact",)
-        priority = "high"
-    else:
-        owner_info = {
-            "assignee": "Build",
-            "confidence": 0.0,
-            "reason": "no owner inference available",
-        }
-        title = f"[test-failure] {test_name} — failing test"
-        body = render_template(
-            test_name=test_name,
-            stdout_excerpt=stdout_excerpt,
-            stack_trace=stack_trace,
-            commit_hash=commit_hash,
-            ci_url=ci_url,
-            owner_info=owner_info,
-            supporting_evidence=supporting_evidence,
-        )
-        tags = ("test-failure",)
-        priority = "critical"
+    # No match — create a new issue using the test-failure template.
+    owner_info = {
+        "assignee": "Build",
+        "confidence": 0.0,
+        "reason": "no owner inference available",
+    }
+    title = f"[test-failure] {test_name} — failing test"
+    body = render_template(
+        test_name=test_name,
+        stdout_excerpt=stdout_excerpt,
+        stack_trace=stack_trace,
+        commit_hash=commit_hash,
+        ci_url=ci_url,
+        owner_info=owner_info,
+        supporting_evidence=supporting_evidence,
+    )
+    tags = ("test-failure",)
+    priority = "critical"
 
     if discovered_from_work_item_id:
         # Non-blocking provenance link (SA-0MX2HBO4E009UWGO AC3): the item was
@@ -835,7 +812,12 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     created = create_issue(
-        title, body, parent_id=parent_work_item_id, tags=tags, priority=priority
+        title,
+        body,
+        parent_id=parent_work_item_id,
+        tags=tags,
+        priority=priority,
+        worklog_dir=worklog_dir,
     )
     if not created:
         return {"error": "failed to create issue via wl create"}

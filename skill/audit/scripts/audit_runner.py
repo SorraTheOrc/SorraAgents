@@ -132,6 +132,7 @@ from scripts.failure_notice import FailureNotice
 from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 
 try:
+    from shared import job_progress
     from shared.claim_release import should_release_assignee
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
     from shared.headless_extensions import (
@@ -164,8 +165,14 @@ try:
     )
     from shared.timing import Timer as SharedTimer
     from shared.tree_coverage import fetch_acceptance_criteria
+    from shared.work_item_ownership import (
+        resolve_creation_target as shared_resolve_creation_target,
+    )
     from shared.worktree_deps import (
         ensure_nested_node_modules_symlinks as _ensure_nested_node_modules_symlinks,
+    )
+    from shared.worktree_deps import (
+        materialise_expected_dirty_paths,
     )
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
@@ -1642,6 +1649,36 @@ _COMMIT_SHA_RE = re.compile(r"(?<!\.)\b[0-9a-f]{7,40}\b(?!\.\d)", re.IGNORECASE)
 
 _HEX_LETTER_RE = re.compile(r"[a-f]", re.IGNORECASE)
 
+#: Label that introduces an audit execution run ID (``run_id=<hex>`` in an
+#: ``AUDIT_RELIABILITY_SUMMARY`` line, or a prose run-id list).
+_RUN_ID_LABEL_RE = re.compile(r"\brun[\s_-]?ids?\b", re.IGNORECASE)
+
+#: Bounded look-back window for the run-id label inside the current clause.
+_RUN_ID_CLAUSE_WINDOW = 160
+
+#: Hard clause separators that end a run-id label's reach (a later clause —
+#: e.g. a separate ``Delivered in commit <sha>`` sentence — is unaffected).
+_RUN_ID_CLAUSE_BREAK_RE = re.compile(r"[\n;()\[\]]|\.\s")
+
+
+def _in_run_id_clause(text: str, start: int) -> bool:
+    """True when *start* in *text* sits in a clause carrying a run-id label.
+
+    ``audit_runner.py`` prints audit execution identifiers as
+    ``run_id=<32 hex>`` in its ``AUDIT_RELIABILITY_SUMMARY`` line, and
+    agents quoting a failed run write ``run ids <hex> and <hex>`` in a work
+    item comment. Those tokens are audit run identifiers, never commit
+    citations, so they must not signal absent-commit-sha scope evidence
+    (SA-0MY136N8A008ZRZJ). The look-back is bounded to the current clause
+    (``;``, brackets, newline or sentence end) within
+    :data:`_RUN_ID_CLAUSE_WINDOW` characters.
+    """
+    window = text[max(0, start - _RUN_ID_CLAUSE_WINDOW):start]
+    breaks = list(_RUN_ID_CLAUSE_BREAK_RE.finditer(window))
+    if breaks:
+        window = window[breaks[-1].end():]
+    return bool(_RUN_ID_LABEL_RE.search(window))
+
 
 def _is_commit_sha_reference(token: str, text: str,
                             start: int, end: int) -> bool:
@@ -1649,19 +1686,22 @@ def _is_commit_sha_reference(token: str, text: str,
 
     ``_COMMIT_SHA_RE`` matches any 7-40 char hex token, so ordinary prose
     tokens match too: decimal runs inside a herdr session ID
-    (``herdr-1797806003-1060279-15052``) and hashes glued to a label marker
-    (``intake-autoplan-decision:f80f95773a1fdf29``). Neither is a commit
-    reference, so treating them as absent-from-the-repository scope evidence
-    aborted audits with a bogus wrong-repository error
-    (SA-0MXYX5J1B000YE9E).
+    (``herdr-1797806003-1060279-15052``), hashes glued to a label marker
+    (``intake-autoplan-decision:f80f95773a1fdf29``), and audit execution
+    run IDs (``run ids <32 hex> and <32 hex>``; ``run_id=<32 hex>``). None
+    is a commit reference, so treating them as absent-from-the-repository
+    scope evidence aborted audits with a bogus wrong-repository error
+    (SA-0MXYX5J1B000YE9E, SA-0MY136N8A008ZRZJ).
 
     The classification is token-shape + immediate context only:
 
     * a token with no hex letter is a decimal number, not a commit sha;
     * a token joined to a neighbour by a hyphen is a segment of a composite
       identifier (session ID, slugged path);
-    * a token glued to a ``label:`` prefix or ``:suffix`` is a marker value
-      rather than a free-standing citation.
+    * a token glued to a ``label:`` / ``label=`` prefix or ``:suffix`` is a
+      marker value rather than a free-standing citation;
+    * a token inside a clause introduced by a run-id label
+      (:func:`_in_run_id_clause`) is an audit execution identifier.
 
     Candidates that exist as git objects are unaffected: this only narrows
     what an *absent* candidate may signal to the scope-evidence guard.
@@ -1673,6 +1713,10 @@ def _is_commit_sha_reference(token: str, text: str,
     if before == "-" or after == "-":
         return False
     if before == ":" and start >= 2 and not text[start - 2].isspace():
+        return False
+    if before == "=" and start >= 2 and not text[start - 2].isspace():
+        return False
+    if _in_run_id_clause(text, start):
         return False
     return not (
         after == ":" and end + 1 < len(text)
@@ -1850,9 +1894,18 @@ def _downgrade_child_ac_results(
 _CLOSING_READY = (
     "Audit passed. The item is ready for release."
 )
+#: Operator-facing guidance on a not-ready verdict. It names the concrete
+#: remediation path (the implement skill's worktree lifecycle, per
+#: ``skill/audit/SKILL.md`` § Bounded gap remediation) and its scope bound, so
+#: a standing permission can be acted on without a further round-trip.
+#: SA-0MXLP0BJ9000E00Y.
 _CLOSING_NOT_READY = (
     "Work item is not ready to close (see above), "
-    "would you like me to address the gaps in the audit?"
+    "would you like me to close the gaps in the audit? "
+    "In-scope gaps (this item's acceptance criteria, Key Files and owning "
+    "repository/worktree) can be closed via the implement workflow; "
+    "anything outside that boundary becomes a `discovered-from` work item "
+    "instead."
 )
 
 # Model constants
@@ -3057,8 +3110,12 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
     * a touched path resolves outside the effective audited root
       (:func:`_path_is_outside_root` — symlink-resolving, same-repo
       checkouts inside), or
-    * a touched path is held by a sibling project root
-      (:func:`_sibling_project_roots` / :func:`_sibling_repo_holds_path`), or
+    * a touched path is held by a sibling project root AND ABSENT from the
+      audited root (:func:`_sibling_project_roots` /
+      :func:`_sibling_repo_holds_path`; the presence requirement is
+      SA-0MY136N8A008ZRZJ — repo-local paths shared with sibling checkouts,
+      e.g. ``.worklog/config.yaml``, are evidence FOR the audited root, not
+      against it), or
     * the item names a commit sha absent from the audited repository
       (``ctx.integration_absent_shas``).
 
@@ -3119,7 +3176,17 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
                 continue
             if candidate_resolved == audited_root:
                 continue
-            if _sibling_repo_holds_path(candidate, path):
+            # SA-0MY136N8A008ZRZJ: sibling-held presence is positive
+            # out-of-scope evidence ONLY when the path is ABSENT from the
+            # audited root (the same intent the cross-repo detector applies
+            # via its owning-repo existence check). Every sibling checkout
+            # carries repo-local paths like ``.worklog/config.yaml``; a path
+            # present in the audited root is held HERE, so a sibling sharing
+            # the relative path must never trigger the abort.
+            if (
+                _sibling_repo_holds_path(candidate, path)
+                and not _touched_file_present(path, audited_root)
+            ):
                 sibling_held.append((candidate_resolved, path))
 
     absent_shas = list(ctx.integration_absent_shas)
@@ -3168,15 +3235,26 @@ def _detect_scope_evidence_error(ctx: _AuditContext) -> str | None:
             "Likely owning repository(ies): "
             + ", ".join(str(owner) for owner in owners) + ". "
         )
-    remedy_root = (
-        str(owners[0]) if owners
-        else "<repository holding the item's files>"
-    )
-    message += (
-        f"Re-run the audit with an explicit --code-root {remedy_root} naming "
-        "the repository that holds the item's files (or launch the audit "
-        "from that project)."
-    )
+    if ctx.code_root:
+        # SA-0MY136N8A008ZRZJ AC9: an explicit code root was already
+        # supplied — suggesting --code-root again is not an actionable
+        # remedy (the absent-sha evidence was found *within* that root).
+        message += (
+            f"The audit's explicit code root is {audited_root}; verify "
+            "that repository holds the item's files and that the commit "
+            "reference(s) named by the item are correct, then re-run the "
+            "audit."
+        )
+    else:
+        remedy_root = (
+            str(owners[0]) if owners
+            else "<repository holding the item's files>"
+        )
+        message += (
+            f"Re-run the audit with an explicit --code-root {remedy_root} "
+            "naming the repository that holds the item's files (or launch "
+            "the audit from that project)."
+        )
     return message
 
 
@@ -14430,6 +14508,9 @@ class _AuditContext:
     # the checkpoint store itself (SA-0MW2J7NGP006CIEG AC3).
     explicit_checkpoint_dir: str | None = None
     no_checkpoint: bool = False
+    # Best-effort progress publisher for the audit phases
+    # (SA-0MXN53U1Z002OB7Y); None when the wait/linkage env is absent.
+    progress: object | None = None
 
     # Resolved / gate-phase state (set by _phase_gate)
     owning_root: str | None = None
@@ -15021,6 +15102,23 @@ def _integrate_into_dev(ctx: _AuditContext,
         # merge-gate suite cannot fail for the same materialisation reason
         # (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, owning_root))
+        # Declaration-driven materialisation of the audited commit's
+        # ``ignoreDirtyPaths`` (SA-0MX4LVKHZ007EPNW, epic SA-0MX4KM3UH009QG5N
+        # AC7): the same shared helper as the execution worktree reads the
+        # declaration from the worktree being prepared and links each declared
+        # path from ``owning_root``. Shared contract:
+        # docs/dev/worktree-bootstrap.md. Ordered after submodule init and
+        # before the root node_modules symlink/build (ordering hazard
+        # SA-0MVTOR53E003IIEQ). Fail-open: a helper failure is recorded in the
+        # evidence and never aborts the merge.
+        try:
+            evidence.extend(
+                materialise_expected_dirty_paths(worktree_path, owning_root)
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail-open: best-effort
+            evidence.append(
+                f"declared path materialisation skipped (best-effort): {exc}"
+            )
 
         # Build + test (build → test → commit order per AGENTS.md).
         # Root + vendored node_modules symlinks (implement-skill convention,
@@ -15436,6 +15534,22 @@ def _create_execution_worktree(owning_root: Path, runner: Runner,
         # checkout-relative rot-check sees the same materialised paths it
         # sees in a bootstrapped implement worktree (RISE-0MX5MG7A7007FILH).
         evidence.extend(_link_submodule_node_modules(worktree_path, host_root))
+        # Declaration-driven materialisation of the audited commit's
+        # ``ignoreDirtyPaths`` (SA-0MX4LVFSZ000G2B9, epic
+        # SA-0MX4KM3UH009QG5N AC7): the declaration is read from the worktree
+        # being prepared and each declared path is linked from ``host_root``.
+        # Shared contract: docs/dev/worktree-bootstrap.md. Ordered after
+        # submodule init and before the root node_modules symlink (ordering
+        # hazard SA-0MVTOR53E003IIEQ). Fail-open: a helper failure is reported
+        # in the evidence and never aborts creation.
+        try:
+            evidence.extend(
+                materialise_expected_dirty_paths(worktree_path, host_root)
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail-open: best-effort
+            evidence.append(
+                f"declared path materialisation skipped (best-effort): {exc}"
+            )
         # Root + vendored node_modules symlinks (SA-0MSGS763C006SM1B,
         # SA-0MWQZGZ83001RSO6): never npm-install inside a worktree.
         evidence.extend(_provision_worktree_dependencies(worktree_path, host_root))
@@ -17927,8 +18041,20 @@ def _fp_remediation_change_summary(targets: list[dict]) -> str:
 
 
 def _create_chore_item(runner: Runner, *, title: str, description: str,
-                       worklog_dir: str | None) -> str | None:
+                       worklog_dir: str | None,
+                       owning_path: str | Path | None = None) -> str | None:
     """Create a ``chore`` work item via ``wl create`` (F3 scope).
+
+    Ownership: an explicit *worklog_dir* (CLI override) is honoured as-is;
+    otherwise the owning store is resolved through the shared
+    :func:`shared.work_item_ownership.resolve_creation_target` helper from
+    the audited project's *owning_path* (so a sibling project's audit files
+    the chore in that project's store) and passed as ``--worklog-dir``. An
+    item is created in the repository whose code its acceptance criteria will
+    change (a child created under ``--parent`` inherits the parent item's
+    repository; ``discovered-from:<origin-id>`` records cross-repository
+    provenance; see ``docs/dev/work-item-ownership.md``). Unresolved ownership
+    falls back safely to the current repository's store with a warning.
 
     Dispatches through ``_run_wl`` so ``--worklog-dir`` resolves via
     ``_resolve_worklog_flags`` (explicit dir / prefix-to-sibling — sibling
@@ -17938,6 +18064,10 @@ def _create_chore_item(runner: Runner, *, title: str, description: str,
     (F3 AC5: the remediation commit still stands, the finding stays
     blocking 'genuine', the failure is recorded in the report).
     """
+    if worklog_dir is None:
+        owner = shared_resolve_creation_target(owning_path=owning_path)
+        if owner.worklog_dir is not None:
+            worklog_dir = str(owner.worklog_dir)
     cmd = ["wl", "create", "--issue-type", "chore",
            "--title", title, "--description", description, "--json"]
     try:
@@ -17979,7 +18109,9 @@ def _chore_description_for_cfp_decision(
         f"{FP_CHORE_ANNOTATION}.\n\n"
         f"{CFP_CHORE_KEY_PREFIX} {key}"
         f"{tracking}\n\n"
-        "Accept it once with:\n"
+        "Accept it once on the audited item "
+        f"`{waiver_target}` (the item this audit run reported the finding "
+        "on — not this chore) with:\n"
         f"`python3 $(skill_path audit)/scripts/audit_waiver.py add {waiver_target} "
         f"--rule {code} --file {file} --line {line} "
         "--justification \"<why this is a false positive>\"`\n\n"
@@ -18148,6 +18280,7 @@ def _run_remediation_loop(
             title=f"ruff false positives silenced by config fix {sha}",
             description=_chore_description_for_fix(targets, sha),
             worklog_dir=worklog_dir,
+            owning_path=project_root,
         )
         if chore_id:
             results["chore_items"].append({
@@ -18293,6 +18426,7 @@ def _run_remediation_loop(
             ),
             description=description,
             worklog_dir=worklog_dir,
+            owning_path=project_root,
         )
         if chore_id:
             seen_chores[key] = chore_id
@@ -18330,6 +18464,129 @@ def _run_remediation_loop(
                     "finding remains blocking genuine"
                 ).strip(" —")
     return results
+
+
+#: Ordered progress step ids for the audit's long-running phases
+#: (SA-0MXN53U1Z002OB7Y).
+PROGRESS_STEP_CONTEXT = "context-build"
+PROGRESS_STEP_PHASE1 = "phase1-screening"
+PROGRESS_STEP_PHASE2 = "phase2-deep"
+PROGRESS_STEP_REPORT = "aggregate-synthesise"
+
+
+class _AuditProgressPublisher:
+    """Best-effort publisher of audit phase progress (SA-0MXN53U1Z002OB7Y).
+
+    Publishing is **off by default**: it is enabled only when the wait/linkage
+    environment carries both ``WORKLOG_JOB_ID`` and ``PI_SESSION_ID`` (the
+    same pair ``wait_for_job.py`` links on — see
+    ``shared.job_progress.linkage_from_env``), so a standalone audit run is
+    unaffected. Every call is wrapped: a publish failure (e.g. an unwritable
+    progress directory) never raises, never changes the verdict, and never
+    adds output to the audit report.
+    """
+
+    def __init__(self, job_id: str, session_id: str, module):
+        self.job_id = job_id
+        self.session_id = session_id
+        self._module = module
+        self._step_ids: tuple[str, ...] = ()
+        self._status: dict[str, str] = {}
+
+    @classmethod
+    def from_env(cls, module=None):
+        module = job_progress if module is None else module
+        if module is None:
+            return None
+        try:
+            linkage = module.linkage_from_env()
+        except Exception:  # noqa: BLE001 -- best-effort, never alters the audit
+            return None
+        if not linkage:
+            return None
+        return cls(linkage[0], linkage[1], module)
+
+    def _call(self, fn_name: str, *args, **kwargs):
+        try:
+            return getattr(self._module, fn_name)(*args, **kwargs)
+        except Exception:  # noqa: BLE001 -- best-effort, never alters the audit
+            return None
+
+    def start(self, steps: list[dict]) -> None:
+        self._step_ids = tuple(step["id"] for step in steps)
+        self._status = {step["id"]: step.get("status", "pending")
+                        for step in steps}
+        self._call(
+            "create", self.job_id, self.session_id,
+            message="audit running", steps=steps,
+        )
+
+    def mark(self, step_id: str, status: str) -> None:
+        self._status[step_id] = status
+        self._call(
+            "step", self.job_id, self.session_id, step_id, status=status,
+        )
+
+    def message(self, text: str) -> None:
+        self._call("update", self.job_id, self.session_id, message=text)
+
+    def finish(self, status: str = "completed", message: str | None = None) -> None:
+        if status != "completed":
+            for step_id in self._step_ids:
+                if self._status.get(step_id) != "done":
+                    self.mark(step_id, "failed")
+        self._call(
+            "complete", self.job_id, self.session_id,
+            status=status, message=message,
+        )
+
+
+def _audit_progress_steps(ctx: _AuditContext) -> list[dict]:
+    """Phase-to-step mapping with ETA provenance (AC1).
+
+    Phase 1 and Phase 2 use the runner's resolved per-call budgets (``job``
+    provenance); context build and report synthesis have no known budget and
+    are marked ``extrapolated``.
+    """
+    phase1_budget = _resolve_call_timeout(ctx.timeout, parent_screen=True)
+    phase2_budget = _resolve_call_timeout(ctx.timeout)
+    return [
+        {
+            "id": PROGRESS_STEP_CONTEXT,
+            "label": "Context build",
+            "status": "pending",
+            "eta_seconds": 60,
+            "eta_source": "extrapolated",
+        },
+        {
+            "id": PROGRESS_STEP_PHASE1,
+            "label": "Phase 1 child screening",
+            "status": "pending",
+            "eta_seconds": phase1_budget,
+            "eta_source": "job",
+        },
+        {
+            "id": PROGRESS_STEP_PHASE2,
+            "label": "Phase 2 deep review",
+            "status": "pending",
+            "eta_seconds": phase2_budget,
+            "eta_source": "job",
+        },
+        {
+            "id": PROGRESS_STEP_REPORT,
+            "label": "Aggregation / synthesis",
+            "status": "pending",
+            "eta_seconds": 60,
+            "eta_source": "extrapolated",
+        },
+    ]
+
+
+def _progress_mark(ctx: _AuditContext, step_id: str, status: str) -> None:
+    """Best-effort step transition for phases that receive the context."""
+    publisher = getattr(ctx, "progress", None)
+    if publisher is not None:
+        publisher.mark(step_id, status)
 
 
 def _phase_fetch_and_cq(ctx: _AuditContext) -> int | None:
@@ -19455,6 +19712,8 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                 f"{PHASE_LABELS[PHASE_PHASE2]}",
                 file=sys.stderr,
             )
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "done")
             return None
         elif phase1_checkpointed:
             # Child screenings completed; only the Phase 2 segment remains.
@@ -19871,6 +20130,10 @@ def _phase_children(ctx: _AuditContext) -> int | None:
                     "phase2_completed": phase2_completed,
                     "phase2_skip_note": phase2_skip_note,
                 })
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "running")
+            if ctx.progress is not None:
+                ctx.progress.message("audit: phase 2 deep review")
             _checkpoint_phase_start(checkpoint, PHASE_PHASE2)
 
             # ------------------------------------------------------------------
@@ -19986,6 +20249,10 @@ def _phase_children(ctx: _AuditContext) -> int | None:
             has_blocking_cq = bool(_effective_blocking_findings(
                 cq_findings, ctx.fp_screen_results
             ))
+            _progress_mark(ctx, PROGRESS_STEP_PHASE1, "done")
+            _progress_mark(ctx, PROGRESS_STEP_PHASE2, "running")
+            if ctx.progress is not None:
+                ctx.progress.message("audit: phase 2 deep review")
             _checkpoint_phase_start(checkpoint, PHASE_PHASE2)
             pending_children: list[tuple[int, dict]] = []
             if not phase1_checkpointed:
@@ -20349,6 +20616,7 @@ def _phase_children(ctx: _AuditContext) -> int | None:
 
 
         # ------------------------------------------------------------------
+        _progress_mark(ctx, PROGRESS_STEP_PHASE2, "done")
         _checkpoint_phase_done(checkpoint, PHASE_PHASE2, {
             "ac_results": ac_results,
             "child_results": child_results,
@@ -20409,7 +20677,9 @@ def _phase_report(ctx: _AuditContext) -> int:
                 from code_review.scripts.create_quality_epics import (
                     create_epics_for_findings,
                 )
-                _epic_result = create_epics_for_findings(cq_findings, runner=runner)
+                _epic_result = create_epics_for_findings(
+                    cq_findings, runner=runner, project_root=ctx.per_audit_root,
+                )
             except ImportError:
                 _epic_result = {"epic_id": None, "error": "create_quality_epics module not available"}
             except Exception as exc:  # noqa: BLE001 -- epic creation failure
@@ -22064,8 +22334,18 @@ def cmd_issue(issue_id: str, persist: bool = True,
         no_checkpoint=no_checkpoint,
         ship_triggered=ship_triggered,
     )
+    # Best-effort phase progress (SA-0MXN53U1Z002OB7Y): off unless the
+    # wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the audit verdict (AC2/AC3).
+    progress = _AuditProgressPublisher.from_env()
+    ctx.progress = progress
+    if progress is not None:
+        progress.start(_audit_progress_steps(ctx))
     rc = _phase_gate(ctx, code_root=code_root)
     if rc is not None:
+        if progress is not None:
+            progress.mark(PROGRESS_STEP_CONTEXT, "failed")
+            progress.finish("failed", "audit did not start")
         return rc
 
     try:
@@ -22093,9 +22373,12 @@ def cmd_issue(issue_id: str, persist: bool = True,
         # blocked gate (integration failed) emits a fail-closed report here
         # ("Ready to close: No" + ``needsProducerReview``) — the pipeline
         # never proceeds past Phase 1 with unmerged work (AC3).
+        if progress is not None:
+            progress.mark(PROGRESS_STEP_CONTEXT, "running")
         rc = _phase_fetch_and_cq(ctx)
         if rc is not None:
-            pass
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         elif ctx.merge_gate_stale:
             # Stale audit base (SA-0MT9EK1UU000DT1R): the item's work is on
             # origin/dev but the local checkout the audit resolves its git
@@ -22131,6 +22414,8 @@ def cmd_issue(issue_id: str, persist: bool = True,
                     file=sys.stderr,
                 )
             rc = 1
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         elif ctx.merge_gate_blocker:
             # Integration failed: fail the audit closed (AC3). No further
             # Phase 1 screening and no Phase 2 — any assessment would be
@@ -22163,7 +22448,13 @@ def cmd_issue(issue_id: str, persist: bool = True,
                 persist_audit(ctx.issue_id, fail_report,
                               worklog_dir=ctx.worklog_dir)
             rc = 1
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "failed")
         else:
+            if progress is not None:
+                progress.mark(PROGRESS_STEP_CONTEXT, "done")
+                progress.mark(PROGRESS_STEP_PHASE1, "running")
+                progress.message("audit: phase 1 screening")
             # Capture the child-exemption snapshot at the very start of the
             # audit — before Phase 1 screening or any child re-audit runs
             # (SA-0MUJAPC680078396).  Children that were ``in_review`` or
@@ -22180,7 +22471,15 @@ def cmd_issue(issue_id: str, persist: bool = True,
                 pass
             else:
                 audit_lease_renew_current()
+                if progress is not None:
+                    progress.mark(PROGRESS_STEP_REPORT, "running")
+                    progress.message("audit: aggregating report")
                 rc = _phase_report(ctx)
+                if progress is not None:
+                    progress.mark(
+                        PROGRESS_STEP_REPORT,
+                        "done" if rc == 0 else "failed",
+                    )
     except AuditScopeError as exc:
         # Scope error (LP-0MSQ32HNR007AI6B): the Phase 2 FILE SCOPE
         # manifest does not cover the item repository. Fail loudly with a
@@ -22259,6 +22558,11 @@ def cmd_issue(issue_id: str, persist: bool = True,
             # slot for the next audit on ANY host. The proxy's TTL backstop
             # covers a crashed holder regardless.
             audit_lease_end()
+    if progress is not None:
+        progress.finish(
+            "completed" if rc == 0 else "failed",
+            "audit complete" if rc == 0 else f"audit failed (rc={rc})",
+        )
     if rc == 0 and ctx.checkpoint is not None:
         if ctx.checkpoint.budget_exceeded_children():
             # Budget-exceeded children remain unverified: KEEP the checkpoint

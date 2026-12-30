@@ -1045,6 +1045,49 @@ newly created under the guarded checkout would otherwise be reported as a
 live-repo mutation. `nested_semaphore_dir(tmp_path)` places it beside the
 repo, not inside it.
 
+**Host-pacing isolation for nested runs (SA-0MY7IRRFX0062ZZY).** The CPU
+availability gate (SA-0MXIV59PR008683O) runs before the slot acquire and waits
+while host CPU is at or above `TEST_CPU_THRESHOLD` (default 80%), bounded by
+`TEST_CPU_WAIT_TIMEOUT` (default 1800s). A nested run whose outer test
+enforces a much shorter `subprocess.run(..., timeout=…)` therefore dies as
+`TimeoutExpired` under load even though the runner itself is behaving exactly
+as designed — observed as
+`tests/test_live_repo_mutation_guard.py::TestRunTestsGuardFires::test_configured_command_mutating_a_ref_fails_the_run`
+failing with a 180s outer ceiling against a 1800s internal wait.
+
+**Contract:** a fixture that spawns a nested runner whose outer wall-time
+ceiling is below the internal pacing bounds must pin them in the child
+environment, keeping the internal wait strictly under the outer ceiling:
+
+- `TEST_CPU_THRESHOLD` above `100` — the runner's documented escape hatch
+  (host CPU usage is reported on a 0-100 scale, so the gate returns
+  immediately without sampling);
+- `TEST_LOCK_TIMEOUT` small (e.g. `30`) so a pathological slot wait fails
+  fast with its clear notice instead of outliving the outer timeout.
+
+These overrides are env-only (no command string changes, cache key
+unaffected), so they never weaken a production guarantee: both pacing
+behaviours stay covered by their own suites
+(`skill/test/tests/test_run_tests_cpu_gate.py`,
+`skill/shared/tests/test_wait_for_cpu.py`), and a test that exercises the gate
+itself sets its own values in the test body (the autouse fixture is applied
+before the body, so the body wins).
+
+Two complementary layers carry the override, exactly as for the semaphore:
+
+1. **Suite-wide safety net** — the repo-root `conftest.py` autouse fixture
+   `_no_host_cpu_gate_for_nested_runs` sets `TEST_CPU_THRESHOLD=101` for every
+   test (and every subprocess it spawns). Without it *every* nested runner in
+   the suite can burn up to `TEST_CPU_WAIT_TIMEOUT` (1800s) under multi-agent
+   load, which is what pushed the finish gate's full suite past
+   `timeoutPerCommand` (5400s) in the incident. Production runs never load
+   that conftest, so their pacing is untouched.
+2. **Call-site contract** — a fixture that spawns a nested runner with its own
+   short outer wall clock pins the bounds in its child environment (see
+   `_NESTED_PACING_ENV` / `_child_env()` in
+   `tests/test_live_repo_mutation_guard.py`), so the guarantee holds even if
+   the test is run outside the repo-root conftest.
+
 **Suite-wide safety net.** The repo-root `conftest.py` additionally installs an
 autouse fixture that points `PI_SEMAPHORE_DIR` at a fresh per-test directory for
 **every** test in the session. That covers in-process runners whose file has no

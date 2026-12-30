@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -89,6 +90,29 @@ def _file_target(raw_target: str) -> str:
     return raw_target.strip().split("#", 1)[0]
 
 
+def _resolved_path(target: str) -> Path:
+    """The filesystem path a link target names for the current checkout.
+
+    An absolute target points at the canonical repository checkout, which is
+    correct for an installed reader (``~/.pi/agent/AGENTS.md``). When the
+    file is authored in a linked worktree the canonical copy does not carry a
+    file added on the worktree's branch yet, so fall back to the equivalent
+    repo-relative path inside *this* checkout (``_REPO_ROOT``) before
+    declaring it missing.
+    """
+    file_target = Path(_file_target(target))
+    if not file_target.is_absolute():
+        return _INSTALL_DIR / file_target
+    if file_target.exists():
+        return file_target
+    try:
+        relative = file_target.relative_to(_canonical_repo_root())
+    except ValueError:
+        return file_target
+    candidate = _REPO_ROOT / relative
+    return candidate if candidate.exists() else file_target
+
+
 def _file_links() -> list[tuple[int, str]]:
     """Every ``(line_no, target)`` file link in the file, anchors and URLs
     excluded — i.e. the links an installed reader may actually follow."""
@@ -131,7 +155,7 @@ class TestAgentsGlobalFileLinks:
         missing = [
             (line_no, target)
             for line_no, target in _file_links()
-            if not Path(_file_target(target)).exists()
+            if not _resolved_path(target).exists()
         ]
         assert not missing, "Absolute links pointing at missing files: " + ", ".join(
             f"line {n}: {t!r}" for n, t in missing
@@ -143,10 +167,7 @@ class TestAgentsGlobalFileLinks:
         link fails here even though it resolves inside this repository."""
         dangling: list[str] = []
         for line_no, target in _file_links():
-            file_target = Path(_file_target(target))
-            resolved = (
-                file_target if file_target.is_absolute() else _INSTALL_DIR / file_target
-            )
+            resolved = _resolved_path(target)
             if not resolved.exists():
                 dangling.append(f"line {line_no}: {target!r} -> {resolved} (missing)")
         assert not dangling, (
@@ -174,3 +195,36 @@ class TestAgentsGlobalFileLinks:
             f"once that worktree is removed; found {targets}"
         )
         assert canonical.exists()
+
+
+class TestWorktreeAuthoredLinkTargets:
+    """A new doc added on a worktree branch is linked by its canonical
+    absolute path, but exists only in the authoring worktree until merged."""
+
+    def test_canonical_target_falls_back_to_authoring_checkout(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        module = sys.modules[__name__]
+        canonical = tmp_path / "canonical"
+        worktree = tmp_path / "worktree"
+        (canonical / "docs" / "dev").mkdir(parents=True)
+        new_doc = worktree / "docs" / "dev" / "new-doc.md"
+        new_doc.parent.mkdir(parents=True)
+        new_doc.write_text("# new doc\n", encoding="utf-8")
+        monkeypatch.setattr(module, "_canonical_repo_root", lambda: canonical)
+        monkeypatch.setattr(module, "_REPO_ROOT", worktree)
+        target = str(canonical / "docs" / "dev" / "new-doc.md")
+        assert module._resolved_path(target) == new_doc
+
+    def test_missing_in_both_checkouts_stays_missing(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        module = sys.modules[__name__]
+        canonical = tmp_path / "canonical"
+        worktree = tmp_path / "worktree"
+        canonical.mkdir()
+        worktree.mkdir()
+        monkeypatch.setattr(module, "_canonical_repo_root", lambda: canonical)
+        monkeypatch.setattr(module, "_REPO_ROOT", worktree)
+        target = str(canonical / "docs" / "dev" / "missing.md")
+        assert not module._resolved_path(target).exists()

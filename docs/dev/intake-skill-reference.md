@@ -139,6 +139,32 @@ duplicated, and the advance is attempted again. `intake_complete` itself means
 "brief complete" — the effort_and_risk estimator's precondition
 (SA-0MMRKK51Y17XTWH6), not a completion claim.
 
+## Refactor marker preservation
+
+When `intake.py finish <id> --description-file <draft>` applies an intake draft,
+it first reads the item with `wl show <id> --json`. For a refactor-created item
+(the `Refactor` tag is present or the description already carries a marker), the
+documented marker lines — `Refactor-Finding-Key:`, `Refactor-Fingerprint:` and
+`Refactor-Affected-Lines:` — are extracted from the current description
+(line-start only, document order, de-duplicated) and merged into the draft
+before writing a temporary file that is passed to
+`_run_wl_update_description`. `merge_markers_into_draft` places them below the
+draft's first leading heading, or at the very top when there is no heading, and
+inserts only markers absent from the draft so repeated finishes are idempotent.
+Non-refactor items are applied byte-for-byte untouched; a failed `wl show`
+fails closed to "no markers" and applies the draft unchanged. Markers are
+preserved verbatim and never synthesised or resurrected, and the marker format
+is unchanged (`skill/refactor/workitem_creation.py`).
+
+When markers **are** lost anyway — a draft rewritten before preservation was
+introduced, for example — the refactor duplicate guard still suppresses a
+repeat filing: its legacy fallback reconstructs the item's `<code>:<path>`
+identity from the structured fields, the `## Code Smell:` heading or the
+`Refactor: <smell> in <path>` title and matches **exactly** (never by
+substring, fail-open). Intake never needs to synthesise a marker to keep the
+guard working (`skill/refactor/workitem_creation.py::
+parse_legacy_item_identity`, SA-0MWLLKNJU0015592).
+
 ## Finishing output template (full)
 
 # Objective

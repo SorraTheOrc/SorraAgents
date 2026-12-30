@@ -68,6 +68,11 @@ TRIVIAL_COMMAND = f"{sys.executable} -c pass"
 def _isolated_pools(tmp_path, monkeypatch):
     """Isolate both semaphore namespaces and clear every ceiling override."""
     monkeypatch.setenv(ENV_LOCK_DIR, str(tmp_path / "locks"))
+    # These tests pin semaphore-lane behaviour with tight timing bounds; the
+    # CPU availability gate (SA-0MXIV59PR008683O) is orthogonal to the lane
+    # and its sampling window would inflate those bounds. Disable it here;
+    # its own coverage lives in test_run_tests_cpu_gate.py.
+    monkeypatch.setenv("TEST_CPU_THRESHOLD", "101")
     for name in (
         TEST_MAX_CONCURRENCY_ENV,
         TEST_MAX_CONCURRENCY_FAST_ENV,

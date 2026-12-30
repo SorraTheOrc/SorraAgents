@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MY4SWOHA0007SWJ
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Tests for audit SKILL.md scanning guidance and debug-log lifecycle.
 
 Work item: SA-0MSBR0E8Y0022Z4V (parent SA-0MSAEJCP7002LTIM).
@@ -789,3 +794,121 @@ class TestPhase2BudgetDocumentation:
     def test_skill_md_points_at_the_phase2_budget(self) -> None:
         text = SKILL_MD.read_text()
         assert "data-derived Phase-2 budget of 2400 s" in text
+
+
+# ===========================================================================
+# Bounded gap-remediation permission (SA-0MXLP0BJ9000E00Y)
+# ===========================================================================
+
+
+class TestBoundedGapRemediationPermission:
+    """The audit skill may close gaps in the audited item's own implementation.
+
+    The read-only posture keeps its enumerated form (a fourth exception is
+    added), the permission is bounded to the audited item's own area of
+    influence, and the procedure is handed off to the implement skill rather
+    than restated here.
+    """
+
+    def _safety_section(self) -> str:
+        """The *Safety and prompt design* section of SKILL.md."""
+        lines = SKILL_MD.read_text().splitlines()
+        start = next(
+            i for i, line in enumerate(lines)
+            if line.strip().startswith("## Safety and prompt design")
+        )
+        end = next(
+            i for i, line in enumerate(lines[start + 1:], start + 1)
+            if line.startswith("## ")
+        )
+        return "\n".join(lines[start:end])
+
+    def test_read_only_contract_enumerates_gap_remediation(self) -> None:
+        """The read-only rule names gap remediation among its exceptions."""
+        section = self._safety_section()
+        readonly = next(
+            line for line in section.splitlines()
+            if "read-only except" in line
+        )
+        assert "gap remediation" in readonly, (
+            "the read-only contract must enumerate bounded gap remediation as "
+            "a permitted exception"
+        )
+
+    def test_read_only_exception_is_documented_as_a_bounded_authorisation(
+        self,
+    ) -> None:
+        """A dedicated bullet spells out the bounded remediation authority."""
+        section = self._safety_section()
+        assert "READ-ONLY exception — bounded gap remediation" in section, (
+            "the safety section must carry an explicit bounded-authorisation "
+            "bullet, not only the one-line read-only rule"
+        )
+
+    def test_permission_is_bounded_to_the_audited_item(self) -> None:
+        """The bound names the item's ACs, Key Files and owning repo/worktree."""
+        section = self._safety_section()
+        bullet = next(
+            line for line in section.splitlines()
+            if "READ-ONLY exception — bounded gap remediation" in line
+        )
+        assert "acceptance criteria" in bullet
+        assert "Key Files" in bullet
+        assert "worktree" in bullet
+        assert "owning" in bullet
+
+    def test_out_of_scope_gaps_become_discovered_from_items(self) -> None:
+        """Anything outside the bound is filed, never implemented by the audit."""
+        section = self._safety_section()
+        bullet = next(
+            line for line in section.splitlines()
+            if "READ-ONLY exception — bounded gap remediation" in line
+        )
+        assert "discovered-from" in bullet
+        assert "never" in bullet
+
+    def test_gap_remediation_hands_off_to_the_implement_skill(self) -> None:
+        """The worktree lifecycle is referenced, never duplicated."""
+        text = SKILL_MD.read_text()
+        section = self._safety_section()
+        assert "../implement/SKILL.md" in text
+        assert "implement.py start" in text
+        assert "implement.py finish" in text
+        assert "implement.py" in section, (
+            "the safety bullet must point at the implement skill's lifecycle "
+            "instead of authorising direct edits"
+        )
+
+    def test_no_direct_edits_in_the_main_checkout(self) -> None:
+        """The audit never edits the main checkout to close a gap."""
+        bullet = next(
+            line for line in self._safety_section().splitlines()
+            if "READ-ONLY exception — bounded gap remediation" in line
+        )
+        assert "main checkout" in bullet
+
+    def test_verdict_stays_canonical(self) -> None:
+        """Remediation follows the verdict; it never rewrites it."""
+        text = SKILL_MD.read_text()
+        section = text[text.index("## Bounded gap remediation"):]
+        section = section[:section.index("\n## ", 10)]
+        assert "canonical" in section
+        assert "never" in section
+
+    def test_remediation_step_is_documented(self) -> None:
+        """SKILL.md carries a documented gap-remediation step."""
+        text = SKILL_MD.read_text()
+        assert "## Bounded gap remediation" in text
+        assert "/skill:implement" in text
+
+    def test_reference_doc_documents_the_remediation_contract(self) -> None:
+        """The reference doc carries the contract and its scope boundary."""
+        text = SKILL_REF.read_text()
+        assert "Bounded gap remediation" in text
+        assert "discovered-from" in text
+        assert "Key Files" in text
+
+    def test_reference_doc_cross_references_worktree_isolation(self) -> None:
+        """The reference doc points at worktree isolation, not a copy."""
+        text = SKILL_REF.read_text()
+        assert "worktree-isolation.md" in text

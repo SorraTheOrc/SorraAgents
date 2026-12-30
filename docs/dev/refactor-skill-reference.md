@@ -216,6 +216,13 @@ Refactor-Affected-Lines: <n>, <m>
 ```
 
 - `Refactor-Finding-Key` is the exact identity the pre-creation guard matches.
+  The code-quality epic generator emits the same marker and key shape
+  (`<rule>:<repository-relative path>`, line excluded) and the shared parse
+  path also accepts the code-quality title format
+  (`[SEVERITY] <path>[:<line>] — <message> (<RULE>)`) and structured
+  `**File**` / `**Code**` fields, so `consolidate_duplicates.py` collapses
+  legacy code-quality duplicates together with marker-carrying items
+  (SA-0MX61QKFQ0063C93 AC6).
 - `Refactor-Fingerprint` is the **sha256** of the target file's bytes, a NUL
   separator, and the rule code. It changes when the file content or rule
   changes and is stable otherwise; the path is not hashed, so worktree and
@@ -232,7 +239,16 @@ Refactor-Affected-Lines: <n>, <m>
 
 ### Duplicate prevention
 
-Before creating an item the skill makes **one** lookup:
+Two guards run before an item is created. The source-file `REFACTOR-<id>`
+comment guard suppresses a smell only while a comment matching its smell type
+points at a **non-terminal** work item: it extracts the work item ID from
+each matching marker (`group(1)`) and resolves their lifecycle with a single
+batched `wl list "Refactor-Finding-Key:" --json` call. Markers pointing at
+`completed`, `deleted` or unknown items no longer suppress a live smell, and
+a failed lookup fails open (the smell is filed).
+
+For the worklog identity guard, before creating an item the skill makes
+**one** lookup:
 
 ```bash
 wl list "Refactor-Finding-Key:" --json
@@ -297,6 +313,21 @@ changes (an unmatched path token keeps the previous repository-root behaviour,
 fail safe). The chosen directory is recorded in the `Reverify-Evidence:`
 comment, and the finding identity (`Classification.path`) stays
 repository-relative.
+
+### Curated ruff config and deterministic rule selection
+
+The project commits a root `ruff.toml` with an explicit curated
+`[lint] select` (`E4`, `E7`, `E9`, `F`) and `[lint.isort] known-first-party`
+entries, so the refactor scanner's ruff pass reads a stable rule set instead of
+whatever ruff's built-in defaults happen to enable in a given version
+(SA-0MY3W8HZT006U9QQ). When a project has **no** explicit rule selection
+(`select` / `extend-select` in `ruff.toml`, `.ruff.toml`, `pyproject.toml`
+`[tool.ruff]`, or `setup.cfg` `[ruff]`), both shipped `linter_runner` copies
+apply the deterministic fallback `--select E4,E7,E9,F`; an explicit project
+selection is never overridden, and a `per-file-ignores`-only config still
+receives the fallback so remediation-created ignores cannot re-expand the rule
+set. Without this, an unfiltered scan under ruff 0.16+ reported 413 rules and
+churned a stream of low-value false-positive chores.
 
 | Classification | Meaning | `--apply` action |
 |---|---|---|

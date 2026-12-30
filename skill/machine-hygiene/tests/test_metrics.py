@@ -12,12 +12,16 @@ Covers:
 import importlib.util
 import io
 import os
+import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
+
+import pytest
 
 _SKILL_DIR = Path(__file__).resolve().parents[1]
 
@@ -28,14 +32,25 @@ def _load_metrics_module():
         "machine_hygiene_metrics", _SKILL_DIR / "scripts" / "metrics.py"
     )
     module = importlib.util.module_from_spec(spec)
-    import sys
-
     sys.modules["machine_hygiene_metrics"] = module
     spec.loader.exec_module(module)
     return module
 
 
+def _load_pinned_fixture():
+    """Load the synthetic /proc fixture builder by path."""
+    spec = importlib.util.spec_from_file_location(
+        "machine_hygiene_pinned_proc_fixture",
+        _SKILL_DIR / "tests" / "pinned_proc_fixture.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["machine_hygiene_pinned_proc_fixture"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 metrics = _load_metrics_module()
+pinned_fixture = _load_pinned_fixture()
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +702,172 @@ class TestStaleLockValidation(unittest.TestCase):
             ["leftover.lock"],
         )
         self.assertEqual(result["lock_files_inspected"], 5)
+
+
+# ---------------------------------------------------------------------------
+# Pinned-core per-process CPU detection (red-first)
+#
+# Authored test-first for SA-0MXF4DZ12005V3X6 before the detection exists.
+# Contract (sibling SA-0MXN40B020008EDX):
+#   * collect_metrics(proc_root=...) samples per-PID CPU from /proc/<pid>/stat
+#     (utime+stime against elapsed time since starttime) and returns a
+#     ``per_process_cpu`` block whose ``value`` lists per-process entries with
+#     pid, ppid, cpu_pct, elapsed_minutes, cmdline, orphaned, missing_path and
+#     level.
+#   * an orphan (PPID=1) referencing a deleted path escalates to critical,
+#     while an equivalent live active process (PPID != 1, path exists) stays
+#     at warning.
+# ---------------------------------------------------------------------------
+
+_IMPL_DETECTION = "SA-0MXN40B020008EDX"
+
+
+def _collect_pinned_fixture_metrics(root):
+    """Call ``collect_metrics(proc_root=...)`` on the fixture root.
+
+    Red-first convention: while the detection contract is absent the test
+    xfails naming the implementation child; once it lands the guard stops
+    firing and the assertions run unguarded (no strict-xpass marker to
+    remove).
+    """
+    try:
+        result = metrics.collect_metrics(proc_root=str(root))
+    except TypeError as exc:
+        pytest.xfail(
+            "collect_metrics(proc_root=...) is not implemented yet "
+            f"({_IMPL_DETECTION}): {exc}"
+        )
+    if "per_process_cpu" not in result:
+        pytest.xfail(
+            "per_process_cpu metrics block missing "
+            f"({_IMPL_DETECTION})"
+        )
+    return result
+
+
+class TestPerProcessCpuDetection:
+    """Fixture-driven pinned-core detection.
+
+    The fixture root carries green aggregate files, so a finding for the
+    pinned PID is the only pressure it can produce.
+    """
+
+    UPTIME = 100000.0
+    PINNED_PID = 4321
+
+    def setup_method(self, method):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+        self.root = self.work / "proc"
+        pinned_fixture.write_green_aggregates(self.root, uptime=self.UPTIME)
+
+    def teardown_method(self, method):
+        self._tmp.cleanup()
+
+    def _add_orphan(self, pid, *, cpu_pct=97.0, elapsed_minutes=12.0):
+        deleted = self.work / "deleted-scripts" / "content-repro.ts"
+        assert not deleted.exists(), f"fixture path must be absent: {deleted}"
+        pinned_fixture.write_process(
+            self.root,
+            pid,
+            name="vite-node",
+            ppid=1,
+            cpu_pct=cpu_pct,
+            elapsed_minutes=elapsed_minutes,
+            uptime=self.UPTIME,
+            cmdline=f"vite-node {deleted}",
+        )
+        return deleted
+
+    def _add_live(self, pid, *, cpu_pct=97.0, elapsed_minutes=12.0):
+        live = self.work / "live-scripts" / "content-repro.ts"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text("// live source\n", encoding="utf-8")
+        parent_pid = pid + 100
+        pinned_fixture.write_process(
+            self.root,
+            parent_pid,
+            name="bash",
+            ppid=1,
+            cpu_pct=0.0,
+            elapsed_minutes=30.0,
+            uptime=self.UPTIME,
+            cmdline="bash",
+            state="S",
+        )
+        pinned_fixture.write_process(
+            self.root,
+            pid,
+            name="vite-node",
+            ppid=parent_pid,
+            cpu_pct=cpu_pct,
+            elapsed_minutes=elapsed_minutes,
+            uptime=self.UPTIME,
+            cmdline=f"vite-node {live}",
+        )
+        return live
+
+    def test_pinned_core_flagged_while_aggregates_green(self):
+        """AC1: one pinned PID above 95 % for >10 min is flagged; aggregates green."""
+        self._add_orphan(self.PINNED_PID)
+        result = _collect_pinned_fixture_metrics(self.root)
+
+        for key in (
+            "load_average",
+            "cpu_pressure",
+            "memory_pressure",
+            "io_pressure",
+            "process_count",
+            "thread_count",
+        ):
+            assert result[key]["status"] == "low", f"{key} must be green"
+
+        block = result["per_process_cpu"]
+        assert "value" in block, "per_process_cpu must expose per-process entries"
+        by_pid = {entry["pid"]: entry for entry in block["value"]}
+        assert self.PINNED_PID in by_pid, f"PID {self.PINNED_PID} not reported"
+        finding = by_pid[self.PINNED_PID]
+        for field in (
+            "pid",
+            "ppid",
+            "cpu_pct",
+            "elapsed_minutes",
+            "cmdline",
+            "orphaned",
+            "missing_path",
+            "level",
+        ):
+            assert field in finding, f"per-process entry missing {field}"
+        assert abs(finding["cpu_pct"] - 97.0) <= 1.0, finding
+        assert abs(finding["elapsed_minutes"] - 12.0) <= 0.2, finding
+        assert finding["ppid"] == 1, finding
+        assert finding["orphaned"] is True, finding
+        assert finding["missing_path"] is True, finding
+        assert finding["level"] == "critical", (
+            "an orphaned process referencing a deleted path must escalate to "
+            f"critical: {finding}"
+        )
+
+    def test_orphaned_deleted_path_escalates_above_live_active(self):
+        """AC2: orphan+missing outranks an equivalent live active process."""
+        orphan_pid = 5001
+        live_pid = 5002
+        self._add_orphan(orphan_pid)
+        self._add_live(live_pid)
+        result = _collect_pinned_fixture_metrics(self.root)
+        block = {
+            entry["pid"]: entry
+            for entry in result["per_process_cpu"]["value"]
+        }
+        assert orphan_pid in block and live_pid in block, block
+        orphan = block[orphan_pid]
+        live = block[live_pid]
+        assert orphan["orphaned"] is True and orphan["missing_path"] is True
+        assert live["orphaned"] is False and live["missing_path"] is False
+        severity = {"low": 0, "warning": 1, "critical": 2}
+        assert orphan["level"] == "critical", orphan
+        assert live["level"] == "warning", live
+        assert severity[orphan["level"]] > severity[live["level"]]
 
 
 if __name__ == "__main__":

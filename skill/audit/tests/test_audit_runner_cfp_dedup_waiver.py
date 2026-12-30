@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import pytest
-from audit.scripts import audit_runner
+from audit.scripts import audit_runner, audit_waiver
 from audit.tests.wl_helpers import audit_show_response, stateful_wl_side_effect
 
 
@@ -246,6 +247,56 @@ class TestChoreDeduplication:
         )
         assert len(_create_commands(commands)) == 1
         assert results["chores_created"] == 1
+
+    def test_waiver_recorded_via_the_recipe_stops_the_next_chore(
+        self, tmp_path,
+    ):
+        """AC2/AC3 end to end: the chore's own recipe, run on the audited item,
+        records a waiver the FP screen honours — the next audit mints no chore.
+
+        The recipe is read out of the description the runner actually sends to
+        ``wl create`` (never hand-typed), executed through ``audit_waiver``
+        against the audited item ``TEST-1``, and its ``AUDIT-FP-WAIVER`` comment
+        is fed back through the parser into the next audit run.
+        """
+        finding = _finding(line=7)
+        key = audit_runner._fp_finding_key(finding)
+        _first, commands = _run_loop(tmp_path, [_entry(finding)])
+        create = _create_commands(commands)[0]
+        description = create[create.index("--description") + 1]
+        match = re.search(
+            r"audit_waiver\.py add (\S+) --rule (\S+) --file (\S+) --line (\d+)",
+            description,
+        )
+        assert match, f"no waiver recipe in description: {description}"
+        audited_id, rule, file, line = match.groups()
+        # The recipe targets the audited item, not the chore minted here.
+        assert audited_id == "TEST-1"
+        assert audited_id != "CHORE-NEW"
+
+        posted: list[list[str]] = []
+
+        def _waiver_runner(cmd, **kwargs):
+            posted.append(list(cmd))
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps({"success": True}), stderr="",
+            )
+
+        audit_waiver.add_waiver(
+            audited_id, rule=rule, file=file, line=int(line),
+            justification="misfires", runner=_waiver_runner,
+        )
+        comment_cmd = posted[0]
+        comment = comment_cmd[comment_cmd.index("--comment") + 1]
+        waivers = audit_runner._parse_audit_waivers([{"comment": comment}])
+        assert waivers and waivers[0]["rule"] == rule
+
+        second, commands2 = _run_loop(
+            tmp_path, [_entry(finding)], waivers=waivers,
+        )
+        assert _create_commands(commands2) == []
+        assert second["chores_created"] == 0
+        assert [w["key"] for w in second["waived_findings"]] == [key]
 
 
 # ---------------------------------------------------------------------------

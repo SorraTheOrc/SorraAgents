@@ -36,7 +36,7 @@ def isolated_wl(monkeypatch):
         "dep_calls": 0,
     }
 
-    def fake_list():
+    def fake_list(worklog_dir=None):
         state["list_calls"] += 1
         return []
 
@@ -44,10 +44,10 @@ def isolated_wl(monkeypatch):
         state["create_calls"] += 1
         return {"id": "WL-CREATED", "workItem": {"id": "WL-CREATED"}}
 
-    def fake_comment(issue_id, comment):
+    def fake_comment(issue_id, comment, *, worklog_dir=None):
         state["comment_calls"] += 1
 
-    def fake_dependency(parent_id, child_id):
+    def fake_dependency(parent_id, child_id, *, worklog_dir=None):
         state["dep_calls"] += 1
 
     monkeypatch.setattr(cc, "list_critical_issues", fake_list)

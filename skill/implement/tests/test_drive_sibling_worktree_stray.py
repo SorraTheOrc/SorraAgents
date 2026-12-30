@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-SA-0MY4DRF7C006B63E
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
+
 # <!-- REFACTOR-SA-0MWFSGW52003YZA3
 # smell: ruff_specific
 # severity: medium
@@ -229,11 +235,14 @@ class TestDrivenChildStraysIntoSiblingWorktree:
     def test_committed_sibling_still_fails_closed_naming_the_sibling(
         self, child_worktree: Path, sibling_worktree: Path
     ) -> None:
-        # The stray child committed into the sibling worktree: no dirty files
-        # exist to list, but the sibling is ahead of the parent branch — the
-        # run still fails closed naming the sibling (no status mutation).
+        # A stray child committed into the sibling: no dirty files exist to
+        # list, but the sibling is ahead of the parent branch — the run still
+        # fails closed naming the sibling (no status mutation). The commit is
+        # untagged: a commit tagged for *another* work item is that item's own
+        # session's work and is now exempt evidence
+        # (AH-0MXSU0QKW0040NWP).
         _establish_baseline(child_worktree)
-        _commit(sibling_worktree, "stray-committed.py", branch_tag=SIBLING_ID)
+        _commit(sibling_worktree, "stray-committed.py", branch_tag="stray")
 
         report, status_calls, invoked = _run_phase_parent(child_worktree)
 
@@ -2249,10 +2258,14 @@ class TestBaselineAwareGenuineStray:
     def test_sibling_commits_after_the_baseline_still_fail_closed(
         self, rooted_repo: Path, canonical_child: Path
     ) -> None:
+        # An untagged commit carries no foreign provenance, so it stays
+        # attributable (fail closed); a commit tagged for another work item is
+        # exempt evidence (AH-0MXSU0QKW0040NWP, see
+        # ``TestConcurrentForeignWorktreeChurn``).
         live = _canonical_worktree(rooted_repo, LIVE_ITEM)
         baseline = _establish_baseline(canonical_child)
 
-        _commit(live, "sibling-commit.ts", branch_tag=LIVE_ITEM)
+        _commit(live, "sibling-commit.ts", branch_tag="wip")
         violation = self._violation(rooted_repo, canonical_child, baseline)
 
         assert violation is not None
@@ -2345,10 +2358,13 @@ class TestViolationMessageNamesPreExistingDirt:
     def test_surface_that_gained_commits_is_stated_as_new(
         self, rooted_repo: Path, canonical_child: Path
     ) -> None:
+        # Untagged commit subject: no foreign provenance, so it stays
+        # attributable and the message must name it as new
+        # (AH-0MXSU0QKW0040NWP).
         live = _canonical_worktree(rooted_repo, LIVE_ITEM)
         baseline = _establish_baseline(canonical_child)
 
-        _commit(live, "sibling-commit.ts", branch_tag=LIVE_ITEM)
+        _commit(live, "sibling-commit.ts", branch_tag="wip")
         violation = self._violation(rooted_repo, canonical_child, baseline)
 
         assert violation is not None
@@ -2674,3 +2690,288 @@ class TestConcurrentSessionLockExemption:
             and str(live) in message
             for message in messages
         ), messages
+
+
+# ---------------------------------------------------------------------------
+# Concurrent foreign-worktree churn is never attributed to the child
+# (AH-0MXSU0QKW0040NWP)
+# ---------------------------------------------------------------------------
+#
+# Incident (2026-12-18): the F5 child was finishing its work while another
+# session working its own item in its own tagged worktree committed and then
+# started a rebase that ended in an unresolved conflict in README.md. The
+# baseline comparison saw that sibling's dirty set and commit count grow since
+# the child's baseline, attributed the foreign churn to the child, and the
+# drive reset the child's worktree — discarding the child's real work.
+#
+# Contract pinned here:
+#
+# - A sibling worktree whose churn carries positive evidence that another git
+#   session produced it — a commit subject-tagged for a *different* work item,
+#   or an in-progress rebase/merge — is never attributed to the child, at
+#   either placement guard.
+# - A genuine stray write (a plain post-baseline dirty path, an untagged
+#   commit, or a commit tagged for this child) is still refused, and the
+#   foreign-commit exemption is path-scoped: an unrelated stray write that
+#   coexists with a foreign commit is still reported.
+# - The no-baseline (legacy) guard and unresolved ownership stay fail-closed.
+# - The exemption is reported, never silent.
+
+
+def _commit_message(root: Path, name: str, message: str) -> None:
+    """Write *name* into *root* and commit it with an explicit *message*."""
+    target = root / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{name}\n", encoding="utf-8")
+    gs.commit_all(root, message)
+
+
+class TestConcurrentForeignWorktreeChurn:
+    """Another session's churn in its own tagged worktree never accuses the child."""
+
+    @pytest.fixture(autouse=True)
+    def _hermetic(self, isolated_implement_child_lock_store: Path):
+        """Keep the child-lock probe away from the real worklog store."""
+        yield
+
+    def _live_item(self) -> dict:
+        return {"id": LIVE_ITEM, "title": "Live sibling", "status": "in-progress"}
+
+    def _violation(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        baseline,
+    ) -> str | None:
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            return implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+                baseline=baseline,
+            )
+
+    def test_foreign_tagged_commit_in_the_sibling_is_not_attributed(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC1: the sibling's own item committed there — not our child's work."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(
+            live, "src/entities/Looper.ts", f"{LIVE_ITEM}: Implementation complete"
+        )
+
+        assert self._violation(rooted_repo, canonical_child, baseline) is None
+
+    def test_concurrent_rebase_conflict_in_the_sibling_is_not_attributed(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC1: the exact incident shape — a foreign commit plus a rebase conflict."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "src/entities/Looper.ts", f"{LIVE_ITEM}: wip")
+        _commit_message(live, "enemy-configs.csv", f"{LIVE_ITEM}: configs")
+
+        # dev advances on the same file the sibling touched → rebase conflicts.
+        _commit_message(
+            rooted_repo, "enemy-configs.csv", f"{PARENT_ID}: dev advance"
+        )
+        (rooted_repo / "enemy-configs.csv").write_text("dev side\n", encoding="utf-8")
+        gs.commit_all(rooted_repo, f"{PARENT_ID}: dev side")
+        (live / "enemy-configs.csv").write_text("sibling side\n", encoding="utf-8")
+        gs.commit_all(live, f"{LIVE_ITEM}: sibling side")
+
+        rebase = gs.run_git(live, ["rebase", PARENT_BRANCH], check=False)
+        assert rebase.returncode != 0, "precondition: the rebase conflicts"
+        assert implement._git_in_progress_operation(live) == "rebase"
+
+        assert self._violation(rooted_repo, canonical_child, baseline) is None
+
+    def test_plain_stray_write_is_still_refused(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC2: a plain post-baseline write into the sibling still fails closed."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        (live / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert str(live) in violation
+        assert "stray.py" in violation
+
+    def test_stray_write_coexisting_with_a_foreign_commit_is_still_refused(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC2: the exemption is path-scoped, not a blanket surface amnesty."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "looper.py", f"{LIVE_ITEM}: Implementation complete")
+        (live / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert "stray.py" in violation
+        # The foreign session's committed path is not named as the child's.
+        assert "looper.py" not in violation
+
+    def test_child_tagged_commit_in_the_sibling_is_still_refused(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC2: a commit tagged for *this* child stays attributable."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "stray.py", f"{CHILD_ID}: committed in sibling")
+
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert "commits ahead of dev" in violation
+
+    def test_untagged_commit_in_the_sibling_is_still_refused(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC2: no provenance ⇒ no exemption (fail closed)."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "stray.py", "wip: no item tag")
+
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert "commits ahead of dev" in violation
+
+    def test_finish_guard_also_exempts_foreign_churn(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC1: the cwd-sensitive finish guard shares the attribution seam."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "README.md", f"{LIVE_ITEM}: sibling side")
+        (rooted_repo / "README.md").write_text("dev side\n", encoding="utf-8")
+        gs.commit_all(rooted_repo, f"{PARENT_ID}: dev side")
+        rebase = gs.run_git(live, ["rebase", PARENT_BRANCH], check=False)
+        assert rebase.returncode != 0, "precondition: the rebase conflicts"
+
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            violation = implement._worktree_placement_violation(
+                str(canonical_child),
+                cwd=str(live),
+                repo_root=str(rooted_repo),
+                parent_branch=PARENT_BRANCH,
+                baseline=baseline,
+            )
+
+        assert violation is None
+
+    def test_finish_guard_still_refuses_a_genuine_stray_write(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC2: the finish guard keeps refusing a plain sibling write."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        (live / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            violation = implement._worktree_placement_violation(
+                str(canonical_child),
+                cwd=str(live),
+                repo_root=str(rooted_repo),
+                parent_branch=PARENT_BRANCH,
+                baseline=baseline,
+            )
+
+        assert violation is not None
+        assert "stray.py" in violation
+
+    def test_foreign_commit_exemption_is_logged_never_silent(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "looper.py", f"{LIVE_ITEM}: Implementation complete")
+        (live / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        with caplog.at_level(logging.INFO, logger="implement.scripts.implement"):
+            self._violation(rooted_repo, canonical_child, baseline)
+
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "implement.scripts.implement"
+        ]
+        assert any(
+            "not attributing" in message
+            and "tagged for another work item" in message
+            and str(live) in message
+            for message in messages
+        ), messages
+
+    def test_in_progress_rebase_exemption_is_logged_never_silent(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        (live / "README.md").write_text("sibling side\n", encoding="utf-8")
+        gs.commit_all(live, f"{LIVE_ITEM}: sibling side")
+        (rooted_repo / "README.md").write_text("dev side\n", encoding="utf-8")
+        gs.commit_all(rooted_repo, f"{PARENT_ID}: dev side")
+        rebase = gs.run_git(live, ["rebase", PARENT_BRANCH], check=False)
+        assert rebase.returncode != 0, "precondition: the rebase conflicts"
+
+        with caplog.at_level(logging.INFO, logger="implement.scripts.implement"):
+            assert self._violation(rooted_repo, canonical_child, baseline) is None
+
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "implement.scripts.implement"
+        ]
+        assert any(
+            "a rebase is in progress" in message and str(live) in message
+            for message in messages
+        ), messages
+
+    def test_without_a_baseline_the_legacy_guard_stays_fail_closed(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """The evidence filter needs a baseline to compare against."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        _commit_message(live, "looper.py", f"{LIVE_ITEM}: Implementation complete")
+
+        violation = self._violation(rooted_repo, canonical_child, None)
+
+        assert violation is not None
+        assert "commits ahead of dev" in violation
+
+    def test_untagged_sibling_directory_stays_fail_closed(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """Unresolved ownership is never exempted by the evidence rule."""
+        untagged = rooted_repo / implement.DEFAULT_WORKTREE_DIR / "wl-scratch"
+        untagged.parent.mkdir(parents=True, exist_ok=True)
+        untagged = gs.add_worktree(rooted_repo, untagged, "wl-scratch", base=PARENT_BRANCH)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(untagged, "looper.py", f"{LIVE_ITEM}: Implementation complete")
+        (untagged / "stray.py").write_text("x = 1\n", encoding="utf-8")
+
+        with mock.patch.object(implement, "wl_show", return_value={}):
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+                baseline=baseline,
+            )
+
+        assert violation is not None
+        assert "stray.py" in violation

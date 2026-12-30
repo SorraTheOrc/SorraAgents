@@ -30,6 +30,13 @@ Some failures are caused by the host, not the tested code. Recognise and treat t
   - Remediation: free space under `/tmp` (remove stale test artefacts, e.g. `find /tmp -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +` run by an operator) and **fix the leaking harness** so it removes its temp dirs (route via the shared `tests/helpers/temp-dir.mjs` helper). Not a code regression — do not treat `-122` as a product defect.
   - Reference incidents: SA-0MVTSV5SO008625I and SA-0MVTSV8GO005KZ5V (2026-10-29). A single quota exhaustion surfaced as **several** failing node tests in the same full-suite run, all in the `run-release` harness family (`run-release: --help is side-effect free`, `run-release: post-release gated on a newly created tag`), because whichever harness wrote next hit the quota. Treat a cluster of unrelated node failures in one run as one environmental incident, not several product regressions.
 
+- **`cargo`/`rustc`/`rustup` fail with snap-`rustup` shim errors** — the tools resolve to `/snap/bin/*` and every one fails immediately with one of three stderr wordings: `cannot create XDG_RUNTIME_DIR folder "/run/user/1000": mkdir /run/user/1000: permission denied`, `cannot track application process`, or `cannot run snap applications`. The first is a *symptom* of the third, not the cause: `/run/user/<uid>` did not exist (no logind session for the user) and `/run` is root-owned, so a writable `XDG_RUNTIME_DIR` and an unset one both still fail — the real cause is that **snap applications cannot run for this user**. The underlying Rust toolchain is usually healthy; only the shim in front of it is broken.
+  - Verify: separate a broken shim from a broken toolchain with `which -a cargo` (do all hits sit under `/snap/bin`?) and the host-healthy control `~/.rustup/toolchains/*/bin/cargo --version` — if the direct toolchain binary prints its version and exits 0, the toolchain is fine and the shim is the fault. Note: a project may ship its own preflight guard (e.g. a `check-rust-toolchain` script wired into `pretest`/`prebuild`) that refuses a non-runnable `cargo` with a one-line project-specific message — look for that message before assuming a toolchain failure.
+  - Why it presents as a test failure: `pretest`/`prebuild` may run a `build:wasm` step (`wasm-pack` → `cargo`), so **every** `npm test`, `npm run build` and `npm run dev` in every worktree dies inside `wasm-pack`'s own stack trace, which names the WASM build rather than the toolchain.
+  - Remediation, in order of preference: (1) install rustup's own binary into `~/.cargo/bin` and put it ahead of `/snap/bin` on `PATH` (works, no sudo, verified); (2) symlink the proxies into a directory already ahead of `/snap/bin`; (3) `sudo loginctl enable-linger <user>` as the snap-wide root fix.
+  - Triage consequence: this must **not** be filed as a critical `[test-failure] … — failing test` by the triage helper (`skill/triage/scripts/check_or_create.py`). File it as an environment item (no `test-failure` tag) and record the host repair — there is no product change to make.
+  - Reference incident: PH-0MXI88RD1000J1QY (2026-12-11, Phonon). A critical `[test-failure]` for `<suite exited 1>: npm --silent test` consumed a dispatch while the tested code was healthy the whole time — the suite died on the broken snap shim before any test ran.
+
 Gate/cache artefacts
 --------------------
 
@@ -44,8 +51,10 @@ against that tree.
 - **Possible causes:** the pre-push gate was bypassed (`WORKLOG_SKIP_PRE_PUSH=1`), the cache key ignores worktree/
   environment identity (SA-0MVCTZRZD004CE3L), the pre-push gate verdict is not keyed on the pushed tree
   (SA-0MVXUCGPK003G2KV), or an entry expired.
-- **Filed as:** a non-critical `[gate-artefact] …` item tagged `gate-artefact` — **never** a critical
-  `[test-failure] … — failing test`. Its acceptance criteria are agent-satisfiable (populate the cache, re-run finish).
+- **Recorded as (no work item):** the occurrence is appended as one JSON line to `.worklog/logs/gate-artefacts.jsonl`
+  (timestamp, repo, tree, commit, reporting item id, missing commands) and commented on the reporting work item — **no**
+  `[gate-artefact]` or `[test-failure]` item is filed (SA-0MY9C05O1005X92B). Filing such items left never-closing
+  `[gate-artefact]` clutter that outlived releases; a `category: gate_artefact` request to the triage helper is rejected.
 - **Remediation (agent-satisfiable):** run the full suite through the test skill, then re-run `finish`:
 
   ```
@@ -55,10 +64,11 @@ against that tree.
 
   The no-diff finish path converges: once a valid green entry exists for the pushed tree, the verification passes and the
   item advances. No source change is implied, so do not look for a failing test or a product defect.
-- **Dedupe:** an identical signature is matched across **all priorities** and both triage tags, so a recurring cache miss
-  adds a comment to the existing item instead of filing a new one (SA-0MWOTZ17K005RH8P).
+- **Recurrence counting:** count ledger lines in `.worklog/logs/gate-artefacts.jsonl`; the root causes are tracked in the
+  cache-key items (SA-0MVXUCGPK003G2KV, SA-0MVCTZRZD004CE3L, SA-0MXT66PDA001PCFU).
 - **Contrast with a real failure:** a `verdict=red` refusal names the failing test from the cached suite output and files
-  a **critical** `[test-failure]` item — treat that as a genuine regression.
+  a **critical** `[test-failure]` item (enhanced across all priorities and both triage tags, SA-0MWOTZ17K005RH8P) —
+  treat that as a genuine regression.
 
 PR unblock guidance
 -------------------

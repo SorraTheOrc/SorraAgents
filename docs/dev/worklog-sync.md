@@ -99,6 +99,18 @@ cwd, so shared skill helpers inject `--worklog-dir` with this precedence
 This means skill scripts resolve the correct worklog store regardless of which
 directory they are invoked from.
 
+For **creation**, ownership is decided by the
+[work-item repository ownership rule](work-item-ownership.md): an item belongs
+in the repository whose code its acceptance criteria will change. Creation
+sites resolve the owning store through the shared helper
+`shared.work_item_ownership.resolve_creation_target` and pass it as
+`--worklog-dir`. When creating an item in another repository by hand, `wl sync`
+**before and after** creation from inside the target repository root — the
+`assertDataFileInCwdRepo` repo-context guard refuses a sync whose data file
+lives in a different git repository than the cwd (see
+[work-item ownership](work-item-ownership.md) and
+[worklog cross-project protection](worklog-cross-project-protection.md)).
+
 ## Post-pull sync hooks (portable wrappers + central install)
 
 Every framework project commits three git hooks — `.githooks/post-checkout`,
@@ -147,6 +159,25 @@ never trigger the warning.
 `wl sync` therefore completes its push step on a host without the central hook
 install, with no `WORKLOG_SKIP_POST_PULL=1` or `core.hooksPath=/dev/null`
 workaround. Regression coverage: `tests/test_githooks_portability.py`.
+
+### Finish's main-checkout hygiene steps bypass this sync
+
+`implement.py finish` runs several git hygiene steps against the **main
+checkout** — `_fast_forward_local_dev_for_push` (checkout + fast-forward
+merges), `_sync_parent_branch` (`merge --ff-only`) and `_restore_repo_state`
+(checkout / pull). These steps run with the post-pull sync bypassed: the
+`WORKLOG_SKIP_POST_PULL=1` / `WORKLOG_SKIP_POST_CHECKOUT=1` environment **and**
+`git -c core.hooksPath=/dev/null`, so neither the committed hooks nor a hook
+reached from a non-`core.hooksPath` location can start a blocking `wl sync`
+(incident SA-0MX90WZKU008BIRT — a `post-checkout` hook's `wl sync` stalled a
+finish git step for >9 minutes). Full contract:
+[implement-skill-reference.md — Hook-free main-checkout hygiene](implement-skill-reference.md#hook-free-main-checkout-hygiene-sa-0mx9foyp2003i05z).
+
+**The bypass is not a licence to skip the pre-push gate.** Only the
+post-checkout / post-merge / post-pull sync hooks are bypassed, and only for
+those hygiene steps: `finish`'s `git push` to `dev` keeps its `pre-push` hook
+running — the full-suite dev gate (`.githooks/pre-push`) must execute on every
+dev push. Doc-hygiene pin: `tests/test_implement_skill_doc_hygiene.py`.
 
 ### Bounding the hook's sync (timeout, tuning and recovery)
 

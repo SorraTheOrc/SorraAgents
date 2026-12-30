@@ -219,8 +219,12 @@ hint, not the completion test.
   prevent complete tests → harnesses/mocks/placeholders, documented.
 - **A clean, commit-less worktree is unfinished work** — `finish` refuses the
   terminal write, so produce the work the ACs require and re-run it.
-- Open blockers/dependencies first; discovered work →
-  `wl create "<title>" --deps discovered-from:<work-item-id> --json`.
+- Open blockers/dependencies first; discovered work → resolve ownership first:
+  create it in the repository
+  [whose code its acceptance criteria will change](../../docs/dev/work-item-ownership.md)
+  with `discovered-from:<work-item-id>`, using
+  [`resolve_creation_target`](../shared/work_item_ownership.py) and
+  `--worklog-dir`; a child under `--parent` inherits the parent's repository.
 - With all ACs met: **build** (no errors), then validate via `/skill:test`
   ([test skill](../test/SKILL.md)); `run_tests.py` is the only runner that
   records the per-repo cache the audit reads. Update docs (not `CHANGELOG.md`).

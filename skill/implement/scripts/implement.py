@@ -143,6 +143,7 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 from import_guard import guard_shared_import
 
 try:
+    from shared import expected_dirty as _shared_expected_dirty
     from shared.code_freeze import is_code_freeze_active
     from shared.code_root import (
         ENV_VAR as CODE_ROOT_ENV,
@@ -170,7 +171,6 @@ try:
     from shared.skill_extensions import (
         SkillExtension,
         SkillExtensionError,
-        load_extension,
     )
     from shared.status_lifecycle import (
         StatusLifecycle,
@@ -196,6 +196,10 @@ try:
     from shared.worktree_deps import (
         iter_declared_submodule_paths as _iter_declared_submodule_paths,
     )
+
+    # Re-exported public constants from the shared single source of truth.
+    EXPECTED_DIRTY_KEY = _shared_expected_dirty.EXPECTED_DIRTY_KEY
+    IMPLEMENT_SKILL_NAME = _shared_expected_dirty.IMPLEMENT_SKILL_NAME
 except ModuleNotFoundError as _missing_shared:
     guard_shared_import(_missing_shared.name)
 
@@ -329,6 +333,14 @@ try:
 except ImportError:  # pragma: no cover - older test skill
     _classify_gate_result = None  # type: ignore[assignment]
     _GATE_REMEDIATION = {}  # type: ignore[assignment]
+
+try:
+    # Shared structured job-progress protocol (SA-0MXN544QA005UO3K). Kept
+    # optional/fail-open: a partial skill install without the module degrades
+    # to progress publishing disabled rather than breaking implement.py.
+    from shared import job_progress
+except Exception:  # noqa: BLE001 -- best-effort progress, never blocks implement
+    job_progress = None  # type: ignore[assignment]
 
 import build_cache
 from test_cache import (
@@ -933,6 +945,144 @@ def _clear_finish_progress() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Structured progress publishing (SA-0MXN544QA005UO3K)
+# ---------------------------------------------------------------------------
+
+#: Ordered finish-phase progress step ids (AC1).
+PROGRESS_STEP_BUILD = "build"
+PROGRESS_STEP_TESTS = "tests"
+PROGRESS_STEP_COMMIT = "commit"
+PROGRESS_STEP_PUSH = "push"
+
+
+class _ImplementProgressPublisher:
+    """Best-effort publisher of implement finish/drive progress (SA-0MXN544QA005UO3K).
+
+    Publishing is **off by default**: enabled only when the wait/linkage
+    environment carries both ``WORKLOG_JOB_ID`` and ``PI_SESSION_ID`` (the
+    same pair ``wait_for_job.py`` links on — see
+    ``shared.job_progress.linkage_from_env``), so a direct ``implement.py
+    start/finish/drive`` run is unchanged (AC3). Every call is wrapped: a
+    publish failure (e.g. an unwritable progress directory) never raises and
+    never alters finish/drive semantics, exit codes or gate decisions (AC2).
+
+    The record is ephemeral (``.worklog/tmp/job-progress/``, TTL-cleaned) and
+    references the existing finish state (work item / worktree / commit); it
+    never reads or writes ``.implement_state.json`` (AC4).
+    """
+
+    def __init__(self, job_id: str, session_id: str, module: Any):
+        self.job_id = job_id
+        self.session_id = session_id
+        self._module = module
+        self._step_ids: tuple[str, ...] = ()
+        self._status: dict[str, str] = {}
+
+    @classmethod
+    def from_env(
+        cls, module: Any = None
+    ) -> "_ImplementProgressPublisher | None":
+        module = job_progress if module is None else module
+        if module is None:
+            return None
+        try:
+            linkage = module.linkage_from_env()
+        except Exception:  # noqa: BLE001 -- best-effort, never alters finish
+            return None
+        if not linkage:
+            return None
+        return cls(linkage[0], linkage[1], module)
+
+    def _call(self, fn_name: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return getattr(self._module, fn_name)(*args, **kwargs)
+        except Exception:  # noqa: BLE001 -- best-effort, never alters finish
+            return None
+
+    def start(
+        self, steps: list[dict], message: str = "implement running"
+    ) -> None:
+        self._step_ids = tuple(step["id"] for step in steps)
+        self._status = {
+            step["id"]: step.get("status", "pending") for step in steps
+        }
+        self._call(
+            "create", self.job_id, self.session_id,
+            message=message, steps=steps,
+        )
+
+    def mark(
+        self, step_id: str, status: str, *, label: str | None = None
+    ) -> None:
+        self._status[step_id] = status
+        if step_id not in self._step_ids:
+            self._step_ids = self._step_ids + (step_id,)
+        self._call(
+            "step", self.job_id, self.session_id, step_id,
+            label=label, status=status,
+        )
+
+    def message(self, text: str) -> None:
+        self._call("update", self.job_id, self.session_id, message=text)
+
+    def finish(
+        self, status: str = "completed", message: str | None = None
+    ) -> None:
+        if status != "completed":
+            for step_id in self._step_ids:
+                if self._status.get(step_id) != "done":
+                    self.mark(step_id, "failed")
+        self._call(
+            "complete", self.job_id, self.session_id,
+            status=status, message=message,
+        )
+
+
+def _progress_mark(progress: Any, step_id: str, status: str) -> None:
+    """Best-effort step transition; a ``None`` publisher is a no-op."""
+    if progress is not None:
+        progress.mark(step_id, status)
+
+
+def _finish_progress_steps() -> list[dict]:
+    """Ordered finish steps: build -> changed-scope tests -> commit -> push."""
+    return [
+        {"id": PROGRESS_STEP_BUILD, "label": "Build", "status": "pending"},
+        {
+            "id": PROGRESS_STEP_TESTS,
+            "label": "Changed-scope tests",
+            "status": "pending",
+        },
+        {"id": PROGRESS_STEP_COMMIT, "label": "Commit", "status": "pending"},
+        {
+            "id": PROGRESS_STEP_PUSH,
+            "label": "Push / dev gate",
+            "status": "pending",
+        },
+    ]
+
+
+def _drive_progress_steps(
+    children: list[dict], child_titles: dict[str, str]
+) -> list[dict]:
+    """Ordered per-child drive steps carrying child index + title (AC1)."""
+    steps: list[dict] = []
+    for index, child in enumerate(children, start=1):
+        child_id = str(child.get("id") or "")
+        if not child_id:
+            continue
+        title = child_titles.get(child_id) or child_id
+        steps.append(
+            {
+                "id": child_id,
+                "label": f"#{index} {title}",
+                "status": "pending",
+            }
+        )
+    return steps
+
+
+# ---------------------------------------------------------------------------
 # Utility functions
 # ---------------------------------------------------------------------------
 
@@ -946,6 +1096,7 @@ def run_cmd(
     env: dict[str, str] | None = None,
     start_new_session: bool = False,
     keep_git_index: bool = False,
+    reap_process_group_on_timeout: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a shell command and return the result.
 
@@ -965,12 +1116,20 @@ def run_cmd(
             any non-suite command it spawns) always act on the real index
             while the gate exports a temporary index for the suite
             (SA-0MVQHVGFR006W8LG). Suite runners opt in explicitly.
+        reap_process_group_on_timeout: If True, spawn via ``Popen`` and on
+            timeout kill the child's whole process group
+            (``_kill_process_group``) and reap the direct child before
+            raising :class:`GitStepTimeoutError`. Used by the finish
+            main-checkout hygiene steps so no hook / ``wl sync`` child
+            survives holding the worklog store lock
+            (SA-0MX9FP00F005SB0F).
 
     Returns:
         ``subprocess.CompletedProcess``
 
     Raises:
-        ``subprocess.TimeoutExpired`` on timeout.
+        ``subprocess.TimeoutExpired`` on timeout (or
+        :class:`GitStepTimeoutError` when *reap_process_group_on_timeout*).
         ``subprocess.CalledProcessError`` if *check* is True and exit != 0.
     """
     LOG.debug("Running: %s (cwd=%s)", " ".join(cmd), cwd or os.getcwd())
@@ -978,6 +1137,39 @@ def run_cmd(
     if not keep_git_index:
         child_env.pop("GIT_INDEX_FILE", None)
     child_env.update(env or {})
+    if reap_process_group_on_timeout:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            text=True,
+            env=child_env,
+            start_new_session=start_new_session,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Kill the whole process group (hooks, ``wl sync``, any other
+            # grandchild), reap the direct child, then wait (bounded) until
+            # every group member is gone — an orphan must never outlive the
+            # step, and ``proc.wait()`` alone only reaps the direct child.
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pgid = proc.pid
+            _kill_process_group(proc.pid)
+            proc.wait()
+            _wait_for_process_group_exit(pgid)
+            raise GitStepTimeoutError(cmd, cwd, timeout) from None
+        result = subprocess.CompletedProcess(
+            cmd, proc.returncode, stdout, stderr
+        )
+        if check and result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, output=stdout, stderr=stderr
+            )
+        return result
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -987,6 +1179,62 @@ def run_cmd(
         timeout=timeout,
         env=child_env,
         start_new_session=start_new_session,
+    )
+
+
+# Environment bypass for the worklog post-checkout / post-merge hooks
+# (SA-0MX90WZKU008BIRT). Hooks still run from non-``core.hooksPath`` locations
+# when a wrapper ignores the env, so hygiene git commands also pass
+# ``-c core.hooksPath=/dev/null`` via :func:`_git_hooks_disabled_cmd`.
+_HOOK_BYPASS_ENV: dict[str, str] = {
+    "WORKLOG_SKIP_POST_PULL": "1",
+    "WORKLOG_SKIP_POST_CHECKOUT": "1",
+}
+
+
+def _git_hooks_disabled_cmd(args: list[str]) -> list[str]:
+    """Return a ``git`` invocation with hooks disabled for *args*.
+
+    Used only for finish's main-checkout hygiene steps (checkout / pull /
+    merge): a hanging ``post-checkout``/``post-merge`` worklog network sync
+    must never consume the step's budget. The dev-push ``git push`` is
+    deliberately excluded — its pre-push hook is the dev gate.
+    """
+    return ["git", "-c", "core.hooksPath=/dev/null", *args]
+
+
+def _describe_timed_out_git_step(exc: "GitStepTimeoutError") -> str:
+    """Human-readable identity of a timed-out hygiene git step."""
+    cwd_note = f" (cwd {exc.cwd})" if exc.cwd else ""
+    return (
+        f"`{' '.join(exc.cmd)}`{cwd_note} timed out after {exc.timeout}s"
+    )
+
+
+def _run_hygiene_git_step(
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a finish main-checkout hygiene git step in its own process group.
+
+    Spawns with ``start_new_session=True`` and, on timeout, kills the whole
+    process group via ``_kill_process_group`` and reaps the direct child
+    before raising :class:`GitStepTimeoutError` — so no hook / ``wl sync``
+    child survives holding ``.worklog/worklog-data.jsonl.lock``
+    (SA-0MX9FP00F005SB0F). Routes through :func:`run_cmd` so the injectable
+    timeout cap and test seams keep applying.
+    """
+    return run_cmd(
+        cmd,
+        cwd=cwd,
+        capture=True,
+        check=False,
+        timeout=timeout,
+        env=env,
+        start_new_session=True,
+        reap_process_group_on_timeout=True,
     )
 
 
@@ -1282,7 +1530,58 @@ def _assert_terminal_status(work_item_id: str) -> dict[str, Any]:
     )
 
 
-def _safety_reset_if_in_progress(work_item_id: str) -> None:
+#: Store-lock release retry budget for the safety reset (SA-0MX9FP1FE001RFX0):
+#: bounded attempts with a short delay, so a lock released by reaping the
+#: crashed git step's process tree yields the normal ``open``/``assignee=""``
+#: transition, and a persistent lock gives up quickly instead of hanging.
+_SAFETY_RESET_MAX_ATTEMPTS = 3
+_SAFETY_RESET_RETRY_DELAYS = (0.5, 1.0)
+
+#: The worklog store mutation lock the ``wl`` CLI names when it refuses a
+#: write — the operator-visible fragment for locating the stale lock file.
+_WORKLOG_STORE_LOCK_FRAGMENT = ".worklog/worklog-data.jsonl.lock"
+
+
+def _store_lock_remedy(work_item_id: str, exc: object) -> str:
+    """Build the actionable operator message for an unreleasable claim.
+
+    Names the stale store lock and the operator-run ``wl unlock`` remedy
+    (parent AC3, SA-0MX90WZKU008BIRT). Clearing a foreign process's lock is
+    never attempted here; the operator confirms no live holder first.
+    """
+    return (
+        f"Could not release the claim on {work_item_id}: the worklog store "
+        f"write failed ({exc}). The item may still be in-progress on its "
+        f"assignee, a scheduling hold that hides it from `wl next`. Check "
+        f"for a stale store lock at {_WORKLOG_STORE_LOCK_FRAGMENT} and, once "
+        f"you have confirmed no live process holds it, clear it with "
+        f"`wl unlock`, then release the claim by re-running the reset."
+    )
+
+
+def _reap_failed_git_step_processes(work_item_id: str) -> None:
+    """Best-effort reap of the worktree's process tree before a release retry.
+
+    The incident's stale store lock was held by an orphaned hook process left
+    behind by the timed-out git step; reaping the tree is what frees it
+    (SA-0MX9FP1FE001RFX0). Fail-open: a missing worktree or a reap failure
+    never blocks the retry.
+    """
+    try:
+        worktree_path = _discover_worktree(work_item_id)
+    except Exception:  # noqa: BLE001 - reap is best-effort
+        worktree_path = None
+    if not worktree_path or not Path(worktree_path).exists():
+        return
+    try:
+        cleanup_worktree_processes(worktree_path)
+    except Exception as exc:  # noqa: BLE001 - reap is best-effort
+        LOG.warning(
+            "Could not reap worktree processes for %s: %s", work_item_id, exc
+        )
+
+
+def _safety_reset_if_in_progress(work_item_id: str) -> dict[str, Any]:
     """Reset a work item to ``open`` ONLY if it is currently in-progress.
 
     Guards against clobbering items that already reached a valid terminal
@@ -1296,24 +1595,70 @@ def _safety_reset_if_in_progress(work_item_id: str) -> None:
     timeout counterpart is :func:`_release_orphaned_child_claim`
     (SA-0MVVF75ZA007XNKB).
 
+    The release is retried (bounded attempts) after reaping the worktree's
+    process tree, because the store lock is typically held by an orphaned
+    process from the failed git step (SA-0MX9FP1FE001RFX0). When every attempt
+    fails, the returned remedy names the stale lock and the ``wl unlock``
+    remedy so callers surface it instead of swallowing the failure.
+
     Args:
         work_item_id: The work item ID.
+
+    Returns:
+        ``{"released": bool, "remedy": str, "attempts": int}``.
+        ``released`` is True when the item is not on an in-progress claim
+        (released here, or already terminal); ``remedy`` is the actionable
+        operator message when it is not.
     """
-    try:
-        data = StatusLifecycle.show(work_item_id)
-    except RuntimeError:
-        LOG.warning("Could not fetch %s; skipping safety reset", work_item_id)
-        return
-    wi = data.get("workItem", {})
-    current = wi.get("status", "")
-    if current in ("in-progress", "in_progress"):
-        # Durable-write reset: this safety path runs outside any StatusLifecycle
-        # context (signal/error unwinding), so the helper's release-by-default
-        # exit hook does not apply — the claim is released explicitly here.
-        StatusLifecycle.update_status(work_item_id, "open", assignee="")
-        LOG.info("Safety reset: %s status in-progress -> open", work_item_id)
-    else:
-        LOG.info("Safety reset skipped: %s status is %r", work_item_id, current)
+    result: dict[str, Any] = {"released": True, "remedy": "", "attempts": 0}
+    last_exc: object = "store unavailable"
+    for attempt in range(1, _SAFETY_RESET_MAX_ATTEMPTS + 1):
+        result["attempts"] = attempt
+        try:
+            data = StatusLifecycle.show(work_item_id)
+        except RuntimeError as exc:
+            last_exc = exc
+            LOG.warning(
+                "Could not fetch %s for safety reset: %s", work_item_id, exc
+            )
+        else:
+            wi = data.get("workItem", {})
+            current = wi.get("status", "")
+            if current not in ("in-progress", "in_progress"):
+                LOG.info(
+                    "Safety reset skipped: %s status is %r", work_item_id, current
+                )
+                return result
+            try:
+                # Durable-write reset: this safety path runs outside any
+                # StatusLifecycle context (signal/error unwinding), so the
+                # helper's release-by-default exit hook does not apply — the
+                # claim is released explicitly here.
+                StatusLifecycle.update_status(work_item_id, "open", assignee="")
+            except RuntimeError as exc:
+                last_exc = exc
+                LOG.warning(
+                    "Safety reset release attempt %d/%d failed for %s: %s",
+                    attempt,
+                    _SAFETY_RESET_MAX_ATTEMPTS,
+                    work_item_id,
+                    exc,
+                )
+            else:
+                LOG.info(
+                    "Safety reset: %s status in-progress -> open", work_item_id
+                )
+                return result
+        if attempt < _SAFETY_RESET_MAX_ATTEMPTS:
+            _reap_failed_git_step_processes(work_item_id)
+            delay = _SAFETY_RESET_RETRY_DELAYS[
+                min(attempt - 1, len(_SAFETY_RESET_RETRY_DELAYS) - 1)
+            ]
+            time.sleep(delay)
+    result["released"] = False
+    result["remedy"] = _store_lock_remedy(work_item_id, last_exc)
+    LOG.error("%s", result["remedy"])
+    return result
 
 
 def _work_item_comment_bodies(work_item_id: str) -> list[str]:
@@ -3321,60 +3666,23 @@ def git_status(cwd: str | None = None) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-IMPLEMENT_SKILL_NAME = "implement"
-#: ``extension.json`` key holding the project's expected-dirty path prefixes.
-EXPECTED_DIRTY_KEY = "ignoreDirtyPaths"
-
-
 def load_implement_extension(
     project_root: str | Path | None = None,
 ) -> SkillExtension | None:
     """Load the project-local ``implement`` skill extension.
 
-    Discovery follows the shared convention
-    (``<project_root>/.pi/skills_extensions/implement/``, contract
-    SA-0MSQ7MQEJ0064ZB0): the project root defaults to the invoking git root,
-    falling back to the cwd. Absence is a no-op and returns ``None``; a
-    present-but-malformed ``extension.json`` raises
-    :class:`SkillExtensionError` (the loader's loud-failure contract).
+    Public wrapper delegating to ``shared.expected_dirty`` (single source of
+    truth for the ``ignoreDirtyPaths`` declaration parser).
     """
-    extension = load_extension(IMPLEMENT_SKILL_NAME, project_root)
-    return extension if extension.present else None
+    return _shared_expected_dirty.load_implement_extension(project_root)
 
 
 def _parse_expected_dirty(extension: SkillExtension | None) -> tuple[str, ...]:
     """Parse the expected-dirty declaration from a loaded extension.
 
-    The declaration is a list of repository-relative path prefixes under the
-    ``ignoreDirtyPaths`` key. A trailing ``/`` is ignored so ``.llm-wiki/`` and
-    ``.llm-wiki`` are equivalent. A non-string or empty entry is a project
-    configuration error and raises :class:`SkillExtensionError` naming the
-    file — a malformed declaration must never silently change the dirty-tree
-    gate.
+    Public wrapper delegating to ``shared.expected_dirty.parse_expected_dirty``.
     """
-    if extension is None:
-        return ()
-    raw = extension.data.get(EXPECTED_DIRTY_KEY)
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        entries: list[Any] = [raw]
-    elif isinstance(raw, (list, tuple)):
-        entries = list(raw)
-    else:
-        raise SkillExtensionError(
-            f"Invalid '{EXPECTED_DIRTY_KEY}' in {extension.data_path}: "
-            "expected a string or a list of strings."
-        )
-    paths: list[str] = []
-    for entry in entries:
-        if not isinstance(entry, str) or not entry.strip():
-            raise SkillExtensionError(
-                f"Invalid '{EXPECTED_DIRTY_KEY}' entry {entry!r} in "
-                f"{extension.data_path}: every entry must be a non-empty string."
-            )
-        paths.append(entry.strip())
-    return tuple(paths)
+    return _shared_expected_dirty.parse_expected_dirty(extension)
 
 
 def expected_dirty_paths(
@@ -3382,11 +3690,9 @@ def expected_dirty_paths(
 ) -> tuple[str, ...]:
     """Return the project-declared expected-dirty path prefixes.
 
-    Loads (and validates) the implement extension for *project_root*. Returns
-    an empty tuple when no extension — or no ``ignoreDirtyPaths`` declaration —
-    is present, so an absent extension is a no-op.
+    Public wrapper delegating to ``shared.expected_dirty.expected_dirty_paths``.
     """
-    return _parse_expected_dirty(load_implement_extension(project_root))
+    return _shared_expected_dirty.expected_dirty_paths(project_root)
 
 
 def _path_is_expected_dirty(file_path: str, expected_dirty: tuple[str, ...]) -> bool:
@@ -6243,6 +6549,93 @@ def _build_churn_baseline(cwd: str) -> dict[str, Any]:
     }
 
 
+def _session_change_baseline(cwd: str) -> dict[str, Any]:
+    """Snapshot the session-authored change set before the refactor step.
+
+    Taken immediately before :func:`run_refactor` so the refactor step's effect
+    on the session's own uncommitted work can be observed afterwards
+    (SA-0MXAHB7AE002Z12X AC1/AC2). Tracked dirty paths come from
+    :func:`_tracked_dirty_paths` and untracked files from
+    :func:`_worktree_change_set_paths`; every path carries its
+    :func:`_path_state_token` content fingerprint. The ``.worklog/``
+    bookkeeping surface stays excluded.
+
+    Args:
+        cwd: Worktree root.
+
+    Returns:
+        An opaque ``dict`` (``gitlinks``, ``dirty_paths``, ``untracked_paths``)
+        meant to be passed back to :func:`_detect_refactor_reverts`.
+    """
+    gitlinks = _head_gitlinks(cwd)
+    known = {**_index_gitlinks(cwd), **gitlinks}
+    dirty = sorted(_tracked_dirty_paths(cwd))
+    ls_files = _run_git_plumbing(cwd, ["ls-files", "-z"])
+    tracked = (
+        {p for p in ls_files.stdout.split("\0") if p}
+        if ls_files.returncode == 0
+        else set()
+    )
+    change_set = _worktree_change_set_paths(cwd, DEFAULT_PARENT_BRANCH) or []
+    untracked = sorted(
+        path
+        for path in change_set
+        if path not in tracked
+        and not path.startswith(CHURN_EXEMPT_PREFIX)
+        and (Path(cwd) / path).exists()
+    )
+    return {
+        "gitlinks": gitlinks,
+        "dirty_paths": {
+            path: _path_state_token(cwd, path, known) for path in dirty
+        },
+        "untracked_paths": {
+            path: _path_state_token(cwd, path, known) for path in untracked
+        },
+    }
+
+
+def _detect_refactor_reverts(
+    baseline: dict[str, Any], cwd: str
+) -> dict[str, list[str]]:
+    """Compare a pre-refactor snapshot with the post-refactor worktree.
+
+    Args:
+        baseline: The :func:`_session_change_baseline` taken before the
+            refactor step.
+        cwd: Worktree root.
+
+    Returns:
+        ``{"reverted_paths", "changed_paths", "removed_untracked"}`` where
+        ``reverted_paths`` are tracked paths dirty before and clean/
+        ``HEAD`` after, ``changed_paths`` are tracked paths still dirty whose
+        content token changed, and ``removed_untracked`` are untracked session
+        files that no longer exist.
+    """
+    before_tracked = baseline.get("dirty_paths") or {}
+    before_untracked = baseline.get("untracked_paths") or {}
+    known = {
+        **_index_gitlinks(cwd),
+        **dict(baseline.get("gitlinks") or {}),
+    }
+    after = _tracked_dirty_paths(cwd)
+    reverted = sorted(p for p in before_tracked if p not in after)
+    changed = sorted(
+        p
+        for p in before_tracked
+        if p in after
+        and before_tracked[p] != _path_state_token(cwd, p, known)
+    )
+    removed_untracked = sorted(
+        p for p in before_untracked if not (Path(cwd) / p).exists()
+    )
+    return {
+        "reverted_paths": reverted,
+        "changed_paths": changed,
+        "removed_untracked": removed_untracked,
+    }
+
+
 def _composed_engine_state(
     cwd: str, commit_tree: str | None = None
 ) -> dict[str, Any]:
@@ -7329,6 +7722,29 @@ def git_commit(cwd: str, message: str) -> CommitOutcome:
     )
 
 
+class GitStepTimeoutError(RuntimeError):
+    """A finish main-checkout hygiene git step exceeded its timeout.
+
+    Raised only after the step's whole process group has been killed and the
+    direct child reaped (``_kill_process_group`` + ``wait``), so callers can
+    report a classified ``git_step_timeout`` refusal knowing no orphaned hook
+    / ``wl sync`` child still holds the worklog store lock
+    (SA-0MX9FP00F005SB0F).
+    """
+
+    def __init__(
+        self, cmd: list[str], cwd: str | None, timeout: int | float
+    ) -> None:
+        self.cmd = list(cmd)
+        self.cwd = cwd
+        self.timeout = timeout
+        cwd_note = f" (cwd {cwd})" if cwd else ""
+        super().__init__(
+            f"git step `{' '.join(self.cmd)}`{cwd_note} timed out after "
+            f"{timeout}s; its process group was killed and reaped"
+        )
+
+
 class PushTimeoutError(RuntimeError):
     """Raised when a push times out, carrying commit/branch info for recovery."""
 
@@ -7544,6 +7960,27 @@ class AncestryAssertionError(RuntimeError):
             f"git push origin HEAD:refs/heads/dev from the worktree (rebase "
             f"onto {target_ref} first if the push is rejected)."
         )
+
+
+def _wait_for_process_group_exit(pgid: int, timeout: float = 10.0) -> None:
+    """Wait (bounded) until no member of process group *pgid* remains.
+
+    ``_kill_process_group`` delivers SIGKILL asynchronously and reaping the
+    direct child does not reap its killed grandchildren. A caller that moves
+    straight on to a worklog store write can otherwise race a dying child
+    that still holds ``.worklog/worklog-data.jsonl.lock`` for a few
+    milliseconds (SA-0MX9FP00F005SB0F). ``signal 0`` to the group succeeds
+    while any member exists; ``ProcessLookupError`` means the group is gone.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.02)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -8434,15 +8871,95 @@ def _post_push_failure_test_name(verification: dict[str, Any]) -> str:
     return "post-push full-suite verification: no valid full-suite cache entry"
 
 
+def _gate_artefact_ledger_path(work_item_id: str) -> Path:
+    """Return the JSONL ledger path for cache-miss gate artefacts.
+
+    The ledger lives beside the owning worklog store
+    (``.worklog/logs/gate-artefacts.jsonl``) so recurrences stay countable
+    without filing a work item (SA-0MY9C05O1005X92B). Falls back to the cwd
+    ``.worklog`` when the owning store cannot be resolved.
+    """
+    wl_dir: Path | None = None
+    try:
+        wl_dir = resolve_worklog_dir(work_item_id)
+    except Exception:  # noqa: BLE001 -- best-effort ledger resolution
+        wl_dir = None
+    if wl_dir is None:
+        wl_dir = Path.cwd() / ".worklog"
+    return Path(wl_dir) / "logs" / "gate-artefacts.jsonl"
+
+
+def _record_gate_artefact(
+    verification: dict[str, Any], commit_hash: str, work_item_id: str
+) -> dict[str, Any]:
+    """Record a cache-miss refusal without filing a work item.
+
+    A post-push verification with no ``red`` entry is a fail-closed,
+    self-remediating refusal (run the full suite, re-run ``finish``), not
+    actionable work: filing a ``[gate-artefact]`` item left clutter that
+    outlived releases (SA-0MY9C05O1005X92B). Instead the occurrence is
+    appended to ``.worklog/logs/gate-artefacts.jsonl`` for recurrence
+    counting and recorded as a comment on the reporting work item.
+    """
+    entries = verification.get("entries") or []
+    missing_commands = [
+        entry.get("command") or ""
+        for entry in entries
+        if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+    ]
+    ledger_path = _gate_artefact_ledger_path(work_item_id)
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "repo": str(ledger_path.parent.parent.parent),
+        "tree": verification.get("tree"),
+        "commit": commit_hash or None,
+        "reporting_item_id": work_item_id or None,
+        "missing_commands": missing_commands,
+    }
+    ledger_written = False
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        ledger_written = True
+    except OSError as exc:  # noqa: BLE001 -- fail-soft, never mask the refusal
+        LOG.warning("Failed to write gate-artefact ledger %s: %s", ledger_path, exc)
+    comment_added = False
+    if work_item_id:
+        lines = [
+            "Post-push cache miss recorded (no triage work item filed).",
+            "- Signature: post-push full-suite verification: no valid full-suite cache entry",
+            f"- Commit: {commit_hash or '(not available)'}",
+            f"- Tree: {verification.get('tree') or '(not available)'}",
+        ]
+        if missing_commands:
+            lines.append("- Missing commands: " + ", ".join(missing_commands))
+        lines += [
+            "- Remediation: run the full suite, then re-run finish:",
+            "  python3 skill/test/scripts/run_tests.py --scope full",
+            f"  python3 skill/implement/scripts/implement.py finish {work_item_id}",
+            f"- Ledger: {ledger_path}",
+        ]
+        comment_added = wl_add_comment(work_item_id, "\n".join(lines))
+    return {
+        "success": True,
+        "category": "gate_artefact",
+        "recorded": True,
+        "comment_added": comment_added,
+        "ledger": str(ledger_path),
+        "ledger_written": ledger_written,
+    }
+
+
 def _route_post_push_failure_to_triage(
     verification: dict[str, Any], commit_hash: str, work_item_id: str
 ) -> dict[str, Any]:
-    """File a red/missing post-push verification through the triage helper.
+    """Route a red/missing post-push verification refusal.
 
     Fail-soft by design: a triage hiccup must never mask the verification
-    refusal that is being reported. The helper is the skill's canonical
-    ``check_or_create.py``, so an existing matching item is enhanced instead of
-    duplicated.
+    refusal that is being reported. A red verification is filed through the
+    triage helper (the skill's canonical ``check_or_create.py``), so an
+    existing matching item is enhanced instead of duplicated.
 
     **Entry-level routing wins over the aggregate** (SA-0MX2HBO4E009UWGO): the
     aggregate verdict is computed "red wins over missing", so a verification
@@ -8457,10 +8974,9 @@ def _route_post_push_failure_to_triage(
       verification are forwarded as ``supporting_evidence`` only, never as the
       signature;
     * no ``red`` entry (aggregate ``missing`` or any mixed state without a
-      ``red`` entry) is a gate/cache artefact: category ``gate_artefact``
-      (``[gate-artefact]``, high, agent-satisfiable ACs) attached
-      ``discovered-from`` the reporting item — never as a blocking child of it
-      (SA-0MWOTZ17K005RH8P, SA-0MX2HBO4E009UWGO AC3).
+      ``red`` entry) is a cache-miss gate artefact: it files **no** worklog
+      item and instead records a ledger line plus a comment on the reporting
+      item (:func:`_record_gate_artefact`, SA-0MY9C05O1005X92B).
     """
     excerpt_parts: list[str] = []
     stack_trace = ""
@@ -8489,26 +9005,21 @@ def _route_post_push_failure_to_triage(
     has_red_entry = any(
         entry.get("verdict") == POST_PUSH_VERDICT_RED for entry in entries
     )
-    if has_red_entry:
-        payload["category"] = "test_failure"
-        payload["parent_work_item_id"] = work_item_id
-        cache_gaps = [
-            f"No valid full-suite cache entry for: {entry.get('command')}"
-            for entry in entries
-            if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
-        ]
-        if cache_gaps:
-            # Mixed verification: the cache gap is supporting evidence only —
-            # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
-            payload["supporting_evidence"] = cache_gaps
-    else:
-        payload["category"] = "gate_artefact"
-        # Attach ``discovered-from`` the reporting item instead of parenting it:
-        # a blocking child of a feature child surfaces to ``phase_parent`` as
-        # an epic grandchild and gets offered to the driver as the next child
-        # (SA-0MX2HBO4E009UWGO AC3).
-        if work_item_id:
-            payload["discovered_from_work_item_id"] = work_item_id
+    if not has_red_entry:
+        # Cache-miss refusal: record it, never file a worklog item
+        # (SA-0MY9C05O1005X92B).
+        return _record_gate_artefact(verification, commit_hash, work_item_id)
+    payload["category"] = "test_failure"
+    payload["parent_work_item_id"] = work_item_id
+    cache_gaps = [
+        f"No valid full-suite cache entry for: {entry.get('command')}"
+        for entry in entries
+        if entry.get("verdict") == POST_PUSH_VERDICT_MISSING
+    ]
+    if cache_gaps:
+        # Mixed verification: the cache gap is supporting evidence only —
+        # never the failure signature (SA-0MX2HBO4E009UWGO AC2).
+        payload["supporting_evidence"] = cache_gaps
     # A verification that observed a moving checkout is a mixed-tree verdict:
     # forward the explicit signal so the triage helper suppresses it instead
     # of minting a phantom critical item (WL-0MVSPZ1FH000RWET AC3). The
@@ -11245,8 +11756,21 @@ def _restore_repo_state(repo_root: str) -> None:
     Args:
         repo_root: Path to the repo root.
     """
-    run_cmd(["git", "checkout", DEFAULT_PARENT_BRANCH], cwd=repo_root, check=False)
-    run_cmd(["git", "pull", "origin", DEFAULT_PARENT_BRANCH], cwd=repo_root, check=False)
+    for cmd in (
+        _git_hooks_disabled_cmd(["checkout", DEFAULT_PARENT_BRANCH]),
+        _git_hooks_disabled_cmd(["pull", "origin", DEFAULT_PARENT_BRANCH]),
+    ):
+        try:
+            _run_hygiene_git_step(
+                cmd, cwd=repo_root, env={**_HOOK_BYPASS_ENV}
+            )
+        except GitStepTimeoutError as exc:
+            # The step's process group is already killed and reaped; log and
+            # continue so the abort path never stalls on a restore step.
+            LOG.warning(
+                "Restore step timed out (process group killed and reaped): %s",
+                _describe_timed_out_git_step(exc),
+            )
 
 
 def _ahead_behind_counts(
@@ -11366,6 +11890,41 @@ def _sync_parent_branch(
 ) -> dict[str, Any]:
     """Sync the main checkout's local parent branch to origin/<parent_branch>.
 
+    Wrapper over :func:`_sync_parent_branch_impl` that turns a timed-out
+    hygiene git step (:class:`GitStepTimeoutError`) into a classified
+    ``git_step_timeout`` skipped result naming the command and timeout (the
+    step's process group has already been killed and reaped), never an
+    unclassified crash (SA-0MX9FP00F005SB0F).
+    """
+    try:
+        return _sync_parent_branch_impl(repo_root, parent_branch)
+    except GitStepTimeoutError as exc:
+        warning = (
+            f"Skipped syncing parent branch {parent_branch}: main-checkout "
+            f"git step {_describe_timed_out_git_step(exc)}. Its whole "
+            "process group was killed and reaped, so no hook/`wl sync` child "
+            "survives holding the worklog store lock. Local "
+            f"{parent_branch} was not updated."
+        )
+        LOG.warning("%s", warning)
+        return {
+            "method": "skipped",
+            "success": True,
+            "reason": "git_step_timeout",
+            "warning": warning,
+            "timeout_exceeded": {
+                "command": list(exc.cmd),
+                "cwd": exc.cwd,
+                "timeout": exc.timeout,
+            },
+        }
+
+
+def _sync_parent_branch_impl(
+    repo_root: str, parent_branch: str = DEFAULT_PARENT_BRANCH
+) -> dict[str, Any]:
+    """Sync the main checkout's local parent branch to origin/<parent_branch>.
+
     After ``implement.py finish`` pushes a child branch to ``origin/<parent>",
     the local parent branch can be left behind.  This helper fast-forwards
     the local parent branch so that the next ``phase_start`` / child
@@ -11409,10 +11968,9 @@ def _sync_parent_branch(
 
     # 2. Fetch the latest parent ref. Remote unreachable → degrade
     #    gracefully (report, never fail a finish that already pushed).
-    fetch_result = run_cmd(
+    fetch_result = _run_hygiene_git_step(
         ["git", "fetch", "origin", parent_branch],
         cwd=repo_root,
-        check=False,
         timeout=120,
     )
     if fetch_result.returncode != 0:
@@ -11430,10 +11988,9 @@ def _sync_parent_branch(
         return result
 
     # 3. Determine the current branch of the main checkout
-    branch_result = run_cmd(
+    branch_result = _run_hygiene_git_step(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=repo_root,
-        check=False,
     )
     if branch_result.returncode != 0:
         result["method"] = "skipped"
@@ -11454,11 +12011,10 @@ def _sync_parent_branch(
         # 4a. Checked out on the parent branch: fast-forward with
         #     ``merge --ff-only`` (refuses on divergence; never rewrites
         #     the working tree or loses local commits).
-        ff_result = run_cmd(
+        ff_result = _run_hygiene_git_step(
             ["git", "merge-base", "--is-ancestor",
              "HEAD", remote_parent_ref],
             cwd=repo_root,
-            check=False,
         )
         if ff_result.returncode != 0:
             result["method"] = "skipped"
@@ -11474,10 +12030,10 @@ def _sync_parent_branch(
             LOG.info("%s", result["warning"])
             return result
 
-        merge_result = run_cmd(
-            ["git", "merge", "--ff-only", remote_parent_ref],
+        merge_result = _run_hygiene_git_step(
+            _git_hooks_disabled_cmd(["merge", "--ff-only", remote_parent_ref]),
             cwd=repo_root,
-            check=False,
+            env={**_HOOK_BYPASS_ENV},
         )
         if merge_result.returncode != 0:
             result["method"] = "skipped"
@@ -11496,11 +12052,10 @@ def _sync_parent_branch(
         #     ``git fetch origin <parent>:<parent>``. Git refuses a
         #     non-fast-forward update, so local commits are never lost,
         #     and no branch switch is performed.
-        ref_fetch_result = run_cmd(
+        ref_fetch_result = _run_hygiene_git_step(
             ["git", "fetch", "origin",
              f"{parent_branch}:{parent_branch}"],
             cwd=repo_root,
-            check=False,
             timeout=120,
         )
         if ref_fetch_result.returncode != 0:
@@ -11907,6 +12462,7 @@ FINISH_INFRA_REFUSALS: frozenset[tuple[str, str]] = frozenset({
     ("local_dev_fast_forward", "fetch_failed"),
     ("local_dev_fast_forward", "checkout_failed"),
     ("local_dev_fast_forward", "no_remote_tracking_ref"),
+    ("local_dev_fast_forward", "git_step_timeout"),
     ("main_checkout_lock", "lock_held"),
     ("main_checkout_guard", "fail"),
     ("push", "timeout"),
@@ -12332,6 +12888,51 @@ def _fast_forward_local_dev_for_push(
 ) -> dict[str, Any]:
     """Advance the main checkout's local parent branch to *commit_hash*.
 
+    Wrapper over :func:`_fast_forward_local_dev_for_push_impl` that turns a
+    timed-out hygiene git step (:class:`GitStepTimeoutError`) into a
+    classified ``git_step_timeout`` refusal naming the command, the timeout
+    and the retained commit — never an unclassified crash
+    (SA-0MX9FP00F005SB0F). The step's process group has already been killed
+    and reaped, so the worklog store lock is free.
+    """
+    try:
+        return _fast_forward_local_dev_for_push_impl(
+            repo_root, commit_hash, parent_branch
+        )
+    except GitStepTimeoutError as exc:
+        warning = (
+            f"Refusing to advance local {parent_branch}: main-checkout git "
+            f"step {_describe_timed_out_git_step(exc)}. Its whole process "
+            "group was killed and reaped, so no hook/`wl sync` child "
+            "survives holding the worklog store lock. Commit "
+            f"{commit_hash} is retained on its feature branch and the "
+            "worktree is kept; the push proceeds and the commit is verified "
+            f"against refs/remotes/origin/{parent_branch} after the push."
+        )
+        LOG.warning("%s", warning)
+        return {
+            "method": "refused",
+            "success": True,
+            "advanced": False,
+            "commit": commit_hash,
+            "own_churn": [],
+            "reason": "git_step_timeout",
+            "warning": warning,
+            "timeout_exceeded": {
+                "command": list(exc.cmd),
+                "cwd": exc.cwd,
+                "timeout": exc.timeout,
+            },
+        }
+
+
+def _fast_forward_local_dev_for_push_impl(
+    repo_root: str,
+    commit_hash: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any]:
+    """Advance the main checkout's local parent branch to *commit_hash*.
+
     **Call contract (WL-0MWFKDH78002T2CR AC1): this helper runs only after
     ``git push`` reports success** — it is invoked from the post-push step in
     ``phase_finish`` (Step 6a.5), never before or during a push. Advancing
@@ -12397,7 +12998,9 @@ def _fast_forward_local_dev_for_push(
 
     # 0. Capture the pre-fast-forward HEAD so the main-checkout guard can
     #    attribute the fast-forward's own file churn.
-    before_head_result = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    before_head_result = _run_hygiene_git_step(
+        ["git", "rev-parse", "HEAD"], cwd=repo_root
+    )
     before_head = (
         before_head_result.stdout.strip()
         if before_head_result.returncode == 0
@@ -12406,10 +13009,9 @@ def _fast_forward_local_dev_for_push(
 
     # 1. Refresh the remote-tracking ref the advance is measured against.
     #    Without it the remote tip cannot be verified, so no advance happens.
-    fetch_result = run_cmd(
+    fetch_result = _run_hygiene_git_step(
         ["git", "fetch", "origin", parent_branch],
         cwd=repo_root,
-        check=False,
         timeout=120,
     )
     if fetch_result.returncode != 0:
@@ -12435,8 +13037,10 @@ def _fast_forward_local_dev_for_push(
     #    only: the dev-push gate's subject is the pushed commit (resolved from
     #    the worktree), never this checkout, so the fast-forward just keeps the
     #    main checkout current for the next worktree.
-    checkout_result = run_cmd(
-        ["git", "checkout", parent_branch], cwd=repo_root, check=False
+    checkout_result = _run_hygiene_git_step(
+        _git_hooks_disabled_cmd(["checkout", parent_branch]),
+        cwd=repo_root,
+        env={**_HOOK_BYPASS_ENV},
     )
     if checkout_result.returncode != 0:
         return _refuse(
@@ -12457,10 +13061,9 @@ def _fast_forward_local_dev_for_push(
     #     impossible to fast-forward onto — so refuse loudly *before*
     #     touching anything (AC1).
     if local_tip and remote_tip and local_tip != remote_tip:
-        local_ahead_result = run_cmd(
+        local_ahead_result = _run_hygiene_git_step(
             ["git", "merge-base", "--is-ancestor", remote_tip, local_tip],
             cwd=repo_root,
-            check=False,
         )
         if local_ahead_result.returncode == 0:
             return _refuse(
@@ -12474,8 +13077,10 @@ def _fast_forward_local_dev_for_push(
             )
 
     # 3. Fast-forward local dev to origin/dev only (never rewrite history).
-    merge_origin_result = run_cmd(
-        ["git", "merge", "--ff-only", remote_ref], cwd=repo_root, check=False
+    merge_origin_result = _run_hygiene_git_step(
+        _git_hooks_disabled_cmd(["merge", "--ff-only", remote_ref]),
+        cwd=repo_root,
+        env={**_HOOK_BYPASS_ENV},
     )
     if merge_origin_result.returncode != 0:
         return _refuse(
@@ -12490,10 +13095,10 @@ def _fast_forward_local_dev_for_push(
         )
 
     # 4. Fast-forward local dev onto the finish commit.
-    merge_commit_result = run_cmd(
-        ["git", "merge", "--ff-only", commit_hash],
+    merge_commit_result = _run_hygiene_git_step(
+        _git_hooks_disabled_cmd(["merge", "--ff-only", commit_hash]),
         cwd=repo_root,
-        check=False,
+        env={**_HOOK_BYPASS_ENV},
     )
     if merge_commit_result.returncode != 0:
         return _refuse(
@@ -18294,8 +18899,18 @@ def phase_finish(
         commit="",
     )
 
+    # Best-effort ordered progress (SA-0MXN544QA005UO3K AC1/AC3): off unless
+    # the wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the finish outcome (AC2).
+    progress = _ImplementProgressPublisher.from_env()
+    if progress is not None:
+        progress.start(
+            _finish_progress_steps(),
+            message=f"finishing {work_item_id} on {branch}",
+        )
+
     try:
-        return _phase_finish_locked(
+        result = _phase_finish_locked(
             report,
             work_item_id,
             json_output=json_output,
@@ -18311,7 +18926,18 @@ def phase_finish(
             main_checkout_guard=main_checkout_guard,
             _abort_on_main_checkout_violation=_abort_on_main_checkout_violation,
             _record_main_checkout_verify=_record_main_checkout_verify,
+            progress=progress,
         )
+        if progress is not None:
+            progress.finish(
+                "completed" if result.get("success") else "failed",
+                str(result.get("message") or ""),
+            )
+        return result
+    except BaseException:
+        if progress is not None:
+            progress.finish("failed", "finish interrupted")
+        raise
     finally:
         # A dev-push child never outlives its finish (SA-0MX4SKIZG003082B):
         # terminate and reap anything still in flight before the lock is
@@ -18344,6 +18970,7 @@ def _phase_finish_locked(
     main_checkout_guard: dict[str, Any],
     _abort_on_main_checkout_violation: Callable[[str, list[str]], None],
     _record_main_checkout_verify: Callable[..., list[str]],
+    progress: Any = None,
 ) -> dict[str, Any]:
     """Run finish Steps 1-15 while the per-child lock is held.
 
@@ -18379,9 +19006,22 @@ def _phase_finish_locked(
         Dict with result information.
     """
     # ── Step 1: Refactor step ──────────────────────────────────────
+    refactor_reverted_paths: list[str] = []
     if not no_refactor:
         LOG.info("Running refactor step...")
+        refactor_baseline = _session_change_baseline(worktree_path)
         refactor_result = run_refactor(work_item_id, worktree_path)
+        refactor_result = dict(refactor_result)
+        reverts = _detect_refactor_reverts(refactor_baseline, worktree_path)
+        refactor_result.update(reverts)
+        refactor_reverted_paths = sorted(
+            set(reverts["reverted_paths"]) | set(reverts["removed_untracked"])
+        )
+        if refactor_reverted_paths:
+            LOG.warning(
+                "Refactor step modified or reverted session-authored paths: %s",
+                ", ".join(refactor_reverted_paths),
+            )
         report["steps"]["refactor"] = refactor_result
         if not refactor_result["success"]:
             # Report-only guard verify (SA-0MVXVBYXI000QMXM): refactor
@@ -18403,6 +19043,7 @@ def _phase_finish_locked(
     # and stage the pin plus the gitlink.
     build_churn_baseline = _build_churn_baseline(worktree_path)
     LOG.info("Running build...")
+    _progress_mark(progress, PROGRESS_STEP_BUILD, "running")
     build_result = run_build(worktree_path)
     if not build_result["success"]:
         # A failed build may itself have advanced the engine past the item's
@@ -18413,6 +19054,11 @@ def _phase_finish_locked(
             worktree_path, build_churn_baseline
         )
     report["steps"]["build"] = build_result
+    _progress_mark(
+        progress,
+        PROGRESS_STEP_BUILD,
+        "done" if build_result["success"] else "failed",
+    )
     if not build_result["success"]:
         msg = f"Build failed (exit code {build_result['exit_code']})"
         LOG.error(msg)
@@ -18525,6 +19171,7 @@ def _phase_finish_locked(
         "Running test suite (%s scope, would-be-commit tree)...", gate_scope
     )
     test_attempts = 0
+    _progress_mark(progress, PROGRESS_STEP_TESTS, "running")
     test_result, gate_tree = run_gate_suite(worktree_path, scope=gate_scope)
     report["steps"]["would_be_commit"] = gate_tree
     report["steps"]["tests"] = []
@@ -18655,6 +19302,7 @@ def _phase_finish_locked(
             LOG.info("Live-repo guard note: %s", note)
 
     if not test_result["success"]:
+        _progress_mark(progress, PROGRESS_STEP_TESTS, "failed")
         msg = (
             f"Tests failed after {max_retry} retries.\n\n"
             f"{_gate_failure_detail(test_result)}\n\n"
@@ -18675,6 +19323,8 @@ def _phase_finish_locked(
         else:
             LOG.error(msg)
         return report
+
+    _progress_mark(progress, PROGRESS_STEP_TESTS, "done")
 
     # ── Step 3a: Full-suite coverage stays at the dev-push gate ─────
     # (SA-0MVECQUGF0064U81 — defer full-suite testing to integration.) On a
@@ -18876,6 +19526,7 @@ def _phase_finish_locked(
             # ── Step 4: Commit ─────────────────────────────────────────────
             commit_msg = commit_msg_override or f"{work_item_id}: Implementation complete"
             LOG.info("Committing changes...")
+            _progress_mark(progress, PROGRESS_STEP_COMMIT, "running")
             commit_outcome = git_commit(worktree_path, commit_msg)
             if not commit_outcome:
                 # AC5 (LP-0MVWEP1MM0097RAT): structured steps entry so the
@@ -18884,6 +19535,7 @@ def _phase_finish_locked(
                     "success": False,
                     "reason": "commit_failed",
                 }
+                _progress_mark(progress, PROGRESS_STEP_COMMIT, "failed")
                 raise RuntimeError("git commit failed")
 
             # ``git_commit`` now distinguishes a created commit from a clean
@@ -19059,6 +19711,20 @@ def _phase_finish_locked(
                     # commit is attributable to this item — never the false
                     # "nothing was committed or pushed" (an unattributable
                     # commit may exist here).
+                    # AC3 (SA-0MXAHB7AE002Z12X): when the refactor step
+                    # reverted or removed session-authored paths, name them in
+                    # the report, the refusal message and the work log comment
+                    # so the revert is never silent.
+                    revert_note = ""
+                    if refactor_reverted_paths:
+                        revert_note = (
+                            "\n- Refactor step reverted/removed session "
+                            "paths: "
+                            + ", ".join(refactor_reverted_paths)
+                        )
+                        report["steps"]["commit"][
+                            "refactor_reverted_paths"
+                        ] = list(refactor_reverted_paths)
                     msg = (
                         f"Finish refused: no commit attributable to "
                         f"{work_item_id} exists (the worktree is clean and "
@@ -19070,7 +19736,8 @@ def _phase_finish_locked(
                         f"- Commit: none attributable to this item — nothing "
                         f"was pushed by this run.\n"
                         f"- No terminal transition was written; the item stays "
-                        f"in its prior state (released to open).\n"
+                        f"in its prior state (released to open)."
+                        f"{revert_note}\n"
                         f"If this item genuinely needs no code change (evidence "
                         f"lives elsewhere), finalise it deliberately with:\n"
                         f"  python3 skill/implement/scripts/implement.py finish "
@@ -19090,12 +19757,14 @@ def _phase_finish_locked(
                         "- Commit: none attributable to this item — "
                         "nothing was pushed by this run.\n"
                         "- No terminal transition was written; the item "
-                        "is released to open.\n"
+                        "is released to open."
+                        f"{revert_note}\n"
                         "If the item genuinely needs no code change, "
                         "finalise it deliberately with:\n"
                         "  python3 skill/implement/scripts/implement.py "
                         f"finish {work_item_id} --verification-only",
                     )
+                    _progress_mark(progress, PROGRESS_STEP_COMMIT, "failed")
                     raise RuntimeError(msg)
                 LOG.info(
                     "No changes to commit; --verification-only finalisation "
@@ -19113,6 +19782,7 @@ def _phase_finish_locked(
                 or concurrent_convergence is not None
                 or pushed_convergence is not None
             )
+            _progress_mark(progress, PROGRESS_STEP_COMMIT, "done")
 
             # Interruption context (SA-0MVXUSJJY009HMQ0 AC2): a signal from
             # here on names the committed (and, after Step 6, published) work
@@ -19204,6 +19874,8 @@ def _phase_finish_locked(
             _abort_on_main_checkout_violation(
                 "pre_push", main_checkout_guard["own_churn"]
             )
+
+            _progress_mark(progress, PROGRESS_STEP_PUSH, "running")
 
             # ── Step 6: Push to dev ────────────────────────────────────────
             # The push runs *before* the worktree is removed: a
@@ -19887,6 +20559,7 @@ def _phase_finish_locked(
                         freshness_builds
                     )
             LOG.info("Push to dev succeeded")
+            _progress_mark(progress, PROGRESS_STEP_PUSH, "done")
 
             # ── Step 6a: Post-push ancestry assertion (AC2) ───────────────
             # The push's return value is not trusted on its own: finish may
@@ -20014,6 +20687,18 @@ def _phase_finish_locked(
             local_dev_fast_forward = _fast_forward_local_dev_for_push(
                 repo_root, commit_hash, parent_branch
             )
+            if local_dev_fast_forward.get("reason") == "git_step_timeout":
+                local_dev_fast_forward.setdefault(
+                    "worktree_path", worktree_path
+                )
+                local_dev_fast_forward.setdefault("branch", branch)
+                local_dev_fast_forward.setdefault("commit", commit_hash)
+                LOG.warning(
+                    "Main-checkout fast-forward timed out (git_step_timeout); "
+                    "commit %s and worktree %s are retained.",
+                    commit_hash,
+                    worktree_path,
+                )
             # Preserve the recovery's deferral record (a non-fast-forward
             # rebase earlier recorded ``retry`` on the Step-5 marker): the
             # post-push result replaces the marker but must not swallow the
@@ -20140,6 +20825,16 @@ def _phase_finish_locked(
             sync_parent_branch = parent_branch
             LOG.info("Syncing local parent branch %s...", sync_parent_branch)
             sync_result = _sync_parent_branch(repo_root, sync_parent_branch)
+            if sync_result.get("reason") == "git_step_timeout":
+                sync_result.setdefault("commit", commit_hash)
+                sync_result.setdefault("branch", branch)
+                sync_result.setdefault("worktree_path", worktree_path)
+                LOG.warning(
+                    "Parent-branch sync timed out (git_step_timeout); commit "
+                    "%s and worktree %s are retained.",
+                    commit_hash,
+                    worktree_path,
+                )
             report["steps"]["sync_parent_branch"] = sync_result
             if sync_result.get("warning"):
                 LOG.info("Parent-branch sync: %s", sync_result["warning"])
@@ -20275,6 +20970,64 @@ def _phase_finish_locked(
             print(format_json_output(report))
         else:
             LOG.info("%s", report["message"])
+        return report
+    except GitStepTimeoutError as exc:
+        # A main-checkout hygiene git step timed out: the wrapper already
+        # killed and reaped its whole process group (SA-0MX9FP00F005SB0F), so
+        # the worklog store lock is free. Report a classified, actionable
+        # refusal naming the command, the timeout and the retained state —
+        # never the generic "Unexpected error during finish" crash.
+        retained_commit = locals().get("commit_hash") or "none"
+        msg = (
+            "git_step_timeout: main-checkout git step "
+            f"{_describe_timed_out_git_step(exc)}. Commit {retained_commit} "
+            f"on branch {branch} and worktree {worktree_path} are retained. "
+            "The timed-out step's whole process group was killed and "
+            "reaped; re-run finish or complete the main-checkout update "
+            "manually."
+        )
+        report["success"] = False
+        report["message"] = msg
+        report["steps"]["finish"] = {
+            "success": False,
+            "reason": "git_step_timeout",
+            "command": list(exc.cmd),
+            "timeout": exc.timeout,
+            "commit": retained_commit,
+            "branch": branch,
+            "worktree_path": worktree_path,
+        }
+        try:
+            StatusLifecycle.update_status(work_item_id, "open", assignee="")
+        except RuntimeError:
+            LOG.error(
+                "Failed to reset work item %s status to open",
+                work_item_id,
+            )
+        if (
+            _finish_progress_global.get("work_item_id") == work_item_id
+            and _finish_progress_global.get("commit")
+        ):
+            try:
+                report["steps"]["interruption_comment"] = (
+                    _record_interruption_comment(
+                        work_item_id,
+                        f"git_step_timeout ({msg[:200]})",
+                        worktree_retained=bool(
+                            worktree_path and Path(worktree_path).exists()
+                        ),
+                        worktree_path=worktree_path,
+                    )
+                )
+            except Exception as record_exc:  # noqa: BLE001 - never mask it
+                LOG.error(
+                    "Failed to record the interruption on %s: %s",
+                    work_item_id, record_exc,
+                )
+        if json_output:
+            print(format_json_output(report))
+        else:
+            LOG.error(msg)
         return report
     except RuntimeError as e:
         msg = str(e)
@@ -20428,13 +21181,49 @@ def _phase_finish_locked(
             "Unexpected error during finish of %s", work_item_id,
         )
         try:
-            _safety_reset_if_in_progress(work_item_id)
-        except RuntimeError:
+            release = _safety_reset_if_in_progress(work_item_id)
+        except Exception as release_exc:  # noqa: BLE001 - never mask the crash
             LOG.error(
                 "Failed to release the claim on %s after an unexpected "
-                "error",
+                "error: %s",
                 work_item_id,
+                release_exc,
             )
+            release = {
+                "released": False,
+                "remedy": _store_lock_remedy(work_item_id, release_exc),
+                "attempts": 0,
+            }
+        report["steps"]["claim_release"] = {
+            "released": bool(release.get("released")),
+            "attempts": int(release.get("attempts") or 0),
+        }
+        if not release.get("released"):
+            # Parent AC3 (SA-0MX90WZKU008BIRT): a persistent store lock must
+            # never be a silent log line — surface the actionable remedy in
+            # the report, the log and (best-effort) a work-item comment. The
+            # comment write itself may fail while the lock is held, which is
+            # why the report and log carry the remedy unconditionally.
+            remedy = release.get("remedy") or _store_lock_remedy(
+                work_item_id, "unknown store error"
+            )
+            report["message"] = f"{report['message']} {remedy}"
+            LOG.error("%s", remedy)
+            try:
+                wl_add_comment(
+                    work_item_id,
+                    "Claim release failed after an unexpected crash: "
+                    f"{remedy}\n\nThe work item is left in-progress on its "
+                    "assignee (a scheduling hold that hides it from `wl "
+                    "next`). Clear the stale lock with `wl unlock` once no "
+                    "live process holds it, then release the claim.",
+                )
+            except Exception as comment_exc:  # noqa: BLE001 - best-effort
+                LOG.warning(
+                    "Could not record the claim-release failure on %s: %s",
+                    work_item_id,
+                    comment_exc,
+                )
         # AC2 (SA-0MVXUSJJY009HMQ0): the same retained-state record as the
         # classified path — an unexpected crash after the commit/push must
         # still name what survived and how to resume.
@@ -20805,8 +21594,8 @@ def phase_cleanup(
         report["retained_other_item"] = True
         report["reason"] = f"worktree belongs to {state.work_item_id}"
         report["remedy"] = (
-            f"run cleanup for {state.work_item_id}, or pass "
-            f"--worktree-path pointing at {work_item_id}'s own worktree"
+            f"{_worktree_cleanup_command(state.work_item_id)} "
+            f"--worktree-path {path}"
         )
         report["message"] = (
             f"Refusing to remove {path}: its {STATE_FILE_NAME} belongs to "
@@ -24938,7 +25727,71 @@ def _reset_child_worktree(
     # removed (uncommitted paths only), for the audit comment.
     result["discarded_paths"] = discarded_paths
     result["cleaned"] = (clean.stdout or "").strip()
+    # The session baseline describes the *pre-reset* ambient state, so it is
+    # stale the moment the worktree is reset: the next parent-phase scan would
+    # compare the freshly-reset worktree against it and re-attribute foreign
+    # churn to the child (AH-0MXSU0QKW0040NWP). ``git clean -fd`` never
+    # removes it (``.worklog/`` is gitignored), so drop it explicitly; the
+    # caller records a fresh ambient one before the next session.
+    result["baseline_cleared"] = _clear_session_baseline(wt)
     return result
+
+
+def _clear_session_baseline(worktree_path: str | Path) -> bool:
+    """Remove a worktree's persisted session baseline (idempotent).
+
+    Returns:
+        ``True`` when no stale record remains (removed or never present).
+    """
+    path = _session_baseline_path(worktree_path)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        LOG.warning("Could not clear the stale session baseline at %s", path)
+        return False
+    return not path.exists()
+
+
+def _refresh_session_baseline_after_reset(
+    child_id: str,
+    worktree_path: str | Path,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> bool:
+    """Record a fresh ambient baseline for a just-reset child worktree.
+
+    The reset-to-dev recovery discards the child's WIP and the baseline that
+    described the pre-session ambient state, so the next parent-phase scan
+    must compare against a freshly captured ambient baseline instead of the
+    stale one — otherwise the very next scan re-attributes the concurrent
+    foreign churn and aborts the drive again (AH-0MXSU0QKW0040NWP).
+
+    Returns:
+        ``True`` when a fresh baseline was written, else ``False`` (the guard
+        then falls back to the legacy fail-closed scan).
+    """
+    if not Path(worktree_path).exists():
+        return False
+    repo_root = _get_repo_root(str(worktree_path))
+    if not repo_root:
+        return False
+    record = record_session_baseline(
+        repo_root, worktree_path, child_id, parent_branch
+    )
+    if record is None:
+        LOG.warning(
+            "Could not record a fresh ambient baseline for %s after its "
+            "worktree reset; the next placement scan falls back to the "
+            "legacy fail-closed guard.",
+            child_id,
+        )
+        return False
+    LOG.info(
+        "Recorded a fresh ambient session baseline for %s after its "
+        "worktree reset to %s.",
+        child_id,
+        parent_branch,
+    )
+    return True
 
 
 def _reset_for_retry_comment(
@@ -25584,8 +26437,10 @@ def _remove_finished_worktree(
        success: ``already_absent``),
     2. a readable state file must not record a different work item — a
        foreign-owned tree belongs to that item's session and is retained
-       (``retained_other_item``); an absent or unreadable state file keeps
-       today's behaviour,
+       (``retained_other_item``) with the copy-pasteable owner cleanup
+       command (``implement.py cleanup <owner-id> --worktree-path <path>``)
+       as its remedy; an absent or unreadable state file keeps today's
+       behaviour,
     3. the tree holds no uncommitted work
        (:func:`_worktree_has_uncommitted_changes`, untracked included) —
        uncommitted work is never discarded,
@@ -25645,9 +26500,11 @@ def _remove_finished_worktree(
         result["reason"] = (
             f"worktree belongs to {state.work_item_id}, not {work_item_id}"
         )
+        # Copy-pasteable: the owner's own cleanup action, pinned to this tree
+        # (the reviewable removal path, never a raw ``git worktree remove``).
         result["remedy"] = (
-            f"run cleanup for {state.work_item_id}, or pass "
-            f"--worktree-path pointing at {work_item_id}'s own worktree"
+            f"{_worktree_cleanup_command(state.work_item_id)} "
+            f"--worktree-path {worktree_path}"
         )
         return result
 
@@ -26675,6 +27532,16 @@ def phase_drive(
         if child.get("id")
     }
 
+    # Best-effort per-child progress (SA-0MXN544QA005UO3K AC1): off unless the
+    # wait/linkage env supplies WORKLOG_JOB_ID + PI_SESSION_ID. A publish
+    # failure never raises or changes the drive outcome (AC2/AC3).
+    progress = _ImplementProgressPublisher.from_env()
+    if progress is not None:
+        progress.start(
+            _drive_progress_steps(children, child_titles),
+            message=f"driving {work_item_id}",
+        )
+
     # ── Resolve + pre-validate the child-session model ──────────────
     # One resolution per invocation, before the child loop and before any
     # lock/spawn work (SA-0MWOVCA0Z006RPIP). A model that cannot be resolved
@@ -26717,6 +27584,8 @@ def phase_drive(
             report["sessions_spawned"] = 0
             report["message"] = refusal
             LOG.error(refusal)
+            if progress is not None:
+                progress.finish("failed", refusal)
             _emit_phase_report(report, json_output)
             return report
 
@@ -27343,6 +28212,14 @@ def phase_drive(
                     report["failed_child"] = failed_cid
                     break
                 reset_cids.add(failed_cid)
+                # A reset invalidates the child's session baseline (it
+                # described the pre-reset ambient state). Record a fresh
+                # ambient baseline now so the next parent-phase scan never
+                # re-attributes the concurrent foreign churn against the
+                # stale one (AH-0MXSU0QKW0040NWP).
+                baseline_refreshed = _refresh_session_baseline_after_reset(
+                    failed_cid, reset_worktree, parent_branch
+                )
                 # Record the discard *before* changing the status, so the
                 # child owner's WIP is never discarded silently.
                 wl_add_comment(
@@ -27385,6 +28262,10 @@ def phase_drive(
                     "discarded_paths": list(
                         reset_result.get("discarded_paths") or []
                     ),
+                    "baseline_cleared": bool(
+                        reset_result.get("baseline_cleared")
+                    ),
+                    "baseline_refreshed": baseline_refreshed,
                     "evidence": reconciliation["evidence"],
                     "message": _describe_finish_failure(finish_failure),
                     "reason": (
@@ -27779,6 +28660,7 @@ def phase_drive(
                 child_id, attempts[child_id], max_child_sessions,
                 worktree_path,
             )
+            _progress_mark(progress, child_id, "running")
             spawn_result = _call_spawner(
                 spawner,
                 child_id,
@@ -27825,6 +28707,7 @@ def phase_drive(
             # (AC2).
             entry["result"] = "blocked"
             entry["agent_status"] = "blocked"
+            _progress_mark(progress, child_id, "failed")
             report["blocked_child"] = child_id
             report["blocked_pane"] = pane_id
             if current_auto_entry is not None:
@@ -27878,6 +28761,7 @@ def phase_drive(
             break
 
         if spawn_result.get("success"):
+            _progress_mark(progress, child_id, "done")
             # Queue the tree for removal: the follow-up `parent` report names
             # the child's terminal state, which is the signal to remove it
             # without an extra store fetch on the hot path.
@@ -27909,6 +28793,7 @@ def phase_drive(
             if reconciliation["terminal"]:
                 entry["result"] = "completed-late"
                 entry["reconciled"] = True
+                _progress_mark(progress, child_id, "done")
                 report["completed_late"] += 1
                 if current_auto_entry is not None:
                     current_auto_entry["outcome"] = "completed"
@@ -28256,6 +29141,7 @@ def phase_drive(
                     f"Reason: {failure_reason_text}"
                     f"{spawn_failure_note}"
                 )
+                _progress_mark(progress, child_id, "failed")
                 report["failed_child"] = child_id
                 break
 
@@ -28263,6 +29149,7 @@ def phase_drive(
                 f"Child session for {child_id} failed: "
                 f"{failure_reason_text}{spawn_failure_note}"
             )
+            _progress_mark(progress, child_id, "failed")
             report["failed_child"] = child_id
             break
     else:
@@ -28293,6 +29180,11 @@ def phase_drive(
     # resolve is reported as retained with its inspection remedy
     # (SA-0MVPHZ1CI0045QR0 AC3).
     _retain_pending_panes(pending_panes, report)
+    if progress is not None:
+        progress.finish(
+            "completed" if report.get("success") else "failed",
+            str(report.get("message") or ""),
+        )
     _emit_phase_report(report, json_output)
     return report
 
@@ -28413,6 +29305,7 @@ def _split_offending_by_baseline(
     baseline: dict[str, Any] | None,
     surface: Path,
     offending: list[str],
+    child_id: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Split *offending* into ``(post_baseline, pre_existing)`` paths.
 
@@ -28437,7 +29330,9 @@ def _split_offending_by_baseline(
         A ``(post_baseline, pre_existing)`` tuple of sorted path lists; their
         union is exactly *offending* (no path is dropped or duplicated).
     """
-    post = _attributable_foreign_paths(surface, offending, baseline=baseline)
+    post = _attributable_foreign_paths(
+        surface, offending, baseline=baseline, child_id=child_id
+    )
     post_set = set(post)
     pre = sorted(p for p in offending if p not in post_set)
     return post, pre
@@ -28455,11 +29350,200 @@ def _baseline_surfaces(baseline: dict[str, Any] | None) -> dict[str, Any]:
     return baseline if all(isinstance(k, str) for k in baseline) else {}
 
 
+#: Commit-subject work-item tag (``<ID>: <summary>``) — the convention the
+#: implement skill's own commits use.
+COMMIT_SUBJECT_ITEM_RE = re.compile(
+    r"^\s*(?P<item_id>[A-Z][A-Z0-9]{1,9}-[A-Z0-9]{2,})\b"
+)
+
+#: ``git rev-parse --git-path`` markers that mean an in-progress git
+#: operation owns the working tree. A file-write tool can never create one, so
+#: their presence is positive evidence that another git session is operating
+#: the surface (AH-0MXSU0QKW0040NWP).
+GIT_IN_PROGRESS_MARKERS: tuple[tuple[str, str], ...] = (
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+)
+
+
+def _baseline_entry_for(
+    baseline: dict[str, Any] | None, surface_root: str | Path
+) -> dict[str, Any] | None:
+    """Return the baseline record entry for *surface_root*, if any."""
+    surfaces = _baseline_surfaces(baseline)
+    entry = surfaces.get(str(Path(surface_root).resolve()))
+    return entry if isinstance(entry, dict) else None
+
+
+def _git_in_progress_operation(surface: Path) -> str | None:
+    """Return the in-progress git operation owning *surface*, if any.
+
+    Reads the operation marker files through ``git rev-parse --git-path`` so a
+    linked worktree's own git dir is consulted. Any git failure yields
+    ``None`` (no evidence, fail closed).
+    """
+    for marker, name in GIT_IN_PROGRESS_MARKERS:
+        result = run_cmd(
+            ["git", "rev-parse", "--git-path", marker],
+            cwd=str(surface),
+            check=False,
+        )
+        raw = (result.stdout or "").strip()
+        if result.returncode != 0 or not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute():
+            path = surface / path
+        if path.exists():
+            return name
+    return None
+
+
+def _gained_commits_since(
+    surface: Path, base_head: str
+) -> list[dict[str, str]] | None:
+    """Commits *surface* gained since *base_head* (``{"sha", "subject"}``).
+
+    Returns ``None`` when the range cannot be read (no recorded base HEAD, or a
+    git failure) so callers stay fail-closed instead of assuming "no commits".
+    """
+    if not base_head:
+        return None
+    result = run_cmd(
+        ["git", "log", "--format=%H%x1f%s", f"{base_head}..HEAD"],
+        cwd=str(surface),
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    commits: list[dict[str, str]] = []
+    for line in (result.stdout or "").splitlines():
+        sha, _, subject = line.partition("\x1f")
+        if sha.strip():
+            commits.append({"sha": sha.strip(), "subject": subject.strip()})
+    return commits
+
+
+def _commit_subject_item_id(subject: str) -> str | None:
+    """Return the work-item id a commit subject is tagged with, if any."""
+    match = COMMIT_SUBJECT_ITEM_RE.match(subject or "")
+    return match.group("item_id") if match else None
+
+
+def _git_name_only(surface: Path, args: list[str]) -> set[str]:
+    """Resolve a ``--name-only`` git query in *surface* to a path set."""
+    result = run_cmd(["git", *args], cwd=str(surface), check=False)
+    if result.returncode != 0:
+        return set()
+    return {
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
+def _sibling_attribution_evidence(
+    surface: str | Path,
+    child_id: str,
+    base_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Positive evidence that a sibling surface's churn is another session's.
+
+    The baseline comparison alone cannot tell "another session committed or
+    rebased here" from "this child wrote here": any path that changed since
+    the baseline was attributed to the child. This helper adds
+    **evidence-based exemptions** — a surface whose churn carries proof that
+    another git session produced it is never attributed to *child_id*
+    (AH-0MXSU0QKW0040NWP):
+
+    1. **In-progress git operation.** A ``rebase``/``merge``/``cherry-pick``/
+       ``revert`` marker file in the sibling's git dir means the whole working
+       tree is owned by that operation, which a file-write tool (the shape of
+       a genuine stray write) can never create. ``exempt_all`` is set.
+    2. **Foreign-item commits.** Every commit the sibling gained since the
+       baseline head is subject-tagged with a work-item id other than
+       *child_id* (``<OTHER-ID>: …``), so the work committed there belongs to
+       that item. The paths those commits touch are exempt.
+
+    Everything else stays fail-closed (no exemption): no baseline head, an
+    unreadable commit range, a commit tagged for *child_id* itself, an
+    untagged/ambiguous subject, a plain dirty path, an untagged worktree
+    directory, or a surface that is not a sibling of *child_id*.
+
+    Args:
+        surface: The sibling worktree surface under consideration.
+        child_id: The child whose attribution is being decided.
+        base_entry: The surface's baseline record entry (carries ``head``).
+
+    Returns:
+        A dict with ``applies`` (whether the surface is a sibling of
+        *child_id*), ``exempt_all``, ``exempt_paths`` (frozenset),
+        ``foreign_commits``, ``all_gained_foreign`` (every gained commit is a
+        foreign item's), ``in_progress`` and a human ``reason``.
+    """
+    evidence: dict[str, Any] = {
+        "applies": False,
+        "exempt_all": False,
+        "exempt_paths": frozenset(),
+        "foreign_commits": (),
+        "all_gained_foreign": False,
+        "in_progress": None,
+        "reason": "",
+    }
+    item_id = _worktree_path_to_item_id(surface)
+    if not item_id or item_id == child_id:
+        return evidence
+    evidence["applies"] = True
+    path = Path(surface)
+
+    in_progress = _git_in_progress_operation(path)
+    base_head = str((base_entry or {}).get("head") or "")
+    gained = _gained_commits_since(path, base_head) or []
+
+    foreign: list[str] = []
+    all_foreign = bool(gained)
+    for commit in gained:
+        tagged = _commit_subject_item_id(commit["subject"])
+        if tagged and tagged != child_id:
+            foreign.append(commit["sha"])
+        else:
+            # A commit tagged for this child, or one with no item tag, is not
+            # foreign evidence: it stays attributable (fail closed).
+            all_foreign = False
+
+    reasons: list[str] = []
+    exempt: set[str] = set()
+    if in_progress:
+        reasons.append(f"a {in_progress} is in progress")
+    if all_foreign:
+        exempt |= _git_name_only(path, ["diff", "--name-only", base_head, "HEAD"])
+        reasons.append(
+            f"it gained {len(foreign)} commit(s) tagged for another work item"
+        )
+        evidence["foreign_commits"] = tuple(foreign)
+        evidence["all_gained_foreign"] = True
+    if in_progress:
+        exempt |= _git_name_only(
+            path, ["diff", "--name-only", "--diff-filter=U"]
+        )
+
+    evidence["in_progress"] = in_progress
+    evidence["exempt_all"] = bool(in_progress)
+    evidence["exempt_paths"] = frozenset(exempt)
+    evidence["reason"] = "; ".join(reasons)
+    return evidence
+
+
 def _attributable_foreign_paths(
     surface_root: str | Path,
     dirty_paths: list[str],
     *,
     baseline: dict[str, Any] | None = None,
+    child_id: str | None = None,
+    sibling_evidence: dict[str, Any] | None = None,
 ) -> list[str]:
     """Single attribution seam for foreign dirty paths in the placement guards.
 
@@ -28475,6 +29559,14 @@ def _attributable_foreign_paths(
     status differs from the recorded status. Pre-existing ambient dirt is
     therefore never attributed to a session.
 
+    **Evidence-based sibling attribution** (AH-0MXSU0QKW0040NWP): with a
+    baseline and a *child_id*, a sibling worktree surface is additionally
+    filtered through :func:`_sibling_attribution_evidence`, so churn that
+    proves another git session produced it — a commit tagged for another work
+    item, or an in-progress rebase/merge — is never attributed to this child.
+    The no-baseline path stays fully fail-closed: without a baseline there is
+    no evidence base to compare against.
+
     The blocked baseline items (SA-0MWM88CIH0026QXI / SA-0MWM88J2D001HFMS)
     plug in **here**: they refine how the baseline is captured and compared
     without restructuring either guard.
@@ -28486,32 +29578,76 @@ def _attributable_foreign_paths(
             :func:`_main_checkout_offending_paths`.
         baseline: Optional session-baseline record (or raw surface mapping).
             ``None`` treats every path as a change surface.
+        child_id: The child under check; enables the sibling evidence filter
+            when a baseline is present.
+        sibling_evidence: Pre-computed evidence from
+            :func:`_sibling_attribution_evidence` (avoids recomputing it).
 
     Returns:
         The subset of *dirty_paths* attributable to the session, sorted.
     """
     if baseline is None:
-        return list(dirty_paths)
-    surfaces = _baseline_surfaces(baseline)
-    surface = Path(surface_root).resolve()
-    entry = surfaces.get(str(surface))
-    if not isinstance(entry, dict):
-        # The surface is absent from the baseline: it is entirely new, so
-        # every dirty path on it appeared since the baseline.
-        return list(dirty_paths)
-    base_dirty = set(entry.get("dirty") or [])
-    base_status = entry.get("status") or {}
-    if not base_dirty and not base_status:
-        return list(dirty_paths)
-    current_status = _surface_status_map(
-        surface, expected_dirty_paths(str(surface))
-    )
-    attributable: list[str] = []
-    for path in dirty_paths:
-        status_changed = current_status.get(path) != base_status.get(path)
-        if path not in base_dirty or status_changed:
-            attributable.append(path)
-    return sorted(attributable)
+        attributable = list(dirty_paths)
+    else:
+        surfaces = _baseline_surfaces(baseline)
+        surface = Path(surface_root).resolve()
+        entry = surfaces.get(str(surface))
+        if not isinstance(entry, dict):
+            # The surface is absent from the baseline: it is entirely new, so
+            # every dirty path on it appeared since the baseline.
+            attributable = list(dirty_paths)
+        else:
+            base_dirty = set(entry.get("dirty") or [])
+            base_status = entry.get("status") or {}
+            if not base_dirty and not base_status:
+                attributable = list(dirty_paths)
+            else:
+                current_status = _surface_status_map(
+                    surface, expected_dirty_paths(str(surface))
+                )
+                attributable = sorted(
+                    path
+                    for path in dirty_paths
+                    if path not in base_dirty
+                    or current_status.get(path) != base_status.get(path)
+                )
+
+    # Evidence-based sibling exemption: only with a baseline (no baseline ⇒
+    # no evidence base ⇒ the legacy fail-closed classification stands).
+    evidence = sibling_evidence
+    if baseline is not None and evidence is None and child_id:
+        evidence = _sibling_attribution_evidence(
+            surface_root, str(child_id), _baseline_entry_for(baseline, surface_root)
+        )
+    if baseline is None:
+        evidence = None
+    if evidence and evidence.get("applies"):
+        if evidence.get("exempt_all"):
+            if attributable:
+                LOG.info(
+                    "Sibling worktree %s churn is not attributed to child %s: "
+                    "%s — a file-write stray cannot produce that "
+                    "(AH-0MXSU0QKW0040NWP).",
+                    surface_root,
+                    child_id,
+                    evidence.get("reason") or "another git session owns it",
+                )
+            return []
+        exempt = set(evidence.get("exempt_paths") or ())
+        if exempt:
+            dropped = sorted(p for p in attributable if p in exempt)
+            attributable = [p for p in attributable if p not in exempt]
+            if dropped:
+                LOG.info(
+                    "Sibling worktree %s: not attributing %d path(s) to "
+                    "child %s — %s (%s).",
+                    surface_root,
+                    len(dropped),
+                    child_id,
+                    evidence.get("reason"),
+                    ", ".join(dropped),
+                )
+    return attributable
 
 
 #: Directory-name pattern of a per-item worktree: ``wl-<WORK-ITEM-ID>-<slug>``
@@ -28548,6 +29684,24 @@ def _worktree_path_to_item_id(worktree_path: str | Path) -> str | None:
     if match is None:
         return None
     return match.group("item_id")
+
+
+def _child_id_for_worktree(worktree_path: str | Path) -> str | None:
+    """Resolve the work-item id that owns *worktree_path*.
+
+    Reads ``.implement_state.json`` first (the authoritative ownership record)
+    and falls back to the directory-name convention
+    (:func:`_worktree_path_to_item_id`). Returns ``None`` when neither
+    resolves, so callers stay fail-closed.
+    """
+    try:
+        state = read_state(str(worktree_path))
+    except Exception:  # noqa: BLE001 — an unreadable state file is no evidence
+        state = None
+    item_id = getattr(state, "work_item_id", None) if state is not None else None
+    if item_id:
+        return str(item_id)
+    return _worktree_path_to_item_id(worktree_path)
 
 
 def _worktree_owner_is_terminal(worktree_path: str | Path) -> bool | None:
@@ -28859,6 +30013,7 @@ def _worktree_placement_violation(
     # dirty sibling is not evidence and the scan falls through to the main
     # checkout.
     sibling = _sibling_worktree_containing(cur, root, wt)
+    child_id = _child_id_for_worktree(wt)
     if sibling is not None and not worktree_has_changes:
         # Resolve the *sibling's own* expected-dirty declaration, not the
         # root repo's: a linked worktree is a checkout of the project and may
@@ -28874,28 +30029,41 @@ def _worktree_placement_violation(
             # pre-existing dirt when a baseline was supplied, so the clause
             # names only what pre-dates the session and no path is listed
             # twice (RISE-0MWOIAXAG008HMK3 AC3). Both sides go through the
-            # single attribution seam.
+            # single attribution seam (which also applies the evidence-based
+            # sibling exemption, AH-0MXSU0QKW0040NWP).
             post, pre = _split_offending_by_baseline(
-                baseline, sibling, offending
+                baseline, sibling, offending, child_id=child_id
             )
-            if post:
-                evidence = _placement_path_listing(post, parent_branch)
-            elif not pre:
-                evidence = _placement_path_listing(offending, parent_branch)
+            if baseline is not None and not post:
+                # With a baseline, nothing on this sibling is attributable to
+                # the child: it is pre-existing dirt, or churn another git
+                # session's evidence explains. The sibling is not evidence
+                # and the main-checkout scan below still applies.
+                LOG.info(
+                    "Sibling worktree %s carries no post-baseline path "
+                    "attributable to %s; ignoring it as a change surface.",
+                    sibling,
+                    child_id or "(unknown child)",
+                )
             else:
-                evidence = ""
-            pre_clause = _render_preexisting_clause(pre)
-            return (
-                f"Work done outside the worktree: uncommitted changes were "
-                f"found in the sibling worktree {sibling} while this "
-                f"worktree {wt} contains no changes. A driven child MUST "
-                f"write only inside its own worktree ({wt} — the "
-                f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
-                f"another work item and racing its session is forbidden. "
-                f"{evidence}{pre_clause}\n"
-                f"Move these changes into {wt} (or discard them), then "
-                f"re-run `implement.py finish`."
-            )
+                if post:
+                    evidence = _placement_path_listing(post, parent_branch)
+                elif not pre:
+                    evidence = _placement_path_listing(offending, parent_branch)
+                else:
+                    evidence = ""
+                pre_clause = _render_preexisting_clause(pre)
+                return (
+                    f"Work done outside the worktree: uncommitted changes were "
+                    f"found in the sibling worktree {sibling} while this "
+                    f"worktree {wt} contains no changes. A driven child MUST "
+                    f"write only inside its own worktree ({wt} — the "
+                    f"IMPLEMENT_WORKTREE_PATH); a sibling worktree belongs to "
+                    f"another work item and racing its session is forbidden. "
+                    f"{evidence}{pre_clause}\n"
+                    f"Move these changes into {wt} (or discard them), then "
+                    f"re-run `implement.py finish`."
+                )
         # A clean (or exempt) sibling is not evidence; fall through to the
         # main-checkout scan, which still applies when the work landed there.
 
@@ -29078,6 +30246,8 @@ def _snapshot_foreign_surfaces(
 def _foreign_surface_offenders_since(
     baseline: dict[str, Any],
     current: dict[str, dict[str, Any]],
+    *,
+    child_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the surfaces whose change surface grew since *baseline*.
 
@@ -29086,10 +30256,16 @@ def _foreign_surface_offenders_since(
     commits ahead (``ahead`` increased). A surface absent from the baseline is
     entirely new, so all of its dirty paths count.
 
+    With *child_id*, a sibling surface whose churn carries positive evidence
+    that another git session produced it (:func:`_sibling_attribution_evidence`)
+    is exempted: its foreign-commit paths are dropped and a commit gain that is
+    entirely another item's is not reported as this child's (AH-0MXSU0QKW0040NWP).
+
     Args:
         baseline: A :func:`_snapshot_foreign_surfaces` mapping captured
             earlier (or a persisted record carrying it under ``surfaces``).
         current: The fresh snapshot to compare against.
+        child_id: The child under check; enables the sibling evidence filter.
 
     Returns:
         A list of ``{"surface": path, "paths": [...], "ahead_added": bool}``
@@ -29102,16 +30278,41 @@ def _foreign_surface_offenders_since(
     for surface, cur in current.items():
         base = surfaces.get(surface)
         cur_dirty = sorted(cur.get("dirty", []))
+        evidence = (
+            _sibling_attribution_evidence(
+                surface,
+                str(child_id),
+                base if isinstance(base, dict) else None,
+            )
+            if child_id
+            else None
+        )
         # Every foreign dirty path goes through the single attribution seam,
         # so a later baseline refinement (SA-0MWM88CIH0026QXI /
         # SA-0MWM88J2D001HFMS) needs no change here.
         offending = _attributable_foreign_paths(
-            surface, cur_dirty, baseline=baseline
+            surface,
+            cur_dirty,
+            baseline=baseline,
+            sibling_evidence=evidence,
         )
         if base is None:
             ahead_added = bool(cur.get("ahead", 0))
         else:
             ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
+        if ahead_added and evidence and evidence.get("all_gained_foreign"):
+            # Commits the sibling gained are all subject-tagged for another
+            # work item: that item's session committed them, not this child.
+            LOG.info(
+                "Sibling worktree %s: not attributing %d commit(s) to child "
+                "%s — %s (%s).",
+                surface,
+                len(evidence.get("foreign_commits") or ()),
+                child_id,
+                evidence.get("reason"),
+                ", ".join(evidence.get("foreign_commits") or ()),
+            )
+            ahead_added = False
         if offending or ahead_added:
             offenders.append(
                 {
@@ -29470,7 +30671,9 @@ def _child_main_checkout_violation(
             )
             baseline = None
     if baseline is not None:
-        offenders = _foreign_surface_offenders_since(baseline, current)
+        offenders = _foreign_surface_offenders_since(
+            baseline, current, child_id=child_id
+        )
         reportable: list[dict[str, Any]] = []
         for offender in offenders:
             surface = Path(offender["surface"]).resolve()

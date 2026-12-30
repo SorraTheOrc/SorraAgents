@@ -179,3 +179,110 @@ class TestSummarizeWorkItemParser:
         assert self._parse(branch) == ("", "")
 
 
+
+class TestProtectedBranches:
+    """SA-0MX9P7BTP005IHM6: the v0.3.0 release tail pruned the local `dev`
+    integration branch (126 branches pruned, `dev` among them) and the
+    post-release dev sync then could not recreate it. Cleanup must never
+    prune `dev`, `main`/`master`, or the currently checked-out branch."""
+
+    @staticmethod
+    def _prune(monkeypatch, tmp_path, branches: list[str]) -> dict:
+        from cleanup.scripts import prune_local_branches, summarize_branches
+
+        runner = DummyRunner(
+            {
+                # Current branch is a feature branch, so the "current" guard
+                # does not mask the protected-branch guard under test.
+                "git rev-parse --abbrev-ref HEAD": lib.CommandResult(
+                    [], 0, "feature/test", ""
+                ),
+                "git show-ref --verify --quiet refs/heads/main": lib.CommandResult(
+                    [], 0, "", ""
+                ),
+                "git show-ref --verify --quiet refs/heads/dev": lib.CommandResult(
+                    [], 0, "", ""
+                ),
+                "git show-ref --verify --quiet refs/remotes/origin/main": (
+                    lib.CommandResult([], 0, "", "")
+                ),
+                # `dev` IS merged into main — the exact condition that let the
+                # v0.3.0 tail delete it. Protection must win over mergedness.
+                "git merge-base --is-ancestor dev origin/main": lib.CommandResult(
+                    [], 0, "", ""
+                ),
+            }
+        )
+        monkeypatch.setattr(prune_local_branches, "lib", lib)
+        monkeypatch.setattr(summarize_branches, "lib", lib)
+        monkeypatch.setattr(lib, "CommandRunner", lambda: runner)
+        monkeypatch.setattr(lib, "ensure_tool_available", lambda tool: True)
+
+        report_path = tmp_path / "prune.json"
+        exit_code = prune_local_branches.main(
+            ["--default", "main", "--branches", ",".join(branches), "--yes",
+             "--report", str(report_path)]
+        )
+        assert exit_code == 0
+        return json.loads(report_path.read_text())
+
+    @pytest.mark.parametrize("branch", ["dev", "main", "master", "develop"])
+    def test_prune_skips_protected_branches_even_when_merged(
+        self, monkeypatch, tmp_path, branch
+    ):
+        payload = self._prune(monkeypatch, tmp_path, [branch])
+        actions = payload["actions"]
+        assert len(actions) == 1
+        assert actions[0]["branch"] == branch
+        assert actions[0]["result"] == "protected"
+        assert payload["summary"].get("protected") == 1
+        assert "deleted" not in payload["summary"]
+
+    def test_prune_still_deletes_unprotected_merged_branches(
+        self, monkeypatch, tmp_path
+    ):
+        payload = self._prune(monkeypatch, tmp_path, ["feature/old"])
+        actions = payload["actions"]
+        assert actions[0]["result"] == "deleted"
+
+    def test_protected_sets_include_dev_and_main(self):
+        from cleanup.scripts import (
+            delete_remote_branches,
+            prune_local_branches,
+            summarize_branches,
+        )
+
+        for name in ("main", "master", "dev"):
+            assert name in prune_local_branches.PROTECTED_BRANCHES
+            assert name in summarize_branches.PROTECTED
+            # Same defect class on the remote side: the tail must never
+            # delete origin/dev either.
+            assert name in delete_remote_branches.PROTECTED
+
+    def test_summarize_marks_dev_protected(self, monkeypatch, tmp_path):
+        from cleanup.scripts import lib, summarize_branches
+
+        runner = DummyRunner(
+            {
+                "git show-ref --verify --quiet refs/remotes/origin/main": (
+                    lib.CommandResult([], 0, "", "")
+                ),
+                "git for-each-ref --format=%(refname:short) refs/heads/": (
+                    lib.CommandResult([], 0, "main\ndev\nmaster\nfeature/x\n", "")
+                ),
+            }
+        )
+        monkeypatch.setattr(summarize_branches, "lib", lib)
+        monkeypatch.setattr(lib, "CommandRunner", lambda: runner)
+        monkeypatch.setattr(lib, "ensure_tool_available", lambda tool: False)
+
+        report_path = tmp_path / "summary.json"
+        exit_code = summarize_branches.main(
+            ["--default", "main", "--report", str(report_path)]
+        )
+        assert exit_code == 0
+        payload = json.loads(report_path.read_text())
+        by_branch = {entry["branch"]: entry for entry in payload["branches"]}
+        for branch in ("main", "master", "dev"):
+            assert by_branch[branch]["protected"] is True, branch
+        assert by_branch["feature/x"]["protected"] is False

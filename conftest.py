@@ -249,6 +249,29 @@ def _isolated_test_semaphore_dir(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_host_cpu_gate_for_nested_runs(monkeypatch):
+    """Keep the host CPU-availability gate out of nested test runs.
+
+    The full suite's own load contributes to the sampling, so a nested
+    ``run_tests.py`` (in-process ``run_tests.main`` or a subprocess) can wait
+    up to ``TEST_CPU_WAIT_TIMEOUT`` (default 1800s) for host CPU headroom it is
+    itself helping to consume — and a module with several such tests blows the
+    suite's ``timeoutPerCommand`` budget (observed: the finish gate's full
+    suite stopped at 5400s, SA-0MY7IRRFX0062ZZY).
+
+    ``TEST_CPU_THRESHOLD`` above 100 is the runner's documented escape hatch
+    (host CPU usage is reported on a 0-100 scale, so the gate returns
+    immediately without sampling). The monkeypatched environment is inherited
+    by the subprocesses a test spawns, so nested runners are covered and a
+    test that exercises the gate itself can still set its own values inside
+    the test body. This is the CPU-pacing counterpart of the semaphore
+    isolation above; production runs (agent-invoked ``run_tests.py``, the
+    finish gate) never load this conftest, so their pacing is untouched.
+    """
+    monkeypatch.setenv("TEST_CPU_THRESHOLD", "101")
+
+
+@pytest.fixture(autouse=True)
 def _no_ambient_declared_worktree(monkeypatch):
     """Drop an ambient ``IMPLEMENT_WORKTREE_PATH`` for every test.
 

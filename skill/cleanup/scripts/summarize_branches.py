@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MY5CTXW9007YYXH
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 from __future__ import annotations
 
 import argparse
@@ -14,7 +20,10 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 
 from cleanup.scripts import lib
 
-PROTECTED = {"main", "master", "develop", "worklog/"}
+# `dev` is protected like the default branches: the v0.3.0 release tail
+# pruned the local integration branch because it was missing from this set
+# (SA-0MX9P7BTP005IHM6). `worklog/` is a prefix guard (trailing slash).
+PROTECTED = {"main", "master", "develop", "dev", "worklog/"}
 
 
 def list_local_branches(runner: lib.CommandRunner) -> list[str]:

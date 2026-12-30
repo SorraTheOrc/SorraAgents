@@ -35,13 +35,13 @@ Criteria are read **table-first** from the worklog `acceptance_criteria` table (
   - [skill/resolve-pr-comments/SKILL.md](skill/resolve-pr-comments/SKILL.md): the **resolve-pr-comments** skill — fetch GitHub PR review comments, propose fixes, and resolve threads after approval.
 - plugins/: local agent framework plugins used by this repository.
 - scripts/: repository maintenance and measurement helpers — [measure_agent_round_trips.py](scripts/measure_agent_round_trips.py) (per-session bash-call and non-bash time measure), [measure_finish_contention.py](scripts/measure_finish_contention.py) (finish lock-contention measure), [merge_pi_agent_config.py](scripts/merge_pi_agent_config.py) (non-destructive tracked pi config merge used by `install_pi.sh`), and other hygiene/install scripts.
-- docs/dev/: development and release process documentation ([release-process.md](docs/dev/release-process.md), [release-tests.md](docs/dev/release-tests.md), [worktree-isolation.md](docs/dev/worktree-isolation.md)). The skill-linter's rule set, report schema, exit codes and cron contract are documented in [skill-linter-reference.md](docs/dev/skill-linter-reference.md); the remaining-SKILL.md reduction (per-file sizes and evidence) is recorded in [skill-md-reduction-remaining-report.md](docs/dev/skill-md-reduction-remaining-report.md). For setting up a new project: [skills-script-paths.md](docs/dev/skills-script-paths.md#initializing-a-new-project-global-install) (global skills install via `scripts/install_pi.sh` — project repos need no `skill/` and must not receive copies of skill scripts). New projects get a project-local `AGENTS.md` reference structure (never a copy of the global file) via `scripts/init_project_agents.py` — see [project-agents-md.md](docs/dev/project-agents-md.md).
+- docs/dev/: development and release process documentation ([release-process.md](docs/dev/release-process.md), [release-tests.md](docs/dev/release-tests.md), [worktree-isolation.md](docs/dev/worktree-isolation.md), [worktree-bootstrap.md](docs/dev/worktree-bootstrap.md)). The skill-linter's rule set, report schema, exit codes and cron contract are documented in [skill-linter-reference.md](docs/dev/skill-linter-reference.md); the remaining-SKILL.md reduction (per-file sizes and evidence) is recorded in [skill-md-reduction-remaining-report.md](docs/dev/skill-md-reduction-remaining-report.md). For setting up a new project: [skills-script-paths.md](docs/dev/skills-script-paths.md#initializing-a-new-project-global-install) (global skills install via `scripts/install_pi.sh` — project repos need no `skill/` and must not receive copies of skill scripts). New projects get a project-local `AGENTS.md` reference structure (never a copy of the global file) via `scripts/init_project_agents.py` — see [project-agents-md.md](docs/dev/project-agents-md.md).
 - Workflow.md: high-level workflow for using this repository.
 - package.json: basic metadata used by tooling.
 
 ## Agent Status Lifecycle (SA-0MTFTFUIH000UWM9)
 
-Agents must hold `status: in_progress` for the entire duration they are actively working on a work item (`actively worked => in_progress`). Releasing to `open` is only valid at a true handoff — completion, error/abort, or an open-ended session end with no in-session resume. Before any work-item mutation (create children, update description, wire deps, add comments) agents must hold the claim; after any in-session producer-approval resume they must re-claim first. The shared helper `skill/shared/status_lifecycle.py` enforces this via `StatusLifecycle.require_claimed(id)` (fail-closed `ClaimError` guard) and `StatusLifecycle.ensure_claimed`/`reclaim` (idempotent re-claim); `skill/plan/plan_helpers.py:plan_approval_gate --reclaim-if-open` adapts it for the plan approval gate. `StatusLifecycle` also manages worklog-dir resolution (`--worklog-dir` precedence: explicit > prefix-to-sibling scan > cwd chain) so lifecycle calls resolve the correct store regardless of caller cwd. See the StatusLifecycle sections in `skill/plan/SKILL.md`, `skill/implement/SKILL.md`, `skill/intake/SKILL.md`, `skill/audit/SKILL.md`, and `skill/effort-and-risk/SKILL.md`, and `docs/dev/worklog-sync.md`.
+Agents must hold `status: in_progress` for the entire duration they are actively working on a work item (`actively worked => in_progress`). Releasing to `open` is only valid at a true handoff — completion, error/abort, or an open-ended session end with no in-session resume. Before any work-item mutation (create children, update description, wire deps, add comments) agents must hold the claim; after any in-session producer-approval resume they must re-claim first. The shared helper `skill/shared/status_lifecycle.py` enforces this via `StatusLifecycle.require_claimed(id)` (fail-closed `ClaimError` guard) and `StatusLifecycle.ensure_claimed`/`reclaim` (idempotent re-claim); `skill/plan/plan_helpers.py:plan_approval_gate --reclaim-if-open` adapts it for the plan approval gate. `StatusLifecycle` also manages worklog-dir resolution (`--worklog-dir` precedence: explicit > prefix-to-sibling scan > cwd chain) so lifecycle calls resolve the correct store regardless of caller cwd. Creation-time ownership resolution follows the [work-item repository ownership rule](docs/dev/work-item-ownership.md): every creation site resolves the owning repository through the shared `skill/shared/work_item_ownership.py` helper (`resolve_creation_target`) and targets `--worklog-dir <owning>/.worklog` — a work item is created in the repository whose code its acceptance criteria will change (a child created under `--parent` inherits the parent item's repository), and a discovered item belonging to another repository records `discovered-from:<origin-id>` in that repository's store, never the discovering one. See the StatusLifecycle sections in `skill/plan/SKILL.md`, `skill/implement/SKILL.md`, `skill/intake/SKILL.md`, `skill/audit/SKILL.md`, and `skill/effort-and-risk/SKILL.md`, and `docs/dev/worklog-sync.md`.
 
 ## Prerequisites
 
@@ -132,6 +132,21 @@ fast-forward → push → ancestry assertion (SA-0MWFJS3820032YB4). See
 [`docs/dev/test-skill-reference.md`](docs/dev/test-skill-reference.md#04-pre-push-gate-subject-binding-sa-0mvtrbt50005dueh)
 and [`docs/dev/test-isolation.md`](docs/dev/test-isolation.md).
 
+### Audit-rejected work is escalated to `critical`
+
+A work item rejected by an audit — a genuine explicit `Ready to close: No`
+verdict — is demoted to `open`/`plan_complete` **and escalated to `critical`
+priority** in the same single CAS-guarded, readback-verified demotion write
+(top-level and child items alike; it is the mirror of the `Yes`-path
+`critical` → `high` lowering). A rejected item therefore ranks at the top of
+`wl next` and blocks the next release at the ship skill's critical-items gate
+(`check-critical-items.js`) until it is fixed. Non-demoting outcomes — a
+cascade-demotion-suppressed `No`, an infrastructure-failure restore, a model
+timeout, a parse failure and an aborted run — never change priority. See
+[`skill/audit/SKILL.md`](skill/audit/SKILL.md) and
+[`docs/dev/audit-skill-reference.md`](docs/dev/audit-skill-reference.md)
+(priority normalisation, both directions).
+
 ### For Release Managers
 
 Running a release does not require a work item — the `/skill:ship release`
@@ -161,6 +176,12 @@ Use `--finish-release <version>`: it verifies the merge via
 `verifyReleaseMerge()` and runs only the tail — notify, close work items, branch
 cleanup and sync `dev` — idempotently for the closure. See
 [docs/dev/release-process.md](docs/dev/release-process.md#partial-release-recovery---finish-release).
+
+Branch cleanup never prunes `dev`, `main`/`master`, `develop` or the currently
+checked-out branch, and the post-release `dev` sync is deterministic: when no
+local `dev` exists it is recreated with `git checkout -b dev --track origin/dev`,
+so a second remote advertising a `dev` branch cannot make the checkout ambiguous
+and abort the tail.
 
 Before merging, the release process runs local gates (worklog refs, audit
 readiness, critical items, producer review, and the documentation gate —
