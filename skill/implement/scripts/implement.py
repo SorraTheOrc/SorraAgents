@@ -18760,6 +18760,25 @@ def phase_finish(
             print(f"\n⛔ {msg}\n")
         return report
 
+    # ── Step 0.6: Seal the session baseline (SA-0MXK98N5J0078DQ1) ──
+    # The placement gate that just passed is this session's authoritative
+    # post-session verdict on whether it wrote outside its worktree. Sealing
+    # the baseline here makes the last baseline write of the session its own
+    # clean verdict: a driving pass (`parent`/`drive`) can then tell dirt that
+    # appeared *after* the session from dirt the session wrote, instead of
+    # refusing the child for ever against a stale spawn-time baseline. A gate
+    # failure returned above and never seals, so a violating session's
+    # baseline stays frozen. Only an existing record owned by this child is
+    # sealed (a hand-driven finish with no record writes nothing, and a
+    # corrupt/foreign record is never replaced). Best-effort
+    # (`seal_session_baseline` returns None on any failure) — never a hard
+    # error.
+    # ``state.repo_root`` may be stale; derive the main checkout root.
+    repo_root = _resolve_main_repo_root(worktree_path, state)
+    seal_session_baseline(
+        repo_root, worktree_path, work_item_id, parent_branch
+    )
+
     # ── Step 0.75: Main-checkout guard (WL-0MVPADZ1Z000FOSG AC3) ──
     # A worktree-scoped finish must never silently build on, fast-forward
     # over, or push foreign tracked-file mutations of the main checkout. All
@@ -18769,11 +18788,11 @@ def phase_finish(
     # before the push and before worktree removal. A mutation not
     # attributable to finish's own fast-forward aborts loudly, names every
     # offending path, and leaves the item open.
-    # ``state.repo_root`` is the main checkout root, but a state file written
-    # by an older build may carry the worktree itself (start resumed from
-    # inside it); such a stale value is rejected and the main root re-derived
-    # from the worktree (MS-0MVM7NJF70037YU4).
-    repo_root = _resolve_main_repo_root(worktree_path, state)
+    # ``repo_root`` (derived above via ``_resolve_main_repo_root``) is the
+    # main checkout root: a state file written by an older build may carry a
+    # stale value naming the worktree itself (start resumed from inside it);
+    # such a value is rejected and the main root re-derived from the worktree
+    # (MS-0MVM7NJF70037YU4).
     main_checkout_baseline = _snapshot_main_checkout(repo_root)
     main_checkout_guard: dict[str, Any] = {
         "repo_root": repo_root,
@@ -30436,6 +30455,8 @@ def record_session_baseline(
     worktree_path: str | Path,
     child_id: str,
     parent_branch: str = DEFAULT_PARENT_BRANCH,
+    *,
+    seal: bool = False,
 ) -> dict[str, Any] | None:
     """Persist the foreign-surface baseline for *child_id* before a session.
 
@@ -30444,11 +30465,17 @@ def record_session_baseline(
     record is refreshed immediately before each spawn so only a session's own
     writes are attributable afterwards.
 
+    With ``seal=True`` the record additionally carries ``sealed_at`` — the
+    marker that its capture is the verdict of a session whose placement gate
+    **passed** (see :func:`seal_session_baseline`). Only a sealed record may
+    be re-captured on a later resume.
+
     Args:
         repo_root: Main checkout root.
         worktree_path: The child's own worktree.
         child_id: The owning child (a foreign record is never trusted).
         parent_branch: Branch used for commit-ahead accounting.
+        seal: Mark the record sealed (a passing placement-gate verdict).
 
     Returns:
         The persisted record, or ``None`` when the worktree does not exist or
@@ -30467,12 +30494,15 @@ def record_session_baseline(
             "Could not snapshot foreign surfaces for %s: %s", child_id, exc
         )
         return None
+    recorded_at = datetime.now(UTC).isoformat()
     record = {
         "child_id": child_id,
         "parent_branch": parent_branch,
-        "recorded_at": datetime.now(UTC).isoformat(),
+        "recorded_at": recorded_at,
         "surfaces": surfaces,
     }
+    if seal:
+        record["sealed_at"] = recorded_at
     path = _session_baseline_path(wt)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -30490,6 +30520,57 @@ def record_session_baseline(
 def session_baseline_exists(worktree_path: str | Path) -> bool:
     """Whether a session-baseline record is present in the worktree."""
     return _session_baseline_path(worktree_path).exists()
+
+
+def seal_session_baseline(
+    repo_root: str | Path,
+    worktree_path: str | Path,
+    child_id: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+) -> dict[str, Any] | None:
+    """Re-capture *child_id*'s baseline as the verdict of a clean session.
+
+    A session's placement gate is the authoritative post-session verdict on
+    whether the session wrote outside its worktree
+    (SA-0MXK98N5J0078DQ1). Sealing the baseline the moment that gate **passes**
+    makes the last baseline write of the session its own clean verdict, so a
+    later driver pass can tell "dirt that appeared after the session ended"
+    (ambient — whoever wrote it owns it) from "dirt the session wrote"
+    (attributable). A gate that refuses never seals: the stored baseline stays
+    frozen and the child keeps failing closed.
+
+    Best-effort by construction — a missing worktree or an unwritable record
+    returns ``None`` and never turns a finish into a hard error.
+
+    Only an **existing record owned by this child** is sealed: a finish with
+    no session record (a hand-driven finish outside ``start``) has nothing to
+    refresh and writes nothing, and a corrupt or foreign-child record is never
+    replaced (it stays fail-closed for :func:`_resolve_child_baseline`).
+
+    Args:
+        repo_root: Main checkout root.
+        worktree_path: The child's own worktree.
+        child_id: The owning child (a foreign record is never trusted).
+        parent_branch: Branch used for commit-ahead accounting.
+
+    Returns:
+        The sealed record, or ``None`` when nothing could be sealed.
+    """
+    if read_session_baseline(worktree_path, child_id) is None:
+        return None
+    return record_session_baseline(
+        repo_root, worktree_path, child_id, parent_branch, seal=True
+    )
+
+
+def session_baseline_is_sealed(baseline: dict[str, Any] | None) -> bool:
+    """Whether *baseline* carries the sealed (clean-verdict) marker.
+
+    A record without ``sealed_at`` was captured at a spawn boundary or on the
+    first ambient check: no session verdict backs it, so it is never
+    re-captured after the fact (the fail-closed case, SA-0MXK98N5J0078DQ1).
+    """
+    return bool(isinstance(baseline, dict) and baseline.get("sealed_at"))
 
 
 def read_session_baseline(
@@ -30528,12 +30609,19 @@ def _resolve_child_baseline(
     worktree_path: str,
     parent_branch: str,
 ) -> dict[str, Any] | None:
-    """Load a child's baseline, recording an ambient one for a fresh child.
+    """Load a child's baseline, recording or refreshing it when safe.
 
     A never-spawned child has no record yet: an ambient baseline is captured
     now so pre-existing dirt is never attributed to it. A record that exists
     but is corrupt or names another child is *not* replaced — returning
     ``None`` makes the guard fall back to the legacy full scan.
+
+    A **sealed** record — its last session ended with a passing placement
+    gate — is re-captured once no live session holds the child's lock: dirt
+    that appeared after that clean verdict belongs to whoever wrote it, not to
+    the child, so attributing it for ever is the SA-0MXK98N5J0078DQ1 livelock.
+    An **unsealed** record (a session that never reached a passing gate, or
+    one that died mid-session) stays frozen — fail closed, never exempt.
 
     Args:
         child_id: The child being checked.
@@ -30545,7 +30633,10 @@ def _resolve_child_baseline(
     """
     baseline = read_session_baseline(worktree_path, child_id)
     if baseline is not None:
-        return baseline
+        refreshed = _refresh_sealed_baseline_after_session(
+            child_id, worktree_path, parent_branch, baseline
+        )
+        return refreshed if refreshed is not None else baseline
     if session_baseline_exists(worktree_path):
         # A corrupt/foreign record: fail open to the legacy guard rather than
         # silently exempting the child.
@@ -30556,6 +30647,39 @@ def _resolve_child_baseline(
     if not repo_root:
         return None
     return record_session_baseline(
+        repo_root, worktree_path, child_id, parent_branch
+    )
+
+
+def _refresh_sealed_baseline_after_session(
+    child_id: str,
+    worktree_path: str,
+    parent_branch: str,
+    baseline: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Re-capture a sealed baseline once the child's session is over.
+
+    The seal recorded by :func:`seal_session_baseline` proves the previous
+    session's placement gate **passed**, so anything dirty in the foreign
+    surfaces now appeared after a clean verdict. Re-capturing then is
+    attribution-preserving; a live session holds the child's critical section
+    (:func:`_probe_child_lock`), and during a live session the baseline its
+    session started from must stay intact so its own stray writes are still
+    attributed.
+
+    Best-effort: every failure returns ``None`` and the caller keeps the
+    stored baseline (fail closed).
+    """
+    if not session_baseline_is_sealed(baseline):
+        return None
+    if _probe_child_lock(child_id) is not None:
+        return None
+    if not Path(worktree_path).exists():
+        return None
+    repo_root = _get_repo_root(str(worktree_path))
+    if not repo_root:
+        return None
+    return seal_session_baseline(
         repo_root, worktree_path, child_id, parent_branch
     )
 

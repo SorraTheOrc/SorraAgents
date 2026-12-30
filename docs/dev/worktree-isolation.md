@@ -807,12 +807,42 @@ porcelain status and the surface HEAD. It is persisted in
 `<worktree>/.worklog/session-baseline.json` — under `.worklog/`, so it is never
 mistaken for work — and it disappears with the worktree.
 
-- **When it is captured/refreshed.** `implement.py start` records it once the
-  child's worktree exists; `implement.py drive` refreshes it immediately
-  **before** each spawned session; `implement.py parent` reads it. A
-  never-spawned child with no record yet gets an **ambient** baseline recorded
-  the first time `parent` checks it, so pre-existing dirt is never attributed
-  to a child whose session has not started.
+- **Baseline lifecycle (one record, four writes).**
+  1. **First check of a never-spawned child.** `parent` finds no record and
+     records an **ambient** baseline (`_resolve_child_baseline`), so
+     pre-existing dirt is never attributed to a child whose session has not
+     started.
+  2. **Every spawn boundary.** `implement.py start` records it once the
+     child's worktree exists and `implement.py drive` refreshes it immediately
+     **before** each spawned session, so the session is measured from the
+     moment it may first write.
+  3. **Sealed when a session's placement gate passes.** `finish` re-records
+     the baseline with a `sealed_at` marker the moment its Step 0.5 placement
+     gate **passes** (`seal_session_baseline`, SA-0MXK98N5J0078DQ1). The last
+     baseline write of a session is therefore its own clean verdict. Only an
+     existing record owned by the child is sealed — a hand-driven finish with
+     no record writes nothing, and a corrupt or foreign-child record is never
+     replaced. Best effort: a missing worktree or unwritable record is a
+     warning, never a hard error.
+  4. **Evaluated after a session.** The `parent`/`drive` guard compares the
+     foreign surfaces against the stored baseline. A **sealed** record proves
+     the previous session's gate passed, so once no live session holds the
+     child's lock (`_probe_child_lock`) the baseline is re-captured: dirt
+     that appeared against that clean verdict cannot be the child's write, and
+     refusing it for ever is the SA-0MXK98N5J0078DQ1 livelock (a resumed
+     child permanently blocked by foreign dirt written after its session). A
+     **live** session keeps the baseline its session started from, and a
+     later `finish` seals only on its own passing gate, so an in-session stray
+     write is still attributed and refused.
+- **Fail-closed cases, stated explicitly.** A baseline that refuses never
+  seals, so a child whose own session wrote outside its worktree keeps its
+  frozen baseline and stays refused with the existing message naming the
+  offending paths. A session that never reached a placement-gate verdict at
+  all — a crash, a timeout, a session killed mid-run — leaves an **unsealed**
+  record, which `parent` never re-captures: unattributable dirt stays
+  fail-closed by design rather than being guessed away. A corrupt, unreadable
+  or foreign-child record is never trusted and falls back to the legacy full
+  scan.
 - **What counts as a post-baseline write.** `_foreign_surface_offenders_since`
   reports only what grew since the baseline: a dirty path that is **new**, a
   path whose porcelain status changed (e.g. `??` → `A`), or a surface whose
@@ -838,6 +868,10 @@ mistaken for work — and it disappears with the worktree.
   **not** trusted, and the guard falls back to the legacy full scan. The
   spawn-failure exemption above still applies unchanged, and only ever for a
   child the driver recorded as having produced no work.
+
+Regression pins for the seal/resume lifecycle (real git repositories, public
+`phase_finish`/`phase_parent` verdicts):
+`skill/implement/tests/test_session_baseline_seal_resume.py`.
 
 ### Per-worktree expected-dirty declarations and submodule surfaces
 

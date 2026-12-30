@@ -851,6 +851,23 @@ the legacy full scan unchanged (no existing caller regresses).
   the `implement` path) via `_resolve_child_baseline`. When no record exists
   yet (a never-spawned child) it records an **ambient** baseline first, so
   pre-existing dirt is never attributed to that child.
+- **`finish` seals the baseline on a passing placement gate
+  (SA-0MXK98N5J0078DQ1).** Step 0.5's placement gate is a session's
+  authoritative post-session verdict: when it passes, `finish` re-records the
+  baseline with a `sealed_at` marker (`seal_session_baseline`, best-effort — a
+  missing/unwritable worktree is a warning, never a hard error). Only an
+  existing record owned by the child is sealed: a hand-driven finish with no
+  record writes nothing, and a corrupt or foreign-child record is never
+  replaced. A gate failure never seals, so a violating session's baseline
+  stays frozen.
+- **A sealed baseline is re-captured once the session is over.**
+  `_resolve_child_baseline` refreshes a sealed record when
+  `_probe_child_lock(child_id)` reports **no live holder**: dirt that appeared
+  after a clean verdict cannot be the child's write, and refusing it for ever
+  is the livelock this item fixes. A **live** holder keeps the baseline its
+  session started from, and an **unsealed** record (crash/timeout, or a gate
+  that refused) is never re-captured — fail closed by design. Full lifecycle:
+  [ambient-dirt baselines](worktree-isolation.md#ambient-dirt-baselines-pre-existing-dirt-is-never-a-placement-violation).
 - **Fail-safe fallback.** A record that exists but is corrupt, unreadable or
   names another child is never trusted: `_resolve_child_baseline` returns
   `None` and the legacy full scan applies. The genuine post-baseline write
