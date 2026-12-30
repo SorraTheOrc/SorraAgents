@@ -29584,15 +29584,21 @@ def _sibling_attribution_evidence(
        ``revert`` marker file in the sibling's git dir means the whole working
        tree is owned by that operation, which a file-write tool (the shape of
        a genuine stray write) can never create. ``exempt_all`` is set.
-    2. **Foreign-item commits.** Every commit the sibling gained since the
-       baseline head is subject-tagged with a work-item id other than
-       *child_id* (``<OTHER-ID>: …``), so the work committed there belongs to
-       that item. The paths those commits touch are exempt.
+    2. **Sibling-owned commits.** Every commit the sibling gained since the
+       baseline head is subject-tagged with **the sibling's own** work-item id
+       — the one its worktree directory names, resolved through
+       :func:`_worktree_path_to_item_id` (``<SIBLING-ID>: …``) — so that item's
+       session committed there, live child lock or not. The paths those
+       commits touch are exempt (SA-0MXNMJ8HI003QFE9).
 
     Everything else stays fail-closed (no exemption): no baseline head, an
-    unreadable commit range, a commit tagged for *child_id* itself, an
-    untagged/ambiguous subject, a plain dirty path, an untagged worktree
-    directory, or a surface that is not a sibling of *child_id*.
+    unreadable commit range, a commit tagged for *child_id* itself, a commit
+    tagged for a **third** work item, an untagged/ambiguous subject, a plain
+    dirty path, an untagged worktree directory, or a surface that is not a
+    sibling of *child_id*. Only the sibling's own tag is positive evidence:
+    any other tag proves nothing about who wrote into *this* surface, so those
+    gained commits are recorded as ``unattributed_commits`` and the surface
+    stays attributable.
 
     Args:
         surface: The sibling worktree surface under consideration.
@@ -29602,8 +29608,10 @@ def _sibling_attribution_evidence(
     Returns:
         A dict with ``applies`` (whether the surface is a sibling of
         *child_id*), ``exempt_all``, ``exempt_paths`` (frozenset),
-        ``foreign_commits``, ``all_gained_foreign`` (every gained commit is a
-        foreign item's), ``in_progress`` and a human ``reason``.
+        ``foreign_commits``, ``all_gained_foreign`` (every gained commit is
+        the sibling's own item's), ``unattributed_commits`` (gained commits
+        carrying no owner evidence, as ``{"sha", "subject"}``),
+        ``in_progress`` and a human ``reason``.
     """
     evidence: dict[str, Any] = {
         "applies": False,
@@ -29611,6 +29619,7 @@ def _sibling_attribution_evidence(
         "exempt_paths": frozenset(),
         "foreign_commits": (),
         "all_gained_foreign": False,
+        "unattributed_commits": (),
         "in_progress": None,
         "reason": "",
     }
@@ -29625,15 +29634,19 @@ def _sibling_attribution_evidence(
     gained = _gained_commits_since(path, base_head) or []
 
     foreign: list[str] = []
+    unattributed: list[dict[str, str]] = []
     all_foreign = bool(gained)
     for commit in gained:
         tagged = _commit_subject_item_id(commit["subject"])
-        if tagged and tagged != child_id:
+        if tagged == item_id:
+            # This sibling's own session committed it: positive evidence.
             foreign.append(commit["sha"])
         else:
-            # A commit tagged for this child, or one with no item tag, is not
-            # foreign evidence: it stays attributable (fail closed).
+            # A commit tagged for this child, for a third item, or with no
+            # item tag proves nothing about the sibling's session: it stays
+            # attributable (fail closed) and is named in the violation.
             all_foreign = False
+            unattributed.append(dict(commit))
 
     reasons: list[str] = []
     exempt: set[str] = set()
@@ -29642,10 +29655,13 @@ def _sibling_attribution_evidence(
     if all_foreign:
         exempt |= _git_name_only(path, ["diff", "--name-only", base_head, "HEAD"])
         reasons.append(
-            f"it gained {len(foreign)} commit(s) tagged for another work item"
+            f"it gained {len(foreign)} commit(s) tagged for its own work "
+            f"item {item_id}"
         )
         evidence["foreign_commits"] = tuple(foreign)
         evidence["all_gained_foreign"] = True
+    if unattributed:
+        evidence["unattributed_commits"] = tuple(unattributed)
     if in_progress:
         exempt |= _git_name_only(
             path, ["diff", "--name-only", "--diff-filter=U"]
@@ -30379,8 +30395,11 @@ def _foreign_surface_offenders_since(
 
     With *child_id*, a sibling surface whose churn carries positive evidence
     that another git session produced it (:func:`_sibling_attribution_evidence`)
-    is exempted: its foreign-commit paths are dropped and a commit gain that is
-    entirely another item's is not reported as this child's (AH-0MXSU0QKW0040NWP).
+    is exempted: its sibling-owned commit paths are dropped and a commit gain
+    that is entirely the sibling's own item's is not reported as this child's
+    (AH-0MXSU0QKW0040NWP, SA-0MXNMJ8HI003QFE9). A gain that is **not**
+    entirely the sibling's own carries ``unattributed_commits`` — the gained
+    commits with no owner evidence — so the violation can name them.
 
     Args:
         baseline: A :func:`_snapshot_foreign_surfaces` mapping captured
@@ -30390,7 +30409,9 @@ def _foreign_surface_offenders_since(
 
     Returns:
         A list of ``{"surface": path, "paths": [...], "ahead_added": bool}``
-        for each surface that grew. Empty when nothing changed.
+        for each surface that grew, plus ``unattributed_commits`` when a
+        sibling surface gained commits it cannot attribute to its own work
+        item. Empty when nothing changed.
     """
     surfaces = baseline.get("surfaces", baseline)
     if not isinstance(surfaces, dict):
@@ -30421,27 +30442,41 @@ def _foreign_surface_offenders_since(
             ahead_added = bool(cur.get("ahead", 0))
         else:
             ahead_added = cur.get("ahead", 0) > base.get("ahead", 0)
-        if ahead_added and evidence and evidence.get("all_gained_foreign"):
-            # Commits the sibling gained are all subject-tagged for another
-            # work item: that item's session committed them, not this child.
-            LOG.info(
-                "Sibling worktree %s: not attributing %d commit(s) to child "
-                "%s — %s (%s).",
-                surface,
-                len(evidence.get("foreign_commits") or ()),
-                child_id,
-                evidence.get("reason"),
-                ", ".join(evidence.get("foreign_commits") or ()),
-            )
-            ahead_added = False
+        if ahead_added and evidence and evidence.get("applies"):
+            # Positive evidence only (SA-0MXNMJ8HI003QFE9): the sibling's own
+            # item committed the gain, or a git operation in progress owns the
+            # whole surface — a file-write stray can create neither.
+            if evidence.get("all_gained_foreign"):
+                LOG.info(
+                    "Sibling worktree %s: not attributing %d commit(s) to "
+                    "child %s — %s (%s).",
+                    surface,
+                    len(evidence.get("foreign_commits") or ()),
+                    child_id,
+                    evidence.get("reason"),
+                    ", ".join(evidence.get("foreign_commits") or ()),
+                )
+                ahead_added = False
+            elif evidence.get("exempt_all"):
+                LOG.info(
+                    "Sibling worktree %s: not attributing its post-baseline "
+                    "commit gain to child %s — %s, which owns the surface "
+                    "outright.",
+                    surface,
+                    child_id,
+                    evidence.get("reason") or "another git session owns it",
+                )
+                ahead_added = False
         if offending or ahead_added:
-            offenders.append(
-                {
-                    "surface": surface,
-                    "paths": offending,
-                    "ahead_added": ahead_added,
-                }
-            )
+            offender: dict[str, Any] = {
+                "surface": surface,
+                "paths": offending,
+                "ahead_added": ahead_added,
+            }
+            unattributed = list((evidence or {}).get("unattributed_commits") or ())
+            if ahead_added and unattributed:
+                offender["unattributed_commits"] = unattributed
+            offenders.append(offender)
     return offenders
 
 
@@ -30684,6 +30719,36 @@ def _refresh_sealed_baseline_after_session(
     )
 
 
+def _unattributed_commits_clause(offender: dict[str, Any]) -> str:
+    """Render the "no attribution evidence" clause for gained sibling commits.
+
+    A sibling surface is only discounted when **every** commit it gained is
+    tagged with the sibling's own work-item id (SA-0MXNMJ8HI003QFE9). A gain
+    that is not is reported, and the operator needs to see *which* commits
+    carry no evidence — an untagged subject, a third item's tag, or a tag for
+    this very child — rather than being told "a sibling worktree changed".
+
+    Args:
+        offender: One entry of :func:`_foreign_surface_offenders_since`.
+
+    Returns:
+        A leading-space clause, or ``""`` when the offender names no commits.
+    """
+    commits = list(offender.get("unattributed_commits") or ())
+    if not commits:
+        return ""
+    listing = "; ".join(
+        f"{str(commit.get('sha', ''))[:8]} \"{commit.get('subject', '')}\""
+        for commit in commits
+    )
+    return (
+        f" {len(commits)} of those commit(s) carry no evidence tying them to "
+        f"the sibling's own work item ({listing}): a commit tagged for another "
+        f"work item, or tagged for no work item at all, is not the sibling's "
+        f"own session's work."
+    )
+
+
 def _format_baseline_violation(
     child_id: str,
     wt: Path,
@@ -30750,6 +30815,7 @@ def _format_baseline_violation(
             if offender.get("ahead_added")
             else ""
         )
+        ahead_note += _unattributed_commits_clause(offender)
         parts.append(
             f"Child {child_id} produced changes in the sibling worktree "
             f"{surface} instead of its worktree {wt} since its session "

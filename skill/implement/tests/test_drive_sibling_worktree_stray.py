@@ -2259,7 +2259,7 @@ class TestBaselineAwareGenuineStray:
         self, rooted_repo: Path, canonical_child: Path
     ) -> None:
         # An untagged commit carries no foreign provenance, so it stays
-        # attributable (fail closed); a commit tagged for another work item is
+        # attributable (fail closed); a commit tagged for the sibling's own work item is
         # exempt evidence (AH-0MXSU0QKW0040NWP, see
         # ``TestConcurrentForeignWorktreeChurn``).
         live = _canonical_worktree(rooted_repo, LIVE_ITEM)
@@ -2908,7 +2908,7 @@ class TestConcurrentForeignWorktreeChurn:
         ]
         assert any(
             "not attributing" in message
-            and "tagged for another work item" in message
+            and f"tagged for its own work item {LIVE_ITEM}" in message
             and str(live) in message
             for message in messages
         ), messages
@@ -2975,3 +2975,132 @@ class TestConcurrentForeignWorktreeChurn:
 
         assert violation is not None
         assert "stray.py" in violation
+
+
+# ---------------------------------------------------------------------------
+# Sibling commits are attributed only by the sibling's OWN item tag
+# (SA-0MXNMJ8HI003QFE9)
+# ---------------------------------------------------------------------------
+#
+# Incident (2026-12-30): a concurrent session working item
+# SA-0MXNBZ02M007VUDG committed in its own worktree while a drive ran another
+# child. That session had already released its child lock, so the placement
+# scan had no live-session evidence and blamed the driven child for commits
+# tagged with the sibling's own work-item id — aborting a healthy drive.
+#
+# Contract pinned here:
+#
+# - A sibling commit whose subject names the sibling's OWN work item (the id
+#   its worktree directory carries) is positive evidence of the sibling's own
+#   session, whether or not a live child lock is held at scan time.
+# - A gained commit with no such tag — untagged, tagged for a third item, or
+#   tagged for this child — stays reportable (fail closed), and the violation
+#   names the commit so the operator can see why.
+
+THIRD_ITEM = "SA-THIRDITEM0000001"
+
+
+class TestSiblingCommitAttributionEvidence:
+    """Only the sibling's own item tag discounts its surface."""
+
+    @pytest.fixture(autouse=True)
+    def _hermetic(self, isolated_implement_child_lock_store: Path):
+        """Keep the child-lock probe away from the real worklog store."""
+        yield
+
+    def _live_item(self) -> dict:
+        return {"id": LIVE_ITEM, "title": "Live sibling", "status": "in-progress"}
+
+    def _violation(
+        self, rooted_repo: Path, canonical_child: Path, baseline
+    ) -> str | None:
+        with _patch_wl_show({LIVE_ITEM: self._live_item()}):
+            return implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+                baseline=baseline,
+            )
+
+    def test_the_siblings_own_commit_is_not_an_offender_without_a_lock(
+        self, rooted_repo: Path, canonical_child: Path
+    ) -> None:
+        """AC1/AC2: the incident shape — own-item tag, no live sibling lock."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(
+            live, "src/entities/Looper.ts", f"{LIVE_ITEM}: Implementation complete"
+        )
+
+        with (
+            mock.patch.object(implement, "_probe_child_lock", return_value=None),
+            _patch_wl_show({LIVE_ITEM: self._live_item()}),
+        ):
+            current = implement._snapshot_foreign_surfaces(
+                rooted_repo, canonical_child, PARENT_BRANCH
+            )
+            offenders = implement._foreign_surface_offenders_since(
+                baseline, current, child_id=CHILD_ID
+            )
+            violation = implement._child_main_checkout_violation(
+                CHILD_ID,
+                str(canonical_child),
+                PARENT_BRANCH,
+                repo_root=str(rooted_repo),
+                baseline=baseline,
+            )
+
+        assert [o for o in offenders if Path(o["surface"]) == live.resolve()] == []
+        assert violation is None
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            f"{THIRD_ITEM}: some other item's work",
+            "wip: no item tag",
+            f"{CHILD_ID}: committed in the sibling",
+        ],
+    )
+    def test_a_commit_without_the_siblings_own_tag_stays_reportable(
+        self, rooted_repo: Path, canonical_child: Path, message: str
+    ) -> None:
+        """AC3: fail closed — no owner tag ⇒ no discount, and the commit is named."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(live, "looper.py", message)
+
+        violation = self._violation(rooted_repo, canonical_child, baseline)
+
+        assert violation is not None
+        assert str(live) in violation
+        assert message in violation
+        assert "no evidence tying them to the sibling's own work item" in violation
+
+    def test_an_exemption_is_logged_with_the_sibling_item(
+        self,
+        rooted_repo: Path,
+        canonical_child: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The discount names the sibling's own item, never silently."""
+        live = _canonical_worktree(rooted_repo, LIVE_ITEM)
+        baseline = _establish_baseline(canonical_child)
+        _commit_message(
+            live, "src/entities/Looper.ts", f"{LIVE_ITEM}: Implementation complete"
+        )
+
+        with caplog.at_level(logging.INFO, logger="implement.scripts.implement"):
+            self._violation(rooted_repo, canonical_child, baseline)
+
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "implement.scripts.implement"
+        ]
+        assert any(
+            "not attributing" in message
+            and LIVE_ITEM in message
+            and str(live) in message
+            for message in messages
+        ), messages

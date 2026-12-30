@@ -690,7 +690,7 @@ class below is pinned by a test and must survive any future tightening:
 | **Spawn-failure evidence** (`<worktree>/.worklog/spawn-failure.json`) | the session died before writing, so the dirt pre-dates it; the child is reported startable again (SA-0MWGZ8NWP009QD8G) |
 | **Behind-only worktree** (no dirty files, no commits ahead, however far behind) | still "no work" on the child's side; the ahead-count, not a HEAD comparison, keeps a long-running drive correct (SA-0MVRN5Q67005H3M5) |
 | **Sibling-surface exemption** | a dirty sibling is not evidence while the child's own worktree holds work; only a sibling holding the work *instead of* an empty child worktree triggers the sibling branch |
-| **Foreign-worktree churn** | a sibling whose post-baseline churn proves *another* git session produced it — a commit subject-tagged for a different work item, or an in-progress rebase/merge — is not this child's write (AH-0MXSU0QKW0040NWP) |
+| **Foreign-worktree churn** | a sibling whose post-baseline churn proves *another* git session produced it — every commit it gained is subject-tagged with the sibling's **own** work-item id (`<SIBLING-ID>: …`, resolved from the worktree directory name via `_worktree_path_to_item_id`), or it is mid-rebase/merge/cherry-pick/revert — is not this child's write, with or without a live child lock (AH-0MXSU0QKW0040NWP, SA-0MXNMJ8HI003QFE9). A commit tagged for a third item, untagged, or tagged for this child stays reportable and the violation names it |
 
 Pre-existing **ambient** dirt is a time-based exemption on top of these: the
 session baseline (below) exempts what was already dirty before the child's
@@ -742,20 +742,26 @@ children with a false-positive placement violation
 
 A **fourth** class is filtered by *evidence* rather than a lock: a sibling
 whose post-baseline churn carries proof that another git session produced it —
-every commit it gained since the baseline is subject-tagged for a **different**
-work item, or the sibling is mid-rebase/merge/cherry-pick/revert (a marker a
-file-write stray can never create). The evidence filter lives in
+every commit it gained since the baseline is subject-tagged with the sibling's
+**own** work-item id (the id its worktree directory names, resolved through
+`_worktree_path_to_item_id`), or the sibling is
+mid-rebase/merge/cherry-pick/revert (a marker a file-write stray can never
+create, which also discounts the commit gain). The evidence filter lives in
 `_sibling_attribution_evidence`, is reached only through the single attribution
 seam `_attributable_foreign_paths`, and applies **only** with a session
 baseline — the legacy no-baseline guard, unresolved ownership, untagged commit
-subjects and commits tagged for this child all stay fail-closed. A sibling's
-own item committing or rebasing there during the child's session therefore
-never loses the child's work (AH-0MXSU0QKW0040NWP). A reset-to-dev recovery
+subjects, commits tagged for a *third* work item and commits tagged for this
+child all stay fail-closed, and the violation names the gained commits that
+carry no evidence. A sibling's own item committing or rebasing there during the
+child's session therefore never loses the child's work — including when that
+session has already released its child lock at scan time
+(AH-0MXSU0QKW0040NWP, SA-0MXNMJ8HI003QFE9). A reset-to-dev recovery
 clears the stale `<worktree>/.worklog/session-baseline.json`
 (`_reset_child_worktree`) and the drive records a fresh ambient one
 (`_refresh_session_baseline_after_reset`), so the very next parent-phase scan
 is never compared against a pre-reset baseline. Regression pins:
-`skill/implement/tests/test_drive_sibling_worktree_stray.py::test_concurrent_rebase_conflict_in_the_sibling_is_not_attributed`
+`skill/implement/tests/test_drive_sibling_worktree_stray.py::test_concurrent_rebase_conflict_in_the_sibling_is_not_attributed`,
+`skill/implement/tests/test_drive_sibling_worktree_stray.py::test_the_siblings_own_commit_is_not_an_offender_without_a_lock`
 and
 `tests/test_implement_drive_recovery.py::test_drive_recovery_records_a_fresh_ambient_baseline`.
 

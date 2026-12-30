@@ -1138,20 +1138,26 @@ applies that evidence for both placement guards.
 
 | Evidence | Effect |
 |---|---|
-| Every commit the sibling gained since the baseline `HEAD` is subject-tagged for a **different** work item (`<OTHER-ID>: …`) | the paths those commits touch are exempt, and a commit gain that is entirely another item's is not reported as this child's (`ahead_added` cleared) |
-| An in-progress `rebase` / `merge` / `cherry-pick` / `revert` marker in the sibling's git dir | the whole sibling surface is exempt — a file-write stray can never create such a marker |
+| Every commit the sibling gained since the baseline `HEAD` is subject-tagged with the sibling's **own** work-item id (`<SIBLING-ID>: …`, resolved from the worktree directory name via `_worktree_path_to_item_id`) | the paths those commits touch are exempt, and a commit gain that is entirely the sibling's own is not reported as this child's (`ahead_added` cleared) — no live child lock is required (SA-0MXNMJ8HI003QFE9) |
+| An in-progress `rebase` / `merge` / `cherry-pick` / `revert` marker in the sibling's git dir | the whole sibling surface is exempt, and its post-baseline commit gain is not reported — a file-write stray can never create such a marker |
+
+The **own-item** requirement is the fail-closed core of the rule: a commit
+tagged with a *third* item's id proves nothing about who wrote into *this*
+surface, so only the id the sibling worktree directory names discounts it.
 
 Fail-closed everywhere else:
 
 - **No baseline** — the evidence filter does not apply at all; the legacy
 guard reports every non-excluded path.
-- **Untagged or ambiguous commit subjects**, and commits tagged for *this*
-child, stay attributable.
+- **Untagged or ambiguous commit subjects**, commits tagged for *this* child,
+and commits tagged for a **third** work item stay attributable; the violation
+names each such gained commit (sha and subject) so the operator sees why the
+surface was not discounted.
 - **Untagged worktree directories / unreadable commit ranges / git failures**
 stay attributable (no evidence ⇒ no exemption).
-- **Path-scoped** — an unrelated plain dirty path that coexists with a foreign
-commit is still refused; the exemption never becomes a blanket surface
-amnesty.
+- **Path-scoped** — an unrelated plain dirty path that coexists with a
+sibling-owned commit is still refused; the exemption never becomes a blanket
+surface amnesty.
 - **Logged** — every exemption is reported by one informational log line naming
 the surface, the paths and the evidence.
 
@@ -1167,8 +1173,9 @@ on the `reset-for-retry` entry.
 
 Regression coverage:
 `skill/implement/tests/test_drive_sibling_worktree_stray.py`
-(`TestConcurrentForeignWorktreeChurn`) and
-`tests/test_implement_drive_recovery.py` (`TestNonTerminalResetForRetry`).
+(`TestConcurrentForeignWorktreeChurn`, `TestSiblingCommitAttributionEvidence`)
+and `tests/test_implement_drive_recovery.py`
+(`TestNonTerminalResetForRetry`).
 Cross-reference:
 [worktree isolation — the placement guard](worktree-isolation.md#the-placement-guard).
 
