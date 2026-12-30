@@ -276,7 +276,9 @@ with their `reason`) and the two summary counters `summary.linters_ran` /
 Linters are resolved in the order project-local
 `node_modules/.bin/<linter>` → `PATH` → unavailable, and the skip reasons are
 `linter_unavailable`, `no_matching_files`, `config_missing` and
-`linter_disabled`. Full contract:
+`linter_disabled`. The same probe gates the auto-fix pass, which runs the
+resolved project-pinned binary rather than `npx` when one is found. Full
+contract:
 [refactor SKILL.md](../skill/refactor/SKILL.md#linter-probe-order-and-skip-reporting).
 
 ## Configuration

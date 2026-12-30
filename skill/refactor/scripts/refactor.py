@@ -82,6 +82,7 @@ from refactor.session_boundary import (
 from refactor.smell_detection import (
     DETECTOR_LINTER,
     DETECTOR_LLM,
+    _find_common_root,
     SKIP_LINTER_DISABLED,
     SKIP_NO_LLM,
     SKIP_NO_MATCHING_FILES,
@@ -111,29 +112,66 @@ DEFAULT_PARENT_BRANCH = "dev"
 # ---------------------------------------------------------------------------
 
 
-def _build_ruff_fix_cmd(files: list[str]) -> list[str]:
+def _build_ruff_fix_cmd(files: list[str], command: str | None = None) -> list[str]:
     """Build the ruff check --fix command for the given files.
 
     Explicitly excludes non-Python extensions to prevent ruff from
     mis-parsing TypeScript/JavaScript as Python (see CG-0MSXL2L0T009CA3I).
+
+    Args:
+        files: Files to lint.
+        command: Resolved ruff executable (see :func:`_resolved_fix_command`).
+            ``None`` keeps the bare ``ruff`` name resolved on ``PATH``.
     """
     return [
-        "ruff", "check", "--fix", "--extend-exclude",
+        command or "ruff", "check", "--fix", "--extend-exclude",
         "**/*.ts,**/*.tsx,**/*.js,**/*.jsx,**/*.mjs,**/*.cjs",
         "--output-format", "json", "--quiet",
     ] + files
 
 
-def _build_eslint_fix_cmd(files: list[str]) -> list[str]:
+def _build_eslint_fix_cmd(files: list[str], command: str | None = None) -> list[str]:
     """Build the eslint --fix command for the given files.
 
-    Uses ``npx eslint`` rather than the bare ``eslint`` command to ensure
-    the project's flat config (``eslint.config.js``) is loaded.  The system
-    ``eslint`` (e.g. v6.x via /usr/bin/eslint) uses the legacy
-    ``.eslintrc.json`` and lacks a TypeScript parser, causing unavoidable
-    "Parsing error" diagnostics on every .ts/.tsx file.
+    Uses the project-pinned binary when the probe resolved one
+    (``node_modules/.bin/eslint``); otherwise it falls back to ``npx eslint``
+    rather than the bare ``eslint`` command to ensure the project's flat
+    config (``eslint.config.js``) is loaded.  The system ``eslint``
+    (e.g. v6.x via /usr/bin/eslint) uses the legacy ``.eslintrc.json`` and
+    lacks a TypeScript parser, causing unavoidable "Parsing error"
+    diagnostics on every .ts/.tsx file.
+
+    Args:
+        files: Files to lint.
+        command: Resolved executable from the probe result (see
+            :func:`_resolved_fix_command`); ``None`` keeps the ``npx eslint``
+            form so repositories without a project-local linter are unchanged.
     """
-    return ["npx", "eslint", "--fix", "--format", "json", "--quiet"] + files
+    executable = [command] if command else ["npx", "eslint"]
+    return executable + ["--fix", "--format", "json", "--quiet"] + files
+
+
+def _resolved_fix_command(probe: Any) -> str | None:
+    """Return the project-local executable a probe resolved, else ``None``.
+
+    A project-local binary is invoked by its resolved absolute path because
+    it is not on ``PATH``.  A ``PATH``-resolved linter returns ``None`` so
+    the command builders keep their historical shape (bare ``ruff``,
+    ``npx eslint``) for repositories without a project-local linter.
+
+    Args:
+        probe: The dict returned by :func:`probe_linter` (legacy test doubles
+            without the additive keys simply resolve to ``None``).
+
+    Returns:
+        The absolute path of the project-pinned binary, or ``None``.
+    """
+    if not isinstance(probe, dict) or probe.get("source") != "project-local":
+        return None
+    command = probe.get("command")
+    if isinstance(command, str) and command:
+        return command
+    return None
 
 
 def _parse_ruff_fix_output(raw: list[Any]) -> list[dict[str, Any]]:
@@ -226,19 +264,25 @@ def _record_fix_probe(
 def _run_linter_fix(
     files: list[str],
     linter_name: str,
-    cmd_builder: Callable[[list[str]], list[str]],
+    cmd_builder: Callable[..., list[str]],
     finding_parser: Callable[[list[Any]], list[dict[str, Any]]],
     linter_report: dict[str, Any] | None = None,
+    project_root: str | None = None,
 ) -> list[dict[str, Any]]:
     """Probe, run, and parse results for a single auto-fix linter.
 
     Checks whether the linter is available, executes it with ``--fix``,
-    and parses the JSON output using the provided parser.
+    and parses the JSON output using the provided parser.  The probe resolves
+    a project-pinned binary (``node_modules/.bin/<linter>``) from
+    *project_root* before falling back to ``PATH``, and the resolved binary is
+    the one executed (SA-0MX93LDD7002TGPO).
 
     Args:
         files: Files to pass to the linter (already filtered by language).
         linter_name: Name for probing (e.g. ``"ruff"``, ``"eslint"``).
         cmd_builder: Callable that builds the full command list from files.
+            Accepts ``(files, command)`` where ``command`` is the resolved
+            executable or ``None``; legacy one-argument builders keep working.
         finding_parser: Callable that parses raw JSON output into findings.
         linter_report: Optional additive collector: the pre-detection probe is
             recorded in the same ``linters``/``skipped`` sections with
@@ -257,7 +301,11 @@ def _run_linter_fix(
         )
         return []
 
-    linter_probe = probe_linter(linter_name)
+    try:
+        linter_probe = probe_linter(linter_name, project_root=project_root)
+    except TypeError:
+        # Legacy single-argument probe doubles keep working.
+        linter_probe = probe_linter(linter_name)
     if not linter_probe.get("available"):
         _record_fix_probe(
             linter_report,
@@ -280,7 +328,12 @@ def _run_linter_fix(
 
     try:
         import subprocess
-        cmd = cmd_builder(files)
+        command = _resolved_fix_command(linter_probe)
+        try:
+            cmd = cmd_builder(files, command)
+        except TypeError:
+            # Legacy single-argument command builders keep working.
+            cmd = cmd_builder(files)
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)  # noqa: PLW1510
 
         if proc.returncode in (0, 1):
@@ -307,6 +360,7 @@ def auto_fix_files(
     files: list[str],
     dry_run: bool = False,
     linter_report: dict[str, Any] | None = None,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Auto-fix session-introduced smells by running linters with --fix.
 
@@ -320,6 +374,9 @@ def auto_fix_files(
         dry_run: If True, log actions without making changes.
         linter_report: Optional additive collector for the auto-fix probes
             (see :func:`_run_linter_fix`).
+        project_root: Scan root the linters are resolved from.  A
+            project-pinned ``node_modules/.bin/<linter>`` found here wins over
+            the runner's ``PATH``; ``None`` falls back to the cwd.
 
     Returns:
         A dict with:
@@ -358,6 +415,7 @@ def auto_fix_files(
             _build_ruff_fix_cmd,
             _parse_ruff_fix_output,
             linter_report=collector,
+            project_root=project_root,
         )
     )
 
@@ -369,6 +427,7 @@ def auto_fix_files(
             _build_eslint_fix_cmd,
             _parse_eslint_fix_output,
             linter_report=collector,
+            project_root=project_root,
         )
     )
 
@@ -746,6 +805,7 @@ def refactor_pipeline(
             auto_fix_result = auto_fix_files(
                 files=session["all_files"],
                 dry_run=dry_run,
+                project_root=_find_common_root(session["all_files"]),
             )
         report["auto_fix"] = auto_fix_result
         for section in ("linters", "skipped"):

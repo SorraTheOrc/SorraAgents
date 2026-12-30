@@ -497,7 +497,7 @@ class TestReportCounts:
         monkeypatch.setattr(
             refactor_module,
             "auto_fix_files",
-            lambda files, dry_run=False: {"fixes_applied": False, "fixed_findings": []},
+            lambda files, dry_run=False, project_root=None: {"fixes_applied": False, "fixed_findings": []},
         )
         monkeypatch.setattr(refactor_module, "run_smell_detection", lambda **kw: [])
 

@@ -235,3 +235,38 @@ class TestSeededSmellPipeline:
         assert records
         assert records[0]["reason"] == "linter_unavailable"
         assert records[0]["files"] == 1
+
+
+class TestAutoFixSeededSmell:
+    """AC1: the auto-fix pass uses the project-pinned linter end to end."""
+
+    def test_auto_fix_reports_the_planted_violation_with_local_eslint(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        project = _make_fixture_project(tmp_path / "proj")
+        source = project / "src" / "app.ts"
+        probe = detection.probe_linter("eslint", project_root=project)
+        if not probe.get("available"):
+            pytest.skip(
+                f"no local linter could be resolved in this environment: {probe}"
+            )
+        collector: dict[str, Any] = {"linters": [], "skipped": []}
+
+        result = refactor_mod.auto_fix_files(
+            files=[str(source)],
+            linter_report=collector,
+            project_root=str(project),
+        )
+
+        assert any(
+            finding.get("code") == "no-unused-vars"
+            for finding in result["fixed_findings"]
+        ), "the seeded violation was not reported by the auto-fix pass"
+        eslint_entries = [
+            entry for entry in collector["linters"] if entry["linter"] == "eslint"
+        ]
+        assert eslint_entries
+        assert eslint_entries[0]["status"] == "ran"
+        assert eslint_entries[0]["source"] == "project-local"
+        assert result["fixes_applied"] is True

@@ -608,3 +608,169 @@ class TestAutoFixEdgeCases:
 
             assert result["fixes_applied"] is True
             assert len(result["fixed_findings"]) > 0
+
+
+# ---------------------------------------------------------------------------
+# Project-local linter resolution on the auto-fix path (SA-0MX93LDD7002TGPO)
+# ---------------------------------------------------------------------------
+
+_PROJECT_LOCAL_ESLINT = {
+    "name": "eslint",
+    "available": True,
+    "source": "project-local",
+    "command": "/tmp/test/project/node_modules/.bin/eslint",
+    "reason": "project_local",
+}
+
+_PATH_ESLINT = {
+    "name": "eslint",
+    "available": True,
+    "source": "path",
+    "command": "/usr/bin/eslint",
+    "reason": "path",
+}
+
+
+class TestProjectLocalAutoFixResolution:
+    """The auto-fix probe resolves -- and runs -- a project-pinned linter."""
+
+    def test_eslint_fix_cmd_uses_the_resolved_project_local_binary(self):
+        from refactor.scripts.refactor import _build_eslint_fix_cmd
+
+        cmd = _build_eslint_fix_cmd(
+            ["/tmp/test/src/app.ts"],
+            "/tmp/test/project/node_modules/.bin/eslint",
+        )
+
+        assert cmd[0] == "/tmp/test/project/node_modules/.bin/eslint"
+        assert "npx" not in cmd, (
+            "a project-pinned eslint must be run directly, not via npx"
+        )
+
+    def test_eslint_fix_cmd_keeps_npx_without_a_project_local_binary(self):
+        """AC4: repositories without a project-local linter are unchanged."""
+        from refactor.scripts.refactor import _build_eslint_fix_cmd
+
+        cmd = _build_eslint_fix_cmd(["/tmp/test/src/app.ts"], None)
+
+        assert cmd[:2] == ["npx", "eslint"]
+
+    def test_ruff_fix_cmd_uses_the_resolved_binary_when_probe_resolved_one(self):
+        from refactor.scripts.refactor import _build_ruff_fix_cmd
+
+        cmd = _build_ruff_fix_cmd(["/tmp/test/src/main.py"], "/venv/bin/ruff")
+
+        assert cmd[0] == "/venv/bin/ruff"
+
+    def test_ruff_fix_cmd_defaults_to_the_bare_name(self):
+        from refactor.scripts.refactor import _build_ruff_fix_cmd
+
+        assert _build_ruff_fix_cmd(["/tmp/test/src/main.py"])[0] == "ruff"
+
+    def test_run_linter_fix_probes_from_the_project_root(self):
+        """The auto-fix probe must see a linter pinned to the project."""
+        patch_target = "refactor.scripts.refactor.probe_linter"
+        with (
+            patch(patch_target, return_value=_PROJECT_LOCAL_ESLINT) as mock_probe,
+            patch("subprocess.run") as mock_run,
+        ):
+            from refactor.scripts.refactor import (
+                _build_eslint_fix_cmd,
+                _parse_eslint_fix_output,
+                _run_linter_fix,
+            )
+
+            mock_run.return_value = MagicMock(
+                spec=subprocess.CompletedProcess, returncode=0, stdout="[]", stderr=""
+            )
+
+            _run_linter_fix(
+                ["/tmp/test/project/src/app.ts"],
+                "eslint",
+                _build_eslint_fix_cmd,
+                _parse_eslint_fix_output,
+                project_root="/tmp/test/project",
+            )
+
+            assert mock_probe.call_args.kwargs.get("project_root") == (
+                "/tmp/test/project"
+            )
+            assert mock_run.call_args.args[0][0] == (
+                "/tmp/test/project/node_modules/.bin/eslint"
+            )
+
+    def test_run_linter_fix_keeps_npx_when_only_a_path_binary_resolves(self):
+        patch_target = "refactor.scripts.refactor.probe_linter"
+        with (
+            patch(patch_target, return_value=_PATH_ESLINT),
+            patch("subprocess.run") as mock_run,
+        ):
+            from refactor.scripts.refactor import (
+                _build_eslint_fix_cmd,
+                _parse_eslint_fix_output,
+                _run_linter_fix,
+            )
+
+            mock_run.return_value = MagicMock(
+                spec=subprocess.CompletedProcess, returncode=0, stdout="[]", stderr=""
+            )
+
+            _run_linter_fix(
+                ["/tmp/test/src/app.ts"],
+                "eslint",
+                _build_eslint_fix_cmd,
+                _parse_eslint_fix_output,
+            )
+
+            assert mock_run.call_args.args[0][:2] == ["npx", "eslint"]
+
+    def test_auto_fix_files_forwards_the_project_root_to_each_probe(self):
+        patch_target = "refactor.scripts.refactor.probe_linter"
+        with (
+            patch(patch_target, return_value=_PATH_ESLINT) as mock_probe,
+            patch("subprocess.run") as mock_run,
+        ):
+            from refactor.scripts.refactor import auto_fix_files
+
+            mock_run.return_value = MagicMock(
+                spec=subprocess.CompletedProcess, returncode=0, stdout="[]", stderr=""
+            )
+
+            auto_fix_files(
+                files=["/tmp/test/project/src/app.ts"],
+                project_root="/tmp/test/project",
+            )
+
+            roots = [c.kwargs.get("project_root") for c in mock_probe.call_args_list]
+            assert roots == ["/tmp/test/project"]
+
+    def test_pipeline_passes_the_session_root_to_auto_fix(self):
+        """The pipeline scan resolves linters from the scanned tree, not cwd."""
+        with (
+            patch("refactor.scripts.refactor.detect_session_files") as mock_detect,
+            patch("refactor.scripts.refactor.auto_fix_files") as mock_autofix,
+            patch("refactor.scripts.refactor.run_smell_detection", return_value=[]),
+            patch("refactor.scripts.refactor.remediate_pre_existing") as mock_remediate,
+        ):
+            from refactor.scripts.refactor import refactor_pipeline
+
+            mock_detect.return_value = {
+                "changed": [],
+                "untracked": [],
+                "all_files": ["/tmp/test/project/src/app.ts"],
+            }
+            mock_autofix.return_value = {
+                "fixes_applied": False,
+                "fixed_findings": [],
+            }
+            mock_remediate.return_value = {
+                "work_items_created": [],
+                "comments_injected": 0,
+                "comment_errors": 0,
+            }
+
+            refactor_pipeline()
+
+            assert mock_autofix.call_args.kwargs.get("project_root") == (
+                "/tmp/test/project/src"
+            )

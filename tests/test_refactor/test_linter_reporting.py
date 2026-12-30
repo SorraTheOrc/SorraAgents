@@ -388,7 +388,7 @@ class TestReportSections:
         monkeypatch.setattr(
             refactor_mod,
             "auto_fix_files",
-            lambda files, dry_run=False: {
+            lambda files, dry_run=False, project_root=None: {
                 "fixes_applied": False,
                 "fixed_findings": [],
                 "linters": [fix_probe],

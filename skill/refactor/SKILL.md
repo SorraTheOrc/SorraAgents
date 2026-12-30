@@ -117,6 +117,8 @@ The report carries a `Detectors:` line (and a `detectors` section in `--json`) n
 
 `probe_linter` resolves each linter in one fixed order — project-local `node_modules/.bin/<linter>` → `PATH` → unavailable — network-free and without spawning a subprocess. The project-local walk starts at the scan root and climbs to the enclosing git worktree (or the filesystem root when there is none), so a linter pinned as a devDependency always wins over a different binary on the runner's `PATH`.
 
+The same probe gates every runner, including the auto-fix pass (`auto_fix_files`): it probes from the scan root (the common parent of the scanned files) and runs the resolved project-pinned binary directly — eslint uses the resolved `node_modules/.bin/eslint` instead of `npx eslint` — while repositories without a project-local linter keep the previous command shape. A linter the probe cannot resolve is recorded as `linter_unavailable` rather than silently doing nothing.
+
 The `--json` report carries two additive linter sections: `linters` (every linter probed, with `linter`, `families`, `files`, `status`, `reason`, `source`, `command` and `phase`) and `skipped` (only the linters that did not run, with `linter`, `families`, `files`, `reason` and `phase`), alongside the two summary counters `summary.linters_ran` and `summary.linters_skipped`. The human-readable output prints the same information as `Linters ran:`, `Linters probed:` and `Skipped:`.
 
 | `skip` reason | Meaning |
