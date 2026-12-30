@@ -1,3 +1,9 @@
+
+# <!-- REFACTOR-SA-0MYAMP411003N4YH
+# smell: formatting
+# severity: high
+# description: Do not assign a `lambda` expression, use a `def`
+# -->
 """Tests: audit runner batch drain mode.
 
 Covers SA-0MTG5TP5Z008QBL5 (add batch drain mode to the audit runner):
@@ -20,6 +26,7 @@ a live launch's admission protocol (SA-0MTG5RYH8005RQNM).
 
 import contextlib
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -51,6 +58,10 @@ def _isolate_queue_and_semaphore(tmp_path, monkeypatch):
     monkeypatch.delenv(audit_runner.AUDIT_BATCH_MAX_ITEMS_ENV, raising=False)
     monkeypatch.delenv(audit_runner.AUDIT_BATCH_TIMEOUT_ENV, raising=False)
     monkeypatch.delenv(audit_runner.AUDIT_BATCH_DISABLE_ENV, raising=False)
+    monkeypatch.delenv(audit_runner.AUDIT_BATCH_QUEUE_DEPTH_ENV, raising=False)
+    monkeypatch.delenv(audit_runner.AUDIT_BATCH_PRIME_SCAN_LIMIT_ENV,
+                       raising=False)
+    monkeypatch.delenv(audit_runner.AUDIT_BATCH_DRAIN_ALL_ENV, raising=False)
 
 
 def _batch_queue() -> PriorityQueue:
@@ -1292,3 +1303,379 @@ def test_cmd_batch_skips_priming_when_queue_backlogged(monkeypatch):
     }
     runner.assert_not_called()  # no re-priming wl query
     assert len(_batch_queue()) == 0
+
+
+# ---------------------------------------------------------------------------
+# SA-0MY1K59PU0041Y9U: backlog larger than queue capacity + pending-only
+# selection (no re-enqueue loop over already-fresh items).
+# ---------------------------------------------------------------------------
+
+_ITEM_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-[A-Z0-9-]+$")
+
+
+def _in_review_row(item_id, priority="medium", created_at="2026-08-01T00:00:00Z",
+                   updated_at="2026-09-01T00:00:00.000Z",
+                   audited_at=None, audit_result=None):
+    """A realistic ``wl list --stage in_review --json`` row."""
+    row = _in_review_item(item_id, priority, created_at)
+    row["updatedAt"] = updated_at
+    row["title"] = f"Item {item_id}"
+    row["description"] = "## Objective\n\ntest\n"
+    if audited_at is not None:
+        row["auditedAt"] = audited_at
+    if audit_result is not None:
+        row["auditResult"] = audit_result
+    return row
+
+
+def _backlog_runner(rows, audits, issues=()):
+    """Runner serving ``wl list --stage in_review`` and per-item audit-show.
+
+    *audits* maps work-item id -> SimpleNamespace produced by
+    ``wl_helpers.audit_show_response``. Commands are recorded in the returned
+    ``calls`` list so tests can assert no stray queries.
+    """
+    calls = []
+
+    def _runner(cmd):
+        calls.append(list(cmd))
+        if "list" in cmd:
+            return _FakeCompletedProcess(
+                {"success": True, "count": len(rows), "workItems": rows})
+        if "audit-show" in cmd:
+            item_id = next((t for t in cmd if _ITEM_ID_RE.match(t)), None)
+            if item_id in issues:
+                return SimpleNamespace(
+                    returncode=1, stdout="", stderr="audit-show exploded")
+            response = audits.get(item_id)
+            if response is None:
+                return SimpleNamespace(
+                    returncode=0, stderr="",
+                    stdout=json.dumps({"success": True, "audit": None}))
+            return response
+        if "ac" in cmd:
+            return SimpleNamespace(
+                returncode=0, stderr="",
+                stdout=json.dumps({"success": True, "criteria": []}))
+        if "show" in cmd:
+            item_id = next((t for t in cmd if _ITEM_ID_RE.match(t)), None)
+            row = next((r for r in rows if r["id"] == item_id), {})
+            return _FakeCompletedProcess(
+                {"success": True, "workItem": factor_work_item(row)})
+        return _FakeCompletedProcess({"success": True})
+
+    _runner.calls = calls
+    return _runner
+
+
+def factor_work_item(row):
+    """Minimal ``wl show`` work item payload matching *row*."""
+    return {
+        "id": row.get("id"),
+        "title": row.get("title", ""),
+        "description": row.get("description", ""),
+        "status": "completed",
+        "stage": "in_review",
+        "updatedAt": row.get("updatedAt"),
+    }
+
+
+def _fresh_passing_response(item_id):
+    from audit.tests.wl_helpers import audit_show_response
+
+    return audit_show_response(
+        ready_to_close=True,
+        raw_output=f"Ready to close: Yes\n\nAudit report for work item {item_id}",
+        audited_at="2026-10-01T00:00:00.000Z",
+    )
+
+
+def _fresh_failing_response(item_id):
+    from audit.tests.wl_helpers import audit_show_response
+
+    return audit_show_response(
+        ready_to_close=False,
+        raw_output=f"Ready to close: No\n\nAudit report for work item {item_id}",
+        audited_at="2026-10-01T00:00:00.000Z",
+    )
+
+
+def _stale_response(item_id):
+    """A stored audit older than the item's last update (time gate → stale)."""
+    from audit.tests.wl_helpers import audit_show_response
+
+    return audit_show_response(
+        ready_to_close=True,
+        raw_output=f"Ready to close: Yes\n\nAudit report for work item {item_id}",
+        audited_at="2026-01-01T00:00:00.000Z",
+    )
+
+
+def test_batch_prime_handles_backlog_larger_than_queue_capacity():
+    """AC1: a 60-item backlog (beyond the shared 50-entry queue cap) primes
+    without crashing and the queue is sized to cover it."""
+    rows = [
+        _in_review_row(f"SA-B{i:03d}", created_at=f"2026-08-01T00:{i:02d}:00Z")
+        for i in range(60)
+    ]
+    runner = _backlog_runner(rows, {})
+
+    enqueued = audit_runner._enqueue_pending_audit_items(
+        runner=runner, max_items=None)
+
+    assert len(enqueued) == 60
+    queue = audit_runner._open_batch_queue()
+    assert len(queue) == 60
+    assert queue.max_depth >= 60
+
+
+def test_batch_queue_capacity_floor_and_env_override(monkeypatch, capsys):
+    """AC1: the capacity floor defaults to 500, honours the env override and
+    never drops below the backlog it is priming."""
+    assert audit_runner._resolve_batch_queue_depth() == \
+        audit_runner.AUDIT_BATCH_QUEUE_DEPTH_DEFAULT
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_QUEUE_DEPTH_ENV, "7")
+    assert audit_runner._resolve_batch_queue_depth() == 7
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_QUEUE_DEPTH_ENV, "0")
+    assert audit_runner._resolve_batch_queue_depth() == 1
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_QUEUE_DEPTH_ENV, "nonsense")
+    assert audit_runner._resolve_batch_queue_depth() == \
+        audit_runner.AUDIT_BATCH_QUEUE_DEPTH_DEFAULT
+    assert "invalid" in capsys.readouterr().err
+    # A backlog bigger than the env floor still gets a covering capacity.
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_QUEUE_DEPTH_ENV, "2")
+    queue = audit_runner._open_batch_queue(min_depth=9)
+    assert queue.max_depth == 9
+
+
+def test_batch_prime_excludes_fresh_passing_items():
+    """AC2: the oldest already-fresh items are skipped, so the items missing
+    an audit are selected instead of re-enqueued in a loop."""
+    rows = []
+    audits = {}
+    for i in range(26):
+        item_id = f"SA-OLD{i:02d}"
+        rows.append(_in_review_row(
+            item_id, created_at=f"2026-01-{i + 1:02d}T00:00:00Z",
+            audited_at="2026-10-01T00:00:00.000Z", audit_result=True))
+        audits[item_id] = _fresh_passing_response(item_id)
+    for i in range(26):
+        item_id = f"SA-NEW{i:02d}"
+        rows.append(_in_review_row(
+            item_id, created_at=f"2026-06-{i + 1:02d}T00:00:00Z"))
+    runner = _backlog_runner(rows, audits)
+
+    summary = audit_runner._prime_batch_queue(runner=runner)
+
+    assert summary["enqueued_count"] == 26
+    assert all(i.startswith("SA-NEW") for i in summary["enqueued"])
+    assert summary["counts"][audit_runner.BATCH_NEED_FRESH] == 26
+    assert summary["counts"][audit_runner.BATCH_NEED_MISSING] == 26
+
+
+def test_batch_prime_realistic_51_item_backlog_no_crash():
+    """AC1+AC2: the incident shape — 51 in_review items, the oldest 26 already
+    fresh — primes only the 26 pending ones and never crashes."""
+    rows = []
+    audits = {}
+    for i in range(26):
+        item_id = f"SA-FRESH{i:02d}"
+        rows.append(_in_review_row(
+            item_id, priority="critical",
+            created_at=f"2026-01-{i + 1:02d}T00:00:00Z",
+            audited_at="2026-10-01T00:00:00.000Z", audit_result=True))
+        audits[item_id] = _fresh_passing_response(item_id)
+    for i in range(25):
+        rows.append(_in_review_row(
+            f"SA-PEND{i:02d}", priority="medium",
+            created_at=f"2026-06-{i + 1:02d}T00:00:00Z"))
+    runner = _backlog_runner(rows, audits)
+
+    enqueued = audit_runner._enqueue_pending_audit_items(runner=runner)
+
+    assert len(enqueued) == 25
+    assert all(i.startswith("SA-PEND") for i in enqueued)
+    # Re-priming finds nothing new: no duplicate entries, no loop.
+    again = audit_runner._enqueue_pending_audit_items(runner=runner)
+    assert again == enqueued
+    assert len(audit_runner._open_batch_queue()) == 25
+
+
+def test_batch_selection_ranks_stale_before_fresh_failing():
+    """AC2: missing/stale items are prioritised over a fresh non-passing one."""
+    rows = [
+        _in_review_row("SA-FAIL", priority="critical",
+                       updated_at="2026-09-01T00:00:00.000Z",
+                       audited_at="2026-10-01T00:00:00.000Z",
+                       audit_result=False),
+        _in_review_row("SA-STALE", priority="low",
+                       updated_at="2026-09-01T00:00:00.000Z",
+                       audited_at="2026-01-01T00:00:00.000Z",
+                       audit_result=True),
+        _in_review_row("SA-MISS", priority="low"),
+    ]
+    audits = {
+        "SA-FAIL": _fresh_failing_response("SA-FAIL"),
+        "SA-STALE": _stale_response("SA-STALE"),
+    }
+    runner = _backlog_runner(rows, audits)
+
+    summary = audit_runner._prime_batch_queue(runner=runner)
+
+    assert summary["enqueued"] == ["SA-MISS", "SA-STALE", "SA-FAIL"]
+    assert summary["counts"][audit_runner.BATCH_NEED_FAILING] == 1
+    assert summary["counts"][audit_runner.BATCH_NEED_STALE] == 1
+    assert summary["counts"][audit_runner.BATCH_NEED_MISSING] == 1
+
+
+def test_batch_selection_keeps_fresh_items_under_force():
+    """A forced drain re-audits regardless of freshness, so it keeps them."""
+    row = _in_review_row("SA-FRESH", updated_at="2026-09-01T00:00:00.000Z",
+                         audited_at="2026-10-01T00:00:00.000Z",
+                         audit_result=True)
+    runner = _backlog_runner([row], {"SA-FRESH": _fresh_passing_response("SA-FRESH")})
+
+    assert audit_runner._prime_batch_queue(
+        runner=runner, pending_only=False)["enqueued"] == ["SA-FRESH"]
+    assert audit_runner._prime_batch_queue(
+        runner=runner)["enqueued"] == []
+
+
+def test_batch_prime_scan_limit_is_bounded_and_reported(monkeypatch):
+    """AC1: the freshness scan is bounded and reports that it was cut short."""
+    rows = [_in_review_row(f"SA-S{i}", created_at=f"2026-08-{i + 1:02d}T00:00:00Z")
+            for i in range(5)]
+    runner = _backlog_runner(rows, {})
+
+    summary = audit_runner._prime_batch_queue(
+        runner=runner, scan_limit=2)
+
+    assert summary["selected"] == rows[:2]
+    assert summary["scanned"] == 2
+    assert summary["scan_limited"] is True
+
+
+def test_batch_prime_progress_line_reports_backlog(capsys):
+    """AC1: priming reports progress (selected / fresh / capacity) on stderr."""
+    rows = [
+        _in_review_row("SA-1", updated_at="2026-09-01T00:00:00.000Z",
+                       audited_at="2026-10-01T00:00:00.000Z",
+                       audit_result=True),
+        _in_review_row("SA-2"),
+    ]
+    runner = _backlog_runner(rows, {"SA-1": _fresh_passing_response("SA-1")})
+
+    audit_runner._enqueue_pending_audit_items(runner=runner)
+
+    err = capsys.readouterr().err
+    line = next(ln for ln in err.splitlines() if "Audit batch prime:" in ln)
+    assert "selected=1" in line
+    assert "enqueued=1" in line
+    assert "queue_capacity=" in line
+    assert "fresh=1" in line
+
+
+def test_cmd_batch_drain_all_drains_backlog_across_windows(monkeypatch, capsys):
+    """AC1: one ``batch --drain-all`` run drains a backlog larger than the
+    per-window ceiling, in windows, re-priming between them without repeats."""
+    rows = [
+        _in_review_row(f"SA-W{i}", created_at=f"2026-08-{i + 1:02d}T00:00:00Z")
+        for i in range(7)
+    ]
+    runner = _backlog_runner(rows, {})
+    calls = []
+
+    def _fake_cmd_issue(item_id, **kwargs):
+        calls.append(item_id)
+        return 0
+
+    monkeypatch.setattr(audit_runner, "cmd_issue", _fake_cmd_issue)
+
+    rc = audit_runner.cmd_batch(max_items=3, timeout=60, runner=runner,
+                                drain_all=True, json_mode=True)
+
+    assert rc == 0
+    assert len(calls) == 7
+    assert len(set(calls)) == 7  # no duplicate re-enqueue loop
+    assert len(audit_runner._open_batch_queue()) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["batch"]["windows"] == 3
+    assert payload["batch"]["total_items_processed"] == 7
+    assert payload["batch"]["drain_all"] is True
+
+
+def test_cmd_batch_single_window_by_default(monkeypatch):
+    """The default stays one window (no surprise long run)."""
+    rows = [
+        _in_review_row(f"SA-W{i}", created_at=f"2026-08-{i + 1:02d}T00:00:00Z")
+        for i in range(7)
+    ]
+    runner = _backlog_runner(rows, {})
+    calls = []
+    monkeypatch.setattr(
+        audit_runner, "cmd_issue",
+        lambda item_id, **kw: calls.append(item_id) or 0)
+
+    assert audit_runner.cmd_batch(max_items=3, timeout=60,
+                                  runner=runner) == 0
+    assert len(calls) == 3
+    # Remaining backlog stays queued for the next window (resumable).
+    assert len(audit_runner._open_batch_queue()) == 4
+
+
+def test_batch_drain_all_env_opt_in(monkeypatch):
+    """``AUDIT_BATCH_DRAIN_ALL`` opts in; the CLI flag overrides it."""
+    assert audit_runner._resolve_batch_drain_all() is False
+    for truthy in ("1", "true", "yes", "on", " TRUE "):
+        monkeypatch.setenv(audit_runner.AUDIT_BATCH_DRAIN_ALL_ENV, truthy)
+        assert audit_runner._resolve_batch_drain_all() is True
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_DRAIN_ALL_ENV, "0")
+    assert audit_runner._resolve_batch_drain_all() is False
+    monkeypatch.setenv(audit_runner.AUDIT_BATCH_DRAIN_ALL_ENV, "1")
+    assert audit_runner._resolve_batch_drain_all(False) is False
+
+
+def test_drain_all_flag_wired_in_parser():
+    """The ``batch`` subcommand exposes ``--drain-all``."""
+    args = audit_runner.build_parser().parse_args(["batch", "--drain-all"])
+    assert args.drain_all is True
+    assert audit_runner.build_parser().parse_args(["batch"]).drain_all is None
+
+
+def test_interrupted_drain_keeps_queue_consistent_and_resumable(monkeypatch):
+    """AC3: a mid-drain interrupt leaves the remaining entries queued and the
+    next run resumes from them without losing the interrupted item."""
+    rows = [
+        _in_review_row(f"SA-R{i}", created_at=f"2026-08-{i + 1:02d}T00:00:00Z")
+        for i in range(4)
+    ]
+    runner = _backlog_runner(rows, {})
+    seen = []
+
+    def _interrupting_cmd_issue(item_id, **kwargs):
+        seen.append(item_id)
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+        return 0
+
+    monkeypatch.setattr(audit_runner, "cmd_issue", _interrupting_cmd_issue)
+
+    rc = audit_runner.cmd_batch(max_items=5, timeout=60, runner=runner,
+                                drain_all=True)
+
+    assert rc == 130
+    # The interrupted entry (SA-R1) went back on the queue next to the two
+    # untouched ones; nothing was left inconsistent.
+    assert len(audit_runner._open_batch_queue()) == 3
+
+    resumed = []
+    monkeypatch.setattr(
+        audit_runner, "cmd_issue",
+        lambda item_id, **kw: resumed.append(item_id) or 0)
+    assert audit_runner.cmd_batch(max_items=5, timeout=60,
+                                  runner=runner, drain_all=True) == 0
+    # The interrupted item (SA-R1, re-queued on interrupt) is drained by the
+    # next run — nothing is lost.
+    assert "SA-R1" in resumed
+    assert set(resumed) | set(seen[:-1]) >= {"SA-R0", "SA-R1", "SA-R2", "SA-R3"}
+    assert len(audit_runner._open_batch_queue()) == 0

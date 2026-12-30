@@ -1318,7 +1318,62 @@ never triggers a drain by itself.
   when it is below the depth threshold: candidates are ordered by queue
   priority (critical > high > medium > low) then by `createdAt`
   (oldest first = FIFO within tier), capped at N. Re-priming is
-  idempotent (duplicate ids are not re-written).
+  idempotent (duplicate ids are not re-written). Priming selects only
+  items that need an audit — see *Backlog larger than queue capacity and
+  pending-only priming* below.
+
+### Backlog larger than queue capacity and pending-only priming (SA-0MY1K59PU0041Y9U)
+
+Two failures in the 2026-12-22 release session drove this gate: priming a
+51-item backlog crashed the drain (`in_review` > queue capacity) and a
+re-launched `batch` kept re-enqueueing the oldest 26 items that already had
+a fresh passing audit, so the 26 actually missing an audit were never
+reached.
+
+- **Backlog-sized capacity (AC1).** The shared `PriorityQueue` default
+  capacity (50) is a dispatch cap, not an audit-backlog cap. Priming now
+  opens the queue with capacity `max(AUDIT_BATCH_QUEUE_MAX_DEPTH (default
+  500), already-queued + about-to-be-enqueued)` via `_open_batch_queue`, and
+  enqueues fail-fast (`timeout=0`) with a warning naming any entry left
+  unqueued. A backlog of any size therefore primes instead of blocking for
+  the whole drain budget and raising `TimeoutError`. Priming also reports
+  its progress on stderr (`Audit batch prime: candidates=… scanned=…
+  selected=… enqueued=… not_enqueued=… queue_depth=… queue_capacity=…
+  scan_limited=… missing=… stale=… transient=… failing=… fresh=…`).
+- **Pending-only selection (AC2).** Each candidate is classified with the
+  runner's OWN freshness contract — `_check_audit_freshness`, passed the
+  `wl list` row as `work_item` so no extra `wl show` is issued — never a
+  second freshness implementation. `fresh` (fresh AND `Ready to close:
+  yes`) is the only classification excluded from priming; `missing` (no
+  usable stored audit), `stale` (stored audit the gate rejects) and
+  `transient` (the gate itself failed — fail open) are selected first,
+  and `failing` (fresh but non-passing: the work needs attention, not a
+  re-audit) is selected last so it can never crowd out real pending work.
+  `--force` disables the freshness filter (`pending_only=False`), because a
+  forced drain asks for re-audits regardless. The missing-vs-stale label is
+  a reporting/ordering hint read from the `wl list` row's own
+  `auditedAt`/`auditResult`; it never decides selection. Candidates are
+  re-sorted into need order and then priority + oldest-first, so selection
+  and drain order agree (AC2).
+- **Bounded scan.** The freshness scan stops after
+  `AUDIT_BATCH_PRIME_SCAN_LIMIT` (default 250) candidates and reports
+  `scan_limited=true`, so priming a very large backlog stays bounded in
+  wall-clock time.
+- **Continuing drain (`--drain-all`, `AUDIT_BATCH_DRAIN_ALL`).** Off by
+  default (one window per `batch` run, unchanged). With the flag the
+  subcommand repeats windows, re-priming between them and excluding ids
+  already drained in this run, until the queue falls below the drain
+  threshold, a window processes nothing new (a failed audit is never
+  re-enqueued forever), or the total `AUDIT_BATCH_TIMEOUT` budget elapses —
+  one background run drains a large backlog. The JSON summary then carries
+  `windows`, `total_items_processed`, `all_items_included`,
+  `window_metrics` and the priming summary.
+- **Consistency and resumability (AC3).** Queue writes stay the shared
+  queue's atomic file operations. A `KeyboardInterrupt` mid-drain exits
+  130 after reporting how many entries are still queued; the not-yet-drained
+  entries stay queued, and an item dequeued but not completed is put back
+  on the queue at the point of interruption, so the next run resumes with
+  it.
 
 ### Drain loop
 
@@ -1358,9 +1413,13 @@ skip. The unscoped `batch` drain is unchanged.
 | Wall-clock budget | `AUDIT_BATCH_TIMEOUT` (seconds) | 1800 (30 min) |
 | Activation depth | `AUDIT_BATCH_MIN_QUEUE_DEPTH` | 2 |
 | Explicit-drain hard disable | `AUDIT_BATCH_DRAIN=0` | enabled (never auto-on) |
+| Batch-queue capacity floor | `AUDIT_BATCH_QUEUE_MAX_DEPTH` | 500 |
+| Candidates inspected per priming scan | `AUDIT_BATCH_PRIME_SCAN_LIMIT` | 250 |
+| Continuous draining | `AUDIT_BATCH_DRAIN_ALL` | off |
 
-CLI: `audit_runner.py batch [--max-items N] [--timeout S]` (standalone
-cross-project window; `--json` emits a machine-readable summary), and
+CLI: `audit_runner.py batch [--max-items N] [--timeout S] [--drain-all]`
+(standalone cross-project window; `--json` emits a machine-readable
+summary), and
 `audit_runner.py issue <id> [--batch-drain | --no-batch-drain]`
 (`issue` is single-item by default; `--batch-drain` opts in for that run and
 is scoped to the audited item's owning project).

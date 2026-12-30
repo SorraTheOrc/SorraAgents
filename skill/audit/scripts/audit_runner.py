@@ -415,6 +415,77 @@ drain request). This is ONLY an opt-out for an already-requested drain
 enable an implicit drain (SA-0MWY4MA1G0079P5S).
 """
 
+#: Batch-queue capacity override (SA-0MY1K59PU0041Y9U AC1).
+AUDIT_BATCH_QUEUE_DEPTH_ENV = "AUDIT_BATCH_QUEUE_MAX_DEPTH"
+"""Environment variable for the batch queue's capacity floor.
+
+The shared :class:`PriorityQueue` default capacity (50) is a *dispatch*
+cap, not an audit-backlog cap: priming a 51-item ``in_review`` backlog
+into it raised ``TimeoutError`` after the whole drain budget had elapsed
+(the crash reported from the 2026-12-22 release session). Priming now
+opens the queue with a capacity that covers the backlog it selected
+(:func:`_open_batch_queue`), floored at this value. Invalid values are
+ignored with a warning.
+"""
+AUDIT_BATCH_QUEUE_DEPTH_DEFAULT = 500
+"""Default batch-queue capacity floor (SA-0MY1K59PU0041Y9U AC1).
+
+Comfortably above any realistic ``in_review`` audit backlog while staying
+a bounded, crash-safe queue size. Priming raises the capacity further when
+the selected backlog is larger still, so a huge backlog can never hit the
+fixed cap.
+"""
+
+#: Bound on how much of the backlog one priming pass inspects.
+AUDIT_BATCH_PRIME_SCAN_LIMIT_ENV = "AUDIT_BATCH_PRIME_SCAN_LIMIT"
+"""Environment variable capping the per-priming freshness scan.
+
+Selecting pending items consults the runner's own freshness contract once
+per candidate (SA-0MY1K59PU0041Y9U AC2), so an unbounded backlog would make
+priming unbounded in wall-clock time. The scan stops after this many
+candidates and reports ``scan_limited=true`` so the operator can see the
+backlog was only partly inspected. Invalid values fall back to the default.
+"""
+AUDIT_BATCH_PRIME_SCAN_LIMIT_DEFAULT = 250
+"""Default per-priming scan bound (SA-0MY1K59PU0041Y9U AC1/AC2)."""
+
+#: Continuous-drain opt-in.
+AUDIT_BATCH_DRAIN_ALL_ENV = "AUDIT_BATCH_DRAIN_ALL"
+"""Environment variable enabling continuous draining (``--drain-all``).
+
+Off by default: one ``batch`` window audits at most
+``AUDIT_BATCH_MAX_ITEMS`` items. With ``--drain-all`` the subcommand keeps
+running windows — re-priming between them — until the backlog is drained,
+no window makes progress, or the ``AUDIT_BATCH_TIMEOUT`` budget elapses,
+so a large backlog drains in ONE background run (SA-0MY1K59PU0041Y9U
+Impact). Truthy values: ``1``/``true``/``yes``/``on``.
+"""
+
+#: Pending-audit need classifications (SA-0MY1K59PU0041Y9U AC2).
+BATCH_NEED_MISSING = "missing"
+"""No usable stored audit — a re-audit is the only way to get one."""
+BATCH_NEED_STALE = "stale"
+"""A stored audit exists but the freshness contract rejects it."""
+BATCH_NEED_TRANSIENT = "transient"
+"""The freshness check itself failed — treated as needing an audit."""
+BATCH_NEED_FAILING = "failing"
+"""Fresh, but NOT passing: the work needs attention, not a re-audit.
+
+Ranked last so every genuinely pending item is drained first, and never
+mistaken for fresh work.
+"""
+BATCH_NEED_FRESH = "fresh"
+"""Fresh AND passing — the only classification excluded from priming."""
+
+#: Drain order of the classifications above (lower = drained first).
+_BATCH_NEED_ORDER = {
+    BATCH_NEED_MISSING: 0,
+    BATCH_NEED_STALE: 1,
+    BATCH_NEED_TRANSIENT: 1,
+    BATCH_NEED_FAILING: 2,
+    BATCH_NEED_FRESH: 3,
+}
+
 _UNSCOPED = object()
 """Sentinel: ``_batch_drain_cycle`` was not given a project scope.
 
@@ -7332,6 +7403,80 @@ def _resolve_batch_timeout() -> float:
     return AUDIT_BATCH_TIMEOUT_DEFAULT
 
 
+def _resolve_batch_queue_depth() -> int:
+    """Resolve the batch-queue capacity floor (SA-0MY1K59PU0041Y9U AC1).
+
+    Precedence: ``AUDIT_BATCH_QUEUE_MAX_DEPTH`` env var >
+    ``AUDIT_BATCH_QUEUE_DEPTH_DEFAULT`` (500). Values below 1 are clamped to
+    1; an invalid value is ignored with a warning. Priming may raise the
+    effective capacity above this floor to cover the backlog it selected.
+    """
+    env_value = os.environ.get(AUDIT_BATCH_QUEUE_DEPTH_ENV)
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            print(
+                f"Warning: invalid {AUDIT_BATCH_QUEUE_DEPTH_ENV} value "
+                f"{env_value!r}; using default batch queue depth",
+                file=sys.stderr,
+            )
+    return AUDIT_BATCH_QUEUE_DEPTH_DEFAULT
+
+
+def _resolve_batch_prime_scan_limit() -> int:
+    """Resolve how much of the backlog one priming pass inspects (AC1/AC2).
+
+    Precedence: ``AUDIT_BATCH_PRIME_SCAN_LIMIT`` env var >
+    ``AUDIT_BATCH_PRIME_SCAN_LIMIT_DEFAULT`` (250). Values below 1 are
+    clamped to 1; invalid values fall back to the default with a warning.
+    """
+    env_value = os.environ.get(AUDIT_BATCH_PRIME_SCAN_LIMIT_ENV)
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            print(
+                f"Warning: invalid {AUDIT_BATCH_PRIME_SCAN_LIMIT_ENV} value "
+                f"{env_value!r}; using default batch prime scan limit",
+                file=sys.stderr,
+            )
+    return AUDIT_BATCH_PRIME_SCAN_LIMIT_DEFAULT
+
+
+def _resolve_batch_drain_all(cli_value: bool | None = None) -> bool:
+    """Resolve whether ``batch`` keeps draining until the backlog is clear.
+
+    Precedence: the caller/CLI value (``--drain-all``) > the
+    ``AUDIT_BATCH_DRAIN_ALL`` env var > off. Continuous draining is an
+    explicit opt-in so the default one-window behaviour is unchanged
+    (SA-0MY1K59PU0041Y9U).
+    """
+    if cli_value is not None:
+        return bool(cli_value)
+    return os.environ.get(AUDIT_BATCH_DRAIN_ALL_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _open_batch_queue(min_depth: int = 0) -> PriorityQueue:
+    """Open the batch queue with a capacity that cannot wedge a big backlog.
+
+    The shared queue's default capacity (50) is sized for dispatch, not for
+    an audit backlog: ``_enqueue_pending_audit_items`` used to block for the
+    whole drain budget on entry 51 and then raise ``TimeoutError``, crashing
+    the run (SA-0MY1K59PU0041Y9U AC1). Priming passes the number of entries
+    it is about to write as *min_depth*, so the capacity always covers the
+    selected backlog; every other caller (dequeue-only) uses the floor.
+
+    The returned queue never waits for a free slot: priming enqueues
+    fail-fast so a pathological backlog is reported instead of hanging.
+    """
+    depth = max(_resolve_batch_queue_depth(), int(min_depth or 0), 1)
+    return PriorityQueue(AUDIT_BATCH_QUEUE_NAME, max_depth=depth,
+                         timeout=_resolve_batch_timeout())
+
+
 def _batch_drain_should_run(depth: int) -> bool:
     """Decide whether an explicitly requested batch drain runs at this depth.
 
@@ -7389,10 +7534,233 @@ def _log_batch_metrics(metrics: dict) -> None:
     )
 
 
+def _log_batch_prime_metrics(summary: dict) -> None:
+    """Emit the batch-priming progress line to stderr (SA-0MY1K59PU0041Y9U AC1).
+
+    Reports how much of the backlog was inspected, what was selected, how
+    many already-fresh items were excluded and the resulting queue depth,
+    so an operator can see the drain making progress instead of watching the
+    same oldest items re-enqueue.
+    """
+    counts = summary.get("counts") or {}
+    counts_summary = " ".join(
+        f"{kind}={n}" for kind, n in sorted(counts.items())
+    )
+    print(
+        "Audit batch prime: "
+        f"candidates={summary.get('candidates', 0)} "
+        f"scanned={summary.get('scanned', 0)} "
+        f"selected={len(summary.get('selected') or [])} "
+        f"enqueued={summary.get('enqueued_count', 0)} "
+        f"not_enqueued={summary.get('not_enqueued', 0)} "
+        f"queue_depth={summary.get('queue_depth', 0)} "
+        f"queue_capacity={summary.get('queue_capacity', 0)} "
+        f"scan_limited={str(bool(summary.get('scan_limited'))).lower()} "
+        f"{counts_summary}".rstrip(),
+        file=sys.stderr,
+    )
+
+
+def _classify_pending_audit_need(runner: Runner, item: dict,
+                                 worklog_dir: str | None = None) -> str:
+    """Classify why an ``in_review`` item still needs to be drained (AC2).
+
+    The DECISION comes from the runner's own freshness contract —
+    :func:`_check_audit_freshness` — never from a second implementation of
+    it: a fresh report whose verdict passes is
+    :data:`BATCH_NEED_FRESH` (the only classification excluded from
+    priming), a fresh non-passing report is :data:`BATCH_NEED_FAILING` (the
+    work needs attention, not a re-audit), and anything the gate rejects is
+    pending.
+
+    The missing-vs-stale distinction is a REPORTING label only (it orders
+    pending items and feeds the progress line), read from the ``wl list``
+    row's own ``auditedAt``/``auditResult`` hint; a failed freshness check is
+    :data:`BATCH_NEED_TRANSIENT` and is still treated as pending (fail open).
+    """
+    item_id = (item or {}).get("id")
+    if not item_id:
+        return BATCH_NEED_TRANSIENT
+    try:
+        fresh_report = _check_audit_freshness(
+            runner, item_id, worklog_dir=worklog_dir, work_item=item,
+        )
+    except Exception:  # noqa: BLE001 — a failed check must not drop the item
+        return BATCH_NEED_TRANSIENT
+    if fresh_report is not None:
+        return (BATCH_NEED_FRESH
+                if _parse_ready_to_close(fresh_report) == "yes"
+                else BATCH_NEED_FAILING)
+    stored = bool((item or {}).get("auditedAt")) or (
+        (item or {}).get("auditResult") is not None
+    )
+    return BATCH_NEED_STALE if stored else BATCH_NEED_MISSING
+
+
+def _select_pending_audit_items(items: list,
+                                *,
+                                runner: Runner,
+                                worklog_dir: str | None = None,
+                                max_items: int | None = None,
+                                scan_limit: int | None = None,
+                                pending_only: bool = True,
+                                exclude_ids: frozenset | set | None = None
+                                ) -> dict:
+    """Pick the ``in_review`` items that actually need an audit (AC2).
+
+    Candidates are walked in queue order (critical > high > medium > low,
+    oldest first), each classified with :func:`_classify_pending_audit_need`
+    and collected in need order. Fresh-and-passing items are SKIPPED, so the
+    oldest 26 already-audited items can never starve the 26 that are missing
+    an audit — the 2026-12-22 re-enqueue loop. A ``--force`` drain
+    (``pending_only=False``) keeps every candidate, because an explicit force
+    asks for re-audits regardless of freshness.
+
+    The scan stops after *scan_limit* candidates (bounded wall-clock for a
+    huge backlog, reported as ``scan_limited``) or once *max_items* items are
+    selected. Items named in *exclude_ids* (already drained in this run) are
+    never selected, so continuous draining cannot loop.
+
+    Returns ``{candidates, scanned, selected, counts, scan_limited,
+    excluded}``.
+    """
+    scan_limit = (_resolve_batch_prime_scan_limit()
+                  if scan_limit is None else max(1, int(scan_limit)))
+    excluded = {str(i) for i in (exclude_ids or ())}
+    ranked = sorted(items or [], key=_batch_candidate_sort_key)
+    collected: list[tuple[int, dict]] = []
+    counts: dict[str, int] = {}
+    scanned = 0
+    scan_limited = False
+    for item in ranked:
+        if max_items is not None and len(collected) >= max_items:
+            break
+        if scanned >= scan_limit:
+            scan_limited = True
+            break
+        item_id = (item or {}).get("id")
+        if not item_id or str(item_id) in excluded:
+            continue
+        scanned += 1
+        need = _classify_pending_audit_need(
+            runner, item, worklog_dir=worklog_dir)
+        counts[need] = counts.get(need, 0) + 1
+        if need == BATCH_NEED_FRESH and pending_only:
+            continue
+        collected.append((_BATCH_NEED_ORDER.get(need, 1), item))
+    # Need order first (missing/stale/transient before fresh-but-failing),
+    # then queue order (priority, oldest first) within each need band.
+    collected.sort(key=lambda pair: (
+        pair[0],) + _batch_candidate_sort_key(pair[1]))
+    selected = [item for _, item in collected]
+    return {
+        "candidates": len(ranked),
+        "scanned": scanned,
+        "selected": selected,
+        "counts": counts,
+        "scan_limited": scan_limited,
+        "excluded": len(excluded),
+    }
+
+
+def _batch_candidate_sort_key(item: dict):
+    """Queue order of a candidate: priority tier, then oldest first.
+
+    Single source of truth for candidate ordering, shared by the selection
+    and (legacy) priming paths so both agree (SA-0MTG5TP5Z008QBL5 AC2).
+    """
+    raw = ((item or {}).get("priority") or "").strip().lower()
+    prio = _PRIORITY_VALUE.get(raw, Priority.MEDIUM)
+    created = (item or {}).get("createdAt") or ""
+    return (prio, created)
+
+
+def _prime_batch_queue(max_items: int | None = None,
+                       runner: Runner | None = None,
+                       worklog_dir: str | None = None,
+                       pending_only: bool = True,
+                       scan_limit: int | None = None,
+                       exclude_ids: frozenset | set | None = None) -> dict:
+    """Prime the batch queue with the in_review items that need an audit.
+
+    Backlog-sized capacity (AC1) + pending-only selection (AC2). Returns the
+    full priming summary; :func:`_enqueue_pending_audit_items` is the
+    ids-only facade over it.
+    """
+    runner = runner if runner is not None else _default_runner
+    try:
+        data = _run_wl(runner, ["wl", "list", "--stage", "in_review", "--json"],
+                       worklog_dir=worklog_dir)
+    except Exception as exc:  # noqa: BLE001 — best-effort priming
+        print(f"Warning: could not discover pending in_review items: {exc}",
+              file=sys.stderr)
+        return {
+            "candidates": 0, "scanned": 0, "selected": [], "counts": {},
+            "scan_limited": False, "excluded": 0, "enqueued": [],
+            "enqueued_count": 0, "not_enqueued": 0, "queue_depth": 0,
+            "queue_capacity": 0, "error": str(exc),
+        }
+    items = data.get("workItems", data) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        items = []
+
+    selection = _select_pending_audit_items(
+        items, runner=runner, worklog_dir=worklog_dir, max_items=max_items,
+        scan_limit=scan_limit, pending_only=pending_only,
+        exclude_ids=exclude_ids,
+    )
+    candidates = selection["selected"]
+
+    # AC1: the capacity covers everything already queued plus what this pass
+    # is about to write, so a backlog larger than the shared 50-entry default
+    # can never hit the fixed cap.
+    queue = _open_batch_queue(min_depth=len(_open_batch_queue()) + len(candidates))
+    enqueued: list[str] = []
+    not_enqueued = 0
+    for item in candidates:
+        item_id = item.get("id")
+        if not item_id:
+            continue
+        raw = (item.get("priority") or "").strip().lower()
+        prio = _PRIORITY_VALUE.get(raw, Priority.MEDIUM)
+        # AC1 (LP-0MW96A9GW009KVF7): stamp the owning project root so a
+        # cross-project drain routes this item against ITS worklog.
+        project_root = _discovered_project_root(item_id, worklog_dir=worklog_dir)
+        try:
+            queue.enqueue(item_id, prio, timeout=0,
+                          project_root=project_root)
+        except TimeoutError as exc:
+            # Never block for the drain budget on a full queue: report it.
+            not_enqueued += 1
+            print(f"Warning: batch queue full, {item_id} left unqueued: {exc}",
+                  file=sys.stderr)
+            continue
+        enqueued.append(item_id)
+
+    summary = dict(selection)
+    summary.update({
+        "enqueued": enqueued,
+        "enqueued_count": len(enqueued),
+        "not_enqueued": not_enqueued,
+        "queue_depth": len(queue),
+        "queue_capacity": queue.max_depth,
+    })
+    return summary
+
+
 def _enqueue_pending_audit_items(max_items: int | None = None,
                                  runner: Runner | None = None,
-                                 worklog_dir: str | None = None) -> list[str]:
-    """Prime the batch queue with the oldest, highest-priority in_review items.
+                                 worklog_dir: str | None = None,
+                                 pending_only: bool = True,
+                                 scan_limit: int | None = None,
+                                 exclude_ids: frozenset | set | None = None
+                                 ) -> list[str]:
+    """Prime the batch queue with the in_review items that need an audit.
+
+    Ids-only facade over :func:`_prime_batch_queue` (AC1/AC2 of
+    SA-0MY1K59PU0041Y9U): backlog-sized queue capacity, fresh-and-passing
+    items excluded from selection, and pending items drained before fresh
+    non-passing ones.
 
     Queries ``wl list --stage in_review --json`` (the canonical pending-audit
     source per the audit skill), orders candidates by queue priority
@@ -7415,44 +7783,13 @@ def _enqueue_pending_audit_items(max_items: int | None = None,
     failure printed to stderr — the caller degrades to draining whatever is
     already queued (SA-0MTG5TP5Z008QBL5 AC1).
     """
-    runner = runner if runner is not None else _default_runner
-    try:
-        data = _run_wl(runner, ["wl", "list", "--stage", "in_review", "--json"],
-                       worklog_dir=worklog_dir)
-    except Exception as exc:  # noqa: BLE001 — best-effort priming
-        print(f"Warning: could not discover pending in_review items: {exc}",
-              file=sys.stderr)
-        return []
-    items = data.get("workItems", data) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
-    max_items = _resolve_batch_max_items() if max_items is None else max_items
-
-    def _sort_key(item: dict):
-        raw = ((item or {}).get("priority") or "").strip().lower()
-        prio = _PRIORITY_VALUE.get(raw, Priority.MEDIUM)
-        created = (item or {}).get("createdAt") or ""
-        return (prio, created)
-
-    candidates = sorted(items, key=_sort_key)[:max_items]
-    queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
-    enqueued: list[str] = []
-    for item in candidates:
-        item_id = (item or {}).get("id")
-        if not item_id:
-            continue
-        raw = ((item or {}).get("priority") or "").strip().lower()
-        prio = _PRIORITY_VALUE.get(raw, Priority.MEDIUM)
-        # AC1: stamp the owning project root so a cross-project drain routes
-        # this item against ITS worklog (AC3), not the drainer's default. The
-        # root is the parent of the worklog dir the item was discovered from
-        # (explicit override, else the same prefix-to-sibling resolution a
-        # drain would use).
-        project_root = _discovered_project_root(item_id, worklog_dir=worklog_dir)
-        queue.enqueue(item_id, prio, timeout=_resolve_batch_timeout(),
-                      project_root=project_root)
-        enqueued.append(item_id)
-    return enqueued
+    summary = _prime_batch_queue(
+        max_items=max_items, runner=runner, worklog_dir=worklog_dir,
+        pending_only=pending_only, scan_limit=scan_limit,
+        exclude_ids=exclude_ids,
+    )
+    _log_batch_prime_metrics(summary)
+    return list(summary.get("enqueued") or [])
 
 
 def _discovered_project_root(item_id: str,
@@ -7547,7 +7884,7 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
     """
     max_items = _resolve_batch_max_items() if max_items is None else max_items
     timeout = _resolve_batch_timeout() if timeout is None else timeout
-    queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
+    queue = _open_batch_queue()
     batch_start = time.time()
     batch_start_ts = time.strftime(_AUDIT_TS_FORMAT, time.localtime(batch_start))
     items_processed = 0
@@ -7594,6 +7931,20 @@ def _batch_drain_cycle(audit_one: Callable[[str, int, str | None], int],
                 f"Warning: batch item {item_id} audit failed: {exc}",
                 file=sys.stderr,
             )
+        except BaseException:
+            # AC3 (SA-0MY1K59PU0041Y9U): a dequeued item that did not finish
+            # (KeyboardInterrupt / SystemExit) goes back on the queue so the
+            # queue stays consistent and the next run resumes with it.
+            try:
+                queue.enqueue(item_id, entry.priority, timeout=0,
+                              project_root=project_root)
+            except TimeoutError:
+                print(
+                    f"Warning: could not re-queue interrupted item "
+                    f"{item_id}",
+                    file=sys.stderr,
+                )
+            raise
         items_processed += 1
 
     remaining_entries = queue._list_entries()
@@ -22862,7 +23213,7 @@ def _maybe_run_batch_drain(ctx: _AuditContext) -> dict | None:
     Returns the batch metrics dict (or ``None`` when the queue is below the
     drain threshold) so a caller/test can observe the skip counts.
     """
-    queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
+    queue = _open_batch_queue()
     if not _batch_drain_should_run(len(queue)):
         return None
     owning_root = _resolve_owning_project_root(
@@ -23133,33 +23484,57 @@ def cmd_batch(max_items: int | None = None,
               worklog_dir: str | None = None,
               max_citations_per_ac: int | None = None,
               green_run: str | None = None,
-              strict: bool | None = None) -> int:
-    """Batch drain: audit up to N queued in_review items per window.
+              strict: bool | None = None,
+              drain_all: bool | None = None) -> int:
+    """Batch drain: audit queued in_review items that still need an audit.
 
-    The standalone batch entry point (SA-0MTG5TP5Z008QBL5): primes the
-    batch queue from the pending ``in_review`` backlog when it is empty
-    (oldest-first, critical-before-high, ..., ``AUDIT_BATCH_MAX_ITEMS``
-    cap), then drains it — each item audited via the full ``cmd_issue``
-    pipeline in priority + FIFO order, the concurrency slot released
-    between items, within the ``AUDIT_BATCH_TIMEOUT`` wall-clock budget.
-    Emits the AC5 batch-metrics line and (in ``json_mode``) a JSON
+    The standalone batch entry point (SA-0MTG5TP5Z008QBL5, fixed for large
+    backlogs by SA-0MY1K59PU0041Y9U): primes the batch queue from the pending
+    ``in_review`` backlog when it is below the drain threshold, selecting
+    ONLY items the runner's own freshness contract does not consider a
+    current passing audit (missing / stale / transient first, fresh-but-
+    failing last) — so the oldest already-audited items can never crowd out
+    the ones actually missing an audit (AC2). The queue is opened with a
+    capacity that covers the selected backlog, so a backlog larger than the
+    shared 50-entry default never crashes priming (AC1).
+
+    Each selected item is then audited via the full ``cmd_issue`` pipeline in
+    priority + FIFO order, the concurrency slot released between items,
+    within the ``AUDIT_BATCH_TIMEOUT`` wall-clock budget. Emits the AC5
+    batch-metrics line, a priming progress line and (in ``json_mode``) a JSON
     summary of the window.
 
-    Returns 0 when the window drained (even if individual items reported
+    With ``--drain-all`` (or ``AUDIT_BATCH_DRAIN_ALL=1``) windows repeat —
+    re-priming between them — until the backlog is drained, no window makes
+    progress, or the total ``AUDIT_BATCH_TIMEOUT`` budget elapses, so a large
+    backlog drains in ONE background run. Already-drained ids are excluded
+    from re-priming, so a failed audit cannot loop. An interrupted drain
+    leaves the remaining entries queued and returns any item dequeued but not
+    completed to the queue, so the queue stays consistent and resumable
+    (AC3).
+
+    Returns 0 when the drain completed (even if individual items reported
     unmet verdicts — those are per-item audit outcomes, not batch
-    failures), 1 when the drain itself failed to start.
+    failures), 1 when the drain itself failed to start, 130 when interrupted.
     """
     runner = runner if runner is not None else _default_runner
     max_items = _resolve_batch_max_items() if max_items is None else max_items
     timeout = _resolve_batch_timeout() if timeout is None else timeout
+    drain_all = _resolve_batch_drain_all(drain_all)
+    deadline = time.time() + timeout if drain_all else None
 
     # Prime the batch queue when empty/under threshold so a bare
     # ``audit_runner.py batch`` invocation drains the backlog instead of
-    # relying on an external producer having enqueued items.
-    queue = PriorityQueue(AUDIT_BATCH_QUEUE_NAME)
+    # relying on an external producer having enqueued items. ``--force``
+    # asks for re-audits regardless of freshness, so it keeps fresh items.
+    queue = _open_batch_queue()
+    primed: dict | None = None
     if not _batch_drain_should_run(len(queue)):
-        _enqueue_pending_audit_items(max_items, runner=runner,
-                                     worklog_dir=worklog_dir)
+        prime = _prime_batch_queue(None, runner=runner,
+                                   worklog_dir=worklog_dir,
+                                   pending_only=not force)
+        _log_batch_prime_metrics(prime)
+        primed = prime
         if not _batch_drain_should_run(len(queue)):
             # Zero-item window: still emit the AC5 metrics line so stderr
             # parsers see a uniform per-window record.
@@ -23182,6 +23557,9 @@ def cmd_batch(max_items: int | None = None,
                         "items_processed": 0,
                         "queue_remaining": 0,
                         "items_included": [],
+                        "windows": 0,
+                        "drain_all": drain_all,
+                        "primed": prime,
                         "note": "no pending in_review items to audit",
                     }
                 }, indent=2))
@@ -23219,27 +23597,91 @@ def cmd_batch(max_items: int | None = None,
             batch_drain=False,
         )
 
+    windows: list[dict] = []
+    processed_ids: set[str] = set()
     try:
-        metrics = _batch_drain_cycle(
-            audit_one=_audit_one,
-            max_items=max_items,
-            timeout=timeout,
-            worklog_dir=worklog_dir,
+        while True:
+            window_timeout = (
+                max(0.0, deadline - time.time()) if deadline is not None
+                else timeout
+            )
+            if deadline is not None and window_timeout <= 0:
+                break
+            try:
+                metrics = _batch_drain_cycle(
+                    audit_one=_audit_one,
+                    max_items=max_items,
+                    timeout=window_timeout,
+                    worklog_dir=worklog_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 -- drain must fail gracefully
+                if json_mode:
+                    print(json.dumps({"error": str(exc)}, indent=2))
+                else:
+                    print(f"Error: batch drain failed: {exc}", file=sys.stderr)
+                return 1
+            windows.append(metrics)
+            new_ids = [i for i in metrics["items_included"]
+                       if i not in processed_ids]
+            processed_ids.update(metrics["items_included"])
+            if not drain_all:
+                break
+            # One-window progress stop: no work done, or every drained id was
+            # already handled in an earlier window (a failed audit must not
+            # be re-enqueued forever).
+            if metrics["items_processed"] == 0 or not new_ids:
+                break
+            if deadline is not None and time.time() >= deadline:
+                break
+            # Replenish: top the queue up with the remaining pending backlog.
+            primed = _prime_batch_queue(None, runner=runner,
+                                        worklog_dir=worklog_dir,
+                                        pending_only=not force,
+                                        exclude_ids=processed_ids)
+            _log_batch_prime_metrics(primed)
+            # `--drain-all` drains to empty, so the activation threshold
+            # (AUDIT_BATCH_MIN_QUEUE_DEPTH) must not strand the last item.
+            queued_ids = {e.item_id
+                          for e in _open_batch_queue()._list_entries()}
+            if not (queued_ids - processed_ids):
+                break
+    except KeyboardInterrupt:
+        # AC3: an interrupted drain keeps its queue state — the not-yet-
+        # drained entries stay queued and the next run resumes from them.
+        remaining = len(_open_batch_queue())
+        print(
+            f"Batch drain interrupted: {len(windows)} window(s) completed, "
+            f"{remaining} item(s) still queued — re-run to resume.",
+            file=sys.stderr,
         )
-    except Exception as exc:  # noqa: BLE001 -- drain must fail gracefully
-        if json_mode:
-            print(json.dumps({"error": str(exc)}, indent=2))
-        else:
-            print(f"Error: batch drain failed: {exc}", file=sys.stderr)
-        return 1
+        return 130
+
+    metrics = windows[-1] if windows else {
+        "items_processed": 0, "queue_remaining": 0, "items_included": [],
+        "skipped_foreign": 0, "skipped_unattributed": 0,
+    }
+    aggregate = dict(metrics)
+    aggregate["windows"] = len(windows)
+    aggregate["drain_all"] = drain_all
+    aggregate["total_items_processed"] = sum(
+        w.get("items_processed", 0) for w in windows)
+    aggregate["all_items_included"] = [
+        i for w in windows for i in w.get("items_included", [])]
+    if len(windows) > 1:
+        aggregate["window_metrics"] = windows
+    if primed is not None:
+        aggregate["primed"] = primed
 
     if json_mode:
-        print(json.dumps({"batch": metrics}, indent=2))
+        print(json.dumps({"batch": aggregate}, indent=2))
     else:
         print(
-            f"Batch drain complete: processed={metrics['items_processed']} "
-            f"remaining={metrics['queue_remaining']} "
-            f"items={metrics['items_included']}"
+            f"Batch drain complete: processed={aggregate['items_processed']} "
+            f"remaining={aggregate['queue_remaining']} "
+            f"items={aggregate['items_included']}"
+            + (f" windows={len(windows)}"
+               f" total_processed={aggregate['total_items_processed']}"
+               if len(windows) > 1 else "")
         )
     return 0
 
@@ -23504,8 +23946,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--timeout", type=float, default=None,
                          help=(
                              "Wall-clock budget in seconds for one batch window "
+                             "(or for the whole run with --drain-all) "
                              f"(default: {AUDIT_BATCH_TIMEOUT_ENV} env or "
                              f"{AUDIT_BATCH_TIMEOUT_DEFAULT}s)"
+                         ))
+    p_batch.add_argument("--drain-all", dest="drain_all",
+                         action="store_true", default=None,
+                         help=(
+                             "Keep draining windows (re-priming pending in_review "
+                             "items between them) until the backlog is clear, no "
+                             "window makes progress, or the --timeout budget "
+                             "elapses — one background run for a large backlog "
+                             f"(env: {AUDIT_BATCH_DRAIN_ALL_ENV}; default off)"
                          ))
     p_batch.add_argument("--do-not-persist", action="store_true",
                          help=(
@@ -23710,7 +24162,8 @@ def main(argv: list[str] | None = None) -> int:
                                 args.max_citations_per_ac
                             ),
                             green_run=args.green_run,
-                            strict=getattr(args, "strict", None))
+                            strict=getattr(args, "strict", None),
+                            drain_all=getattr(args, "drain_all", None))
             print(_root_timer.render(), file=sys.stderr)
         return _rc
     elif args.command == "project":
