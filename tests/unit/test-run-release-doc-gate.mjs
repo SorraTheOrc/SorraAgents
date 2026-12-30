@@ -180,7 +180,8 @@ export async function runDocGate(options = {}) {
   const root = options.projectRoot || process.cwd();
   const markerPresent = existsSync(join(root, '.worklog', 'code-freeze.json'));
   const skipped = options.skipDocReview === true;
-  record('doc-gate marker=' + markerPresent + ' skip=' + skipped);
+  const dry = options.dryRun === true;
+  record('doc-gate marker=' + markerPresent + ' skip=' + skipped + ' dry=' + dry);
   if (skipped) {
     console.error('⚠️  --skip-doc-review: documentation gate bypassed (emergency-only escape).');
     return { ok: true, exitCode: 0, skipped: true, warning: 'documentation gate bypassed' };
@@ -190,16 +191,45 @@ export async function runDocGate(options = {}) {
       ok: false,
       exitCode: 15,
       hasBlockingItems: true,
-      message: 'Documentation gate failed: per-item documentation validation is not satisfied.',
+      dryRun: dry,
+      message: dry
+        ? 'Documentation gate (dry-run): blocking gaps would be authored.'
+        : 'Documentation gate failed: per-item documentation validation is not satisfied.',
       verdicts: [{
         id: 'SA-DOCGAP1',
         verdict: 'missing',
         blocking: true,
         reason: 'no documentation entry reachable from README.md',
       }],
+      ...(dry ? {
+        selfCheck: {
+          ok: true,
+          checks: [
+            { id: 'wl-create', ok: true, detail: 'ok' },
+            { id: 'author-json', ok: true, detail: 'ok' },
+            { id: 'commit-permissions', ok: true, detail: 'ok' },
+          ],
+        },
+      } : {}),
     };
   }
-  return { ok: true, exitCode: 0, hasBlockingItems: false, verdicts: [] };
+  return {
+    ok: true,
+    exitCode: 0,
+    hasBlockingItems: false,
+    verdicts: [],
+    ...(dry ? {
+      dryRun: true,
+      selfCheck: {
+        ok: true,
+        checks: [
+          { id: 'wl-create', ok: true, detail: 'ok' },
+          { id: 'author-json', ok: true, detail: 'ok' },
+          { id: 'commit-permissions', ok: true, detail: 'ok' },
+        ],
+      },
+    } : {}),
+  };
 }
 `;
 
@@ -640,6 +670,102 @@ describe('run-release: --skip-doc-review bypass scope', () => {
     assert.ok(
       events.some((e) => e.startsWith('merge')),
       'the merge should run under --skip-checks',
+    );
+  });
+});
+
+// ── Pre-release dry-run (SA-0MY1K5BQ50086T39) ────────────────────────────────
+
+describe('run-release: pre-release dry-run', () => {
+  test('passes dryRun to the doc gate and prints the ordered full-gate verdict report', () => {
+    const { res } = runReleaseWithDocGate({
+      cliArgs: ['--dry-run'],
+      docGateMode: 'pass',
+    });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /── Pre-release dry-run gate verdicts ──/);
+
+    const report = res.stdout.slice(res.stdout.indexOf('── Pre-release dry-run gate verdicts ──'));
+    const expectedOrder = [
+      'unmerged-branches',
+      'audit-readiness',
+      'critical-items',
+      'worklog-refs',
+      'producer-review',
+      'final-validation',
+      'documentation-gate',
+      'doc-gate-author-self-check',
+    ];
+    let cursor = -1;
+    for (const gate of expectedOrder) {
+      const index = report.indexOf(gate);
+      assert.ok(index > cursor, `expected "${gate}" after the previous gate in report:\n${report}`);
+      cursor = index;
+    }
+    assert.match(report, /\[PASS\] unmerged-branches/);
+    assert.match(report, /\[PASS\] documentation-gate/);
+    assert.match(report, /\[PASS\] doc-gate-author-self-check/);
+    assert.match(report, /Pre-release dry-run verdict: PASS/);
+  });
+
+  test('traverses every gate including the doc gate even when an earlier gate fails, then exits with the first failure code', () => {
+    const { res, eventLog, markerPath } = runReleaseWithDocGate({
+      cliArgs: ['--dry-run'],
+      docGateMode: 'pass',
+      gateFail: 'final',
+    });
+
+    assert.equal(res.status, 12, `expected final-validation exit 12, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const events = readEvents(eventLog);
+    assert.ok(
+      events.some((e) => e.includes('doc-gate marker=true skip=false dry=true')),
+      `the doc gate must still run in dry-run after an earlier gate fails:\n${events.join('\n')}`,
+    );
+    assert.ok(
+      !events.some((e) => e.startsWith('merge')),
+      'the merge must not run when a gate failed in dry-run',
+    );
+    const report = res.stdout.slice(res.stdout.indexOf('── Pre-release dry-run gate verdicts ──'));
+    assert.match(report, /\[FAIL\] final-validation \(exit 12\)/);
+    assert.match(report, /\[PASS\] documentation-gate/);
+    assert.match(report, /Pre-release dry-run verdict: FAIL — first failing gate "final-validation" \(exit 12\)/);
+    assert.equal(existsSync(markerPath), false, 'Code Freeze marker must be cleared on dry-run failure');
+  });
+
+  test('reports a doc-gate failure in dry-run without running the merge', () => {
+    const { res, eventLog } = runReleaseWithDocGate({
+      cliArgs: ['--dry-run'],
+      docGateMode: 'fail',
+    });
+
+    assert.equal(res.status, 15, `expected exit 15, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const events = readEvents(eventLog);
+    assert.ok(
+      events.some((e) => e.includes('doc-gate marker=true skip=false dry=true')),
+      'the doc gate must receive dryRun=true under --dry-run',
+    );
+    assert.ok(
+      !events.some((e) => e.startsWith('merge')),
+      'the merge must not run after a dry-run doc-gate failure',
+    );
+    const report = res.stdout.slice(res.stdout.indexOf('── Pre-release dry-run gate verdicts ──'));
+    assert.match(report, /SA-DOCGAP1: missing \(blocking\)/);
+    assert.match(report, /\[FAIL\] documentation-gate \(exit 15\)/);
+  });
+
+  test('normal (non-dry-run) run does not pass dryRun to the doc gate', () => {
+    const { res, eventLog } = runReleaseWithDocGate({ docGateMode: 'pass' });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const events = readEvents(eventLog);
+    assert.ok(
+      events.some((e) => e.includes('doc-gate marker=true skip=false dry=false')),
+      `expected dry=false in the normal run, got:\n${events.join('\n')}`,
+    );
+    assert.ok(
+      !res.stdout.includes('Pre-release dry-run gate verdicts'),
+      'no dry-run report should be printed on a normal release',
     );
   });
 });

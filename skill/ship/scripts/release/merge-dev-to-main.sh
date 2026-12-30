@@ -43,7 +43,8 @@ usage() {
 Usage: $0 [--dry-run] [--force] [--work-item-id <id>] [--bump patch|minor|major]
 
 Options:
-  --dry-run       Do not push or create/merge the PR; just show planned actions
+  --dry-run       Show planned actions without mutating the live checkout or
+                  branches (no fetch, branch, merge commit, tag, push or PR)
   --force         Merge the PR immediately without waiting for status checks
   --work-item-id  Worklog item id to record in logs (optional)
   --bump <type>   Version bump type: patch, minor, or major (default: patch).
@@ -157,18 +158,24 @@ if ! bash "$WORKLOG_REF_GATE" "$REPO_ROOT"; then  echo "Error: Dangerous worklog
   exit 1
 fi
 
-# Fetch latest
-git fetch origin --prune
-
-# Create a temporary release branch
+# Release branch name (dry-run never creates it)
 TIMESTAMP=$(date -u +%Y%m%d%H%M%S)
 BRANCH="release/dev-to-main-$TIMESTAMP"
 
-# Create the branch from main (ensure we have latest main)
-git fetch origin main:refs/remotes/origin/main || true
+if [[ "$DRY_RUN" == "true" ]]; then
+  # A dry run must not mutate the live checkout or branches: no fetch/prune
+  # (remote-tracking refs), no branch creation and no checkout.
+  echo "Dry-run: skipping fetch, release-branch creation and checkout (live checkout and branches left untouched)."
+else
+  # Fetch latest
+  git fetch origin --prune
 
-# Checkout a new branch from origin/main
-git checkout -b "$BRANCH" origin/main
+  # Create the branch from main (ensure we have latest main)
+  git fetch origin main:refs/remotes/origin/main || true
+
+  # Checkout a new branch from origin/main
+  git checkout -b "$BRANCH" origin/main
+fi
 
 # ── Version bump (only on actual release, not dry-run) ──────────────
 if [[ "$DRY_RUN" != "true" ]]; then
@@ -232,8 +239,10 @@ elif [[ "$DRY_RUN" == "true" ]]; then
   echo "Dry-run: CHANGELOG.md would be generated for v<version>"
 fi
 
-# Merge origin/dev into the release branch
-if git merge --no-ff origin/dev -m "Merge origin/dev into main (automated)"; then
+# Merge origin/dev into the release branch (dry-run never touches the checkout)
+if [[ "$DRY_RUN" == "true" ]]; then
+  echo "Dry-run: would merge origin/dev into $BRANCH (no merge commit created)"
+elif git merge --no-ff origin/dev -m "Merge origin/dev into main (automated)"; then
   echo "Created merge commit on $BRANCH"
 else
   # Auto-resolve CHANGELOG.md conflicts. The generated release section was
@@ -452,7 +461,7 @@ elif [[ "$DRY_RUN" == "true" ]]; then
 fi
 
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "Dry-run: created merge commit on branch $BRANCH. No push or PR will be created."
+  echo "Dry-run complete: no branch, merge commit, tag, push or PR was created; the live checkout and branches are untouched."
   exit 0
 fi
 

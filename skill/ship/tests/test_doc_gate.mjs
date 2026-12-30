@@ -1043,3 +1043,253 @@ describe('runDocGate default assessor with declared documentation', () => {
     assert.equal(verdict.verdict, 'documented');
   });
 });
+
+// ── Pre-release dry-run and author-path self-check (SA-0MY1K5BQ50086T39) ─────
+
+function okSelfCheck() {
+  return {
+    ok: true,
+    checks: [
+      { id: 'wl-create', ok: true, detail: 'wl create --title ok' },
+      { id: 'author-json', ok: true, detail: 'author JSON ok' },
+      { id: 'commit-permissions', ok: true, detail: 'commit permissions ok' },
+    ],
+  };
+}
+
+function makeRunGit(responses) {
+  return (args) => {
+    const key = args.join(' ');
+    const value = responses[key];
+    if (value instanceof Error) throw value;
+    return value !== undefined ? value : '';
+  };
+}
+
+const GOOD_GIT_RESPONSES = {
+  'rev-parse --is-inside-work-tree': 'true\n',
+  'rev-parse --abbrev-ref HEAD': 'dev\n',
+  'config user.name': 'Test Author\n',
+  'config user.email': 'author@example.com\n',
+  'push --dry-run origin HEAD:refs/heads/dev': '',
+};
+
+describe('runDocGate dry-run (pre-release, read-only)', () => {
+  it('assesses gaps without invoking the editing pass or mutating worklog/git', async () => {
+    const workspace = makeWorkspace();
+    let reviewCalls = 0;
+
+    const result = await workspace.runGate({
+      dryRun: true,
+      runSelfCheck: () => okSelfCheck(),
+      runDocReview: async () => {
+        reviewCalls += 1;
+        return { changed: true };
+      },
+    });
+
+    assert.equal(reviewCalls, 0, 'dry-run must never invoke the doc-review editing pass');
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 15);
+    assert.equal(result.dryRun, true);
+    assert.equal(result.wouldAuthor, true);
+    assert.equal(result.changed, false);
+    assert.equal(result.pushed, false);
+    assert.equal(result.verdicts[0].verdict, 'missing');
+    assert.match(result.message, /dry-run/i);
+    assert.match(result.message, /authoring pass/i);
+    assert.deepEqual(result.selfCheck, okSelfCheck());
+
+    // No live worklog, commit or push mutation was attempted.
+    assert.equal(workspace.createdItems.length, 0);
+    assert.equal(workspace.comments.length, 0);
+    assert.equal(workspace.updateCalls, 0);
+    assert.equal(workspace.gitCommits.length, 0);
+    assert.equal(workspace.pushes.length, 0);
+  });
+
+  it('passes clean documentation in dry-run and reports the author-path self-check', async () => {
+    const workspace = makeWorkspace();
+    writeFileSync(
+      join(workspace.dir, 'README.md'),
+      `# Project\n\n### ${HEADING}\n\nDocumented.\n`,
+    );
+
+    const result = await workspace.runGate({
+      dryRun: true,
+      runSelfCheck: () => okSelfCheck(),
+    });
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.dryRun, true);
+    assert.equal(result.wouldAuthor, false);
+    assert.equal(result.changed, false);
+    assert.equal(result.pushed, false);
+    assert.equal(result.commitHash, null);
+    assert.equal(result.workItemId, null);
+    assert.deepEqual(result.selfCheck, okSelfCheck());
+    assert.equal(workspace.createdItems.length, 0);
+    assert.equal(workspace.gitCommits.length, 0);
+    assert.equal(workspace.pushes.length, 0);
+  });
+
+  it('fails the dry-run gate when the author-path self-check fails even if docs are clean', async () => {
+    const workspace = makeWorkspace();
+    writeFileSync(
+      join(workspace.dir, 'README.md'),
+      `# Project\n\n### ${HEADING}\n\nDocumented.\n`,
+    );
+
+    const failedCheck = {
+      ok: false,
+      checks: [
+        { id: 'wl-create', ok: true, detail: 'ok' },
+        { id: 'author-json', ok: false, detail: 'author parser broke' },
+        { id: 'commit-permissions', ok: true, detail: 'ok' },
+      ],
+    };
+    const result = await workspace.runGate({
+      dryRun: true,
+      runSelfCheck: () => failedCheck,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 15);
+    assert.equal(result.dryRun, true);
+    assert.deepEqual(result.selfCheck, failedCheck);
+    assert.match(result.message, /self-check failed/i);
+    assert.match(result.message, /author-json: author parser broke/);
+  });
+});
+
+describe('runDocGateSelfCheck (pre-Code-Freeze author path)', () => {
+  const selfCheck = (...args) => api().runDocGateSelfCheck(...args);
+  const checkWlCreatePath = (...args) => api().checkWlCreatePath(...args);
+  const checkCommitPermissions = (...args) => api().checkCommitPermissions(...args);
+  const defaultAuthorPathCheck = (...args) => api().defaultAuthorPathCheck(...args);
+
+  it('passes when wl create, the author path and commit permissions all validate', () => {
+    const result = selfCheck({
+      runWlHelp: () => 'Options:\n  -t, --title <title>\n',
+      runAuthorCheck: () => ({ ok: true, detail: 'author ok' }),
+      runGit: makeRunGit(GOOD_GIT_RESPONSES),
+    });
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.checks.map((c) => c.id), ['wl-create', 'author-json', 'commit-permissions']);
+    assert.ok(result.checks.every((c) => c.ok));
+  });
+
+  it('fails wl-create when the title is positional or the CLI does not advertise --title', () => {
+    const positional = checkWlCreatePath({
+      buildCreateArgv: () => ['create', 'Release documentation review', '--json'],
+      runWlHelp: () => '-t, --title <title>',
+    });
+    assert.equal(positional.ok, false);
+    assert.match(positional.detail, /--title/);
+
+    const missingFlag = checkWlCreatePath({
+      runWlHelp: () => 'Usage: wl create [options]',
+    });
+    assert.equal(missingFlag.ok, false);
+    assert.match(missingFlag.detail, /does not advertise --title/);
+
+    const ok = checkWlCreatePath({
+      runWlHelp: () => '-t, --title <title>',
+    });
+    assert.equal(ok.ok, true, ok.detail);
+  });
+
+  it('default author-path probe accepts plain/fenced/prose author JSON and resolves model/timeout', () => {
+    const result = defaultAuthorPathCheck({ env: cleanEnv() });
+    assert.equal(result.ok, true, result.detail);
+    assert.match(result.detail, /plain\/fenced\/prose/);
+    assert.match(result.detail, /Local Proxy\/author/);
+    assert.match(result.detail, /timeout/);
+  });
+
+  it('commit permissions fail on a non-dev checkout, missing identity or refused push', () => {
+    const good = checkCommitPermissions({ runGit: makeRunGit(GOOD_GIT_RESPONSES) });
+    assert.equal(good.ok, true, good.detail);
+
+    const wrongBranch = checkCommitPermissions({
+      runGit: makeRunGit({ ...GOOD_GIT_RESPONSES, 'rev-parse --abbrev-ref HEAD': 'feature/wip\n' }),
+    });
+    assert.equal(wrongBranch.ok, false);
+    assert.match(wrongBranch.detail, /expected "dev"/);
+
+    const noIdentity = checkCommitPermissions({
+      runGit: makeRunGit({ ...GOOD_GIT_RESPONSES, 'config user.email': '' }),
+    });
+    assert.equal(noIdentity.ok, false);
+    assert.match(noIdentity.detail, /user\.email/);
+
+    const pushDenied = new Error('push rejected');
+    pushDenied.stderr = 'remote: permission denied';
+    const refused = checkCommitPermissions({
+      runGit: makeRunGit({
+        ...GOOD_GIT_RESPONSES,
+        'push --dry-run origin HEAD:refs/heads/dev': pushDenied,
+      }),
+    });
+    assert.equal(refused.ok, false);
+    assert.match(refused.detail, /push permission probe/);
+    assert.match(refused.detail, /permission denied/);
+  });
+
+  it('aggregates failures from every check without throwing', () => {
+    const result = selfCheck({
+      runWlHelp: () => 'Usage: wl create [options]',
+      runAuthorCheck: () => ({ ok: false, detail: 'author parser broke' }),
+      runGit: makeRunGit({ ...GOOD_GIT_RESPONSES, 'rev-parse --abbrev-ref HEAD': 'main\n' }),
+    });
+
+    assert.equal(result.ok, false);
+    const byId = Object.fromEntries(result.checks.map((c) => [c.id, c]));
+    assert.equal(byId['wl-create'].ok, false);
+    assert.equal(byId['author-json'].ok, false);
+    assert.match(byId['author-json'].detail, /parser broke/);
+    assert.equal(byId['commit-permissions'].ok, false);
+  });
+});
+
+describe('pre-release dry-run documentation contract', () => {
+  const shipSkillPath = join(__dirname, '..', 'SKILL.md');
+  const referencePath = join(__dirname, '..', '..', '..', 'docs', 'dev', 'ship-skill-reference.md');
+  const skillText = readFileSync(shipSkillPath, 'utf-8');
+  const referenceText = readFileSync(referencePath, 'utf-8');
+
+  it('SKILL.md documents the pre-release dry-run before the gating checks and records verdicts on a work item', () => {
+    const dryRunIndex = skillText.indexOf('## Pre-release dry-run check');
+    const gatingIndex = skillText.indexOf('## Gating');
+    assert.ok(dryRunIndex > 0, 'SKILL.md must document a pre-release dry-run section');
+    assert.ok(gatingIndex > dryRunIndex, 'the dry-run section must precede the gating checks');
+
+    const section = skillText.slice(dryRunIndex, skillText.indexOf('\n## ', dryRunIndex + 3));
+    assert.match(section, /run-release\.js --dry-run/);
+    assert.match(section, /full gate ordering/i);
+    assert.match(section, /documentation gate/i);
+    assert.match(section, /doc-gate author-path self-check/i);
+    assert.match(section, /non-mutating|untouched/i);
+    assert.match(section, /wl comment add/);
+    assert.match(section, /verdict/i);
+  });
+
+  it('the reference documents the dry-run ordering, non-mutation and author-path self-check', () => {
+    assert.match(referenceText, /### Pre-release dry-run and doc-gate author-path self-check/);
+    assert.match(referenceText, /renderDryRunReport/);
+    assert.match(referenceText, /runDocGateSelfCheck/);
+    assert.match(referenceText, /--self-check/);
+    assert.match(referenceText, /--dry-run/);
+  });
+
+  it('run-release usage describes --dry-run as read-only full-gate traversal', async () => {
+    const runReleasePath = join(__dirname, '..', 'scripts', 'run-release.js');
+    const { WRAPPER_USAGE } = await import(runReleasePath);
+    const dryRunLine = WRAPPER_USAGE.split('\n').find((line) => line.includes('--dry-run'));
+    assert.ok(dryRunLine, 'usage must document --dry-run');
+    assert.match(WRAPPER_USAGE, /Read-only pre-release dry-run/i);
+    assert.match(WRAPPER_USAGE, /leave the live worklog, checkout and branches untouched/i);
+  });
+});

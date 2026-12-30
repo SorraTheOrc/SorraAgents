@@ -197,7 +197,10 @@ export const WRAPPER_USAGE = [
   '',
   'Options:',
   '  -h, --help                  Show this help and exit',
-  '  --dry-run                   Run the merge script without post-release actions',
+  '  --dry-run                   Read-only pre-release dry-run: traverse every gate',
+  '                              in order (including the documentation gate and its',
+  '                              author-path self-check), print a verdict report and',
+  '                              leave the live worklog, checkout and branches untouched',
   '  --force                     Skip the PR status-check wait',
   '  --work-item-id <id>         Associate the release with a work item',
   '  --bump <patch|minor|major>  Semver part to increment (default: patch)',
@@ -2252,6 +2255,55 @@ export async function runRelease(cliArgs = []) {
   }
 }
 
+/**
+ * Render the ordered pre-release dry-run gate verdict report.
+ *
+ * @param {Array<{name: string, ok: boolean, skipped?: boolean, exitCode?: number,
+ *   detail?: string, verdicts?: Array<object>}>} [verdicts] - Gate verdicts in
+ *   evaluation order.
+ * @returns {string} Human-readable report.
+ */
+export function renderDryRunReport(verdicts = []) {
+  const lines = ['', '── Pre-release dry-run gate verdicts ──'];
+  (Array.isArray(verdicts) ? verdicts : []).forEach((verdict, index) => {
+    const status = verdict.skipped ? 'SKIP' : (verdict.ok ? 'PASS' : 'FAIL');
+    const exit = !verdict.skipped && !verdict.ok && verdict.exitCode
+      ? ` (exit ${verdict.exitCode})`
+      : '';
+    lines.push(`${index + 1}. [${status}] ${verdict.name}${exit}`);
+    const detail = String(verdict.detail || '').replace(/\s+/g, ' ').trim();
+    if (detail) lines.push(`   ${detail.slice(0, 400)}`);
+    for (const item of verdict.verdicts || []) {
+      if (!item || item.id === undefined) continue;
+      const blocking = item.blocking ? ' (blocking)' : '';
+      const reason = item.reason ? ` — ${item.reason}` : '';
+      lines.push(`   - ${item.id}: ${item.verdict}${blocking}${reason}`);
+    }
+  });
+  const firstFailure = (Array.isArray(verdicts) ? verdicts : [])
+    .find((verdict) => !verdict.skipped && !verdict.ok);
+  const skippedCount = (Array.isArray(verdicts) ? verdicts : [])
+    .filter((verdict) => verdict.skipped).length;
+  lines.push('');
+  if (firstFailure) {
+    lines.push(
+      `Pre-release dry-run verdict: FAIL — first failing gate "${firstFailure.name}" `
+      + `(exit ${firstFailure.exitCode ?? 1}).`,
+    );
+  } else if (skippedCount > 0) {
+    lines.push(
+      `Pre-release dry-run verdict: PASS — no failing gate (${skippedCount} gate(s) skipped); `
+      + 'the live worklog, main checkout and branches were not mutated.',
+    );
+  } else {
+    lines.push(
+      'Pre-release dry-run verdict: PASS — all gates passed; the live worklog, '
+      + 'main checkout and branches were not mutated.',
+    );
+  }
+  return lines.join('\n');
+}
+
 async function runReleaseImpl(cliArgs = [], projectRoot) {
   const args = [...cliArgs];
   const skipChecks = args.includes('--skip-checks');
@@ -2261,6 +2313,24 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   const skipAuditRemediation = args.includes('--skip-audit-remediation');
   const isDryRun = args.includes('--dry-run');
   const isForce = args.includes('--force');
+
+  // Pre-release dry-run verdicts (in gate-evaluation order). Under --dry-run
+  // every gate is evaluated (no short-circuit) and the ordered report is
+  // printed: a pre-release check surfaces every release-blocking defect at
+  // once, before Code Freeze, without mutating the worklog, checkout or
+  // branches.
+  const dryRunVerdicts = [];
+  const recordGateVerdict = (verdict) => {
+    if (!isDryRun) return;
+    dryRunVerdicts.push({
+      name: verdict.name,
+      ok: Boolean(verdict.ok),
+      skipped: Boolean(verdict.skipped),
+      exitCode: verdict.exitCode ?? 0,
+      detail: verdict.detail || '',
+      verdicts: verdict.verdicts || [],
+    });
+  };
 
   // Timing instrumentation (SA-0MT319YGQ002E801): every major step is
   // wrapped in a named Timer and the report is emitted on every exit path.
@@ -2354,23 +2424,42 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       );
       console.error(report.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(3);
+      recordGateVerdict({ name: 'unmerged-branches', ok: false, exitCode: 3, detail: report.message });
+      if (!isDryRun) return finish(3);
+    } else {
+      recordGateVerdict({ name: 'unmerged-branches', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'unmerged-branches', skipped: true });
   }
   stepTimers['Step 1: unmerged branch check'].stop();
 
   // ── Step 2: Check audit readiness (gating step) ────────────────────────
   startStep('Step 2: audit readiness check');
   if (!skipChecks) {
-    const auditReport = await checkAuditReadyToClose({ skipRemediation: skipAuditRemediation });
+    // Dry-run never mutates the live worklog: in-gate audit remediation is
+    // skipped so only the read-only audit assessment runs.
+    const auditReport = await checkAuditReadyToClose({
+      skipRemediation: skipAuditRemediation || isDryRun,
+    });
     if (auditReport.hasBlockingItems) {
       console.error(
         '⚠️  Audit gate check failed — some work items are not ready to close:\n',
       );
       console.error(auditReport.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(6);
+      recordGateVerdict({
+        name: 'audit-readiness',
+        ok: false,
+        exitCode: 6,
+        detail: auditReport.message,
+      });
+      if (!isDryRun) return finish(6);
+    } else {
+      recordGateVerdict({ name: 'audit-readiness', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'audit-readiness', skipped: true });
   }
   stepTimers['Step 2: audit readiness check'].stop();
 
@@ -2384,8 +2473,18 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       );
       console.error(criticalReport.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(7);
+      recordGateVerdict({
+        name: 'critical-items',
+        ok: false,
+        exitCode: 7,
+        detail: criticalReport.message,
+      });
+      if (!isDryRun) return finish(7);
+    } else {
+      recordGateVerdict({ name: 'critical-items', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'critical-items', skipped: true });
   }
   stepTimers['Step 3: critical items check'].stop();
 
@@ -2399,8 +2498,18 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       );
       console.error(worklogReport.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(8);
+      recordGateVerdict({
+        name: 'worklog-refs',
+        ok: false,
+        exitCode: 8,
+        detail: worklogReport.message,
+      });
+      if (!isDryRun) return finish(8);
+    } else {
+      recordGateVerdict({ name: 'worklog-refs', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'worklog-refs', skipped: true });
   }
   stepTimers['Step 3.5: worklog refs check'].stop();
 
@@ -2418,8 +2527,18 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       );
       console.error(producerReviewReport.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(9);
+      recordGateVerdict({
+        name: 'producer-review',
+        ok: false,
+        exitCode: 9,
+        detail: producerReviewReport.message,
+      });
+      if (!isDryRun) return finish(9);
+    } else {
+      recordGateVerdict({ name: 'producer-review', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'producer-review', skipped: true });
   }
   stepTimers['Step 3.6: producer review check'].stop();
 
@@ -2433,16 +2552,30 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
   startStep('Step 3.7: final validation check');
   if (!skipChecks) {
     // `dryRun` is threaded through so a dry-run reports planned child
-    // overrides / parent escalations without mutating the worklog (AC4).
-    const finalValidationReport = await checkFinalValidation({ dryRun: isDryRun, skipRemediation: skipAuditRemediation });
+    // overrides / parent escalations without mutating the worklog (AC4);
+    // in-gate audit remediation is skipped in a dry-run for the same reason.
+    const finalValidationReport = await checkFinalValidation({
+      dryRun: isDryRun,
+      skipRemediation: skipAuditRemediation || isDryRun,
+    });
     if (finalValidationReport.hasBlockingItems) {
       console.error(
         '⚠️  Final-validation gate check failed — some in_review items have unresolved audit or producer-review issues:\n',
       );
       console.error(finalValidationReport.message);
       console.error('\nTo bypass this check, re-run with --skip-checks.');
-      return finish(12);
+      recordGateVerdict({
+        name: 'final-validation',
+        ok: false,
+        exitCode: 12,
+        detail: finalValidationReport.message,
+      });
+      if (!isDryRun) return finish(12);
+    } else {
+      recordGateVerdict({ name: 'final-validation', ok: true });
     }
+  } else {
+    recordGateVerdict({ name: 'final-validation', skipped: true });
   }
   stepTimers['Step 3.7: final validation check'].stop();
 
@@ -2458,11 +2591,37 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
     const skipDocReview = args.includes('--skip-doc-review');
     // Dynamic import: keeps every early-exit and `--skip-checks` path inert.
     const { runDocGate } = await import('./release/doc-gate.js');
+    // `dryRun` makes the gate strictly read-only: it validates completeness
+    // and runs the author-path self-check, but never invokes the editing pass
+    // (no worklog item/comment, no doc commit, no push to dev).
     const docGateResult = await runDocGate({
       projectRoot,
       skipDocReview,
+      dryRun: isDryRun,
       getCandidateItemsFn: getCandidateItems,
     });
+    recordGateVerdict({
+      name: 'documentation-gate',
+      ok: Boolean(docGateResult.ok),
+      exitCode: docGateResult.exitCode || 15,
+      detail: docGateResult.message || docGateResult.error || '',
+      verdicts: docGateResult.verdicts || [],
+    });
+    if (isDryRun && docGateResult.selfCheck) {
+      const selfCheck = docGateResult.selfCheck;
+      const failedChecks = (selfCheck.checks || [])
+        .filter((check) => !check.ok)
+        .map((check) => `${check.id}: ${check.detail}`)
+        .join('; ');
+      recordGateVerdict({
+        name: 'doc-gate-author-self-check',
+        ok: Boolean(selfCheck.ok),
+        exitCode: 15,
+        detail: selfCheck.ok
+          ? 'wl create path, author JSON parser/config and commit permissions validated (read-only)'
+          : failedChecks || 'author-path self-check failed',
+      });
+    }
     if (!docGateResult.ok) {
       console.error(
         '⚠️  Documentation gate check failed — shipped items have missing or partial documentation:\n',
@@ -2481,10 +2640,23 @@ async function runReleaseImpl(cliArgs = [], projectRoot) {
       console.error(
         '\nEmergency-only bypass: re-run with --skip-doc-review (loud warning; skips only this gate).',
       );
-      return finish(docGateResult.exitCode || 15);
+      if (!isDryRun) return finish(docGateResult.exitCode || 15);
     }
+  } else {
+    recordGateVerdict({ name: 'documentation-gate', skipped: true });
   }
   stepTimers['Step 3.8: documentation gate'].stop();
+
+  if (isDryRun) {
+    // The dry-run traversed the full gate ordering without short-circuiting;
+    // print the ordered verdicts (recorded by the agent as a comment/report
+    // on the relevant work item) and stop before the merge on any failure.
+    console.log(renderDryRunReport(dryRunVerdicts));
+    const firstFailure = dryRunVerdicts.find((verdict) => !verdict.skipped && !verdict.ok);
+    if (firstFailure) {
+      return finish(firstFailure.exitCode ?? 1);
+    }
+  }
 
   // ── Step 5: Execute the release script ─────────────────────────────────
   startStep('Step 5: execute release script');

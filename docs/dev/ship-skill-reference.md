@@ -414,6 +414,76 @@ counts table, per-bucket item lists and a recommended next step
 producer **along with the minor/patch bump check** before starting the full
 release.
 
+### Pre-release dry-run and doc-gate author-path self-check (SA-0MY1K5BQ50086T39)
+
+The pre-release dry-run (`run-release.js --dry-run --bump <bump>`) is a
+**read-only** full-gate preview run before Code Freeze. It traverses the entire
+gate ordering **without short-circuiting** — unmerged branches (3), audit
+readiness (6), critical items (7), worklog refs (8), producer review (9), final
+validation (12), documentation gate (15) and the doc-gate author-path
+self-check — records one verdict per gate in evaluation order and prints
+`renderDryRunReport(verdicts)`:
+
+- one row per gate (`PASS` / `FAIL (exit N)` / `SKIP` under `--skip-checks`),
+  the blocking detail and every per-item documentation verdict;
+- a final `Pre-release dry-run verdict: PASS|FAIL — first failing gate ...`
+  line. The process exits with the first failing gate's code, and only when
+  every gate passes does it proceed to the `--dry-run` merge-script invocation.
+
+**Non-mutation (AC3).** A dry-run never mutates the live worklog, main checkout
+or branches:
+
+- Step 2 (`checkAuditReadyToClose`) and Step 3.7 (`checkFinalValidation`) are
+  called with `skipRemediation: true` in addition to `dryRun: true`, so no
+  in-gate audit remediation or producer-review escalation runs.
+- Step 3.8 passes `dryRun: true` to `runDocGate()`: the gate assesses
+  completeness and runs the author-path self-check, but **never** invokes the
+  doc-review editing pass (no `wl create`/comment/update, no doc commit, no
+  push to `dev`). A doc gap returns `ok: false`, `wouldAuthor: true` (the real
+  release would send it to the editing pass); a failing self-check fails the
+  dry-run with exit 15.
+- `merge-dev-to-main.sh --dry-run` skips `git fetch --prune`, branch creation,
+  checkout, the merge commit and the tag, printing the planned actions only
+  (the Code Freeze marker is still set and cleared by the `EXIT` trap).
+- The wrapper still prints the verdict report to stdout; the **agent** records
+  it as a comment/report on the relevant work item (`wl comment add` extended
+  with the captured report) — the dry-run itself performs no worklog mutation.
+
+**Doc-gate author-path self-check (AC2).** `runDocGateSelfCheck({
+projectRoot, env, ...boundaries })` in `release/doc-gate.js` validates the three
+defect classes that hit real releases, read-only:
+
+1. **`wl create` path** (`checkWlCreatePath`): `buildWorklogCreateArgv()` must
+   pass the title via `--title` as the first option (never the positional-title
+   form of SA-0MY0PA10G0066IQZ), have no unexpected positional arguments, and
+   the installed `wl create --help` must advertise `--title`.
+2. **Author JSON path** (`defaultAuthorPathCheck`): a `python3` probe imports
+   the doc-review skill's production `doc_review._extract_edit_json` and checks
+   plain, markdown-fenced and prose-wrapped JSON payloads parse to an `edits`
+   list, and that `llm_author.resolve_model` / `resolve_timeout` /
+   `resolve_base_url` resolve valid model, timeout (> 0) and http(s) URL values.
+   No LLM call is made.
+3. **Commit/push permissions** (`checkCommitPermissions`): the checkout is a
+   git work tree on `dev`, `git config user.name`/`user.email` are set, and a
+   non-mutating `git push --dry-run origin HEAD:refs/heads/dev` succeeds.
+
+It is exposed as a standalone pre-Code-Freeze CLI:
+
+```bash
+node release/doc-gate.js --self-check [--json] [--root <path>]
+# exit 0 all checks pass, 1 any check failed, 2 invalid usage
+```
+
+and is included as the `doc-gate-author-self-check` verdict row in a
+`--dry-run` report (`runDocGate({ dryRun: true })` returns `selfCheck`).
+
+Tests: `skill/ship/tests/test_doc_gate.mjs` (dry-run gap/clean/self-check
+behaviour + `wl create`, author JSON, commit-permission checks),
+`tests/unit/test-run-release-doc-gate.mjs` (dry-run full-gate traversal,
+ordered verdict report, first-failure exit, doc-gate `dryRun` threading) and
+`tests/test_release_dry_run_readonly.py` (`merge-dev-to-main.sh --dry-run`
+leaves checkout, branches, refs, tags and status untouched).
+
 ### Pre-flight audit refresh backlog short-circuit (SA-0MY1K56MQ0051UIH)
 
 `run-release.js --refresh-audits` (`refreshAudits()` /

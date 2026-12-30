@@ -20,6 +20,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCandidateItems } from '../check-audit-gate.js';
@@ -41,9 +42,10 @@ const VALID_VERDICTS = new Set([
 // the skill without modifying it.
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_SHIP_DIR = resolve(MODULE_DIR, '..', '..');
-const DOC_REVIEW_SCRIPT = resolve(
-  SKILL_SHIP_DIR, '..', 'doc-review', 'scripts', 'doc_review.py',
+const DOC_REVIEW_SCRIPTS_DIR = resolve(
+  SKILL_SHIP_DIR, '..', 'doc-review', 'scripts',
 );
+const DOC_REVIEW_SCRIPT = resolve(DOC_REVIEW_SCRIPTS_DIR, 'doc_review.py');
 
 /**
  * Error thrown when the editing pass attempts to mutate a work item's title,
@@ -664,6 +666,309 @@ function defaultRunDocReview({ projectRoot, model, env = process.env }) {
   };
 }
 
+// ── Pre-Code-Freeze author-path self-check ──────────────────────────────────
+
+/**
+ * Default `wl create --help` probe for the `wl create` path check.
+ *
+ * @returns {string} Captured help output.
+ */
+function defaultRunWlHelp() {
+  try {
+    return execFileSync('wl', ['create', '--help'], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    const output = [err.stdout, err.stderr]
+      .filter(Boolean)
+      .map((chunk) => String(chunk).trim())
+      .filter(Boolean)
+      .join('\n');
+    if (output) return output;
+    throw err;
+  }
+}
+
+const WL_CREATE_VALUE_FLAGS = new Set([
+  '--title', '--issue-type', '--priority', '--description',
+]);
+const WL_CREATE_BOOLEAN_FLAGS = new Set(['--json']);
+
+/**
+ * Validate the `wl create` path used by the doc-review editing pass: the argv
+ * built by {@link buildWorklogCreateArgv} must pass the title via `--title`
+ * (never a positional argument) and the installed `wl` CLI must advertise the
+ * flag. Read-only (`wl create --help` only).
+ *
+ * @param {object} [options]
+ * @param {(payload?: object) => string[]} [options.buildCreateArgv]
+ * @param {() => string} [options.runWlHelp]
+ * @returns {{id: string, ok: boolean, detail: string}} Check result.
+ */
+export function checkWlCreatePath({
+  buildCreateArgv = buildWorklogCreateArgv,
+  runWlHelp = defaultRunWlHelp,
+} = {}) {
+  const problems = [];
+  let argv = [];
+  try {
+    argv = buildCreateArgv({
+      title: 'Release documentation review',
+      issueType: 'task',
+      priority: 'medium',
+    });
+  } catch (err) {
+    problems.push(`could not build wl create argv: ${err.message}`);
+  }
+  if (!Array.isArray(argv) || argv[0] !== 'create') {
+    problems.push('wl create argv must start with "create"');
+  } else {
+    if (argv[1] !== '--title') {
+      problems.push(
+        'title must be passed via --title <title> as the first option '
+        + '(never a positional argument)',
+      );
+    }
+    for (let i = 1; i < argv.length; i += 1) {
+      const token = argv[i];
+      if (WL_CREATE_VALUE_FLAGS.has(token)) {
+        const value = argv[i + 1];
+        if (value === undefined || String(value).startsWith('--')) {
+          problems.push(`missing value for ${token}`);
+        } else {
+          i += 1;
+        }
+      } else if (WL_CREATE_BOOLEAN_FLAGS.has(token)) {
+        // Boolean flag; takes no value.
+      } else {
+        problems.push(`unexpected positional argument "${token}"`);
+      }
+    }
+  }
+  try {
+    const help = String(runWlHelp() || '');
+    if (!/--title\b/.test(help)) {
+      problems.push('`wl create --help` does not advertise --title');
+    }
+  } catch (err) {
+    problems.push(`wl create --help failed: ${err.message}`);
+  }
+  return {
+    id: 'wl-create',
+    ok: problems.length === 0,
+    detail: problems.length
+      ? problems.join('; ')
+      : 'wl create argv passes the title via --title and the CLI advertises --title',
+  };
+}
+
+// Exercises the production doc-review author parser and author-model config
+// resolution (no network call, no mutation). Kept as a script string so the
+// check consumes the doc-review skill's real code instead of a duplicate.
+const AUTHOR_PATH_PROBE = [
+  'import json, os, sys, urllib.parse',
+  'sys.path.insert(0, sys.argv[1])',
+  'import doc_review, llm_author',
+  'payload = {"edits": [{"file": "README.md", "old_text": "a", "new_text": "b"}]}',
+  'body = json.dumps(payload)',
+  'samples = {',
+  '    "plain": body,',
+  '    "fenced": "```json\\n" + body + "\\n```",',
+  '    "prose": "Here is the edit:\\n" + body,',
+  '}',
+  'problems = []',
+  'for name, raw in samples.items():',
+  '    try:',
+  '        parsed = doc_review._extract_edit_json(raw)',
+  '        edits = parsed.get("edits") if isinstance(parsed, dict) else None',
+  '        if not isinstance(edits, list) or not edits or not isinstance(edits[0], dict):',
+  '            problems.append(name + ": parsed payload lacks an edits list")',
+  '    except Exception as exc:',
+  '        problems.append(name + ": " + type(exc).__name__ + ": " + str(exc))',
+  'resolved = llm_author.resolve_model(None, dict(os.environ))',
+  'if not str(resolved.get("model") or "").strip():',
+  '    problems.append("author model did not resolve")',
+  'timeout = llm_author.resolve_timeout(dict(os.environ))',
+  'if not isinstance(timeout, (int, float)) or timeout <= 0:',
+  '    problems.append("author timeout is invalid: " + repr(timeout))',
+  'base_url = llm_author.resolve_base_url(dict(os.environ))',
+  'parsed_url = urllib.parse.urlparse(str(base_url))',
+  'if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:',
+  '    problems.append("author base URL is invalid: " + repr(base_url))',
+  'print(json.dumps({',
+  '    "ok": not problems,',
+  '    "problems": problems,',
+  '    "model": resolved.get("model"),',
+  '    "timeout": timeout,',
+  '}))',
+].join('\n');
+
+/**
+ * Default author-path probe: runs the production doc-review author payload
+ * parser against plain, markdown-fenced and prose-wrapped JSON, and validates
+ * the resolved author model, timeout and base URL. Read-only, no LLM call.
+ *
+ * @param {object} [options]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @returns {{ok: boolean, detail: string}} Check outcome.
+ */
+export function defaultAuthorPathCheck({ env = process.env } = {}) {
+  let stdout;
+  try {
+    stdout = execFileSync('python3', ['-c', AUTHOR_PATH_PROBE, DOC_REVIEW_SCRIPTS_DIR], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+      maxBuffer: 1024 * 1024,
+    });
+  } catch (err) {
+    const detail = [err.stderr, err.stdout]
+      .filter(Boolean)
+      .map((chunk) => String(chunk).trim())
+      .filter(Boolean)
+      .join('\n');
+    return {
+      ok: false,
+      detail: `author-path probe failed${detail ? `: ${detail}` : `: ${err.message}`}`,
+    };
+  }
+  let payload;
+  try {
+    payload = parseStdoutJson(stdout);
+  } catch (err) {
+    return { ok: false, detail: `author-path probe returned non-JSON: ${err.message}` };
+  }
+  if (payload.ok) {
+    return {
+      ok: true,
+      detail: 'author payload parser accepts plain/fenced/prose JSON '
+        + `(model ${payload.model}, timeout ${payload.timeout}s)`,
+    };
+  }
+  const problems = Array.isArray(payload.problems) && payload.problems.length
+    ? payload.problems
+    : ['author-path probe failed'];
+  return { ok: false, detail: problems.join('; ') };
+}
+
+function defaultRunGit(projectRoot) {
+  return (args) => execFileSync('git', args, {
+    cwd: projectRoot,
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    // Never block on an interactive credential prompt in a preflight probe.
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
+/**
+ * Validate the commit/push preconditions of the doc-gate release path: the
+ * checkout is a git work tree on `dev`, a commit identity is configured and a
+ * non-mutating `git push --dry-run` to `origin dev` succeeds.
+ *
+ * @param {object} [options]
+ * @param {string} [options.projectRoot]
+ * @param {(args: string[]) => string} [options.runGit]
+ * @returns {{id: string, ok: boolean, detail: string}} Check result.
+ */
+export function checkCommitPermissions({
+  projectRoot = process.cwd(),
+  runGit = defaultRunGit(projectRoot),
+} = {}) {
+  const problems = [];
+  const attempt = (args) => {
+    try {
+      return { ok: true, stdout: String(runGit(args) || '') };
+    } catch (err) {
+      const stderr = [err.stderr, err.stdout]
+        .filter(Boolean)
+        .map((chunk) => String(chunk).trim())
+        .filter(Boolean)
+        .join(' ');
+      return { ok: false, error: stderr || err.message || 'git failed' };
+    }
+  };
+
+  const inside = attempt(['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok) problems.push(`not a git work tree: ${inside.error}`);
+  else if (inside.stdout.trim() !== 'true') problems.push('not inside a git work tree');
+
+  const branch = attempt(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!branch.ok) problems.push(`could not read current branch: ${branch.error}`);
+  else if (branch.stdout.trim() !== 'dev') {
+    problems.push(
+      `main checkout is on "${branch.stdout.trim()}", expected "dev" `
+      + '(the doc gate commits and pushes to dev)',
+    );
+  }
+
+  for (const key of ['user.name', 'user.email']) {
+    const config = attempt(['config', key]);
+    if (!config.ok || !config.stdout.trim()) {
+      problems.push(`git ${key} is not configured (the doc commit would fail)`);
+    }
+  }
+
+  const push = attempt(['push', '--dry-run', 'origin', 'HEAD:refs/heads/dev']);
+  if (!push.ok) {
+    problems.push(`push permission probe to origin dev failed: ${push.error}`);
+  }
+
+  return {
+    id: 'commit-permissions',
+    ok: problems.length === 0,
+    detail: problems.length
+      ? problems.join('; ')
+      : 'main checkout on dev, git identity configured, push permission to origin dev verified (dry-run)',
+  };
+}
+
+/**
+ * Pre-Code-Freeze self-check of the doc-gate author path (AC2): validates the
+ * `wl create` argv/CLI, the author model's JSON payload parsing and config,
+ * and the commit/push permissions the release doc commit needs. Read-only:
+ * every check is a `--help`/config/dry-run probe, never a mutation.
+ *
+ * @param {object} [options]
+ * @param {string} [options.projectRoot]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {() => string} [options.runWlHelp]
+ * @param {(opts?: object) => {ok: boolean, detail: string}} [options.runAuthorCheck]
+ * @param {(args: string[]) => string} [options.runGit]
+ * @param {(payload?: object) => string[]} [options.buildCreateArgv]
+ * @returns {{ok: boolean, checks: Array<{id: string, ok: boolean, detail: string}>}}
+ */
+export function runDocGateSelfCheck(options = {}) {
+  const {
+    projectRoot = process.cwd(),
+    env = process.env,
+    runWlHelp = defaultRunWlHelp,
+    runAuthorCheck = ({ env: checkEnv } = {}) => defaultAuthorPathCheck({ env: checkEnv }),
+    runGit = defaultRunGit(projectRoot),
+    buildCreateArgv = buildWorklogCreateArgv,
+  } = options;
+
+  const checks = [];
+  checks.push(checkWlCreatePath({ buildCreateArgv, runWlHelp }));
+
+  try {
+    const author = runAuthorCheck({ env });
+    checks.push({
+      id: 'author-json',
+      ok: Boolean(author && author.ok),
+      detail: author && author.detail
+        ? author.detail
+        : (author && author.ok ? 'author payload parser OK' : 'author payload parser failed'),
+    });
+  } catch (err) {
+    checks.push({ id: 'author-json', ok: false, detail: err.message });
+  }
+
+  checks.push(checkCommitPermissions({ projectRoot, runGit }));
+  return { ok: checks.every((check) => check.ok), checks };
+}
+
 /**
  * Run the release documentation gate.
  *
@@ -678,11 +983,19 @@ function defaultRunDocReview({ projectRoot, model, env = process.env }) {
  * @param {string|null} [options.model] - Author model override.
  * @param {NodeJS.ProcessEnv} [options.env] - Environment.
  * @param {boolean} [options.skipDocReview] - Emergency-only bypass.
+ * @param {boolean} [options.dryRun] - Read-only pre-release dry-run: assess
+ *   completeness and run the author-path self-check, never invoke the editing
+ *   pass and never commit/push/create a work item.
+ * @param {(opts?: object) => object} [options.runSelfCheck] - Self-check
+ *   boundary (used in `dryRun`; defaults to {@link runDocGateSelfCheck}).
+ * @param {object} [options.selfCheckArgs] - Extra arguments forwarded to the
+ *   self-check boundary.
  * @param {(message: string) => void} [options.logWarning] - Warning sink.
  * @returns {Promise<object>} Gate result: `ok`, `exitCode`, `verdicts`,
- *   `hasBlockingItems`, `changed`, `changedFiles`, `commitHash`, `workItemId`
- *   and `pushed` (plus `error`/`message` on failure, `skipped`/`warning` on the
- *   `--skip-doc-review` bypass).
+ *   `hasBlockingItems`, `changed`, `changedFiles`, `commitHash`, `workItemId`,
+ *   `pushed` and (under `dryRun`) `dryRun`, `wouldAuthor`, `selfCheck` (plus
+ *   `error`/`message` on failure, `skipped`/`warning` on the `--skip-doc-review`
+ *   bypass).
  */
 export async function runDocGate(options = {}) {
   const {
@@ -697,6 +1010,9 @@ export async function runDocGate(options = {}) {
     model = null,
     env = process.env,
     skipDocReview = false,
+    dryRun = false,
+    runSelfCheck = runDocGateSelfCheck,
+    selfCheckArgs = {},
     logWarning = (message) => console.warn(message),
   } = options;
 
@@ -782,8 +1098,16 @@ export async function runDocGate(options = {}) {
     let changedFiles = [];
     let commitHash = null;
     let workItemId = null;
+    let selfCheck = null;
 
-    if (gaps.length > 0) {
+    if (dryRun) {
+      // Dry-run is strictly read-only: never invoke the editing pass (it
+      // creates a work item, commits docs and pushes to dev) and validate the
+      // author path with the read-only self-check instead.
+      selfCheck = typeof runSelfCheck === 'function'
+        ? runSelfCheck({ projectRoot, env, ...selfCheckArgs })
+        : null;
+    } else if (gaps.length > 0) {
       const reviewResult = await invokeDocReview({
         version,
         gaps,
@@ -801,16 +1125,19 @@ export async function runDocGate(options = {}) {
       cache.report = null;
     }
 
-    const finalVerdicts = [];
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      const initial = initialVerdicts[i];
-      if (!initial.blocking) {
-        finalVerdicts.push(initial);
-        continue;
+    let finalVerdicts = initialVerdicts;
+    if (!dryRun) {
+      finalVerdicts = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const initial = initialVerdicts[i];
+        if (!initial.blocking) {
+          finalVerdicts.push(initial);
+          continue;
+        }
+        const evidence = await assess(item);
+        finalVerdicts.push(classifyItemVerdict(item, evidence));
       }
-      const evidence = await assess(item);
-      finalVerdicts.push(classifyItemVerdict(item, evidence));
     }
 
     const blockingVerdicts = finalVerdicts.filter((v) => v.blocking);
@@ -827,8 +1154,37 @@ export async function runDocGate(options = {}) {
         changedFiles,
         commitHash,
         workItemId,
+        pushed: false,
+        ...(dryRun ? { dryRun: true, wouldAuthor: true, selfCheck } : {}),
         error: detail,
-        message: 'Documentation gate failed: per-item documentation validation is not satisfied.',
+        message: dryRun
+          ? 'Documentation gate (dry-run): blocking documentation gaps would be sent '
+            + 'to the doc-review authoring pass (editing pass skipped; live worklog, '
+            + 'checkout and branches untouched).'
+          : 'Documentation gate failed: per-item documentation validation is not satisfied.',
+      };
+    }
+
+    if (dryRun && selfCheck && selfCheck.ok === false) {
+      const failedChecks = (selfCheck.checks || [])
+        .filter((check) => !check.ok)
+        .map((check) => `${check.id}: ${check.detail}`)
+        .join('; ') || 'self-check failed';
+      return {
+        ok: false,
+        exitCode: DOC_GATE_EXIT_CODE,
+        verdicts: finalVerdicts,
+        hasBlockingItems: false,
+        changed: false,
+        changedFiles: [],
+        commitHash: null,
+        workItemId: null,
+        pushed: false,
+        dryRun: true,
+        wouldAuthor: false,
+        selfCheck,
+        error: failedChecks,
+        message: `Documentation gate (dry-run) author-path self-check failed: ${failedChecks}`,
       };
     }
 
@@ -853,6 +1209,7 @@ export async function runDocGate(options = {}) {
       commitHash,
       workItemId,
       pushed,
+      ...(dryRun ? { dryRun: true, wouldAuthor: gaps.length > 0, selfCheck } : {}),
     };
   } catch (err) {
     return failure({
@@ -860,4 +1217,55 @@ export async function runDocGate(options = {}) {
       message: `Documentation gate failed: ${err.message}`,
     });
   }
+}
+
+// ── CLI Entry Point (pre-Code-Freeze author-path self-check) ────────────────
+
+function printSelfCheckUsage() {
+  console.error(
+    'Usage: node doc-gate.js --self-check [--json] [--root <path>]\n\n'
+    + 'Read-only pre-Code-Freeze validation of the doc-gate author path: the\n'
+    + '`wl create` argv/CLI, the doc-review author JSON parser and config, and\n'
+    + 'the commit/push permissions the release documentation commit needs.\n\n'
+    + 'Exit codes: 0 all checks pass, 1 a check failed, 2 invalid usage.',
+  );
+}
+
+function runSelfCheckCli(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(
+      'Usage: node doc-gate.js --self-check [--json] [--root <path>]',
+    );
+    return 0;
+  }
+  if (!args.includes('--self-check')) {
+    printSelfCheckUsage();
+    return 2;
+  }
+  const rootIndex = args.indexOf('--root');
+  const projectRoot = rootIndex >= 0 && args[rootIndex + 1]
+    ? resolve(args[rootIndex + 1])
+    : process.cwd();
+  const result = runDocGateSelfCheck({ projectRoot });
+  if (args.includes('--json')) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    const lines = ['Documentation gate author-path self-check (read-only):'];
+    for (const check of result.checks) {
+      lines.push(`  [${check.ok ? 'PASS' : 'FAIL'}] ${check.id} — ${check.detail}`);
+    }
+    lines.push(result.ok
+      ? 'Self-check passed.'
+      : 'Self-check failed — fix the doc-gate author path before Code Freeze.');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  }
+  return result.ok ? 0 : 1;
+}
+
+const isMainModule = process.argv[1]
+  && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+
+if (isMainModule) {
+  process.exitCode = runSelfCheckCli(process.argv.slice(2));
 }

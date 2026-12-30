@@ -65,6 +65,12 @@ node $(skill_path ship)/scripts/run-release.js --help
 # Refresh in_review audits then exit (no merge, no Code Freeze)
 node $(skill_path ship)/scripts/run-release.js --refresh-audits
 
+# Pre-release dry run: traverse every gate (incl. doc gate) read-only and print verdicts
+node $(skill_path ship)/scripts/run-release.js --dry-run --bump <patch|minor|major>
+
+# Pre-Code-Freeze doc-gate author-path self-check (read-only)
+node $(skill_path ship)/scripts/release/doc-gate.js --self-check --json
+
 # Recovery: finish an already-landed release's post-release tail
 node $(skill_path ship)/scripts/run-release.js --finish-release <version>
 
@@ -261,7 +267,64 @@ remediation budget (`--refresh-audits` is bounded). Complete remediation
 - **Re-run the preflight and a dry run** — remediation changes the candidate
   set: re-run `preflight-summary.js`, re-check the bump decision (especially if
   new items were created), and run `run-release.js --dry-run --bump
-  <approved>` to validate the full gate ordering before the real release.
+  <approved>` to validate the full gate ordering before the real release; record
+  the verdict report as a comment on the relevant work item (see
+  [Pre-release dry-run check](#pre-release-dry-run-check)).
+
+## Pre-release dry-run check
+
+**Agent step — after remediation and before the real release starts (before
+Code Freeze).** Run the read-only dry run:
+
+```bash
+node $(skill_path ship)/scripts/run-release.js --dry-run --bump <approved>
+```
+
+It traverses the **full gate ordering** — unmerged branches, audit readiness,
+critical items, worklog refs, producer review, final validation, the
+documentation gate and the doc-gate author-path self-check — **without
+short-circuiting**, then prints an ordered verdict report (`PASS`/`FAIL` per
+gate, per-item documentation verdicts and the blocking reasons) ending in a
+single `Pre-release dry-run verdict: PASS|FAIL` line. The exit code is the first
+failing gate's code (or 0 when every gate passes).
+
+A dry run is **strictly non-mutating**: in-gate audit remediation and the
+doc-review authoring pass are skipped, and an existing `--dry-run` merge-script
+invocation performs no fetch, branch, checkout, merge commit, tag, push or PR.
+The live worklog, the main checkout and branches are left untouched, so no
+scratch clone is needed (a scratch clone remains an acceptable equivalent).
+The Code Freeze marker is still set and cleared on every exit path, and the
+stub probes (documentation self-check/producer review) all use read-only `wl`
+queries.
+
+**Record the verdicts.** Post the dry-run report as a comment/report on the
+relevant work item (the release epic or release work item), e.g.
+
+```bash
+wl comment add <work-item-id> --comment "$(cat /tmp/pre-release-dry-run.txt)"
+```
+
+Do not start the real release until the dry-run verdict is `PASS`; fix any
+`FAIL` gate first (and re-run the dry run).
+
+### Doc-gate author-path self-check
+
+The doc-gate author path (`wl create` argv, author-model JSON parsing/config,
+and the main-checkout commit/push permissions) is validated **before Code
+Freeze** by the read-only self-check (also included as a dry-run verdict):
+
+```bash
+node $(skill_path ship)/scripts/release/doc-gate.js --self-check          # human-readable
+node $(skill_path ship)/scripts/release/doc-gate.js --self-check --json   # structured
+```
+
+It checks: `wl create` passes the title via `--title` (never positional) and the
+installed `wl create --help` advertises `--title`; the production doc-review
+author payload parser accepts plain, markdown-fenced and prose-wrapped JSON and
+the resolved author model/timeout/base URL are valid; the checkout is a git
+work tree on `dev`, git identity is configured, and a non-mutating
+`git push --dry-run origin HEAD:refs/heads/dev` succeeds. Exit 0 when every
+check passes, 1 when any fails.
 
 ## Version bump evaluation
 
@@ -344,11 +407,14 @@ Detail: [docs/dev/ship-skill-reference.md](../../docs/dev/ship-skill-reference.m
    `needsProducerReview=true` child **escalates** to its nearest `in_review`
    ancestor (which blocks), a covered one is a planned override cleared by the
    close step (step 11) — never authorised by status alone. `--dry-run` reports
-   without mutating.
+   without mutating (and in-gate audit remediation is skipped in dry-run).
 7. **Documentation gate** — exit 15. Per-item documentation validation +
    doc-review editing pass over the release candidate set; a surviving
    `missing`/`partial` verdict blocks before the merge and the tail never runs.
-   `--skip-doc-review` is an emergency-only bypass of this gate alone.
+   Under `--dry-run` the gate runs read-only (assessment + author-path
+   self-check only, no editing pass/commit/push) and its verdicts appear in the
+   dry-run report. `--skip-doc-review` is an emergency-only bypass of this gate
+   alone.
 
 All gates bypass with `--skip-checks`. CI is optional: PR checks must pass if
 present; none → merge proceeds.
@@ -408,8 +474,11 @@ node $(skill_path ship)/scripts/run-release.js
 content and settles the bump: `patch` proceeds automatically, `minor`/`major`
 need in-session producer approval (see
 [Pre-release preflight summary](#pre-release-preflight-summary) and
-[Version bump evaluation](#version-bump-evaluation)). An explicit `--bump`
-overrides it. No git mutation happens before the choice is settled.
+[Version bump evaluation](#version-bump-evaluation)). Then run the read-only
+[pre-release dry-run check](#pre-release-dry-run-check) and record its verdict
+report as a comment on the relevant work item before Code Freeze. An explicit
+`--bump` overrides the bump choice. No git mutation happens before the choice
+is settled.
 
 0. **Locate the release script (fail-fast)** — resolves the canonical script
    before gating; exits 2 immediately if absent.
