@@ -1074,6 +1074,97 @@ def ensure_worktree(
     )
 
 
+def test_runner_path() -> Path:
+    """Path to the test skill's runner (the only sanctioned test entry point)."""
+    return _SKILLS_ROOT / "test" / "scripts" / "run_tests.py"
+
+
+def _has_build_script(root: Path) -> bool:
+    """True when the project's root package.json declares a ``build`` script."""
+    manifest = Path(root) / "package.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return isinstance(scripts, dict) and bool(scripts.get("build"))
+
+
+def run_commit_gate(
+    root: Path,
+    changed_files: Sequence[str],
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run the build → changed-scope test gate before documentation commits.
+
+    Mirrors the implement workflow's ordering: the project build must be clean
+    and the changed-scope test gate must pass, or the commit is refused. A
+    project without a ``package.json`` ``build`` script is a skipped build
+    (no-op). The test gate delegates to the test skill's runner, never an
+    ad-hoc invocation, and fails closed when that runner is unavailable.
+    """
+    if not changed_files:
+        return {"success": True, "build": {"skipped": True}, "tests": {"skipped": True}}
+    run = runner or (lambda argv: _default_runner(argv, cwd=str(root)))
+    result: dict[str, Any] = {"success": False}
+    if _has_build_script(root):
+        build = run(["npm", "run", "build"])
+        build_result = {
+            "skipped": False,
+            "success": getattr(build, "returncode", 0) == 0,
+            "stdout": (getattr(build, "stdout", "") or "").strip(),
+            "stderr": (getattr(build, "stderr", "") or "").strip(),
+        }
+    else:
+        build_result = {
+            "skipped": True,
+            "success": True,
+            "reason": "no build script in package.json",
+        }
+    result["build"] = build_result
+    if not build_result["success"]:
+        detail = (build_result.get("stderr") or build_result.get("stdout") or "")[:300]
+        raise DocReviewError(
+            "Documentation review build gate failed; nothing was committed. "
+            f"npm run build: {detail}"
+        )
+
+    runner_script = test_runner_path()
+    if not runner_script.is_file():
+        raise DocReviewError(
+            "Documentation review test gate unavailable: test skill runner not "
+            f"found at {runner_script}; nothing was committed."
+        )
+    test_proc = run(
+        [
+            sys.executable,
+            str(runner_script),
+            "--scope",
+            "changed",
+            "--json",
+            "--project-root",
+            str(root),
+        ]
+    )
+    test_result = {
+        "skipped": False,
+        "scope": "changed",
+        "success": getattr(test_proc, "returncode", 0) == 0,
+        "stdout": (getattr(test_proc, "stdout", "") or "").strip(),
+        "stderr": (getattr(test_proc, "stderr", "") or "").strip(),
+    }
+    result["tests"] = test_result
+    if not test_result["success"]:
+        detail = (test_result.get("stderr") or test_result.get("stdout") or "")[:400]
+        raise DocReviewError(
+            "Documentation review changed-scope test gate failed; nothing was "
+            f"committed. run_tests.py --scope changed: {detail}"
+        )
+    result["success"] = True
+    return result
+
+
 def commit_edits(
     root: Path,
     changed_files: Sequence[str],
@@ -1082,7 +1173,7 @@ def commit_edits(
     release: bool,
     git_runner: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Commit the doc changes and return ``{hash, message, files}``."""
+    """Gate, then commit the doc changes; return ``{hash, message, files}``."""
     if not changed_files:
         return None
     run = git_runner or (lambda argv: _default_runner(argv, cwd=str(root)))
@@ -1096,6 +1187,7 @@ def commit_edits(
         raise DocReviewError(
             f"git add failed: {(getattr(add, 'stderr', '') or '')[:300]}"
         )
+    run_commit_gate(root, changed_files, runner=run)
     commit_argv = ["git", "commit", "-m", message]
     if release and git_runner is None:
         # The release doc-gate commits in the main checkout on dev and
@@ -1118,6 +1210,74 @@ def commit_edits(
     head = run(["git", "rev-parse", "HEAD"])
     commit_hash = (getattr(head, "stdout", "") or "").strip()
     return {"hash": commit_hash, "message": message, "files": list(changed_files)}
+
+
+#: Environment override that bypasses the pre-push worklog sync from a
+#: worktree. The gate above already ran build and changed-scope tests, and the
+#: hook's `wl sync` refuses from a linked worktree (it belongs to the main
+#: checkout).
+_PUSH_SKIP_HOOK_SYNC = "WORKLOG_SKIP_PRE_PUSH"
+
+
+def push_to_dev(
+    root: Path,
+    commit_hash: str,
+    *,
+    release: bool,
+    git_runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Push the documentation commit to ``dev`` (never to ``main``).
+
+    Release mode leaves the push to the ship documentation gate, which owns
+    the dev fast-forward after the release checks pass.
+    """
+    if release:
+        return {
+            "pushed": False,
+            "reason": "release mode: the ship documentation gate owns the dev push",
+        }
+    run = git_runner or (lambda argv: _default_runner(argv, cwd=str(root)))
+    push_argv = ["git", "push", "origin", "HEAD:refs/heads/dev"]
+    if git_runner is None:
+        push = _default_runner(
+            push_argv,
+            cwd=str(root),
+            env={**os.environ, _PUSH_SKIP_HOOK_SYNC: "1"},
+        )
+    else:
+        push = run(push_argv)
+    if getattr(push, "returncode", 0) != 0:
+        detail = (getattr(push, "stderr", "") or getattr(push, "stdout", "") or "")[:400]
+        raise DocReviewError(
+            f"git push to dev failed for {commit_hash or 'HEAD'}: {detail}"
+        )
+    return {"pushed": True, "branch": "dev", "hash": commit_hash}
+
+
+def commit_and_push(
+    root: Path,
+    changed_files: Sequence[str],
+    work_item_id: str,
+    *,
+    release: bool,
+    git_runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Commit the documentation edits (gated) and push them to ``dev``."""
+    commit = commit_edits(
+        root, changed_files, work_item_id, release=release, git_runner=git_runner
+    )
+    if commit is None:
+        return {
+            "commit": None,
+            "push": {"pushed": False, "reason": "no documentation changes"},
+        }
+    push = push_to_dev(
+        root,
+        commit.get("hash", ""),
+        release=release,
+        git_runner=git_runner,
+    )
+    return {"commit": commit, "push": push}
 
 
 def parse_wl_create_id(stdout: str) -> str:
@@ -1173,13 +1333,18 @@ def run_review(
     env: Mapping[str, str] | None = None,
     report_only: bool = False,
     release: bool = False,
+    scope: str | None = None,
     inventory_file: str | Path | None = None,
     prompt_fallback: Callable[[], Any] | None = None,
     extension_loader: Any | None = None,
     author_client: Any | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
-    """Run the staged review and return the machine-readable report."""
+    """Run the staged review and return the machine-readable report.
+
+    ``scope`` optionally narrows the reviewed surface to a named document or
+    subtree (see :func:`link_graph.resolve_scope`); the stages stay the same.
+    """
     root_path = Path(root).resolve()
     if not root_path.is_dir():
         raise DocReviewError(f"Project root does not exist: {root_path}")
@@ -1204,7 +1369,13 @@ def run_review(
         enabled_stages = list(STAGE_IDS) + extra_stage_ids
 
     resolved_model = llm_author.resolve_model(model, env)
-    graph = link_graph.discover_link_graph(root_path)
+    try:
+        entry, corpus, scope_rel = link_graph.resolve_scope(root_path, scope)
+    except link_graph.ScopeError as exc:
+        raise DocReviewError(str(exc)) from exc
+    graph = link_graph.discover_link_graph(
+        root_path, entry=entry, markdown_files=corpus, scope=scope_rel
+    )
     docs = _read_reachable(root_path, graph)
     inventory = capability_inventory.build_inventory(
         root_path,
@@ -1340,6 +1511,7 @@ def run_review(
             "skill": SKILL_NAME,
             "project_root": str(root_path),
             "mode": mode,
+            "scope": scope_rel,
             "model": resolved_model,
             "stages": enabled_stages,
             "extension_present": rule_set.extension_present,
@@ -1371,6 +1543,71 @@ def run_review(
     return report
 
 
+def render_work_item_summary(report: Mapping[str, Any]) -> str:
+    """Render the review scope and findings summary recorded on a work item."""
+    meta = report["metadata"]
+    summary = report["summary"]
+    scope = meta.get("scope") or ""
+    scope_text = f"{scope}" if scope else "README.md (whole project)"
+    severities = summary.get("by_severity", {})
+    stages = summary.get("by_stage", {})
+    verdicts = summary.get("verdicts", {})
+    return (
+        f"doc-review run — scope: {scope_text}; "
+        f"stages: {', '.join(meta.get('stages', []))}; "
+        f"mode: {meta.get('mode')}; "
+        f"model: {meta.get('model', {}).get('model', 'unknown')}; "
+        f"findings: {summary.get('findings', 0)} "
+        f"(critical {severities.get('critical', 0)}, "
+        f"major {severities.get('major', 0)}, "
+        f"minor {severities.get('minor', 0)}); "
+        "by stage: "
+        + (", ".join(f"{k}={v}" for k, v in stages.items()) or "none")
+        + "; capabilities: "
+        + (
+            ", ".join(f"{k}={v}" for k, v in verdicts.items() if v)
+            or "none"
+        )
+    )
+
+
+def record_run_on_work_item(
+    work_item_id: str | None,
+    report: Mapping[str, Any],
+    *,
+    wl_runner: Callable[[list[str]], Any] | None = None,
+) -> str | None:
+    """Record the review scope and findings summary on the work item.
+
+    Only a comment is written (never a fingerprinted field). A report-only run
+    with no associated work item records nothing.
+    """
+    if not work_item_id:
+        return None
+    summary = render_work_item_summary(report)
+    run = wl_runner or _default_runner
+    proc = run_wl_immutable(
+        [
+            "wl",
+            "comment",
+            "add",
+            work_item_id,
+            "--comment",
+            summary,
+            "--author",
+            SKILL_NAME,
+            "--json",
+        ],
+        runner=run,
+    )
+    if getattr(proc, "returncode", 0) != 0:
+        raise DocReviewError(
+            "Could not record the review summary on "
+            f"{work_item_id}: {(getattr(proc, 'stderr', '') or '')[:300]}"
+        )
+    return summary
+
+
 def render_text_report(report: Mapping[str, Any]) -> str:
     """Render a concise human-readable summary of *report*."""
     meta = report["metadata"]
@@ -1378,6 +1615,7 @@ def render_text_report(report: Mapping[str, Any]) -> str:
     lines = [
         f"=== {SKILL_NAME} report ({meta['mode']}) ===",
         f"Project: {meta['project_root']}",
+        f"Scope: {meta.get('scope') or 'README.md (whole project)'}",
         f"Model: {meta['model']['model']} (source: {meta['model']['source']})",
         f"Stages: {', '.join(meta['stages'])}",
         (
@@ -1409,6 +1647,8 @@ def render_text_report(report: Mapping[str, Any]) -> str:
         lines.append("No documentation changes made.")
     if report.get("commit"):
         lines.append(f"Commit: {report['commit']['hash']}")
+    if report.get("push") and report["push"].get("pushed"):
+        lines.append(f"Pushed to: {report['push'].get('branch', 'dev')}")
     if report.get("warnings"):
         for warning in report["warnings"]:
             lines.append(f"Warning: {warning}")
@@ -1470,6 +1710,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--root",
         default=".",
         help="Project root to review (default: current directory).",
+    )
+    parser.add_argument(
+        "--path",
+        "--scope",
+        dest="scope",
+        default=None,
+        help=(
+            "Narrow the review to a named Markdown document or a subtree "
+            "directory (default: the whole project from README.md)."
+        ),
     )
     parser.add_argument(
         "--no-commit",
@@ -1545,6 +1795,7 @@ def main(
                     env=env,
                     report_only=mode_report_only,
                     release=release,
+                    scope=args.scope,
                     inventory_file=args.inventory_file,
                     author_client=author_client,
                     now=now,
@@ -1557,6 +1808,7 @@ def main(
                 env=env,
                 report_only=mode_report_only,
                 release=release,
+                scope=args.scope,
                 inventory_file=args.inventory_file,
                 author_client=author_client,
                 now=now,
@@ -1574,14 +1826,16 @@ def main(
             and report.get("changed_files")
             and work_item_id
         ):
-            commit = commit_edits(
+            outcome = commit_and_push(
                 root,
                 report["changed_files"],
                 work_item_id,
                 release=release,
                 git_runner=git_runner,
             )
-            report["commit"] = commit
+            report["commit"] = outcome["commit"]
+            report["push"] = outcome["push"]
+            commit = outcome["commit"]
             if commit:
                 # Record the commit hash as a comment (never a field mutation).
                 run = wl_runner or _default_runner
@@ -1602,6 +1856,14 @@ def main(
                     ],
                     runner=run,
                 )
+
+        # Idempotency: a clean re-run (no findings, no changes) records
+        # nothing, so a second pass over an unchanged tree leaves the work
+        # item untouched.
+        if work_item_id and (
+            report["summary"]["findings"] or report.get("changed_files")
+        ):
+            record_run_on_work_item(work_item_id, report, wl_runner=wl_runner)
 
         if args.json:
             print(json.dumps(report, indent=2))

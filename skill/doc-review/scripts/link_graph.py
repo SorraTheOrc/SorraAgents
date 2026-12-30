@@ -65,6 +65,7 @@ class Link:
 @dataclass
 class LinkGraph:
     entry: str
+    scope: str = ""
     entry_missing: bool = False
     nodes: list[dict] = field(default_factory=list)
     edges: list[dict] = field(default_factory=list)
@@ -79,6 +80,7 @@ class LinkGraph:
     def as_dict(self) -> dict:
         return {
             "entry": self.entry,
+            "scope": self.scope,
             "entry_missing": self.entry_missing,
             "nodes": self.nodes,
             "edges": self.edges,
@@ -175,6 +177,49 @@ def iter_markdown_files(root: Path) -> list[str]:
     return sorted(found)
 
 
+class ScopeError(ValueError):
+    """A requested review scope (document or subtree) is unusable."""
+
+
+def resolve_scope(
+    root: str | Path, scope: str | None
+) -> tuple[str, list[str], str]:
+    """Resolve an optional review *scope* to ``(entry, corpus, scope_rel)``.
+
+    ``scope`` is a repo-relative Markdown document or a directory subtree. An
+    empty scope keeps the whole-project review starting at ``README.md``. A
+    directory scope restricts the corpus to that subtree and enters at its own
+    ``README.md`` when present, otherwise at its shallowest document. An
+    unusable scope (missing path, non-Markdown file, directory without
+    Markdown) raises :class:`ScopeError` rather than silently reviewing the
+    whole project.
+    """
+    root_path = Path(root).resolve()
+    corpus = iter_markdown_files(root_path)
+    raw = str(scope or "").strip().strip("/")
+    if not raw or raw == ".":
+        return "README.md", corpus, ""
+    candidate = root_path / raw
+    if not candidate.exists():
+        raise ScopeError(f"review scope does not exist: {raw}")
+    if candidate.is_dir():
+        prefix = raw + "/"
+        scoped = [path for path in corpus if path.startswith(prefix)]
+        if not scoped:
+            raise ScopeError(
+                f"review scope directory holds no Markdown: {raw}"
+            )
+        readme = prefix + "README.md"
+        if readme in scoped:
+            return readme, scoped, raw
+        entry = sorted(scoped, key=lambda p: (p.count("/"), p))[0]
+        return entry, scoped, raw
+    if not raw.endswith(".md"):
+        raise ScopeError(f"review scope is not a Markdown document: {raw}")
+    rel = candidate.relative_to(root_path).as_posix()
+    return rel, corpus, rel
+
+
 def _resolve_target(
     root: Path, from_rel: str, raw_target: str
 ) -> tuple[str, str | None, str | None]:
@@ -213,6 +258,7 @@ def discover_link_graph(
     entry: str = "README.md",
     *,
     markdown_files: list[str] | None = None,
+    scope: str = "",
 ) -> LinkGraph:
     """Discover the transitive link graph from *entry*.
 
@@ -221,7 +267,7 @@ def discover_link_graph(
     """
     root_path = Path(root).resolve()
     corpus = list(markdown_files) if markdown_files is not None else iter_markdown_files(root_path)
-    graph = LinkGraph(entry=entry)
+    graph = LinkGraph(entry=entry, scope=scope)
 
     entry_path = root_path / entry
     if not entry_path.is_file():

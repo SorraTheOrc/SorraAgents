@@ -26,23 +26,30 @@ fix what it finds wanting rather than only listing it.
 - As a release-time gate (the `ship` skill's release mode), over the project
   docs before the dev→main merge.
 - Assessment only: `/skill:doc-review --report-only` (also `--dry-run`).
-- Narrow scope: `/skill:doc-review --stages completeness` or pass an optional
-  path/subtree argument while keeping the same stages.
+- Narrow scope: `/skill:doc-review --stages completeness`, or
+  `/skill:doc-review --path docs/dev` to review one document or subtree with
+  the same stages.
 
 ## Invocation
 
 ```bash
-python3 $(skill_path doc-review)/scripts/doc_review.py [<work-item-id>] [--report-only|--dry-run] [--release] [--stages <a,b>] [--model <model>] [--inventory-file <path>] [--json] [--root <dir>] [--no-commit]
+python3 $(skill_path doc-review)/scripts/doc_review.py [<work-item-id>] [--path <doc-or-subtree>] [--report-only|--dry-run] [--release] [--stages <a,b>] [--model <model>] [--inventory-file <path>] [--json] [--root <dir>] [--no-commit]
 ```
+
+`--path` (alias `--scope`) narrows the review to a named Markdown document or
+subtree directory; the stages stay the same and the report metadata records
+the scope. An unusable scope exits non-zero rather than silently reviewing
+the whole project.
 
 | Mode | Behaviour |
 |---|---|
-| default (edit) | Rewrites docs in place, commits, records the commit on the work item; runs inside a worktree created by `implement.py start` semantics. |
-| `--report-only` / `--dry-run` | Lists proposed edits with evidence; writes nothing, mutates no worklog, exits 0. |
-| `--release` | Release-mode pass owned by the `ship` skill: commits docs without a worktree (the one release-authorised exception) and refuses any work-item title/description/AC mutation. |
+| default (edit) | Rewrites docs in place, runs the build → changed-scope test gate, commits, pushes to `dev`, and records the scope, findings summary and commit on the work item; runs inside a worktree created by `implement.py start` semantics. |
+| `--report-only` / `--dry-run` | Lists proposed edits with evidence; writes nothing, makes no commit; records the findings summary when a work-item id is given. |
+| `--release` | Release-mode pass owned by the `ship` skill: commits docs without a worktree (the one release-authorised exception), leaves the dev push to ship, and refuses any work-item title/description/AC mutation. |
 
 Exit codes: `0` success; `1` failure (author model unreachable, invalid
-extension, worktree refusal, worklog-immutability refusal); `2` usage error.
+extension, unusable scope, red build/test gate, worktree refusal,
+worklog-immutability refusal); `2` usage error.
 
 ## Documentation layout
 
@@ -133,11 +140,12 @@ weaken a baseline rule — such an attempt fails loudly with a clear error. See
 ## Model (author only, no fallback)
 
 All judgement and prose run on `Local Proxy/author` — in-process through the
-keyless chat-completions caller (`LLM_MODEL=author`) or a spawned
-`pi -p --mode json --model "Local Proxy/author"` call. `--model` /
-`DOC_REVIEW_MODEL` overrides it, and the resolved model appears in the report
-metadata. There is **no silent fallback**: an unreachable author model stops
-the run with a non-zero exit and the tree restored to its pre-run snapshot.
+keyless chat-completions caller or a spawned `pi -p --mode json --model
+"Local Proxy/author"` call. `--model` / `DOC_REVIEW_MODEL` override it,
+`LLM_MODEL=author` (the shared ship caller's variable) is honoured below
+them, and the resolved model appears in the report metadata. There is **no
+silent fallback**: an unreachable author model stops the run with a non-zero
+exit and the tree restored to its pre-run snapshot.
 
 ## Worklog immutability
 
@@ -154,7 +162,10 @@ worklog. Comments, work-item creation and the commit record are allowed.
   release-authorised exception: the `ship` skill owns the checkout and the
   Code Freeze marker blocks implement starts by design.
 - One review is associated with one work item (created as `--issue-type task`
-  when omitted); the commit hash is recorded on it as a comment.
+  when omitted); the commit hash, the review scope and the findings summary
+  are recorded on it as comments.
+- The commit is gated: build → changed-scope tests → commit → push to `dev`.
+  A red build or test gate refuses the commit ([reference](../../docs/dev/doc-review-skill-reference.md#commit-gate-and-dev-push)).
 - Idempotent: a second consecutive run over an unchanged tree finds nothing
   and makes no commit and no diff.
 

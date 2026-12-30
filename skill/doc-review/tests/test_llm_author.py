@@ -168,3 +168,45 @@ def test_spawned_pi_failure_raises_without_fallback() -> None:
 
     with pytest.raises(llm_author.AuthorUnreachableError):
         llm_author.spawn_pi_author("prompt", env={}, runner=runner)
+
+
+def test_shared_caller_model_env_is_honoured_below_the_doc_review_env() -> None:
+    """``LLM_MODEL=author`` (the shared ship caller) selects the model too."""
+    assert llm_author.resolve_model(None, env={"LLM_MODEL": "author"}) == {
+        "model": "author",
+        "source": "env:LLM_MODEL",
+    }
+    assert llm_author.resolve_model(
+        None, env={"LLM_MODEL": "author", "DOC_REVIEW_MODEL": "Local Proxy/other"}
+    ) == {"model": "Local Proxy/other", "source": "env"}
+    assert llm_author.resolve_model(
+        "Local Proxy/cli", env={"LLM_MODEL": "author"}
+    ) == {"model": "Local Proxy/cli", "source": "cli"}
+    # Blank and whitespace values never select a model.
+    assert llm_author.resolve_model(None, env={"LLM_MODEL": "  "}) == {
+        "model": "Local Proxy/author",
+        "source": "default",
+    }
+
+
+def test_shared_caller_env_reaches_the_client_and_the_spawned_call() -> None:
+    seen: list[dict] = []
+
+    def transport(url, payload, timeout):
+        seen.append(payload)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    client = llm_author.AuthorClient(env={"LLM_MODEL": "author"}, transport=transport)
+    assert client.complete("Go") == "ok"
+    assert seen[-1]["model"] == "author"
+
+    captured: list[list[str]] = []
+
+    def runner(argv, **kwargs):
+        captured.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout='{"message": {"content": [{"type": "text", "text": "ok"}]}}'
+        )
+
+    llm_author.spawn_pi_author("prompt", env={"LLM_MODEL": "author"}, runner=runner)
+    assert captured[-1][5] == "author"

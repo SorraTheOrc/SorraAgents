@@ -13,6 +13,7 @@ paths are supported:
   ``pi -p --mode json --model "Local Proxy/author" ...``.
 
 Model resolution precedence is **explicit CLI value > ``DOC_REVIEW_MODEL`` >
+``LLM_MODEL`` (the shared ship caller's variable, e.g. ``LLM_MODEL=author``) >
 default ``Local Proxy/author``**. There is **no silent fallback**: any
 transport error, non-2xx status, malformed response or missing content raises
 :class:`AuthorUnreachableError` (or the narrower :class:`AuthorError`) so the
@@ -32,6 +33,8 @@ from typing import Any
 
 DEFAULT_MODEL = "Local Proxy/author"
 MODEL_ENV = "DOC_REVIEW_MODEL"
+#: Shared model variable also honoured (skill/ship/scripts/llm.js reads it).
+SHARED_MODEL_ENV = "LLM_MODEL"
 BASE_URL_ENV = "DOC_REVIEW_BASE_URL"
 FALLBACK_BASE_URL_ENV = "LLM_BASE_URL"
 DEFAULT_BASE_URL = "http://192.168.0.199:8000/v1"
@@ -62,6 +65,9 @@ def resolve_model(
     from_env = str(environ.get(MODEL_ENV, "") or "").strip()
     if from_env:
         return {"model": from_env, "source": "env"}
+    shared_env = str(environ.get(SHARED_MODEL_ENV, "") or "").strip()
+    if shared_env:
+        return {"model": shared_env, "source": f"env:{SHARED_MODEL_ENV}"}
     return {"model": DEFAULT_MODEL, "source": "default"}
 
 

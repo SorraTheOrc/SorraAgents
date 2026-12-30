@@ -12,9 +12,18 @@ Operational brief: [skill/doc-review/SKILL.md](../../skill/doc-review/SKILL.md).
 
 ```bash
 python3 $(skill_path doc-review)/scripts/doc_review.py [<work-item-id>] \
-  [--report-only|--dry-run] [--release] [--stages <a,b>] [--model <model>] \
-  [--inventory-file <path>] [--json] [--root <dir>] [--no-commit]
+  [--path <doc-or-subtree>] [--report-only|--dry-run] [--release] \
+  [--stages <a,b>] [--model <model>] [--inventory-file <path>] [--json] \
+  [--root <dir>] [--no-commit]
 ```
+
+`--path` (alias `--scope`) narrows the reviewed surface to one Markdown
+document or a directory subtree while keeping the same stages: a directory
+scope restricts the corpus to that subtree and enters at its own `README.md`
+when present, otherwise at its shallowest document; a document scope enters at
+that document. An unusable scope (missing path, non-Markdown file, directory
+without Markdown) exits `1` naming the scope rather than silently reviewing
+the whole project.
 
 | Exit code | Meaning |
 |---|---|
@@ -109,14 +118,16 @@ the capability list.
 
 | Field | Contents |
 |---|---|
-| `metadata` | `skill`, `project_root`, `mode` (`edit`/`report-only`/`release`), `model` (`model` + `source`), `stages`, `extension_present`, `inventory_source`, `inventory_complete`, `generated_at`. |
+| `metadata` | `skill`, `project_root`, `scope` (empty for the whole project), `mode` (`edit`/`report-only`/`release`), `model` (`model` + `source`), `stages`, `extension_present`, `inventory_source`, `inventory_complete`, `generated_at`. |
 | `stages` | Map of stage id → `{definition: {title, inspects, evidence, severity}, findings: [...], evidence_checked: [...]}`. |
 | `completeness` | `verdicts`: per-capability `{id, name, kind, source, verdict, reason, evidence, obligations}`; `project_docs`: per-requirement verdicts. |
-| `link_graph` | `nodes`, `edges`, `missing`, `broken_anchors`, `escaping`, `absolute_paths`, `external`, `orphans`, `tree`. |
+| `link_graph` | `entry`, `scope`, `nodes`, `edges`, `missing`, `broken_anchors`, `escaping`, `absolute_paths`, `external`, `orphans`, `tree`. |
 | `summary` | `findings`, `by_severity`, `by_stage`, `verdicts` counts. |
 | `edits` | Applied edits (`file`, `old_text`, `new_text`, `rule_id`) or, in report-only mode, proposed edits. |
 | `changed`, `changed_files` | Whether the run wrote Markdown and which files. |
 | `commit`, `work_item` | Commit `{hash, message, files}` and the associated `{id, created}`. |
+| `push` | `{pushed, branch, hash}` after the dev push, or `{pushed: false, reason}` when nothing changed or release mode leaves the push to ship. |
+| `gate` (inside the commit path) | Build and changed-scope test verdicts; a red gate refuses the commit. |
 | `warnings` | Inventory or extension warnings. |
 
 Each finding carries `stage`, `rule_id`, `severity`, `file`, `line`, `quote`,
@@ -150,7 +161,8 @@ never remove or weaken a baseline rule.
 
 - Default model: `Local Proxy/author`; resolved model and source appear in
   `metadata.model`.
-- Precedence: `--model` > `DOC_REVIEW_MODEL` > default.
+- Precedence: `--model` > `DOC_REVIEW_MODEL` > `LLM_MODEL` (the shared
+  ship caller's variable, e.g. `LLM_MODEL=author`) > default.
 - In-process calls use the keyless chat-completions caller
   (`skill/doc-review/scripts/llm_author.py`); the proxy's wire model is
   `author` (the `Local Proxy/` prefix selects the proxy).
@@ -159,6 +171,36 @@ never remove or weaken a baseline rule.
 - **No silent fallback.** An unreachable model, non-2xx status, malformed
   response or empty content raises and exits `1` with the working tree
   restored from its pre-run snapshot.
+
+## Commit gate and dev push
+
+The default edit run orders its writes as **build → changed-scope tests →
+commit → push**:
+
+1. `git add` the changed Markdown.
+2. Build: `npm run build` when the project's root `package.json` declares a
+   `build` script; otherwise the build step is a recorded no-op.
+3. Changed-scope test gate: the test skill's runner
+   (`skill/test/scripts/run_tests.py --scope changed --json`), never an ad-hoc
+   invocation. A missing runner fails closed.
+4. Commit with the work-item association (`<id>: documentation review`).
+5. Push `HEAD:refs/heads/dev` (never `main`). The push sets
+   `WORKLOG_SKIP_PRE_PUSH=1` because the gate above already ran and the hook's
+   `wl sync` refuses from a linked worktree.
+
+A red build or test gate raises `DocReviewError` before any commit, so no
+changed documentation can land unvalidated. `--no-commit` skips the gate, the
+commit and the push (local experimentation only). `--release` commits without
+pushing: the ship documentation gate owns the dev push in release mode.
+
+## Work-item record
+
+Each run with a work item records one comment carrying the review scope
+(`--path`, or `README.md (whole project)`), the stages, the mode, the resolved
+model, the finding counts by severity and stage, and the capability verdict
+counts. Only comments and item creation are issued; fingerprinted fields are
+never mutated. A clean run (no findings, no changed files) records no
+comment, keeping a re-run over an unchanged tree a true no-op.
 
 ## Release mode and worklog immutability
 
