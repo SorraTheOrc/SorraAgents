@@ -11,6 +11,11 @@ Covers SA-0MUDYRHVZ005PQP4:
    file and so performs no commit; an unchanged file is an idempotent no-op.
 4. Every commit/push failure is non-fatal (warning only, exit code unchanged):
    non-git directory, unset author identity, missing upstream, offline push.
+5. An aborted or guard-refused commit on ``dev`` in the main checkout (the
+   repository's ``.githooks/pre-commit`` active, no override) leaves no staged
+   or untracked ``standups/...`` entry behind (SA-0MXNY71V9000KHH4). The two
+   rollback expectations are ``xfail(strict=True)`` until the sibling
+   implementation (SA-0MXNY876T002HFKY) lands the atomic persistence helper.
 
 The tests never touch the live checkout: every repository is a sandbox under
 ``tmp_path`` and every git invocation goes through the hermetic runner.
@@ -19,6 +24,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -356,6 +362,125 @@ class TestNonFatalFailures:
         assert (repo / rel).is_file()
         assert rel in _head_files(repo)
         assert rel in _head_files(remote)
+
+
+# ── AC1/AC2: aborted or refused commit leaves the main checkout clean ──
+#
+# Regression coverage for SA-0MXNWP2TW007PONB (incident 2026-12-14): a
+# scheduled /skill:standup run staged standups/2026_12_14.md in the main
+# checkout, the commit was refused by .githooks/pre-commit (commit on `dev`
+# in the main checkout) and the staged file survived, blocking a driven
+# implement.py finish with placement_violation.
+
+
+def _make_guarded_repo(tmp_path, branch="dev"):
+    """A hermetic repo mirroring the main checkout with the real pre-commit hook.
+
+    The repository's own ``.githooks/pre-commit`` is copied in and activated
+    via ``core.hooksPath``. The fixture repo is its own main checkout
+    (git-dir == common-dir), so on branch ``dev`` with
+    ``ALLOW_MAIN_CHECKOUT_DEV_COMMIT`` unset the hook refuses the commit
+    exactly as it did on 2026-12-14; any other branch is allowed.
+    """
+    repo, remote = _make_repo(tmp_path, branch=branch)
+    hooks = repo / ".githooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit", hook)
+    hook.chmod(0o755)
+    run_git(repo, ["config", "core.hooksPath", ".githooks"], check=True)
+    return repo, remote
+
+
+def _standups_porcelain(repo):
+    """The ``git status --porcelain`` entries for ``standups/`` paths."""
+    out = run_git(repo, ["status", "--porcelain"]).stdout
+    return [line for line in out.splitlines() if "standups/" in line]
+
+
+def _commit_aborting_runner(repo):
+    """Real-git runner whose ``commit`` step fails (a rejected/aborted commit)."""
+
+    def _run(args):
+        if args and args[0] == "commit":
+            return False, "", "commit aborted before it ran"
+        proc = run_git(repo, args)
+        return proc.returncode == 0, proc.stdout.strip(), proc.stderr.strip()
+
+    return _run
+
+
+class TestAbortedCommitLeavesMainCheckoutClean:
+    """SA-0MXNY71V9000KHH4 AC1/AC2: aborted or guard-refused commits roll back."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="SA-0MXNY876T002HFKY: the helper must roll back staging when a commit aborts",
+    )
+    def test_aborted_commit_rolls_back_staged_report(self, tmp_path):
+        """AC1: the 2026-12-14 shape (staged report, no commit) leaves no residue."""
+        repo, _remote = _make_repo(tmp_path, branch="dev")
+        report = _write_report(repo, "2026_12_14.md")
+        # The incident shape: the report was staged before the commit aborted.
+        run_git(repo, ["add", "--", "standups/2026_12_14.md"], check=True)
+        # An unrelated staged change must survive the rollback untouched.
+        (repo / "unrelated.txt").write_text("wip\n", encoding="utf-8")
+        run_git(repo, ["add", "--", "unrelated.txt"], check=True)
+
+        status = _reload_standup().commit_report_file(
+            str(report), str(repo), runner=_commit_aborting_runner(repo)
+        )
+
+        assert status["status"] == "failed"
+        assert status["step"] == "commit"
+        assert _standups_porcelain(repo) == []
+        assert not report.exists()
+        staged = run_git(repo, ["diff", "--cached", "--name-only"]).stdout
+        assert "unrelated.txt" in staged
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="SA-0MXNY876T002HFKY: a guard-refused commit must leave the main checkout clean",
+    )
+    def test_guard_refused_commit_leaves_main_checkout_clean(
+        self, tmp_path, monkeypatch
+    ):
+        """AC2: dev in the main checkout with the real hook and no override."""
+        monkeypatch.delenv("ALLOW_MAIN_CHECKOUT_DEV_COMMIT", raising=False)
+        repo, _remote = _make_guarded_repo(tmp_path)
+        seed = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        report = _write_report(repo, "2026_12_14.md")
+
+        status = _reload_standup().commit_report_file(
+            str(report), str(repo), runner=_git_runner(repo)
+        )
+
+        # The helper attempted persistence (it did not silently no-op) …
+        assert status["status"] != "no_changes"
+        # … and left no staged or untracked standups entry behind.
+        assert _standups_porcelain(repo) == []
+        # The hook refused: nothing was committed on dev in the main checkout.
+        assert run_git(repo, ["rev-parse", "HEAD"]).stdout.strip() == seed
+        assert "standups/2026_12_14.md" not in _head_files(repo)
+
+    def test_happy_path_still_commits_only_report_and_pushes(self, tmp_path):
+        """AC3: on a non-protected branch the report still commits and pushes."""
+        repo, remote = _make_guarded_repo(tmp_path, branch="feature/standup-happy")
+        (repo / "unrelated.txt").write_text("wip\n", encoding="utf-8")
+        run_git(repo, ["add", "--", "unrelated.txt"], check=True)
+        report = _write_report(repo, "2026_12_14.md")
+
+        status = _reload_standup().commit_report_file(
+            str(report), str(repo), runner=_git_runner(repo)
+        )
+
+        assert status["status"] == "committed"
+        assert status["pushed"] is True
+        assert _head_files(repo) == ["standups/2026_12_14.md"]
+        assert _standups_porcelain(repo) == []
+        staged = run_git(repo, ["diff", "--cached", "--name-only"]).stdout
+        assert "unrelated.txt" in staged
+        assert "standups/2026_12_14.md" in _head_files(remote)
 
 
 if __name__ == "__main__":  # pragma: no cover
