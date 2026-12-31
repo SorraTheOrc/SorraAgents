@@ -352,6 +352,7 @@ from test_cache import (  # noqa: E402
     FINGERPRINT_KIND_TREE,
     _entry_is_direct_green_verdict,
     change_set_reuse_refusal,
+    command_closure_reuse_refusal,
     compute_change_set_state,
     query_cached,
     query_gate_command_list,
@@ -8641,6 +8642,18 @@ def _resolve_post_push_verification(
     reported in the entry record, so the evidence states which tree it was
     actually measured on).
 
+    **Command-closure reuse past the raw TTL** (SA-0MXT66PDA001PCFU): a
+    lost-push-race retry re-gates green with fast commands served from the
+    per-command input-closure cache, whose mirrors keep the original
+    ``completed_at``. When the retry gate plus verification outlast the TTL
+    those mirrors are still valid content-addressed evidence, so an expired
+    green entry stamped ``verdict_origin="command_closure_reuse"`` is read via
+    the explicit opt-in cache path and accepted only after
+    :func:`command_closure_reuse_refusal` recomputes the command's closure
+    digest for the pushed tree and proves it equals the recorded
+    ``command_closure``. A mismatch, an unresolvable closure, a red verdict or
+    an entry with no closure proof remains ``missing``/``red`` (fail closed).
+
     **Gate command-list authority** (RISE-0MXZN8I2D00025J1): when the
     dev-push gate recorded the full-suite command list it resolved for the
     pushed tree (or the identical change set), that record — not this
@@ -8754,6 +8767,39 @@ def _resolve_post_push_verification(
                         fingerprint=tree,
                         fingerprint_kind=FINGERPRINT_KIND_TREE,
                     )
+                if entry is None and tree is not None:
+                    # Expired command-closure-reuse evidence
+                    # (SA-0MXT66PDA001PCFU): a green mirror keeps the original
+                    # execution's completed_at, so a long lost-push-race
+                    # re-gate can outlast the TTL. Surface it via the explicit
+                    # opt-in read path and accept it only when the closure
+                    # digest recomputed for the pushed tree still matches the
+                    # recorded proof; anything unprovable is a miss.
+                    candidate = query_cached(
+                        command,
+                        cwd=cwd,
+                        fingerprint=tree,
+                        fingerprint_kind=FINGERPRINT_KIND_TREE,
+                        allow_expired_closure_reuse=True,
+                    )
+                    if candidate is not None:
+                        refusal = command_closure_reuse_refusal(
+                            worktree_path,
+                            candidate,
+                            command=command,
+                            target_tree=tree,
+                        )
+                        if refusal is not None:
+                            LOG.warning(
+                                "Post-push verification: refusing expired "
+                                "command-closure reuse verdict for %s (%s) — "
+                                "the pushed tree's closure is not provably "
+                                "covered by the recorded verdict",
+                                command,
+                                refusal,
+                            )
+                        else:
+                            entry = candidate
                 if entry is None and change_set is not None:
                     # A rebased push whose full suite already passed for the
                     # identical change set (SA-0MWFJS9OL001ZTTC).
@@ -8831,6 +8877,7 @@ def _resolve_post_push_verification(
                 "verdict_origin": entry.get("verdict_origin"),
                 "measured_tree": entry.get("measured_tree"),
                 "change_set_target_tree": entry.get("change_set_target_tree"),
+                "command_closure": entry.get("command_closure"),
                 "stdout": (entry.get("stdout") or "")[:4000],
                 "stderr": (entry.get("stderr") or "")[:4000],
             }

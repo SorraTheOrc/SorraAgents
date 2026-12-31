@@ -909,6 +909,62 @@ def change_set_reuse_refusal(
     return None
 
 
+def command_closure_reuse_refusal(
+    cwd: str | Path,
+    entry: dict[str, Any] | None,
+    *,
+    command: str,
+    target_tree: str | None = None,
+) -> str | None:
+    """Return why a command-closure-reuse verdict may NOT be accepted, else None.
+
+    A tree-keyed mirror stamped ``verdict_origin="command_closure_reuse"`` is
+    inherited evidence, not a direct measurement: its verdict was executed on
+    *another* tree whose input closure for *command* was identical. The entry
+    records that closure digest (``command_closure``), which is
+    content-addressed over the closure files and directory manifest — so it
+    can be re-computed for the tree being verified and compared.
+
+    Fail closed (SA-0MXT66PDA001PCFU): every precondition must be provable or
+    the caller treats the verdict as a miss (``missing``, never green):
+
+    * the entry must be a command-closure-reuse mirror carrying a non-empty
+      recorded ``command_closure`` proof;
+    * the target tree must be known (a closure cannot be resolved without it);
+    * recomputing ``compute_command_closure_digest(cwd, command,
+      target_tree=target_tree)`` must succeed and equal the recorded digest —
+      an unresolvable closure or a mismatch is refused.
+
+    This is the closure-specific analogue of :func:`change_set_reuse_refusal`
+    and the proof that lets post-push verification accept a closure-reuse
+    verdict whose original ``completed_at`` is older than the cache TTL.
+    """
+    if not isinstance(entry, dict):
+        return "missing_closure_reuse_entry"
+    if str(entry.get("verdict_origin") or "") != "command_closure_reuse":
+        return "not_closure_reuse"
+    recorded = str(entry.get("command_closure") or "").strip()
+    if not recorded:
+        return "missing_closure_proof"
+    tree = str(target_tree or "").strip()
+    if not tree:
+        return "missing_target_tree"
+    cwd_str = str(Path(cwd or os.getcwd()).resolve())
+    try:
+        from command_closure import compute_command_closure_digest
+
+        current = compute_command_closure_digest(
+            cwd_str, command, target_tree=tree
+        )
+    except Exception:  # noqa: BLE001 - an unresolvable closure fails closed
+        current = None
+    if current is None:
+        return "closure_unresolvable"
+    if current != recorded:
+        return "closure_mismatch"
+    return None
+
+
 def _status_entries(cwd: str, *, strict: bool = False) -> list[tuple[str, str]]:
     """Return ``(status, path)`` for every dirty path in *cwd*.
 
@@ -1368,6 +1424,7 @@ def lookup(
     ttl: float = DEFAULT_TTL_SECONDS,
     test_type: str = "full",
     fingerprint_kind: str = FINGERPRINT_KIND_WORKTREE,
+    allow_expired_closure_reuse: bool = False,
 ) -> dict[str, Any] | None:
     """Return a cached run entry or None on miss/corruption/expiry.
 
@@ -1394,6 +1451,17 @@ def lookup(
     and ``cached: True``. ``interpreter`` names the concrete
     interpreter/executable recorded for a pytest run (empty for non-pytest
     commands and entries that predate the field).
+
+    *allow_expired_closure_reuse* (default ``False``) is an explicit opt-in
+    read path for the post-push verification (SA-0MXT66PDA001PCFU): it lets a
+    **green** entry stamped ``verdict_origin="command_closure_reuse"`` that
+    carries a non-empty ``command_closure`` proof be returned past *ttl* so the
+    caller can re-validate that proof against the pushed tree
+    (:func:`command_closure_reuse_refusal`). Every other expired entry — a
+    direct tree/change-set verdict with no closure proof, any red entry, or
+    any entry when the flag is off (the default) — still misses exactly as
+    before. The flag relaxes only the raw age gate; it never makes a verdict
+    acceptable on its own.
 
     A green entry preserved across an aborted run (SA-0MWEURY420040OMD)
     carries its abort observation: ``abort_observed`` (bool),
@@ -1441,7 +1509,14 @@ def lookup(
     # caller's TTL (SA-0MSJELL44009XYIL).
     effective_ttl = ttl if exit_code == 0 else min(ttl, FAILED_RUN_TTL_SECONDS)
     if time.time() - completed_at > effective_ttl:
-        return None  # expired TTL
+        closure_proof = (
+            allow_expired_closure_reuse
+            and exit_code == 0
+            and str(meta.get("verdict_origin") or "") == "command_closure_reuse"
+            and bool(str(meta.get("command_closure") or "").strip())
+        )
+        if not closure_proof:
+            return None  # expired TTL
 
     # A cached failure is not replayed once the workspace build output has
     # been written since the verdict was recorded (WL-0MWRZZ98Y007RKZ4). Build
@@ -2292,6 +2367,7 @@ def query_cached(
     test_type: str = "full",
     fingerprint: str | None = None,
     fingerprint_kind: str = FINGERPRINT_KIND_WORKTREE,
+    allow_expired_closure_reuse: bool = False,
 ) -> dict[str, Any] | None:
     """Read-only cache query: never executes anything.
 
@@ -2312,6 +2388,12 @@ def query_cached(
     verdict the tree-keyed gate recorded (SA-0MWAXC5TD00461FN). Passing an
     explicit fingerprint never recomputes the loose state: the entry is looked
     up under exactly the named key and a mismatched kind is a miss.
+
+    *allow_expired_closure_reuse* (default ``False``) is forwarded to
+    :func:`lookup`: it surfaces only a green ``command_closure_reuse`` entry
+    carrying a ``command_closure`` proof past *ttl* for the caller to
+    re-validate (:func:`command_closure_reuse_refusal`). All other consumers
+    keep the default expiry behaviour unchanged.
     """
     cwd_str = str(Path(cwd or os.getcwd()).resolve())
     if fingerprint is not None:
@@ -2327,6 +2409,7 @@ def query_cached(
         ttl=ttl,
         test_type=test_type,
         fingerprint_kind=fingerprint_kind,
+        allow_expired_closure_reuse=allow_expired_closure_reuse,
     )
 
 
@@ -2576,6 +2659,7 @@ __all__ = [
     "GitStateUnavailable",
     "cache_dir",
     "cache_key",
+    "command_closure_reuse_refusal",
     "compute_change_set_state",
     "compute_git_state",
     "compute_tree_state",

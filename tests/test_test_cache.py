@@ -32,6 +32,7 @@ from test_cache import (
     _default_runner,
     cache_dir,
     cache_key,
+    command_closure_reuse_refusal,
     compute_change_set_state,
     compute_git_state,
     compute_tree_state,
@@ -2605,3 +2606,235 @@ def test_run_cached_without_an_abort_classifier_never_preserves(
     entry = lookup("pytest", result["git_state"], cwd=str(git_repo))
     assert entry is not None
     assert entry["exit_code"] == ABORT_EXIT_CODE
+
+
+# ---------------------------------------------------------------------------
+# Opt-in expired command-closure-reuse read (SA-0MXT66PDA001PCFU)
+# ---------------------------------------------------------------------------
+
+
+CLOSURE_COMMAND = "pytest -q -r a --disable-warnings"
+
+
+def _closure_fixture(tmp_path: Path) -> tuple[Path, str, str]:
+    """A hermetic repo whose closure for CLOSURE_COMMAND resolves to *digest*."""
+    repo = gs.init_repo(tmp_path / "closure_repo", default_branch="dev")
+    (repo / ".gitignore").write_text(".worklog/\n", encoding="utf-8")
+    (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_demo.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    gs.commit_all(repo, "seed")
+    (repo / ".worklog").mkdir()
+    tree = gs.run_git(
+        repo, ["rev-parse", "HEAD^{tree}"], check=True
+    ).stdout.strip()
+    import command_closure
+
+    digest = command_closure.compute_command_closure_digest(
+        str(repo), CLOSURE_COMMAND, target_tree=tree
+    )
+    assert digest
+    return repo, tree, digest
+
+
+def test_expired_closure_reuse_entry_is_only_visible_via_opt_in(
+    tmp_path: Path,
+) -> None:
+    """Default readers keep expiry; the opt-in path surfaces the green mirror."""
+    repo, tree, digest = _closure_fixture(tmp_path)
+    completed_at = time.time() - DEFAULT_TTL_SECONDS - 600
+    store(
+        CLOSURE_COMMAND,
+        tree,
+        cwd=str(repo),
+        stdout="1 passed\n",
+        stderr="",
+        exit_code=0,
+        completed_at=completed_at,
+        fingerprint_kind=FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "command_closure_reuse",
+            "measured_tree": "a" * 40,
+            "command_closure": digest,
+        },
+    )
+
+    assert (
+        query_cached(
+            CLOSURE_COMMAND,
+            cwd=str(repo),
+            fingerprint=tree,
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+        )
+        is None
+    )
+    assert (
+        lookup(
+            CLOSURE_COMMAND,
+            tree,
+            cwd=str(repo),
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+        )
+        is None
+    )
+
+    entry = query_cached(
+        CLOSURE_COMMAND,
+        cwd=str(repo),
+        fingerprint=tree,
+        fingerprint_kind=FINGERPRINT_KIND_TREE,
+        allow_expired_closure_reuse=True,
+    )
+    assert entry is not None
+    assert entry["verdict_origin"] == "command_closure_reuse"
+    assert entry["command_closure"] == digest
+    assert entry["completed_at"] == completed_at
+
+
+def test_opt_in_expiry_never_surfaces_entries_without_a_closure_proof(
+    tmp_path: Path,
+) -> None:
+    """Direct, red, and non-closure-origin expired entries still miss."""
+    repo, tree, digest = _closure_fixture(tmp_path)
+    expired = time.time() - DEFAULT_TTL_SECONDS - 600
+
+    # Direct tree verdict (no closure proof).
+    store(
+        CLOSURE_COMMAND,
+        tree,
+        cwd=str(repo),
+        stdout="ok\n",
+        stderr="",
+        exit_code=0,
+        completed_at=expired,
+        fingerprint_kind=FINGERPRINT_KIND_TREE,
+    )
+    assert (
+        lookup(
+            CLOSURE_COMMAND,
+            tree,
+            cwd=str(repo),
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+            allow_expired_closure_reuse=True,
+        )
+        is None
+    )
+
+    # Red closure-reuse entry (never surfaced past TTL).
+    store(
+        CLOSURE_COMMAND,
+        tree,
+        cwd=str(repo),
+        stdout="FAILED\n",
+        stderr="",
+        exit_code=1,
+        completed_at=expired,
+        fingerprint_kind=FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "command_closure_reuse",
+            "measured_tree": "a" * 40,
+            "command_closure": digest,
+        },
+    )
+    assert (
+        query_cached(
+            CLOSURE_COMMAND,
+            cwd=str(repo),
+            fingerprint=tree,
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+            allow_expired_closure_reuse=True,
+        )
+        is None
+    )
+
+    # Green, expired, but not a closure-reuse origin.
+    store(
+        CLOSURE_COMMAND,
+        tree,
+        cwd=str(repo),
+        stdout="ok\n",
+        stderr="",
+        exit_code=0,
+        completed_at=expired,
+        fingerprint_kind=FINGERPRINT_KIND_TREE,
+        extra_metadata={
+            "verdict_origin": "change_set_reuse",
+            "measured_tree": "a" * 40,
+            "command_closure": digest,
+        },
+    )
+    assert (
+        query_cached(
+            CLOSURE_COMMAND,
+            cwd=str(repo),
+            fingerprint=tree,
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+            allow_expired_closure_reuse=True,
+        )
+        is None
+    )
+
+
+def test_command_closure_reuse_refusal_proves_the_closure_digest(
+    tmp_path: Path,
+) -> None:
+    """Refusal accepts only a matching recomputed closure digest."""
+    repo, tree, digest = _closure_fixture(tmp_path)
+    good = {
+        "verdict_origin": "command_closure_reuse",
+        "command_closure": digest,
+        "measured_tree": "a" * 40,
+    }
+    assert (
+        command_closure_reuse_refusal(
+            str(repo),
+            good,
+            command=CLOSURE_COMMAND,
+            target_tree=tree,
+        )
+        is None
+    )
+    assert (
+        command_closure_reuse_refusal(
+            str(repo),
+            {**good, "command_closure": "0" * 64},
+            command=CLOSURE_COMMAND,
+            target_tree=tree,
+        )
+        == "closure_mismatch"
+    )
+    assert (
+        command_closure_reuse_refusal(
+            str(repo),
+            {**good, "command_closure": ""},
+            command=CLOSURE_COMMAND,
+            target_tree=tree,
+        )
+        == "missing_closure_proof"
+    )
+    assert (
+        command_closure_reuse_refusal(
+            str(repo),
+            {**good, "verdict_origin": "change_set_reuse"},
+            command=CLOSURE_COMMAND,
+            target_tree=tree,
+        )
+        == "not_closure_reuse"
+    )
+    assert (
+        command_closure_reuse_refusal(
+            str(repo), good, command=CLOSURE_COMMAND, target_tree=None
+        )
+        == "missing_target_tree"
+    )
+    assert (
+        command_closure_reuse_refusal(
+            str(repo),
+            good,
+            command=CLOSURE_COMMAND,
+            target_tree="f" * 40,
+        )
+        == "closure_unresolvable"
+    )

@@ -4466,7 +4466,18 @@ measurement: it is re-verified by the same proof on every read, and
 `_resolve_post_push_verification` refuses a mirror whose proof no longer
 holds (reported as `missing`, never green). Per-command closure reuse
 (`fingerprint_kind="command_closure"`) is a separate, content-addressed proof
-for one command's inputs and is not gated on the incoming-commit range.
+for one command's inputs and is not gated on the incoming-commit range. Its
+tree-keyed mirror keeps the original `completed_at` (no extended lifetime), so
+a lost-push-race re-gate plus verification can outlast the cache TTL
+(SA-0MXT66PDA001PCFU): post-push verification reads such an expired green
+mirror through the explicit opt-in
+`query_cached(..., allow_expired_closure_reuse=True)` path and accepts it only
+when `command_closure_reuse_refusal()` recomputes
+`compute_command_closure_digest(worktree_path, command, target_tree=<pushed
+tree>)` and it equals the recorded `command_closure`. A mismatch, an
+unresolvable closure, a red verdict or an expired entry with no closure proof
+stays `missing`/`red` (fail closed); every other reader keeps the default
+expiry behaviour.
 
 Regression pins: `tests/test_test_cache.py` (`test_change_set_fingerprint_*`,
 `test_run_cached_serves_a_change_set_verdict_after_a_rebase`,
@@ -6807,6 +6818,22 @@ the opt-out), never to blockers the engine could have auto-implemented.
     see the gate's tree entry, so it would report a false `missing` on every
     successful push and auto-file a spurious
     `[test-failure] post-push full-suite verification` item.
+
+  - **Command-closure reuse past the TTL (SA-0MXT66PDA001PCFU).** When a
+    lost-push-race retry gate serves fast commands from the per-command
+    input-closure cache, the tree-keyed mirrors keep the original
+    `completed_at`; a long re-gate plus verification can therefore expire them
+    while the closure proof remains valid. Verification reads an expired green
+    entry stamped `verdict_origin="command_closure_reuse"` through
+    `query_cached(..., allow_expired_closure_reuse=True)` and accepts it only
+    after `command_closure_reuse_refusal()` proves the closure digest
+    recomputed for the pushed tree still equals the recorded
+    `command_closure`. Closure mismatch, unresolvable closure, a red verdict,
+    or an expired direct tree/change-set entry with no closure proof still
+    refuses (`missing`/`red`, fail closed). The re-validated provenance
+    (`verdict_origin`, `measured_tree`, `command_closure`, `completed_at`) is
+    recorded on the verification entry; `lookup()`/`query_cached()` keep their
+    default expiry behaviour for every other consumer.
 
   - **Gate command-list authority (RISE-0MXZN8I2D00025J1).** The checked
     command list resolves from the dev-push gate's own authority: the gate

@@ -276,6 +276,20 @@ command on the whole tree:
 - A change-set hit is served only when the command's closure at the measured
   tree equals the target closure; an upstream edit inside the closure
   invalidates the command even when the patch itself is identical.
+- **Expired closure-reuse evidence is re-validated, not accepted on age**
+  (SA-0MXT66PDA001PCFU). A tree-keyed reuse mirror keeps its original
+  `completed_at` (no extended lifetime), so a lost-push-race retry gate plus
+  verification can outlast the cache TTL while the closure proof is still
+  valid. `lookup()` / `query_cached()` keep their default expiry behaviour for
+  every consumer; the explicit opt-in `allow_expired_closure_reuse=True` read
+  path surfaces **only** a green entry stamped
+  `verdict_origin="command_closure_reuse"` that carries a `command_closure`
+  proof. Post-push verification then re-runs
+  `compute_command_closure_digest(cwd, command, target_tree=<pushed tree>)`
+  (`command_closure_reuse_refusal()`): a matching digest is accepted, while a
+  mismatch, an unresolvable closure, a red entry, or an expired direct
+  tree/change-set entry with no closure proof remains `missing`/`red`
+  (fail closed).
 - **Fail closed:** an unrecognised command kind, an unresolvable relative
   import or explicit test path, an unreadable file, or a failed state listing
   makes the whole resolution conservative — every command falls back to the
