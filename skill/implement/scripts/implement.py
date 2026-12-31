@@ -115,6 +115,11 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 #: Bound at import time so a test that patches ``implement.subprocess`` with
 #: a Mock (replacing the whole module) cannot break `except` clauses that
@@ -127,11 +132,6 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
 
 # Ensure the repository root is on sys.path so skill package imports work
 _SKILLS_ROOT = Path(__file__).resolve().parents[2]
@@ -140,7 +140,9 @@ if _SKILLS_ROOT_STR in sys.path:
     sys.path.remove(_SKILLS_ROOT_STR)
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
-from import_guard import guard_shared_import
+# import_guard lives at the repository root, so it is importable only once the
+# bootstrap above has run — the ordering is load-bearing (SA-0MY5PLPZM002RV0L).
+from import_guard import guard_shared_import  # noqa: E402
 
 try:
     from shared import expected_dirty as _shared_expected_dirty
@@ -342,8 +344,10 @@ try:
 except Exception:  # noqa: BLE001 -- best-effort progress, never blocks implement
     job_progress = None  # type: ignore[assignment]
 
-import build_cache
-from test_cache import (
+# Test-skill root modules — importable only after the _SKILLS_ROOT bootstrap
+# above, so their position below it is structural (SA-0MY5PLPZM002RV0L).
+import build_cache  # noqa: E402
+from test_cache import (  # noqa: E402
     FINGERPRINT_KIND_CHANGE_SET,
     FINGERPRINT_KIND_TREE,
     _entry_is_direct_green_verdict,
@@ -353,7 +357,7 @@ from test_cache import (
     query_gate_command_list,
     run_cached,
 )
-from test_runner import canonicalize_quiet_test_command
+from test_runner import canonicalize_quiet_test_command  # noqa: E402
 
 # Canonical quiet full-suite commands — identical cache keys to the test
 # skill's run_tests.py (SA-0MSN6FBFS006Z5QP) so cached runs are shared

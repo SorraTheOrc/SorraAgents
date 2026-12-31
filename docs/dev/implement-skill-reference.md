@@ -7748,6 +7748,31 @@ terminal write or completion comment, and the item is released to `open`.
 `not-finalisable` — no `finish`, parent not advanced. Deep detail:
 [reference — no-commit finalisation](../../docs/dev/implement-skill-reference.md#no-commit-finalisation-refusal-by-default---verification-only-opt-in).
 
+## Import layout of `implement.py` (SA-0MY5PLPZM002RV0L)
+
+`skill/implement/scripts/implement.py` imports in two strata, and the split is
+load-bearing, not stylistic:
+
+- **Top-level stdlib block** — every stdlib import sits above the first
+  non-import module statement, so `ruff check --isolated --select E402` and the
+  non-isolated `ruff check` (which reads `ruff.toml`) both report zero E402
+  findings for the file. `import fcntl` stays wrapped in its `try/except` for
+  non-POSIX platforms; the `from` imports that used to follow it
+  (`collections.abc`, `dataclasses`, `datetime`, `pathlib`, `typing`) live in
+  this block.
+- **Bootstrap-gated first-party imports** — the `_SKILLS_ROOT` insertion onto
+  `sys.path` must run *before* `import_guard`, `build_cache`, `test_cache` and
+  `test_runner`, so those four imports carry a targeted `# noqa: E402` with an
+  explanatory comment rather than being reordered.
+
+The ruff exemption itself stays **test-module scoped** (`ruff.toml`
+`[lint.per-file-ignores]` — producer decision SA-0MY4F94HH008NMZI Option A):
+silencing production-code E402 by adding `implement.py` to `per-file-ignores`
+would hide the next real one, and would break the guards in
+`skill/implement/tests/test_implement_import_layout.py` and
+`tests/test_residual_lint_findings.py`, which pin both the zero-finding
+verdict and the bootstrap ordering.
+
 ## Project-local extensions
 
 `.pi/skills_extensions/implement/` may carry `SKILL_PREFIX.md` (surfaced by
