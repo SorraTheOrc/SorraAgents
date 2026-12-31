@@ -134,8 +134,18 @@ Instead:
   labels are mapped to conservative probability/impact pairs for the risk
   aggregation. When no risk label exists, risk defaults to `Medium` — never a
   confident `Low` — and the assumption is recorded in the estimate output.
+- **Stored labels for a childless leaf.** When no child carries an effort
+  label, `run_effort_and_risk` falls back to the item's own stored
+  `effort`/`risk` labels (for example those written by the plan skill's
+  documented step-8 manual override). Both labels must be present and in the
+  known vocabulary; the result is returned directly, **without invoking the
+  orchestrator** or writing anything, so `check-effort-risk` returns
+  `effort.tshirt`/`risk.level` and the step-8.1 guard passes for a leaf item
+  (WL-0MXPDWR3A0043QAH). The risk score is the mapped probability×impact
+  product (`Low` 1, `Medium` 6, `High` 16, `Severe` 20).
 - **Unknown when there are no real inputs.** If no child carries an effort
-  label (or the item cannot be read), `run_effort_and_risk` returns `None`
+  label, the item carries no stored labels, or the item cannot be read,
+  `run_effort_and_risk` returns `None`
   **without invoking the orchestrator**. `make_autoplan_decision` then returns
   `do_plan=True` / stage `plan_complete`, leaves the item's `effort`/`risk`
   untouched, and posts **no** autoplan-decision comment. No
@@ -145,6 +155,11 @@ Instead:
 - **Defence in depth.** `orchestrate_estimate.py` refuses an all-zero
   `o=m=p` payload (exit code 6, explicit `error`) before any `wl update`, so a
   zero-derived `Extra Small`/`Low` can never be persisted by any caller.
+- **Orchestrator path resolution.** `_resolve_orchestrate_script` resolves
+  `effort-and-risk/scripts/orchestrate_estimate.py` from both the source repo
+  layout (`<repo>/skill/effort-and-risk/…`) and the installed skills layout
+  (`~/.pi/agent/skills/effort-and-risk/…`, plural `skills/`). When neither
+  exists it logs a warning and returns `None` rather than crashing.
 
 ## Acceptance-criteria source: the AC table
 

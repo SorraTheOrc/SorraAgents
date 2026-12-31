@@ -339,6 +339,12 @@ on `false`, proceed to steps 5-6. Semantics:
    - **If the output contains an `error` key** or is missing both `effort.tshirt`
      and `risk.level` → step 8 was not completed successfully. **Do not
      finish.** Return to step 8, run the check again, and resolve the failure.
+   - For a childless leaf item the check returns the item's own stored
+     `effort`/`risk` labels when both are present (including values written by
+     the step-8 manual override above), so a leaf item with a stored estimate
+     passes this guard. A leaf item with no stored labels still returns an
+     `error` key: set the estimate via `wl update <id> --effort <value> --risk
+     <value>` with an explanatory comment, then re-run the check.
    - **Only when the output contains valid `effort.tshirt` and `risk.level`**
      may you proceed to the Finishing step.
    - This guard is non-negotiable: a plan without effort/risk estimates is

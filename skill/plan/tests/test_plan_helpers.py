@@ -32,6 +32,8 @@ from unittest.mock import patch
 import pytest
 
 from skill.plan.plan_helpers import (
+    _resolve_orchestrate_script,
+    check_effort_risk,
     derive_effort_risk_payload,
     make_autoplan_decision,
     normalise_effort_label,
@@ -1079,3 +1081,195 @@ class TestMakeAutoplanDecisionUnknownFallback:
         assert result["decision"] == "plan"
         assert result["effort"] == "Extra Large"
         assert result["risk"] == "High"
+
+
+# =========================================================================
+# 7. Leaf-item stored-estimate fallback and orchestrator path resolution
+#    (WL-0MXPDWR3A0043QAH, discovered-from WL-0MXPCY8XU005ELFX; overlaps
+#    SA-0MXZ57WZZ004G8P3)
+#
+# ``derive_effort_risk_payload`` only derives inputs from CHILD effort
+# labels, so ``check-effort-risk`` returned ``{"error": ...}`` for every
+# childless leaf item — even after the documented step-8 manual override
+# (``wl update --effort/--risk`` + comment) had stored valid labels on the
+# item itself. The plan skill's step-8.1 guard treats any ``error`` key as
+# "do not finish", so the guard was unsatisfiable for leaf items.
+#
+# Separately, the orchestrator path was resolved as
+# ``parents[2]/skill/effort-and-risk/scripts/orchestrate_estimate.py``,
+# which only resolves in the source repo layout; from the installed skill
+# layout (``~/.pi/agent/skills/plan/plan_helpers.py``, plural ``skills/``)
+# the script was never found, even for epics.
+# =========================================================================
+
+
+class TestLeafStoredEstimateFallback:
+    """A childless leaf with stored effort/risk labels passes the guard."""
+
+    def test_leaf_with_stored_estimates_returns_them_without_orchestrator(self):
+        """Stored labels are a valid estimate: no error, no orchestrator call."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(item_effort="Extra Small", item_risk="Low", children=[])
+        )
+
+        result = run_effort_and_risk("SA-LEAF", runner=runner)
+
+        assert result == {
+            "effort": {"tshirt": "Extra Small"},
+            "risk": {"level": "Low", "score": 1},
+        }
+        assert runner.orchestrator_calls == 0, "stored labels need no orchestrator run"
+
+    def test_stored_abbreviated_effort_is_normalised(self):
+        """An abbreviated stored t-shirt label is returned in canonical form."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(item_effort="XS", item_risk="Low", children=[])
+        )
+
+        result = run_effort_and_risk("SA-LEAF", runner=runner)
+
+        assert result is not None
+        assert result["effort"]["tshirt"] == "Extra Small"
+        assert result["risk"]["level"] == "Low"
+
+    def test_risk_score_matches_the_label_band(self):
+        """Synthesised risk scores land in the level_from_score bands."""
+        expected_scores = {"Low": 1, "Medium": 6, "High": 16, "Severe": 20}
+        for level, expected in expected_scores.items():
+            runner = _ScriptedEffortRunner(
+                _show_epic(item_effort="Small", item_risk=level, children=[])
+            )
+            result = run_effort_and_risk("SA-LEAF", runner=runner)
+            assert result is not None, level
+            assert result["risk"]["score"] == expected, level
+
+    def test_leaf_with_only_stored_effort_is_unknown(self):
+        """A missing risk label stays unknown — never a half estimate."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(item_effort="Small", item_risk="", children=[])
+        )
+
+        assert run_effort_and_risk("SA-LEAF", runner=runner) is None
+        assert runner.orchestrator_calls == 0
+
+    def test_leaf_with_only_stored_risk_is_unknown(self):
+        """A missing effort label stays unknown — never a half estimate."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(item_effort="", item_risk="Low", children=[])
+        )
+
+        assert run_effort_and_risk("SA-LEAF", runner=runner) is None
+        assert runner.orchestrator_calls == 0
+
+    def test_leaf_with_unrecognised_risk_is_unknown(self):
+        """An out-of-vocabulary risk label is treated conservatively as unknown."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(item_effort="Small", item_risk="Catastrophic", children=[])
+        )
+
+        assert run_effort_and_risk("SA-LEAF", runner=runner) is None
+        assert runner.orchestrator_calls == 0
+
+    def test_childless_item_without_estimates_is_unknown(self):
+        """No stored labels and no children -> unknown, never a zero payload."""
+        runner = _ScriptedEffortRunner(_show_epic(children=[]))
+
+        assert run_effort_and_risk("SA-LEAF", runner=runner) is None
+        assert runner.orchestrator_calls == 0
+
+    def test_stored_labels_win_when_no_child_carries_an_estimate(self):
+        """Children without effort labels do not mask the item's own estimates."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(
+                item_effort="Small",
+                item_risk="Medium",
+                children=[{"id": "C1", "title": "Child 1", "effort": "", "risk": ""}],
+            )
+        )
+
+        result = run_effort_and_risk("SA-LEAF", runner=runner)
+
+        assert result is not None
+        assert result["effort"]["tshirt"] == "Small"
+        assert result["risk"]["level"] == "Medium"
+        assert runner.orchestrator_calls == 0
+
+    def test_check_effort_risk_reports_stored_values_without_error(self):
+        """The CLI guard output carries effort/risk, never an error key."""
+        stored = {
+            "effort": {"tshirt": "Extra Small"},
+            "risk": {"level": "Low", "score": 1},
+        }
+        with patch(
+            "skill.plan.plan_helpers.run_effort_and_risk", return_value=stored
+        ):
+            result = check_effort_risk("SA-LEAF")
+
+        assert "error" not in result
+        assert result["effort"]["tshirt"] == "Extra Small"
+        assert result["risk"]["level"] == "Low"
+
+    def test_check_effort_risk_still_errors_on_true_unknown(self):
+        """A genuine unknown still surfaces the error key for the guard."""
+        with patch(
+            "skill.plan.plan_helpers.run_effort_and_risk", return_value=None
+        ):
+            result = check_effort_risk("SA-LEAF")
+
+        assert "error" in result
+
+
+class TestOrchestrateScriptResolution:
+    """The orchestrator resolves from BOTH the source and installed layouts."""
+
+    def test_resolves_source_repo_layout(self, tmp_path):
+        repo = tmp_path / "repo"
+        script = (
+            repo / "skill" / "effort-and-risk" / "scripts" / "orchestrate_estimate.py"
+        )
+        script.parent.mkdir(parents=True)
+        script.write_text("")
+        module_file = repo / "skill" / "plan" / "plan_helpers.py"
+
+        assert _resolve_orchestrate_script(module_file) == script
+
+    def test_resolves_installed_skills_layout(self, tmp_path):
+        agent = tmp_path / "agent"
+        script = (
+            agent / "skills" / "effort-and-risk" / "scripts" / "orchestrate_estimate.py"
+        )
+        script.parent.mkdir(parents=True)
+        script.write_text("")
+        module_file = agent / "skills" / "plan" / "plan_helpers.py"
+
+        assert _resolve_orchestrate_script(module_file) == script
+
+    def test_missing_script_returns_none(self, tmp_path):
+        module_file = tmp_path / "a" / "b" / "c" / "plan_helpers.py"
+
+        assert _resolve_orchestrate_script(module_file) is None
+
+    def test_real_module_resolves_to_an_existing_script(self):
+        """From this checkout the orchestrator must resolve to a real file."""
+        resolved = _resolve_orchestrate_script()
+
+        assert resolved is not None
+        assert resolved.is_file()
+        assert resolved.name == "orchestrate_estimate.py"
+
+    def test_run_returns_none_when_script_unresolvable(self):
+        """An unresolvable orchestrator is a logged failure, not a crash."""
+        runner = _ScriptedEffortRunner(
+            _show_epic(
+                children=[
+                    {"id": "C1", "title": "Child 1", "effort": "Small", "risk": "Low"},
+                ]
+            )
+        )
+
+        with patch(
+            "skill.plan.plan_helpers._resolve_orchestrate_script", return_value=None
+        ):
+            assert run_effort_and_risk("SA-EPIC", runner=runner) is None
+
+        assert runner.orchestrator_calls == 0

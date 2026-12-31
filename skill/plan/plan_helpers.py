@@ -656,6 +656,69 @@ def derive_effort_risk_payload(
     }
 
 
+def _resolve_orchestrate_script(module_file: Path | None = None) -> Path | None:
+    """Locate the effort-and-risk orchestrator across installed/source layouts.
+
+    Two layouts must resolve (WL-0MXPDWR3A0043QAH):
+
+    * **Source repo**: ``<repo>/skill/plan/plan_helpers.py`` with the
+      orchestrator at ``<repo>/skill/effort-and-risk/scripts/…`` — the
+      historical ``parents[2]/skill/…`` candidate.
+    * **Installed skills**: ``~/.pi/agent/skills/plan/plan_helpers.py`` with
+      the orchestrator at ``~/.pi/agent/skills/effort-and-risk/scripts/…``
+      (plural ``skills/``) — the sibling ``parents[1]/effort-and-risk/…``
+      candidate. The historical single candidate only resolved in the source
+      layout, so the orchestrator never ran from the installed location.
+
+    Returns the first candidate that exists, or ``None`` when neither
+    resolves (callers must degrade gracefully, never crash).
+    """
+    module_path = Path(module_file) if module_file is not None else Path(__file__).resolve()
+    parents = module_path.parents
+    candidates: list[Path] = []
+    if len(parents) >= 3:
+        candidates.append(
+            parents[2] / "skill" / "effort-and-risk" / "scripts" / "orchestrate_estimate.py"
+        )
+    if len(parents) >= 2:
+        candidates.append(
+            parents[1] / "effort-and-risk" / "scripts" / "orchestrate_estimate.py"
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _stored_effort_risk_estimate(work_item: dict) -> dict | None:
+    """Synthesise an orchestrator-shaped result from the item's own stored labels.
+
+    A childless leaf item carries no child t-shirt inputs, so
+    ``derive_effort_risk_payload`` returns ``None`` — yet the item itself may
+    already carry valid stored ``effort``/``risk`` labels (written by the
+    effort-and-risk skill or the plan skill's documented step-8 manual
+    override). Those labels are a valid estimate and satisfy the step-8.1
+    guard (WL-0MXPDWR3A0043QAH). BOTH labels are required; anything missing
+    or outside the known vocabulary returns ``None`` so the unknown/fallback
+    behaviour is preserved (SA-0MW0LPXXY0002CQ0 — never a zeroed estimate).
+
+    The risk score follows the orchestrator's probability×impact product and
+    lands in the same ``level_from_score`` bands as ``_RISK_LABEL_TO_PI``
+    (Low <= 5, Medium <= 12, High <= 19, Critical > 19).
+    """
+    tshirt = normalise_effort_label(work_item.get("effort"))
+    if tshirt not in _KNOWN_EFFORT_LABELS:
+        return None
+    risk_label = (work_item.get("risk") or "").strip()
+    pi = _RISK_LABEL_TO_PI.get(risk_label)
+    if pi is None:
+        return None
+    return {
+        "effort": {"tshirt": tshirt},
+        "risk": {"level": risk_label, "score": round(pi[0] * pi[1])},
+    }
+
+
 def run_effort_and_risk(
     target_id: str,
     runner: Callable[..., Any] | None = None,
@@ -664,28 +727,46 @@ def run_effort_and_risk(
 
     The payload is **derived from the work item and its children** (see
     ``derive_effort_risk_payload``); the historical hard-coded zero payload is
-    gone. When no real effort inputs exist, returns ``None`` without invoking
-    the orchestrator — no zeroed estimate is written and the caller falls back
-    to full planning (SA-0MW0LPXXY0002CQ0).
+    gone. When no real child effort inputs exist, the item's OWN stored
+    ``effort``/``risk`` labels are used instead (a leaf item planned directly,
+    with estimates written via the documented step-8 override); only when
+    neither exists is the result ``None`` — no zeroed estimate is written and
+    the caller falls back to full planning (SA-0MW0LPXXY0002CQ0).
 
     When ``runner`` is provided, the payload is appended as a trailing CLI
     argument (the convention used by FakeRunner in tests). When
     ``runner`` is None, the payload is supplied via stdin (production use).
 
     Returns None on failure (non-zero exit, invalid JSON, or error key in
-    result) or when no real inputs exist.
+    result), when no real inputs exist, or when the orchestrator script
+    cannot be resolved in either layout.
     """
-    # Resolve repo root: this file is at skill/plan/plan_helpers.py,
-    # so parents[0]=skill/plan/, parents[1]=skill/, parents[2]=repo root
-    repo_root = Path(__file__).resolve().parents[2]
-    orchestrate_script = repo_root / "skill" / "effort-and-risk" / "scripts" / "orchestrate_estimate.py"
-
     work_item, children = _wl_show_with_children(target_id, runner=runner)
     payload_dict = derive_effort_risk_payload(work_item, children, target_id=target_id)
     if payload_dict is None:
+        stored = _stored_effort_risk_estimate(work_item)
+        if stored is not None:
+            logger.info(
+                "plan_helpers.effort_risk.stored_labels target=%s tshirt=%s risk=%s — "
+                "leaf item with stored estimates; orchestrator skipped",
+                target_id,
+                stored["effort"]["tshirt"],
+                stored["risk"]["level"],
+            )
+            return stored
         logger.info(
             "plan_helpers.effort_risk.no_inputs target=%s — unknown, skipping "
             "orchestrator (full planning fallback)",
+            target_id,
+        )
+        return None
+
+    orchestrate_script = _resolve_orchestrate_script()
+    if orchestrate_script is None:
+        logger.warning(
+            "plan_helpers.effort_risk.script_not_found target=%s — "
+            "orchestrate_estimate.py not resolvable from the source or "
+            "installed skill layouts",
             target_id,
         )
         return None
@@ -1122,11 +1203,13 @@ def plan_approval_gate(
 def check_effort_risk(target_id: str) -> dict[str, Any]:
     """CLI entry point for ``check-effort-risk``.
 
-    Only runs the effort-and-risk script and returns the result.
-    Does NOT make a plan decision.
+    Returns the effort/risk estimate for the item: either derived from its
+    children via the orchestrator, or — for a childless leaf item — the
+    item's own stored ``effort``/``risk`` labels. Does NOT make a plan
+    decision.
 
     Returns a JSON-serializable dict with the effort/risk values,
-    or an error dict on failure.
+    or an error dict when no estimate exists.
     """
     result = run_effort_and_risk(target_id)
     if result is None:
