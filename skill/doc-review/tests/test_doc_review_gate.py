@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import doc_review
@@ -25,6 +26,19 @@ def _repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _identity_tokens(argv: list[str]) -> list[str]:
+    """Reduce *argv* to matchable command-identity tokens.
+
+    Absolute-path tokens (the interpreter, script paths, project roots)
+    contribute only their basename, so filesystem noise — e.g. a worktree
+    slug such as ``…-commit-…`` embedded in ``run_tests.py``'s script path —
+    can never collide with a command word. Non-path tokens (git subcommands,
+    flags, npm arguments and the ``HEAD:refs/heads/dev`` refspec) match as
+    before.
+    """
+    return [Path(token).name if Path(token).is_absolute() else token for token in argv]
+
+
 class RecordingRunner:
     """Records every argv it is asked to run and replays scripted verdicts."""
 
@@ -35,15 +49,16 @@ class RecordingRunner:
     def __call__(self, argv, **kwargs):
         argv = [str(a) for a in argv]
         self.calls.append(argv)
+        head = _identity_tokens(argv[:4])
         for marker, code in self.failures.items():
-            if any(marker in token for token in argv[:4]):
+            if any(marker in token for token in head):
                 return _proc(f"failure for {marker}", returncode=code, stderr="boom")
         return _proc("")
 
     def sequence(self, *needles: str) -> list[str]:
         """Return the index of the first call whose argv contains *needle*."""
         for index, argv in enumerate(self.calls):
-            head = " ".join(argv[:4])
+            head = " ".join(_identity_tokens(argv[:4]))
             if any(needle in head for needle in needles):
                 return index
         raise AssertionError(f"no call matching {needles} in {self.calls}")
@@ -134,6 +149,40 @@ def test_commit_edits_runs_the_gate_before_committing(tmp_path: Path) -> None:
     gate = runner.sequence("run_tests.py")
     commit = runner.sequence("commit")
     assert runner.sequence("add") < gate < commit
+
+
+def test_worktree_slug_in_command_paths_cannot_hijack_matching(tmp_path: Path) -> None:
+    """Regression for SA-0MYAXR5EY0084N7H: command matching must ignore path noise.
+
+    When the suite runs inside an implementation worktree, the test-runner
+    argv embeds the worktree checkout path as the ``run_tests.py`` script
+    argument. A worktree slug containing a command word (e.g. "commit") used
+    to make ``sequence("commit")`` resolve to the ``run_tests.py`` call and a
+    scripted ``commit`` failure to inject into it. Matching reduces absolute
+    path tokens to their basename, so the ordering assertion and failure
+    injection resolve to the real ``git commit`` call.
+    """
+    runner = RecordingRunner(failures={"commit": 1})
+    worktree = tmp_path / "wl-SA-0REVIEW0000-test-failure-commit-leaves-no-dirty-main"
+
+    runner(["git", "add", "--", "README.md"])
+    runner(
+        [
+            sys.executable,
+            str(worktree / "skill" / "test" / "scripts" / "run_tests.py"),
+            "--scope",
+            "changed",
+            "--json",
+            "--project-root",
+            str(tmp_path),
+        ]
+    )
+    commit_proc = runner(["git", "commit", "-m", "SA-0REVIEW0000: docs"])
+
+    # The "commit" failure marker hits the real git commit call, not the
+    # run_tests.py invocation whose script path embeds the word "commit".
+    assert commit_proc.returncode == 1
+    assert runner.sequence("add") < runner.sequence("run_tests.py") < runner.sequence("commit")
 
 
 def test_commit_edits_does_not_commit_when_the_gate_is_red(tmp_path: Path) -> None:
