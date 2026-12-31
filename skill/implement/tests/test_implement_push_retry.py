@@ -27,11 +27,9 @@ Resolution`` and ``TestPushTimeoutRetry`` below pin the contract that fixes it:
   close (each attempt reaping its process group), and ``PushTimeoutError`` is
   raised **only** once the attempts are exhausted.
 
-Those expectations are the test-first half of the parent: the production change
-lands in the sibling fix item **SA-0MY32RSBN009KAXA**, so every new expectation
-carries ``xfail(strict=True)`` naming it. The markers are removed by that
-change set — an ``XPASS`` under ``strict=True`` is a failure, so the fix cannot
-land while a stale marker still describes it. ``test_lock_release_after_a_push_timeout``
+Those expectations were the test-first half of the parent and are **live**
+since the production change landed (SA-0MY32RSBN009KAXA removed their
+``xfail(strict=True)`` markers). ``test_a_push_timeout_releases_the_main_checkout_lock``
 in ``test_finish_push_robustness.py`` holds the matching ``phase_finish``-level
 AC (the lock is released on the timeout path).
 
@@ -179,10 +177,10 @@ def _write_push_config(root: Path, config: dict) -> None:
 
 
 def _push_timeout_resolver():
-    """Return ``implement._resolve_push_timeout`` or fail with its reason.
+    """Return ``implement._resolve_push_timeout``, naming a missing one.
 
-    The helper is added by the sibling fix item, so a missing symbol must read
-    as *that*, never as an opaque ``AttributeError`` deep inside the xfail.
+    A missing symbol must read as the absent production helper, never as an
+    opaque ``AttributeError`` raised deep inside a test body.
     """
     resolver = getattr(implement, "_resolve_push_timeout", None)
     assert callable(resolver), (
@@ -491,16 +489,8 @@ class TestGitPushToDevRetry:
 
 # ── Bounded, decoupled push timeout (SA-0MXTNAMB4004TOD0) ─────────────────
 #
-# Test-first slice for the 2026-12-25 stale-IP incident: the production change
-# is the sibling fix item SA-0MY32RSBN009KAXA. Every expectation below is
-# ``xfail(strict=True)`` until it lands, and that change set removes the
-# markers — a strict marker turning an ``XPASS`` into a failure is what stops a
-# stale contract description outliving the code it describes.
-
-#: The single reason string every marker in this module names, so a reader of
-#: the xfail report knows exactly which change set retires it.
-PUSH_TIMEOUT_FIX = "SA-0MY32RSBN009KAXA"
-
+# The production change (SA-0MY32RSBN009KAXA) landed, so every expectation
+# below is a live contract assertion — no tracer markers remain.
 
 class TestPushTimeoutResolution:
     """The push bound is its own config key, never the suite's budget.
@@ -511,10 +501,6 @@ class TestPushTimeoutResolution:
     a half.
     """
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"push timeout decoupled from timeoutPerCommand by {PUSH_TIMEOUT_FIX}",
-    )
     def test_push_timeout_reads_its_own_config_key(self, tmp_path: Path) -> None:
         """``pushTimeoutSeconds`` wins, independently of ``timeoutPerCommand``."""
         _write_push_config(
@@ -523,10 +509,6 @@ class TestPushTimeoutResolution:
 
         assert _push_timeout_resolver()(str(tmp_path)) == 120
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"push timeout decoupled from timeoutPerCommand by {PUSH_TIMEOUT_FIX}",
-    )
     def test_push_timeout_default_is_600_not_the_suite_budget(
         self, tmp_path: Path
     ) -> None:
@@ -538,10 +520,6 @@ class TestPushTimeoutResolution:
             implement.DEFAULT_PUSH_TIMEOUT
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"push timeout decoupled from timeoutPerCommand by {PUSH_TIMEOUT_FIX}",
-    )
     @pytest.mark.parametrize(
         "config",
         [
@@ -564,10 +542,6 @@ class TestPushTimeoutResolution:
             implement.DEFAULT_PUSH_TIMEOUT
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"push timeout decoupled from timeoutPerCommand by {PUSH_TIMEOUT_FIX}",
-    )
     def test_a_stalled_push_uses_the_push_bound_not_the_suite_budget(
         self, push_harness
     ) -> None:
@@ -581,7 +555,9 @@ class TestPushTimeoutResolution:
             Path(push_harness["cwd"]),
             {"timeoutPerCommand": 5400, "pushTimeoutSeconds": 60},
         )
-        push_harness["install"](["timeout"])
+        push_harness["install"](
+            ["timeout"] * implement.PUSH_RETRY_MAX_ATTEMPTS
+        )
 
         with pytest.raises(implement.PushTimeoutError) as excinfo:
             implement.git_push_to_dev(push_harness["cwd"], "wl-test", "abc123")
@@ -602,10 +578,6 @@ class TestPushTimeoutRetry:
     that budget reports the timeout.
     """
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"timed-out push retried by {PUSH_TIMEOUT_FIX}",
-    )
     def test_a_timeout_is_retried_then_succeeds(self, push_harness) -> None:
         """Two stalled attempts and a clean third push succeed."""
         push_harness["install"](["timeout", "timeout", (0, b"")])
@@ -618,10 +590,6 @@ class TestPushTimeoutRetry:
         assert len(push_harness["calls"]) == 3, push_harness["calls"]
         assert len(push_harness["sleeps"]) == 2, push_harness["sleeps"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"timed-out push retried by {PUSH_TIMEOUT_FIX}",
-    )
     def test_every_timed_out_attempt_reaps_its_own_process_group(
         self, push_harness
     ) -> None:
@@ -645,10 +613,6 @@ class TestPushTimeoutRetry:
             f"{len(push_harness['calls'])} attempts"
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"timed-out push retried by {PUSH_TIMEOUT_FIX}",
-    )
     def test_push_timeout_is_raised_only_once_the_budget_is_exhausted(
         self, push_harness
     ) -> None:
@@ -667,10 +631,6 @@ class TestPushTimeoutRetry:
         )
         assert len(push_harness["sleeps"]) == attempts - 1, push_harness["sleeps"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=f"timed-out push retried by {PUSH_TIMEOUT_FIX}",
-    )
     def test_a_retry_after_a_timeout_carries_the_identical_argv_and_env(
         self, push_harness
     ) -> None:

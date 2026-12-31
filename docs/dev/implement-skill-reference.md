@@ -2751,23 +2751,32 @@ hide behind an opaque suite failure again. The report records the same facts
 at `steps.submodules.sync` (start) and `steps.push.submodule_sync` (finish
 recovery rebase).
 
-## Push timeout (SA-0MUH9R74O002MQDU)
+## Push timeout (SA-0MUH9R74O002MQDU, bounded and retried by SA-0MXTNAMB4004TOD0)
 
 `implement.py finish` pushes to `dev` via `git_push_to_dev()`.  The push
-timeout is resolved from `.pi/test-config.json` (`timeoutPerCommand`) via
-`_resolve_test_timeout()`, defaulting to 600 s when absent — the old
-hard-coded 120 s is removed.
+timeout is resolved from `.pi/test-config.json` (`pushTimeoutSeconds`) via
+`_resolve_push_timeout()`, defaulting to `DEFAULT_PUSH_TIMEOUT` (600 s) when
+absent.  It is deliberately **decoupled** from `timeoutPerCommand` — that key
+sizes the pre-push full-suite gate (5400 s in this repo), so reusing it let one
+blackholed SSH connection hold `.worklog/locks/main-checkout.lock` for ~90
+minutes while concurrent `finish` runs gave up after 15 (the 2026-12-25
+incident, SA-0MXSCV3JP005PSMZ).  An explicit `timeout=` argument still wins.
 
 The push is spawned in its own process group (`start_new_session=True`) so that
 a `TimeoutExpired` kills the entire tree (including the pre-push hook's
 `run_tests.py` child) via `os.killpg()`.  This prevents orphaned hook
 processes from surviving and deadlocking subsequent push attempts.
 
-On timeout a `PushTimeoutError` (subclass of `RuntimeError`) is raised carrying:
+A timed-out attempt is then **retried** on the same bounded budget as a
+transient transport close (jittered `_push_transport_backoff()`, identical
+argv/cwd/env, `_push_retry_sleep()` seam) up to `PUSH_RETRY_MAX_ATTEMPTS`, so
+one flaky connection never costs a `finish`.  `PushTimeoutError` (subclass of
+`RuntimeError`) is raised only once the attempts are exhausted, carrying:
 
 - `commit_hash` — the local commit that was created
 - `branch` — the feature branch name
-- `timeout` — the resolved timeout value
+- `timeout` — the resolved push timeout value
+- `attempts` — the number of attempts made (the exhausted budget)
 
 `phase_finish` catches this error, posts a manual-push comment on the work
 item, and re-raises as a `RuntimeError`.  The outer `RuntimeError` handler
@@ -2850,8 +2859,9 @@ returns `content`, a hard stop).
   Nothing bypasses the gate.
 - **Everything else fails as before:** branch-policy refusals and a
   non-fast-forward rejection are never retried. A non-fast-forward keeps its
-  dedicated rebase-and-retry recovery, and a push timeout raises
-  `PushTimeoutError` immediately.
+  dedicated rebase-and-retry recovery. A **timed-out** push is transport-class
+  (SA-0MY32RSBN009KAXA): it is killed and retried on this budget, and
+  `PushTimeoutError` is raised only once the attempts are exhausted.
 - **Observable:** every attempt logs `attempt N/3`, the delay and the same cwd;
   the attempt bound and backoff are module constants, and the sleep is the
   `_push_retry_sleep()` seam used by the hermetic tests. The trail is also
@@ -2860,7 +2870,8 @@ returns `content`, a hard stop).
   on `report["steps"]["push"]` for both a successful and a gate-refused push —
   so a `--json` finish report shows the attempt trail, not just a log line
   (SA-0MVXEQEI500641SJ AC3). Auth/connect/5xx retries record `reason:
-  "transport"` in the trail; a connection close records `"transport_close"`.
+  "transport"` in the trail; a connection close records `"transport_close"`; a
+  timed-out attempt records `"timeout"` (SA-0MY32RSBN009KAXA).
 
 ### Bounded leaf push loop, already-landed short-circuit and push outcomes
 (SA-0MW22SEMV00230O5 AC2/AC3/AC4/AC5/AC6/AC7)

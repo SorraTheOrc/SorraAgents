@@ -615,6 +615,32 @@ WORK_ITEM_ID_PATTERN = re.compile(r"^[A-Z]+-\w+$")
 _TEST_CONFIG_FILE = ".pi/test-config.json"
 _DEFAULT_TIMEOUT_PER_COMMAND = 600
 
+#: Bounded default for a dev ``git push`` (seconds). Deliberately decoupled
+#: from the full-suite budget ``timeoutPerCommand``: a blackholed SSH
+#: connection must fail and retry quickly instead of holding the
+#: repository-wide main-checkout lock for ~90 minutes
+#: (SA-0MXTNAMB4004TOD0 / SA-0MY32RSBN009KAXA).
+DEFAULT_PUSH_TIMEOUT = 600
+
+
+def _load_test_config(cwd: str) -> dict[str, Any]:
+    """Return the parsed ``.pi/test-config.json`` at *cwd* (fail-soft)."""
+    config_path = Path(cwd).resolve() / _TEST_CONFIG_FILE
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _positive_seconds(config: dict[str, Any], key: str, default: int) -> int:
+    """Return a positive numeric seconds setting from *config*, else *default*."""
+    value = config.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    value = int(value)
+    return value if value > 0 else default
+
 
 def _resolve_test_timeout(cwd: str) -> int:
     """Return the per-command timeout (seconds) for the project at *cwd*.
@@ -627,19 +653,23 @@ def _resolve_test_timeout(cwd: str) -> int:
     ~19‑minute full suite) while keeping repos without the config file
     on the original 600‑second default.
     """
-    root = Path(cwd).resolve()
-    config_path = root / _TEST_CONFIG_FILE
-    try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return _DEFAULT_TIMEOUT_PER_COMMAND
-    if not isinstance(data, dict):
-        return _DEFAULT_TIMEOUT_PER_COMMAND
-    timeout = data.get("timeoutPerCommand")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        return _DEFAULT_TIMEOUT_PER_COMMAND
-    timeout = int(timeout)
-    return timeout if timeout > 0 else _DEFAULT_TIMEOUT_PER_COMMAND
+    return _positive_seconds(
+        _load_test_config(cwd), "timeoutPerCommand", _DEFAULT_TIMEOUT_PER_COMMAND
+    )
+
+
+def _resolve_push_timeout(cwd: str) -> int:
+    """Return the bounded dev-push timeout (seconds) for the project at *cwd*.
+
+    Reads ``pushTimeoutSeconds`` from ``.pi/test-config.json`` — independent
+    of ``timeoutPerCommand``, which sizes the pre-push full-suite gate. Falls
+    back to :data:`DEFAULT_PUSH_TIMEOUT` (600 s) when the file or field is
+    absent/invalid so a stalled connection can never hold the main-checkout
+    lock for the suite budget (SA-0MXTNAMB4004TOD0).
+    """
+    return _positive_seconds(
+        _load_test_config(cwd), "pushTimeoutSeconds", DEFAULT_PUSH_TIMEOUT
+    )
 
 # State file name stored inside the worktree
 STATE_FILE_NAME = ".implement_state.json"
@@ -7762,12 +7792,16 @@ class GitStepTimeoutError(RuntimeError):
 class PushTimeoutError(RuntimeError):
     """Raised when a push times out, carrying commit/branch info for recovery."""
 
-    def __init__(self, commit_hash: str, branch: str, timeout: int) -> None:
+    def __init__(
+        self, commit_hash: str, branch: str, timeout: int, attempts: int = 1
+    ) -> None:
         self.commit_hash = commit_hash
         self.branch = branch
         self.timeout = timeout
+        self.attempts = attempts
         super().__init__(
-            f"Push to dev timed out after {timeout}s. "
+            f"Push to dev timed out after {timeout}s "
+            f"(attempt {attempts}). "
             f"Commit {commit_hash} on branch {branch} is local. "
             f"Push manually: git push origin {branch}:refs/heads/dev"
         )
@@ -9762,11 +9796,14 @@ def git_push_to_dev(
     """Push the current branch into the dev branch on origin.
 
     The push timeout is resolved from ``.pi/test-config.json``
-    (``timeoutPerCommand``) and defaults to 600 s.  On timeout the
-    pre-push hook's child processes are terminated via process-group
-    kill (AC2).  If the timeout expires a ``PushTimeoutError`` is raised
-    carrying the commit hash and branch so the caller can post a
-    manual-push comment and leave recoverable state (AC3).
+    (``pushTimeoutSeconds``, independent of the suite's ``timeoutPerCommand``)
+    and defaults to :data:`DEFAULT_PUSH_TIMEOUT` (600 s). On timeout the
+    pre-push hook's child processes are terminated via process-group kill
+    (AC2) and the push is retried like a transient transport failure, up to
+    ``PUSH_RETRY_MAX_ATTEMPTS`` attempts with the same jittered backoff
+    (SA-0MY32RSBN009KAXA). Only once the attempts are exhausted is a
+    ``PushTimeoutError`` raised, carrying the commit hash and branch so the
+    caller can post a manual-push comment and leave recoverable state (AC3).
 
     A **transient transport close** (``Connection ... closed by remote
     host``, ``Connection reset by peer``, ``remote end hung up
@@ -9802,7 +9839,7 @@ def git_push_to_dev(
             rebases and retries.
     """
     if timeout is None:
-        timeout = _resolve_test_timeout(cwd)
+        timeout = _resolve_push_timeout(cwd)
 
     # Remote-name-only rule (SA-0MVX35ABT000I1PD AC1): the push must always
     # resolve through the configured remote name, never a path/'.' form —
@@ -9887,15 +9924,42 @@ def git_push_to_dev(
                     proc.wait()
                 finally:
                     _unregister_live_push_child(proc)
+                if attempt < PUSH_RETRY_MAX_ATTEMPTS:
+                    # A timed-out push is transport-class: retry it on the same
+                    # bounded budget and backoff as a transient close, from the
+                    # same cwd, so one stalled connection never costs a finish
+                    # (SA-0MY32RSBN009KAXA).
+                    delay = _push_transport_backoff(attempt)
+                    retry_trail.append(
+                        {
+                            "attempt": attempt,
+                            "delay_seconds": round(delay, 3),
+                            "reason": "timeout",
+                        }
+                    )
+                    LOG.warning(
+                        "git push to dev attempt %d/%d timed out after %d s "
+                        "(pre-push hook still running); process group killed, "
+                        "retrying in %.1fs from the same cwd %s.",
+                        attempt,
+                        PUSH_RETRY_MAX_ATTEMPTS,
+                        timeout,
+                        delay,
+                        cwd,
+                    )
+                    _push_retry_sleep(delay)
+                    continue
                 LOG.error(
-                    "git push to dev timed out after %d s (pre-push hook still "
-                    "running).",
+                    "git push to dev timed out after %d s on attempt %d/%d "
+                    "(pre-push hook still running; process group killed).",
                     timeout,
+                    attempt,
+                    PUSH_RETRY_MAX_ATTEMPTS,
                 )
-                # Raise with recoverable-state info (AC3). A timeout is a bound,
-                # not a transport close: never retried here.
+                # Raise with recoverable-state info (AC3) only once the retry
+                # budget is exhausted.
                 raise PushTimeoutError(
-                    commit_hash or "unknown", branch, timeout,
+                    commit_hash or "unknown", branch, timeout, attempts=attempt,
                 ) from None
             except BaseException:
                 # Any other interruption (an unexpected exception, or a

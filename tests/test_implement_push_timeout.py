@@ -3,9 +3,15 @@
 Covers the acceptance criteria:
 
 - AC1: ``git_push_to_dev`` resolves its timeout from
-  ``.pi/test-config.json`` (``timeoutPerCommand``) via ``_resolve_test_timeout``
+  ``.pi/test-config.json`` (``pushTimeoutSeconds``) via ``_resolve_push_timeout``
   instead of using a hard-coded 120 s.  A test proves a slow pre-push hook no
   longer times out.
+
+Since SA-0MXTNAMB4004TOD0 the push bound is **decoupled** from the suite
+budget ``timeoutPerCommand`` (a stalled connection must not hold the
+repository-wide lock for ~90 minutes) and a timed-out push is retried like a
+transient transport failure before ``PushTimeoutError`` is raised
+(:mod:`skill.implement.tests.test_implement_push_retry` pins both).
 - AC2: On push timeout, ``finish`` terminates the spawned hook children via
   process-group kill; a test simulating a slow hook asserts no surviving child.
 - AC3: A push timeout leaves recoverable state: the commit hash and feature
@@ -48,7 +54,7 @@ def _load_implement() -> object:
 
 
 class TestPushTimeoutConfigurable:
-    """AC1: the push timeout is configurable and uses _resolve_test_timeout."""
+    """AC1: the push timeout is configurable and uses _resolve_push_timeout."""
 
     def test_push_uses_resolved_timeout(self, tmp_path: Path):
         """A repo with timeoutPerCommand=1500 must not time out at 120 s."""
@@ -119,12 +125,15 @@ class TestProcessGroupKill:
         mod._kill_process_group(99999)
 
     def test_push_timeout_raises_push_timeout_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        """When git push times out, PushTimeoutError is raised."""
+        """When git push times out on every attempt, PushTimeoutError is raised."""
         mod = _load_implement()
         (tmp_path / ".pi").mkdir()
         (tmp_path / ".pi" / "test-config.json").write_text(
-            json.dumps({"timeoutPerCommand": CONFIGURED_TIMEOUT}), encoding="utf-8",
+            json.dumps({"timeoutPerCommand": CONFIGURED_TIMEOUT,
+                        "pushTimeoutSeconds": CONFIGURED_TIMEOUT}),
+            encoding="utf-8",
         )
+        monkeypatch.setattr(mod, "_push_retry_sleep", lambda seconds: None)
 
         def fake_popen(*args, **kwargs):
             proc = mock.Mock()
@@ -176,8 +185,11 @@ class TestRecoverableState:
         mod = _load_implement()
         (tmp_path / ".pi").mkdir()
         (tmp_path / ".pi" / "test-config.json").write_text(
-            json.dumps({"timeoutPerCommand": CONFIGURED_TIMEOUT}), encoding="utf-8",
+            json.dumps({"timeoutPerCommand": CONFIGURED_TIMEOUT,
+                        "pushTimeoutSeconds": CONFIGURED_TIMEOUT}),
+            encoding="utf-8",
         )
+        monkeypatch.setattr(mod, "_push_retry_sleep", lambda seconds: None)
 
         def fake_popen(*args, **kwargs):
             proc = mock.Mock()
