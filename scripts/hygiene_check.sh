@@ -2,8 +2,9 @@
 # hygiene_check.sh — Periodic stash and worktree hygiene check.
 #
 # Reports orphaned stashes (no matching open work item), dirty main
-# checkouts, and stale (debris) worktrees — trees outside the repository's
-# worktree root or belonging to a terminal work item — with the prune remedy.
+# checkouts, stale (debris) worktrees — trees outside the repository's
+# worktree root or belonging to a terminal work item — with the prune remedy,
+# and stale `.git/objects/pack` garbage / `fetch-pack` keep files.
 # It also reports the count and size of any `audit-exec-*` audit execution
 # worktrees (SA-0MXL2DU2X0076MVO): a killed or timed-out audit leaves its
 # throwaway checkout behind, and the audit runner reaps those at audit start.
@@ -70,6 +71,15 @@ Options:
   --json         Output results in JSON format
   --repo-root    Path to the repository root (default: script location)
   --help         Show this help message
+
+Environment:
+  HYGIENE_PACK_GARBAGE_MAX_MB
+      Warn when total stale pack garbage exceeds this size in MiB
+      (default: 256).
+  HYGIENE_PACK_GARBAGE_MIN_AGE_SECONDS
+      Minimum age in seconds before a pack file (tmp_pack_*, tmp_idx_*,
+      pack-*.tmp or a fetch-pack *.keep) counts as stale (default: 3600,
+      so an in-flight pack is ignored).
 
 Exit codes:
   0  — OK (no issues)
@@ -698,6 +708,191 @@ check_tracked_deletions() {
     fi
 }
 
+# ── Check 7: Stale pack garbage and stale fetch-pack keeps ─────────────
+#
+# Interrupted pack operations (killed pushes, `wl` worktree teardown) leave
+# `tmp_pack_*`/`tmp_idx_*`/`pack-*.tmp` debris in `.git/objects/pack`, and
+# stale `fetch-pack` `*.keep` files pin packs so `git gc` cannot consolidate
+# them. Reporting only: nothing is ever deleted or modified. Staleness is
+# age-based (`HYGIENE_PACK_GARBAGE_MIN_AGE_SECONDS`, default 3600) so an
+# in-flight pack is never mistaken for garbage; total stale bytes above
+# `HYGIENE_PACK_GARBAGE_MAX_MB` (default 256) warn and raise overall_exit.
+# FAIL-OPEN: a missing or unreadable pack directory, or a failed
+# `git count-objects`, yields a `skipped` result and never changes the exit
+# code.
+
+check_pack_garbage() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"pack_garbage","status":"skipped","reason":"python3 not available"}'
+        else
+            echo "– Pack-garbage check skipped (python3 not available)."
+        fi
+        return 0
+    fi
+
+    local json_flag=false
+    [[ "$JSON_OUTPUT" == "true" ]] && json_flag=true
+
+    local rc=0
+    python3 - "$REPO_ROOT" "$json_flag" <<'PY' || rc=$?
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+repo_root, json_flag = sys.argv[1], sys.argv[2] == "true"
+CHECK = "pack_garbage"
+
+
+def emit(payload, text_lines, code):
+    if json_flag:
+        print(json.dumps(payload))
+    else:
+        for line in text_lines:
+            print(line)
+    raise SystemExit(code)
+
+
+def skipped(reason):
+    emit(
+        {"check": CHECK, "status": "skipped", "reason": reason},
+        [f"– Pack-garbage check skipped ({reason})."],
+        0,
+    )
+
+
+def env_int(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+# Fail-open: a failed `git count-objects` is a skipped check, not a warning.
+try:
+    counted = subprocess.run(
+        ["git", "count-objects", "-v"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+except Exception as exc:  # noqa: BLE001 - fail-open probe
+    skipped(f"git count-objects failed: {exc}")
+if counted.returncode != 0:
+    skipped("git count-objects failed")
+
+max_mb = env_int("HYGIENE_PACK_GARBAGE_MAX_MB", 256)
+min_age = env_int("HYGIENE_PACK_GARBAGE_MIN_AGE_SECONDS", 3600)
+threshold_bytes = max_mb * 1024 * 1024
+
+pack_dir = Path(repo_root) / ".git" / "objects" / "pack"
+if not pack_dir.is_dir():
+    skipped("pack directory missing")
+try:
+    candidates = list(pack_dir.iterdir())
+except OSError as exc:
+    skipped(f"pack directory unreadable: {exc}")
+
+now = time.time()
+garbage = []  # (path, size)
+pinned = []  # (path, size, first_line)
+for entry in candidates:
+    try:
+        if not entry.is_file():
+            continue
+        stat = entry.stat()
+    except OSError:
+        continue
+    if now - stat.st_mtime < min_age:
+        continue
+    name = entry.name
+    if (
+        name.startswith("tmp_pack_")
+        or name.startswith("tmp_idx_")
+        or (name.startswith("pack-") and name.endswith(".tmp"))
+    ):
+        garbage.append((entry, stat.st_size))
+    elif name.endswith(".keep"):
+        first_line = ""
+        try:
+            with open(entry, encoding="utf-8", errors="replace") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            pass
+        pinned.append((entry, stat.st_size, first_line))
+
+garbage_bytes = sum(size for _, size in garbage)
+pinned_bytes = sum(size for _, size, _ in pinned)
+total_stale_bytes = garbage_bytes + pinned_bytes
+remedy = (
+    "Confirm no pack operation is running (pgrep -af 'git|wl'), then reclaim "
+    "with 'git gc --prune=now' or remove the stale files. Prevention: the "
+    "sibling ContextHub items on killed pushes and 'wl' worktree teardown "
+    "leaving temp packs address the cause."
+)
+payload = {
+    "check": CHECK,
+    "garbage": len(garbage),
+    "size_garbage_bytes": garbage_bytes,
+    "entries": [str(path) for path, _ in garbage],
+    "pinned_packs": {
+        "count": len(pinned),
+        "size_bytes": pinned_bytes,
+        "entries": [str(path) for path, _, _ in pinned],
+        "details": [
+            {"path": str(path), "first_line": first_line}
+            for path, _, first_line in pinned
+        ],
+    },
+}
+
+if total_stale_bytes > threshold_bytes:
+    payload["status"] = "warning"
+    payload["remedy"] = remedy
+    all_paths = [str(path) for path, _ in garbage] + [
+        str(path) for path, _, _ in pinned
+    ]
+    lines = [
+        f"⚠ Stale git pack garbage: {len(garbage)} garbage file(s) "
+        f"({garbage_bytes} B), {len(pinned)} stale kept pack(s) "
+        f"({pinned_bytes} B); total {total_stale_bytes} B exceeds "
+        f"{max_mb} MB:"
+    ]
+    for path in all_paths[:10]:
+        lines.append(f"  - {path}")
+    if len(all_paths) > 10:
+        lines.append(f"  … and {len(all_paths) - 10} more")
+    for path, _, first_line in pinned:
+        if first_line:
+            lines.append(f"  keep {path}: {first_line}")
+    lines.append(f"  Remedy: {remedy}")
+    emit(payload, lines, 10)
+
+payload["status"] = "ok"
+emit(payload, ["✓ No stale pack garbage above threshold."], 0)
+PY
+    if [[ "$rc" -eq 10 ]]; then
+        return 1
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+        # Fail-open: an execution failure never fails hygiene.
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"pack_garbage","status":"skipped","reason":"check execution failed"}'
+        else
+            echo "– Pack-garbage check skipped (execution failed)."
+        fi
+    fi
+    return 0
+}
+
 # ── Check 6: Self-referential branch upstreams ─────────────────────────
 # `branch.<name>.remote = "."` on a long-lived branch (dev/main) makes a
 # plain `git pull` a silent no-op: it fetches from the same repository and
@@ -859,6 +1054,7 @@ check_debris_worktrees || overall_exit=1
 check_audit_exec_worktrees || overall_exit=1
 check_main_checkout_lock || overall_exit=1
 check_tracked_deletions || overall_exit=1
+check_pack_garbage || overall_exit=1
 check_self_referential_upstream || overall_exit=1
 check_start_on_holds || overall_exit=1
 
