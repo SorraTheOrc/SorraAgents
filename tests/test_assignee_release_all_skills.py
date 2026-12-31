@@ -833,6 +833,46 @@ def _run_audit_no(store: FakeWorklogStore, tmp_path: Path) -> int:
     return _run_audit_verdict(store, tmp_path, "no")
 
 
+def _run_audit_gate_early_exit(
+    store: FakeWorklogStore, tmp_path: Path, gate_rc: int
+) -> int:
+    """``cmd_issue`` exits through a ``_phase_gate`` early return.
+
+    SA-0MXPAOAJQ0098CO5: models every gate early-exit path — the fresh-skip
+    fast path (``return 0``) and the launch-context / scope / code-root /
+    divergence validation refusals and the pre-flight refusal (``return 1``).
+    The gate returns before ``cmd_issue``'s guarded region, so the terminal
+    lifecycle never runs for these exits. The item arrives on a claim taken
+    before the run (e.g. the dispatcher's ``Audit (D)``); the exit must
+    release it (assignee-release invariant).
+    """
+    with (
+        patch.object(audit_runner, "_phase_gate", return_value=gate_rc),
+        patch.object(
+            audit_runner._AuditProgressPublisher, "from_env", return_value=None
+        ),
+    ):
+        return audit_runner.cmd_issue(
+            "SA-MATRIXAUDITGATE",
+            runner=store.runner,
+            json_mode=True,
+        )
+
+
+def _check_audit_gate_exit(expected_rc: int) -> Callable[[int, FakeWorklogStore], None]:
+    """Assert the gate exit code stands and the pre-run claim is released."""
+
+    def check(rc: int, store: FakeWorklogStore) -> None:
+        assert rc == expected_rc
+        persisted = store.show("SA-MATRIXAUDITGATE")
+        assert persisted["assignee"] == "", (
+            f"the gate early exit left the item on assignee "
+            f"{persisted['assignee']!r}"
+        )
+
+    return check
+
+
 # ---------------------------------------------------------------------------
 # Invocation helpers: plan (prose-only skill)
 # ---------------------------------------------------------------------------
@@ -1065,6 +1105,31 @@ RELEASE_ROWS: tuple[ReleaseRow, ...] = (
             target_id="SA-MATRIXAUDIT",
             run=_run_audit_no,
             check=_check_audit_no,
+        ),
+    ),
+    ReleaseRow(
+        row_id="audit-gate-early-exit",
+        skill="audit",
+        entry_point="cmd_issue (gate early-return paths)",
+        source="audit/scripts/audit_runner.py",
+        # ``_release_gate_claim`` is the gate-exit release helper; ``cmd_issue``
+        # is the caller whose early-return paths it covers (SA-0MXPAOAJQ0098CO5).
+        entry_points=("cmd_issue", "_release_gate_claim"),
+        success=Invocation(
+            label="gate-fresh-skip",
+            target_id="SA-MATRIXAUDITGATE",
+            run=lambda store, tmp_path: _run_audit_gate_early_exit(
+                store, tmp_path, 0
+            ),
+            check=_check_audit_gate_exit(0),
+        ),
+        failure=Invocation(
+            label="gate-validation-refusal",
+            target_id="SA-MATRIXAUDITGATE",
+            run=lambda store, tmp_path: _run_audit_gate_early_exit(
+                store, tmp_path, 1
+            ),
+            check=_check_audit_gate_exit(1),
         ),
     ),
     ReleaseRow(

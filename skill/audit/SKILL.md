@@ -25,7 +25,7 @@ Provide a concise, human-friendly summary of project status or a specific work i
 
 Entry guard in `cmd_issue`, before the status lifecycle runs:
 
-- **Already `in_progress` and no `--force`** → exit 1 with `Error: Refusing to audit <id>: ... Pass --force to bypass this pre-flight guard.` No report, no persistence, pre-audit status/stage untouched. This stops two audits of one item racing.
+- **Already `in_progress` and no `--force`** → exit 1 with `Error: Refusing to audit <id>: ... Pass --force to bypass this pre-flight guard.` No report, no persistence, pre-audit status/stage untouched (any assignee claim on the item is still released — see *Gate early exits* below). This stops two audits of one item racing.
 - **`--force`** → bypass the guard (and the freshness gate).
 - Implementation self-review audits (implement skill) audit in-progress items, so they pass `--force`.
 
@@ -45,6 +45,7 @@ The runner owns `status`/`stage` during execution (guarded `try/finally`). **Inv
 - **Verified transitions:** after every terminal `wl update`, read back with `wl show <id> --json`; retry an unapplied write up to 3 times, then print a loud diagnostic, best-effort restore, and exit non-zero — never leave a passing audit stranded silently.
 - **Race-safe restore:** restore writes settle-verify-retry (write, read back, settle `AUDIT_STATUS_SETTLE_DELAY` = 0.5 s, re-read, re-apply once) so a concurrent `wl sync` cannot clobber a completed restore. The happy-path `Yes` advance and explicit-`No` demotion keep a single write + readback.
 - **Abort recovery:** write the captured `{issue_id, original_status, original_stage}` to `.audit_state_<id>.json` immediately **before** the claim, and register SIGTERM/SIGINT handlers that restore and re-signal. `SIGKILL` is caught by the parent (`check-audit-gate.js` / `checkAndRestoreStuckAudit`), which restores a leftover state file or retains it with the manual recovery command. The claim and handlers live inside `cmd_issue`'s guarded `try`.
+- **Gate early exits release the claim too:** the freshness-gate fresh-skip (`Skipping: audit still fresh`, exit 0), the pre-flight refusal (already `in_progress`, exit 1) and the launch-context / scope / `--code-root` / divergent-launch-checkout validation errors (exit 1) return before the claim and the terminal lifecycle. `cmd_issue` still releases the audited item's `assignee` on these exits through the shared `should_release_assignee` predicate (`wl update <id> --assignee ""`, verified by readback; `needsProducerReview` is never cleared), so a pre-run dispatcher claim (`Audit (D)`) can never survive a skipped or refused audit. A release that cannot be verified forces a non-zero exit (SA-0MXPAOAJQ0098CO5).
 - **Dry-run freshness:** with `--do-not-persist`, a `Yes` still persists the freshness signal (`auditedAt`/`auditResult` via `wl audit-set --ready-to-close yes`) as the last write, with the content fingerprint forwarded; exit non-zero if that fails. `No`/`partial`/failure never bump `auditedAt`. `rawOutput` stays null.
 - **Descendant cascade:** after a verified passing `Yes`, set every non-terminal, non-`deleted` descendant to `completed`/`done`, appending one comment per child. Idempotent, suppressed under `--do-not-persist`, non-fatal per child.
 

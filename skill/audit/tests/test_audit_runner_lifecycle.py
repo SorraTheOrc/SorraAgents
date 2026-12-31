@@ -178,20 +178,27 @@ class TestVerdictDrivenStatusLifecycle:
 
     def _make_runner(self, updates, status="open", stage="plan_complete",
                      description="", children=None, fail_children_show=False,
-                     parent_id=None, priority="high"):
+                     parent_id=None, priority="high", assignee=""):
         """Build a mock runner that records every ``wl update`` command.
 
         Handles the exact ``wl`` command sequence issued by ``cmd_issue``:
         status capture, in_progress claim, children fetch, and the
         verdict-driven terminal transition in the ``finally`` block.
+
+        *assignee* models the item's ``wl show`` claim field (always present
+        in the real payload) and is kept stateful across ``--assignee``
+        writes so a release readback reflects the applied write.
         """
         mock_runner = mock.MagicMock()
+        claim = {"assignee": assignee}
 
         def _side_effect(cmd):
             cmd_str = " ".join(cmd)
 
             if "update" in cmd_str:
                 updates.append(list(cmd))
+                if "--assignee" in cmd:
+                    claim["assignee"] = cmd[cmd.index("--assignee") + 1]
                 return SimpleNamespace(
                     returncode=0, stdout=json.dumps({"success": True}), stderr="",
                 )
@@ -200,7 +207,10 @@ class TestVerdictDrivenStatusLifecycle:
             # The captured work item carries an optional parentId so tests can
             # exercise the top-level vs child producer-review gating.
             if "show" in cmd_str and "--children" not in cmd_str:
-                wi = {"id": "TEST-1", "status": status, "stage": stage}
+                wi = {
+                    "id": "TEST-1", "status": status, "stage": stage,
+                    "assignee": claim["assignee"],
+                }
                 if priority is not None:
                     wi["priority"] = priority
                 if parent_id is not None:
@@ -629,6 +639,28 @@ class TestVerdictDrivenStatusLifecycle:
         assert rc == 0
         assert updates == []
 
+    def test_freshness_skip_releases_a_pre_run_claim(self):
+        """SA-0MXPAOAJQ0098CO5: the fresh-skip exit releases the claim.
+
+        The freshness skip returns before the terminal lifecycle, so the
+        release hangs off ``cmd_issue``'s gate-exit chokepoint: a pre-run
+        claim (the dispatcher's ``Audit (D)``) is cleared with no status or
+        stage transition.
+        """
+        updates = []
+        mock_runner = self._make_runner(updates, assignee="Audit (D)")
+        with mock.patch.object(
+            audit_runner, "_check_audit_freshness",
+            return_value="Skipping: audit still fresh\n<existing report>",
+        ):
+            rc = audit_runner.cmd_issue(
+                "TEST-1", persist=False, force=False, runner=mock_runner,
+            )
+        assert rc == 0
+        assert len(updates) == 1, updates
+        assert "--status" not in updates[0] and "--stage" not in updates[0]
+        assert updates[0][updates[0].index("--assignee") + 1] == ""
+
     # ------------------------------------------------------------------
     # Pre-flight affirmation guard (SA-0MSL1Z1WU005O5IY)
     # ------------------------------------------------------------------
@@ -648,6 +680,26 @@ class TestVerdictDrivenStatusLifecycle:
         )
         assert rc == 1
         assert updates == [], "guard must abort before any wl update"
+
+    def test_preflight_guard_releases_a_pre_run_claim(self):
+        """SA-0MXPAOAJQ0098CO5: the pre-flight refusal releases the claim.
+
+        The guard aborts before the status lifecycle; the only write is the
+        assignee release, so an item refused as ``already in_progress`` is
+        not left on a scheduling hold.
+        """
+        updates = []
+        mock_runner = self._make_runner(
+            updates, status="in_progress", stage="in_progress",
+            assignee="Audit (D)",
+        )
+        rc = audit_runner.cmd_issue(
+            "TEST-1", persist=False, force=False, runner=mock_runner,
+        )
+        assert rc == 1
+        assert len(updates) == 1, updates
+        assert "--status" not in updates[0] and "--stage" not in updates[0]
+        assert updates[0][updates[0].index("--assignee") + 1] == ""
 
     def test_preflight_guard_bypassed_with_force(self):
         """AC2: --force bypasses the guard and the audit proceeds normally."""
@@ -1528,3 +1580,174 @@ class TestProducerReviewFlagWrite:
         runner = _LifecycleStateRunner()
         cmd = self._apply(self._ctx(runner, ship_triggered=True))
         assert "--needs-producer-review" not in cmd
+
+
+# ---------------------------------------------------------------------------
+# Gate early-exit claim release (SA-0MXPAOAJQ0098CO5)
+# ---------------------------------------------------------------------------
+
+
+class _GateExitRunner:
+    """Minimal stateful ``wl`` runner for the gate-exit release tests.
+
+    Models only what the ``_phase_gate`` early-exit release touches:
+    ``wl show <id> --json`` readbacks and ``wl update --assignee`` writes.
+    """
+
+    def __init__(self, item: dict):
+        self.item = dict(item)
+        self.commands: list[list[str]] = []
+        self.fail_update = False
+
+    @property
+    def updates(self) -> list[list[str]]:
+        return [command for command in self.commands if "update" in command]
+
+    def __call__(self, cmd):
+        command = [str(token) for token in cmd]
+        self.commands.append(command)
+        if "show" in command:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"success": True, "workItem": dict(self.item)}
+                ),
+                stderr="",
+            )
+        if "update" in command:
+            if self.fail_update:
+                return SimpleNamespace(
+                    returncode=1, stdout="", stderr="simulated wl failure"
+                )
+            for flag, key in (
+                ("--assignee", "assignee"),
+                ("--status", "status"),
+                ("--stage", "stage"),
+            ):
+                if flag in command:
+                    self.item[key] = command[command.index(flag) + 1]
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"success": True, "workItem": dict(self.item)}
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps({"success": True}), stderr=""
+        )
+
+
+def _gate_item(**overrides) -> dict:
+    item = {
+        "id": "TEST-1",
+        "status": "in-progress",
+        "stage": "plan_complete",
+        "assignee": "Audit (D)",
+        "needsProducerReview": False,
+    }
+    item.update(overrides)
+    return item
+
+
+def _run_cmd_issue_with_gate_exit(runner: _GateExitRunner, gate_rc: int) -> int:
+    """Drive ``cmd_issue`` to its ``_phase_gate`` early-return exit.
+
+    The gate itself is stubbed to return *gate_rc* — every real early-exit
+    path (fresh-skip ``0``; validation / pre-flight refusals ``1``) returns
+    through the same ``cmd_issue`` chokepoint, which is what the release
+    under test hangs off.
+    """
+    with (
+        mock.patch.object(audit_runner, "_phase_gate", return_value=gate_rc),
+        mock.patch.object(
+            audit_runner._AuditProgressPublisher, "from_env", return_value=None
+        ),
+    ):
+        return audit_runner.cmd_issue("TEST-1", runner=runner, json_mode=True)
+
+
+class TestGateEarlyExitClaimRelease:
+    """Every ``_phase_gate`` early exit releases the item's claim.
+
+    SA-0MXPAOAJQ0098CO5 (AC1/AC2/AC3): the gate's early-return paths return
+    before ``cmd_issue``'s guarded region, so the terminal lifecycle never
+    runs for them. A claim taken before the run (the dispatcher's
+    ``Audit (D)``) must not survive the exit as a scheduling hold, and the
+    release must reuse the shared ``should_release_assignee`` predicate.
+    """
+
+    def test_fresh_skip_exit_releases_dispatcher_claim(self):
+        """The fresh-skip exit (``return 0``) clears a pre-run claim."""
+        runner = _GateExitRunner(_gate_item())
+
+        rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=0)
+
+        assert rc == 0
+        assert runner.item["assignee"] == ""
+        assert runner.updates, "the fresh-skip exit never released the claim"
+
+    def test_refusal_exit_releases_claim_and_keeps_exit_code(self):
+        """A validation refusal (``return 1``) also releases; rc stands."""
+        runner = _GateExitRunner(_gate_item())
+
+        rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=1)
+
+        assert rc == 1
+        assert runner.item["assignee"] == ""
+
+    def test_release_never_clears_the_producer_review_flag(self):
+        """``needsProducerReview`` is the only persistent hold (AC1)."""
+        runner = _GateExitRunner(
+            _gate_item(needsProducerReview=True)
+        )
+
+        rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=0)
+
+        assert rc == 0
+        assert runner.item["assignee"] == ""
+        assert runner.item["needsProducerReview"] is True
+        assert not any(
+            "--needs-producer-review" in command
+            for command in runner.updates
+        ), "the release must never write the producer-review flag"
+
+    def test_empty_claim_issues_no_update(self):
+        """An already-unclaimed item is not re-written (no-op release)."""
+        runner = _GateExitRunner(_gate_item(assignee=""))
+
+        rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=0)
+
+        assert rc == 0
+        assert runner.updates == [], (
+            "a no-claim item must not receive an assignee write"
+        )
+
+    def test_release_failure_forces_nonzero_exit(self):
+        """A failed release is never a silent success (fresh-skip → rc 1)."""
+        runner = _GateExitRunner(_gate_item())
+        runner.fail_update = True
+
+        rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=0)
+
+        assert rc == 1, "a failed claim release must surface a non-zero exit"
+
+    def test_release_reuses_the_shared_claim_predicate(self):
+        """The release consults ``should_release_assignee`` (AC3)."""
+        runner = _GateExitRunner(_gate_item(assignee="Map"))
+        real_predicate = audit_runner.should_release_assignee
+        consulted: list[dict] = []
+
+        def spy(item):
+            consulted.append(dict(item))
+            return real_predicate(item)
+
+        with mock.patch.object(audit_runner, "should_release_assignee", spy):
+            rc = _run_cmd_issue_with_gate_exit(runner, gate_rc=0)
+
+        assert rc == 0
+        assert consulted, (
+            "the gate-exit release must reuse the shared "
+            "should_release_assignee predicate, not re-derive claim semantics"
+        )
+        assert runner.item["assignee"] == ""

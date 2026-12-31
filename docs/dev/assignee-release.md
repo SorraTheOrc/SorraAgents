@@ -171,6 +171,22 @@ failure the producer review caught on the `plan` skill
 leaves a plan item unheld even though the skill never entered the context
 manager.
 
+### Raw terminal writes and early exits (audit skill)
+
+The audit runner's terminal lifecycle transitions are raw
+`StatusLifecycle`-free `wl update` commands, so each one carries
+`--assignee ""` explicitly (the `Yes` advance, the `No` demotion, the
+cascade-suppressed restore and the infrastructure-failure restore). Its
+`_phase_gate` early-return paths — the fresh-skip, the pre-flight refusal and
+the launch-context / scope / `--code-root` / divergent-checkout validation
+errors — return before the claim and the terminal lifecycle, so `cmd_issue`
+releases the audited item's claim itself via `_release_gate_claim`: the shared
+`should_release_assignee` predicate (`_release_assignee_flags`), a raw
+`wl update <id> --assignee ""` write, and a `wl show` readback that forces a
+non-zero exit when the release did not apply. A pre-run dispatcher claim
+(`Audit (D)`) therefore cannot survive a skipped or refused audit, and
+`needsProducerReview` is never touched (SA-0MXPAOAJQ0098CO5).
+
 ### Ownership rule
 
 A terminal transition may clear **any** assignee, not only the identity of the
@@ -327,8 +343,15 @@ through `wl show` to prove the item was dispatchable again.
   every skill terminal entry point. Every row is seeded twice: an **externally
   pre-claimed agent assignee** (the workflow pre-claim) and the **producer
   identity `Map`** (the stranded case from SA-0MW7QTAHW0030FGV). It includes
-  the prose-only `plan` row and the read-only callers that release through a
-  direct `update_status` (`effort-and-risk`).
+  the prose-only `plan` row, the read-only callers that release through a
+  direct `update_status` (`effort-and-risk`), and the audit rows for both the
+  terminal verdicts and the `_phase_gate` early-return exits (fresh-skip
+  and the validation/pre-flight refusals, `audit-gate-early-exit`).
+- `skill/audit/tests/test_audit_runner_lifecycle.py` — the audit gate-exit
+  release cases: dispatcher claim released on fresh-skip and refusal exits,
+  `needsProducerReview` preserved, no write when the claim is already empty,
+  a failed release forcing a non-zero exit, and the release consulting
+  `should_release_assignee` (SA-0MXPAOAJQ0098CO5).
 - `skill/shared/test_status_lifecycle.py` — the widened lifecycle release
   (externally set claim, failure/rollback, `restore_on_exit`), the release of
   the producer identity `Map`, `needsProducerReview` flag preservation, **and**

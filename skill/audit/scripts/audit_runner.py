@@ -21801,6 +21801,63 @@ def _claim_release_flags_for_item(item: dict) -> list[str]:
     return []
 
 
+def _release_gate_claim(ctx: "_AuditContext") -> bool:
+    """Release the audited item's claim on a ``_phase_gate`` early exit.
+
+    SA-0MXPAOAJQ0098CO5: the gate's early-return paths (fresh-skip, the
+    pre-flight refusal, and the launch-context / scope / ``--code-root`` /
+    divergence validation errors) return before ``cmd_issue``'s guarded
+    region, so the terminal lifecycle never runs for them. Per the
+    assignee-release invariant, every terminal outcome must leave the item
+    unclaimed: a claim taken before the run (e.g. the dispatcher's
+    ``Audit (D)``) would otherwise survive the exit as a scheduling hold
+    until the stale-claim reaper fires.
+
+    Reuses :func:`_release_assignee_flags` — the shared
+    ``should_release_assignee`` predicate — and writes the release as a raw
+    ``wl update --assignee ""`` (the same pattern as the terminal
+    lifecycle), verified by a ``wl show`` readback. ``needsProducerReview``
+    is never touched — it is the only persistent hold. Never raises:
+    returns ``False`` when the release could not be verified so the caller
+    can surface a non-zero exit instead of a silent success.
+    """
+    flags = _release_assignee_flags(ctx.runner, ctx.issue_id, ctx.worklog_dir)
+    if not flags:
+        # The readback explicitly reports an empty claim — nothing to do.
+        return True
+    try:
+        _run_wl(
+            ctx.runner,
+            ["wl", "update", ctx.issue_id, *flags, "--json"],
+            worklog_dir=ctx.worklog_dir,
+        )
+        data = _run_wl(
+            ctx.runner,
+            ["wl", "show", ctx.issue_id, "--json"],
+            worklog_dir=ctx.worklog_dir,
+        )
+    except RuntimeError as exc:
+        print(
+            f"Error: could not release the claim on {ctx.issue_id} after the "
+            f"audit's early exit: {exc}. The item may remain a scheduling "
+            f"hold — check its state with `wl show {ctx.issue_id}` and "
+            "recover manually if needed.",
+            file=sys.stderr,
+        )
+        return False
+    item = data.get("workItem") if isinstance(data, dict) else None
+    assignee = item.get("assignee") if isinstance(item, dict) else None
+    if isinstance(assignee, str) and assignee.strip():
+        print(
+            f"Error: the claim release on {ctx.issue_id} did not apply — "
+            f"readback still shows assignee {assignee!r}. The item may "
+            "remain a scheduling hold; recover manually if needed.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def _lifecycle_cmd_side_effect_flags(cmd: Sequence[str]) -> list[str]:
     """Flags in *cmd* that change something beyond the lifecycle write itself.
 
@@ -22950,6 +23007,14 @@ def cmd_issue(issue_id: str, persist: bool = True,
         progress.start(_audit_progress_steps(ctx))
     rc = _phase_gate(ctx, code_root=code_root)
     if rc is not None:
+        # SA-0MXPAOAJQ0098CO5: the gate's early-exit paths never reach the
+        # terminal lifecycle, so release the item's claim here — a claim
+        # taken before the run (e.g. the dispatcher's ``Audit (D)``) would
+        # otherwise survive the exit as a scheduling hold. A release that
+        # cannot be verified is never a silent success: it forces a
+        # non-zero exit (a fresh-skip ``0`` becomes ``1``).
+        if not _release_gate_claim(ctx):
+            rc = rc if rc != 0 else 1
         if progress is not None:
             progress.mark(PROGRESS_STEP_CONTEXT, "failed")
             progress.finish("failed", "audit did not start")
