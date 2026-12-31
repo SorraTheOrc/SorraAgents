@@ -13,9 +13,9 @@ Covers SA-0MUDYRHVZ005PQP4:
    non-git directory, unset author identity, missing upstream, offline push.
 5. An aborted or guard-refused commit on ``dev`` in the main checkout (the
    repository's ``.githooks/pre-commit`` active, no override) leaves no staged
-   or untracked ``standups/...`` entry behind (SA-0MXNY71V9000KHH4). The two
-   rollback expectations are ``xfail(strict=True)`` until the sibling
-   implementation (SA-0MXNY876T002HFKY) lands the atomic persistence helper.
+   or untracked ``standups/...`` entry behind (SA-0MXNY71V9000KHH4), implemented
+   by the atomic persistence helper (SA-0MXNY876T002HFKY): the guard-refused
+   path commits through a temporary linked worktree and pushes ``HEAD:dev``.
 
 The tests never touch the live checkout: every repository is a sandbox under
 ``tmp_path`` and every git invocation goes through the hermetic runner.
@@ -413,10 +413,6 @@ def _commit_aborting_runner(repo):
 class TestAbortedCommitLeavesMainCheckoutClean:
     """SA-0MXNY71V9000KHH4 AC1/AC2: aborted or guard-refused commits roll back."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="SA-0MXNY876T002HFKY: the helper must roll back staging when a commit aborts",
-    )
     def test_aborted_commit_rolls_back_staged_report(self, tmp_path):
         """AC1: the 2026-12-14 shape (staged report, no commit) leaves no residue."""
         repo, _remote = _make_repo(tmp_path, branch="dev")
@@ -438,16 +434,12 @@ class TestAbortedCommitLeavesMainCheckoutClean:
         staged = run_git(repo, ["diff", "--cached", "--name-only"]).stdout
         assert "unrelated.txt" in staged
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="SA-0MXNY876T002HFKY: a guard-refused commit must leave the main checkout clean",
-    )
     def test_guard_refused_commit_leaves_main_checkout_clean(
         self, tmp_path, monkeypatch
     ):
         """AC2: dev in the main checkout with the real hook and no override."""
         monkeypatch.delenv("ALLOW_MAIN_CHECKOUT_DEV_COMMIT", raising=False)
-        repo, _remote = _make_guarded_repo(tmp_path)
+        repo, remote = _make_guarded_repo(tmp_path)
         seed = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
         report = _write_report(repo, "2026_12_14.md")
 
@@ -455,13 +447,93 @@ class TestAbortedCommitLeavesMainCheckoutClean:
             str(report), str(repo), runner=_git_runner(repo)
         )
 
-        # The helper attempted persistence (it did not silently no-op) …
-        assert status["status"] != "no_changes"
+        # The report was persisted through the temporary-worktree path …
+        assert status["status"] == "committed"
+        assert status["pushed"] is True
+        assert status.get("via") == "temp_worktree"
+        # … landed on origin/dev …
+        assert "standups/2026_12_14.md" in _head_files(remote)
         # … and left no staged or untracked standups entry behind.
         assert _standups_porcelain(repo) == []
         # The hook refused: nothing was committed on dev in the main checkout.
         assert run_git(repo, ["rev-parse", "HEAD"]).stdout.strip() == seed
         assert "standups/2026_12_14.md" not in _head_files(repo)
+
+    def test_guard_refused_push_failure_rolls_back_main_checkout(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """AC3: a failed temp-worktree push cleans up and names recovery."""
+        monkeypatch.delenv("ALLOW_MAIN_CHECKOUT_DEV_COMMIT", raising=False)
+        repo, _remote = _make_guarded_repo(tmp_path)
+        run_git(
+            repo,
+            ["remote", "set-url", "origin", str(tmp_path / "gone.git")],
+            check=True,
+        )
+        seed = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        report = _write_report(repo, "2026_12_14.md")
+
+        status = _reload_standup().commit_report_file(
+            str(report), str(repo), runner=_git_runner(repo)
+        )
+
+        assert status["status"] == "failed"
+        assert status["step"] == "push"
+        assert _standups_porcelain(repo) == []
+        assert not report.exists()
+        assert run_git(repo, ["rev-parse", "HEAD"]).stdout.strip() == seed
+        err = capsys.readouterr().err
+        assert "recovery:" in err
+        assert "git reset -q --" in err
+
+    def test_failed_commit_removes_report_created_by_this_run(
+        self, tmp_path, capsys
+    ):
+        """AC3: a run-created report is deleted and the warning names recovery."""
+        repo, _remote = _make_repo(tmp_path, branch="dev")
+        report = _write_report(repo, "2026_12_14.md")
+
+        status = _reload_standup().commit_report_file(
+            str(report),
+            str(repo),
+            runner=_commit_aborting_runner(repo),
+            created_by_run=True,
+        )
+
+        assert status["status"] == "failed"
+        assert not report.exists()
+        assert _standups_porcelain(repo) == []
+        err = capsys.readouterr().err
+        assert "recovery:" in err
+        assert "git reset -q --" in err
+
+    def test_commit_report_cli_persists_clustered_report(
+        self, tmp_path, monkeypatch
+    ):
+        """AC5: the agent-clustered helper CLI persists a report guard-safely."""
+        monkeypatch.delenv("ALLOW_MAIN_CHECKOUT_DEV_COMMIT", raising=False)
+        repo, remote = _make_guarded_repo(tmp_path)
+        _write_report(repo, "2026_12_14.md")
+        worklog = repo / ".worklog"
+        worklog.mkdir(exist_ok=True)
+        mod = _reload_standup()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "generate_standup.py",
+                "--commit-report",
+                "standups/2026_12_14.md",
+                "--worklog-dir",
+                str(worklog),
+            ],
+        )
+
+        rc = mod.main()
+
+        assert rc == 0
+        assert "standups/2026_12_14.md" in _head_files(remote)
+        assert _standups_porcelain(repo) == []
 
     def test_happy_path_still_commits_only_report_and_pushes(self, tmp_path):
         """AC3: on a non-protected branch the report still commits and pushes."""

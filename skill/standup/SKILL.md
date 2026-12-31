@@ -22,14 +22,15 @@ Daily standup meetings, or when asked for a standup report or team status.
 ## Invocation
 
 ```bash
-python3 $(skill_path standup)/scripts/generate_standup.py [--json] [--count N] [--verbose] [--output-path <path>] [--startTime <ISO>] [--duration <hours>] [--worklog-dir <path>] [--no-sync] [--no-commit]
+python3 $(skill_path standup)/scripts/generate_standup.py [--json] [--count N] [--verbose] [--output-path <path>] [--startTime <ISO>] [--duration <hours>] [--worklog-dir <path>] [--no-sync] [--no-commit] [--commit-report <path>]
 ```
 
 Key flags: `--json` (structured data for agent rendering, to stdout), `--count N`
 (Herdr browse window, default 20), `--output-path <path>` (default dated file
 `./standups/YYYY_MM_DD.md`), `--worklog-dir <path>` / `WL_WORKLOG_DIR` (pin the
 store so the report works from any directory), `--no-sync` and `--no-commit`
-(offline/deterministic runs). Default window: **24 h from 06:00 the previous
+(offline/deterministic runs), `--commit-report <path>` (persist an
+agent-clustered report file with the shared commit helper). Default window: **24 h from 06:00 the previous
 day**; override with `--startTime` / `--duration`. The full flag table, the
 sync-first and commit-and-push behaviour, and the opt-in `STANDUP_PODCAST`
 post-step are documented in
@@ -122,9 +123,20 @@ The script's own markdown rendering (`format_report`) remains the deterministic
 fallback for scheduled, non-agent runs: it writes the dated file
 (`standups/YYYY_MM_DD.md`, or `--output-path`) and commits and pushes it. When
 your clustered rendering is the versioned report, write it to that same dated
-path and commit only that file (`git add -- <path>`, `git commit -m
-"chore(standup): add standup report YYYY_MM_DD" -- <path>`, then push unless on
-`main`/`master`). `--json` to stdout writes no file and performs no commit.
+path and persist it with the shared helper — **never hand-roll `git add` /
+`git commit`**:
+
+```bash
+python3 $(skill_path standup)/scripts/generate_standup.py --commit-report standups/YYYY_MM_DD.md
+```
+
+The helper commits only that file and pushes it, is non-fatal (warnings to
+stderr, exit code unchanged), and is atomic: on the main checkout's `dev` — where
+the published-tip pre-commit guard refuses a direct commit — it commits through
+a temporary linked worktree and pushes `HEAD:dev`, then removes the worktree, so
+the main checkout is never left staged or untracked. Every failure path rolls
+the staging back, removes a report the run created and warns with the recovery
+command. `--json` to stdout writes no file and performs no commit.
 
 Because your rendering — not the script — writes the file, the automatic
 podcast post-step does **not** fire on this path. When `STANDUP_PODCAST=1` is

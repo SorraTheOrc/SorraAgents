@@ -8,7 +8,7 @@ behaviour for maintainers. Workflow semantics are unchanged.
 ## Full CLI
 
 ```bash
-python3 $(skill_path standup)/scripts/generate_standup.py [--json] [--count N] [--verbose] [--output-path <path>] [--startTime <ISO>] [--duration <hours>] [--worklog-dir <path>] [--no-sync] [--no-commit]
+python3 $(skill_path standup)/scripts/generate_standup.py [--json] [--count N] [--verbose] [--output-path <path>] [--startTime <ISO>] [--duration <hours>] [--worklog-dir <path>] [--no-sync] [--no-commit] [--commit-report <path>]
 ```
 
 | Flag | Default | Description |
@@ -22,6 +22,7 @@ python3 $(skill_path standup)/scripts/generate_standup.py [--json] [--count N] [
 | `--worklog-dir <path>` | cwd | Explicit `.worklog` dir (e.g. `/path/to/project/.worklog`); also honored via `WL_WORKLOG_DIR` env var. Bypasses cwd-based resolution so the report works from any directory |
 | `--no-sync` | off | Skip the initial `wl sync` (offline/deterministic runs and tests) |
 | `--no-commit` | off | Skip the git commit + push of the report file just written (offline/deterministic runs and tests). By default the file is committed and the current branch pushed, non-fatally |
+| `--commit-report <path>` | off | Persist an already-written report file (the agent-clustered rendering path) with the shared commit helper and exit 0; never hand-roll `git add` / `git commit` |
 
 Default time window: **24 hours starting at 06:00 the previous day** (yesterday 06:00 → today 06:00). Override with `--startTime` and/or `--duration`.
 
@@ -52,6 +53,20 @@ pushes the current branch so standup history is versioned automatically.
   `git push`, anchored to the resolved project root (the worklog parent when
   `--worklog-dir` / `WL_WORKLOG_DIR` is set, otherwise cwd). An unrelated
   staged change is never swept into the commit.
+- **Atomic and guard-safe** (SA-0MXNY876T002HFKY): the refusal predicate is
+  `shared.main_checkout_guard.main_checkout_dev_commit_refusal`. When the
+  main-checkout guard refuses a commit on `dev` in the main checkout (the
+  `.githooks/pre-commit` refusal, operator override unset), the helper copies
+  the report into a temporary linked worktree detached at the current `dev`
+  tip, commits only that file there, pushes `HEAD:dev`, and removes the
+  worktree — the main checkout never keeps a staged or untracked report (its
+  local copy is restored/removed). The override
+  (`ALLOW_MAIN_CHECKOUT_DEV_COMMIT`) is never set from the helper.
+- **Rollback**: every failure path (stage/commit error, worktree add/copy/
+  commit/push error) unstages the report entry, removes a report file this run
+  created (or a pre-staged orphan), restores a tracked report to `HEAD`, and
+  emits a warning naming the recovery command
+  (`git reset -q -- <path> && rm -f -- <path>`).
 - **`main` push guard**: on `main`/`master` the report is committed locally but
   **not** pushed (warning); the repo policy is "push only to `dev`".
 - **Non-fatal**: a non-git directory, unborn/empty repo, unset author identity,
@@ -59,8 +74,12 @@ pushes the current branch so standup history is versioned automatically.
   report is still written and the exit code is unchanged.
 - **Idempotent**: re-running with an unchanged report is a no-op ("nothing to
   commit").
+- **Lock-free and bounded**: no locks; every git call uses `COMMIT_TIMEOUT`.
 - **`--json` to stdout writes no file**, so it performs no commit/push.
 - **Disable** with `--no-commit` for offline/deterministic runs.
+- **Agent-clustered path**: `--commit-report <path>` calls the same helper on an
+  already-written clustered report (`created_by_run=True`) and exits 0, so the
+  skill never hand-rolls `git add` / `git commit`.
 
 > The machine-local `standups/` entry in `.git/info/exclude` was a stopgap and
 > has been removed — an ignored path would make `git add` silently skip the

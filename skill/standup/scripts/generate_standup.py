@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# <!-- REFACTOR-SA-0MYB49C0L0086ZF8
+# smell: formatting
+# severity: high
+# description: Module level import not at top of file
+# -->
 """Generate a standup meeting report from the Herdr selection list.
 
 Outputs a concise, human-readable standup report suitable for a 2-minute read.
@@ -41,6 +46,7 @@ Usage:
                                 [--count N] [--startTime <ISO>]
                                 [--duration <hours>] [--worklog-dir <path>]
                                 [--no-sync] [--no-commit]
+                                [--commit-report <path>]
 
 Flags:
     --json           Output raw JSON data instead of the formatted report
@@ -68,6 +74,13 @@ Flags:
                      report file is committed and the current branch pushed,
                      non-fatally; ``main``/``master`` are committed locally but
                      never pushed.
+    --commit-report <path>
+                     Persist an already-written report file (the agent-clustered
+                     rendering path) with the shared commit helper and exit 0.
+                     Never hand-roll `git add` / `git commit`: this helper rolls
+                     back on failure and, on the main checkout's `dev`, commits
+                     through a temporary linked worktree so the main checkout is
+                     never left dirty.
 
 The script runs `wl sync` (lock-aware, non-fatal) before its first `wl next`
 / `wl list` fetch so the Herdr selection list reflects the shared remote
@@ -77,8 +90,10 @@ state.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -92,6 +107,10 @@ from import_guard import guard_shared_import
 
 try:
     from shared.git_sandbox import git_env_for_repo
+    from shared.main_checkout_guard import (
+        PROTECTED_BRANCH,
+        main_checkout_dev_commit_refusal,
+    )
     from shared.worklog_sync import sync_worklog
 except ModuleNotFoundError as _missing_shared:  # pragma: no cover
     guard_shared_import(_missing_shared.name)
@@ -1211,6 +1230,11 @@ def _run_with_sync(report_fn, worklog_dir=None, no_sync=False, sync_fn=None):
 #: Branches the script refuses to auto-push to (repo policy: never push main).
 PROTECTED_PUSH_BRANCHES = frozenset({"main", "master"})
 
+#: Signature of the ``.githooks/pre-commit`` refusal on ``dev`` in the main
+#: checkout: when a commit fails carrying this text, the guard refused it and
+#: the helper retries through a temporary linked worktree instead.
+_GUARD_REFUSAL_SIGNATURE = "Refusing to commit on 'dev' in the main checkout"
+
 #: Upper bound (seconds) on a single git invocation so a hung git cannot hang
 #: an agent session.
 COMMIT_TIMEOUT = 60
@@ -1258,13 +1282,172 @@ def _default_git_runner(project_root):
     return _run
 
 
-def commit_report_file(path, project_root, message=None, runner=None):
+def _recovery_command(path_arg):
+    """The operator recovery command named in rollback warnings."""
+    return f"git reset -q -- '{path_arg}' && rm -f -- '{path_arg}'"
+
+
+def _path_staged(run_git, path_arg):
+    """True when *path_arg* already has a staged entry in the index."""
+    ok, out, _err = run_git(["diff", "--cached", "--name-only", "--", path_arg])
+    return bool(ok and out.strip())
+
+
+def _path_tracked_in_head(run_git, path_arg, project_root):
+    """True when *path_arg* is tracked by the current ``HEAD`` commit."""
+    try:
+        rel = os.path.relpath(path_arg, str(project_root))
+    except ValueError:
+        rel = path_arg
+    ok, out, _err = run_git(["ls-tree", "--name-only", "HEAD", "--", rel])
+    return bool(ok and out.strip())
+
+
+def _rollback_report(run_git, path_arg, report_path, project_root, *,
+                     remove_file, restore_tracked=False):
+    """Undo this helper's staging (and file creation) in the main checkout.
+
+    Unstages only *path_arg* — never an unqualified ``git reset``, which would
+    drop unrelated staged work. An untracked report is deleted when
+    *remove_file* is true; a report already tracked in ``HEAD`` is restored to
+    its committed content when *restore_tracked* is true. Every step is
+    best-effort and never raises (the helper's non-fatal contract).
+    """
+    run_git(["reset", "-q", "--", path_arg])
+    tracked = _path_tracked_in_head(run_git, path_arg, project_root)
+    if tracked and restore_tracked:
+        run_git(["checkout", "--", path_arg])
+        return
+    if not tracked and remove_file:
+        try:
+            report_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _warn(f"could not remove standup report {report_path}: {exc}")
+
+
+def _cleanup_temp_worktree(run_git, wt, temp_parent):
+    """Remove the temporary linked worktree and its parent directory."""
+    ok, _out, err = run_git(["worktree", "remove", "--force", str(wt)])
+    run_git(["worktree", "prune"])
+    shutil.rmtree(temp_parent, ignore_errors=True)
+    return ok, err
+
+
+def _commit_via_temp_worktree(report_path, project_root, message, run_git,
+                              *, path_arg):
+    """Persist *report_path* through a temporary linked worktree, then push.
+
+    Used when the main-checkout guard refused an in-place commit on ``dev``
+    (SA-0MXNY876T002HFKY). The report is copied into a temporary worktree
+    detached at the current ``dev`` tip, committed there (linked worktrees are
+    always allowed by the hook), pushed as ``HEAD:dev``, and the worktree is
+    removed. The main checkout never keeps a staged or untracked report: on
+    success its local copy is restored/removed, and on any failure the
+    staging is rolled back, the file removed/restored and a warning naming the
+    recovery command emitted. Non-fatal and bounded like the in-place path.
+    """
+    root = Path(project_root).resolve()
+    try:
+        rel = report_path.resolve().relative_to(root)
+    except ValueError:
+        _rollback_report(run_git, path_arg, report_path, project_root,
+                         remove_file=True, restore_tracked=True)
+        _warn(
+            "could not commit standup report through a temporary worktree: "
+            f"{report_path} is outside the repository {root}; recovery: "
+            f"{_recovery_command(path_arg)}"
+        )
+        return {
+            "status": "failed",
+            "step": "worktree",
+            "error": "report outside repository",
+        }
+
+    temp_parent = Path(tempfile.mkdtemp(prefix="standup-commit-"))
+    wt = temp_parent / "wt"
+    wt_str = str(wt)
+
+    def _fail(step, error):
+        _cleanup_temp_worktree(run_git, wt, temp_parent)
+        _rollback_report(run_git, path_arg, report_path, project_root,
+                         remove_file=True, restore_tracked=True)
+        _warn(
+            f"could not commit standup report via temporary worktree "
+            f"({step}): {error or 'unknown git error'}; recovery: "
+            f"{_recovery_command(path_arg)}"
+        )
+        return {"status": "failed", "step": step, "error": error}
+
+    ok, _out, err = run_git(["worktree", "add", "--detach", wt_str, "HEAD"])
+    if not ok:
+        return _fail("worktree_add", err)
+
+    try:
+        dest = wt / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(report_path, dest)
+    except OSError as exc:
+        return _fail("copy", str(exc))
+
+    ok, _out, err = run_git(["-C", wt_str, "add", "--", str(rel)])
+    if not ok:
+        return _fail("add", err)
+
+    ok, _out, _err = run_git(
+        ["-C", wt_str, "diff", "--cached", "--quiet", "--", str(rel)]
+    )
+    if ok:
+        _cleanup_temp_worktree(run_git, wt, temp_parent)
+        return {"status": "no_changes"}
+
+    ok, _out, err = run_git(
+        ["-C", wt_str, "commit", "-m", message, "--", str(rel)]
+    )
+    if not ok:
+        return _fail("commit", err)
+
+    ok, _out, err = run_git(
+        ["-C", wt_str, "push", "origin", f"HEAD:{PROTECTED_BRANCH}"]
+    )
+    if not ok:
+        return _fail("push", err)
+
+    cleaned, cleanup_err = _cleanup_temp_worktree(run_git, wt, temp_parent)
+    _rollback_report(run_git, path_arg, report_path, project_root,
+                     remove_file=True, restore_tracked=True)
+    if not cleaned:
+        _warn(
+            "committed standup report via temporary worktree but could not "
+            f"remove it cleanly: {cleanup_err or 'unknown git error'}; "
+            f"recovery: git worktree remove --force '{wt}' && git worktree prune"
+        )
+    return {
+        "status": "committed",
+        "pushed": True,
+        "branch": PROTECTED_BRANCH,
+        "via": "temp_worktree",
+    }
+
+
+def commit_report_file(path, project_root, message=None, runner=None, *,
+                       created_by_run=False):
     """Commit (and push) the standup report file just written.
 
     Only *path* is staged — never ``git add -A``/``.`` — so unrelated
     work-in-progress is never swept into the commit. The current branch is
     pushed unless it is protected (``main``/``master``), honouring the repo's
     "push only to dev" policy.
+
+    Atomic and guard-safe (SA-0MXNY876T002HFKY): when the main-checkout guard
+    refuses a commit on ``dev`` in the main checkout (the ``.githooks/pre-commit``
+    refusal, override unset), the report is committed through a temporary
+    linked worktree detached at the current ``dev`` tip and pushed as
+    ``HEAD:dev``, then the worktree is removed — the main checkout never holds
+    a staged or untracked report. Every failure path rolls the staging back,
+    removes a report this run created (or a pre-staged orphan), and emits a
+    warning naming the recovery command.
 
     The operation is **non-fatal**: every failure (non-git directory, unborn
     repo, unset author identity, missing upstream, offline push, push race) is
@@ -1281,6 +1464,8 @@ def commit_report_file(path, project_root, message=None, runner=None):
             argument list (without ``git``) and returns
             ``(success, stdout, stderr)``. Defaults to a subprocess runner
             anchored at *project_root*.
+        created_by_run: True when the caller wrote the report file in this run,
+            so a failure rolls back by deleting it.
 
     Returns:
         A status dict: ``{"status": "committed", "pushed": bool, ...}``,
@@ -1297,10 +1482,23 @@ def commit_report_file(path, project_root, message=None, runner=None):
 
     run_git = runner or _default_git_runner(project_root)
 
+    # A staged entry that predates this call is residue from an aborted prior
+    # run: rollback must clear and delete it, not leave the main checkout dirty.
+    was_staged = _path_staged(run_git, path_arg)
+    remove_on_failure = was_staged or created_by_run
+
     # 1. Stage exactly this file (surgical; never add -A / .).
     ok, _stdout, err = run_git(["add", "--", path_arg])
     if not ok:
-        _warn(f"could not stage standup report for commit: {err or 'unknown git error'}")
+        # The add failed before touching the file (e.g. not a git repository):
+        # only a pre-existing staged orphan is cleared, the written report is
+        # left on disk (the long-standing non-fatal contract).
+        _rollback_report(run_git, path_arg, report_path, project_root,
+                         remove_file=was_staged)
+        _warn(
+            f"could not stage standup report for commit: {err or 'unknown git error'}; "
+            f"recovery: {_recovery_command(path_arg)}"
+        )
         return {"status": "failed", "step": "add", "error": err}
 
     # 2. Nothing staged for this path → idempotent no-op (also covers an
@@ -1312,7 +1510,21 @@ def commit_report_file(path, project_root, message=None, runner=None):
     # 3. Commit exactly this path (ignores any unrelated staged changes).
     ok, _stdout, err = run_git(["commit", "-m", message, "--", path_arg])
     if not ok:
-        _warn(f"could not commit standup report: {err or 'unknown git error'}")
+        refusal = main_checkout_dev_commit_refusal(project_root)
+        if refusal and _GUARD_REFUSAL_SIGNATURE in (err or ""):
+            # The guard refused the in-place commit on dev: roll back the
+            # staging and persist through a temporary linked worktree instead.
+            _rollback_report(run_git, path_arg, report_path, project_root,
+                             remove_file=False)
+            return _commit_via_temp_worktree(
+                report_path, project_root, message, run_git, path_arg=path_arg
+            )
+        _rollback_report(run_git, path_arg, report_path, project_root,
+                         remove_file=remove_on_failure)
+        _warn(
+            f"could not commit standup report: {err or 'unknown git error'}; "
+            f"recovery: {_recovery_command(path_arg)}"
+        )
         return {"status": "failed", "step": "commit", "error": err}
 
     # 4. Push the current branch, unless protected.
@@ -1539,6 +1751,27 @@ def main():
             except Exception as _e:  # noqa: BLE001,S110
                 pass
 
+    # Agent-clustered persistence helper (SA-0MXNY876T002HFKY): persist an
+    # already-written report file through the shared commit helper and exit.
+    # Non-fatal: the status warnings go to stderr and the exit code stays 0.
+    commit_report_arg = None
+    for _i, _arg in enumerate(args):
+        if _arg == "--commit-report" and _i + 1 < len(args):
+            commit_report_arg = args[_i + 1]
+            break
+        if _arg.startswith("--commit-report="):
+            commit_report_arg = _arg.split("=", 1)[1]
+            break
+    if commit_report_arg is not None:
+        _project_root = _resolve_project_root()
+        _target = Path(commit_report_arg)
+        if not _target.is_absolute() and not _target.exists():
+            _target = Path(_project_root) / _target
+        commit_report_file(
+            str(_target), _project_root, created_by_run=True
+        )
+        return 0
+
     json_output = "--json" in args
     verbose = "--verbose" in args
     no_sync = "--no-sync" in args
@@ -1610,7 +1843,11 @@ def main():
         print(f"Report written to {output_path}", file=sys.stderr)
         if not no_commit:
             # The file is written cwd-relative; commit the actual written path.
-            commit_report_file(os.path.abspath(output_path), _resolve_project_root())
+            commit_report_file(
+                os.path.abspath(output_path),
+                _resolve_project_root(),
+                created_by_run=True,
+            )
         try:
             _maybe_publish_podcast(
                 os.path.abspath(output_path),
@@ -1637,7 +1874,7 @@ def main():
             f.write(output)
         print(f"Report written to {output_path}", file=sys.stderr)
         if not no_commit:
-            commit_report_file(output_path, project_root)
+            commit_report_file(output_path, project_root, created_by_run=True)
         try:
             _maybe_publish_podcast(
                 output_path,
