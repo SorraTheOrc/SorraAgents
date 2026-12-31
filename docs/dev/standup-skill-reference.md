@@ -85,6 +85,50 @@ pushes the current branch so standup history is versioned automatically.
 > has been removed — an ignored path would make `git add` silently skip the
 > file and the commit a silent no-op.
 
+For residue left by a run interrupted before (or outside) the helper, see
+[Recovering a leftover standup report](#recovering-a-leftover-standup-report).
+
+### Recovering a leftover standup report
+
+A standup run interrupted before its commit can leave `standups/YYYY_MM_DD.md`
+staged (`A `) or untracked in the main checkout. The next
+`implement.py finish` then reports `placement_violation` — the placement guard
+treats the residue as foreign uncommitted work — even though the file is
+automation output, not the driven child's work. The atomic, guard-safe helper
+described above makes new residue unlikely; this procedure is for runs
+interrupted before the helper's rollback, or predating it.
+
+Recover with **one** of the following, then confirm the main checkout is clean
+(`git status --porcelain` empty):
+
+1. **Commit it (operator override).** The report is legitimate standup history;
+   commit it through the documented operator override and push per repo policy:
+
+   ```bash
+   ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1 git commit -m "chore(standup): add standup report YYYY_MM_DD" -- standups/YYYY_MM_DD.md
+   git push origin HEAD:refs/heads/dev
+   ```
+
+   `ALLOW_MAIN_CHECKOUT_DEV_COMMIT=1` is the operator override for the
+   `.githooks/pre-commit` refusal of direct `dev` commits in the main checkout
+   (SA-0MWM8XZNI0028SRU); the standup helper never sets it itself.
+
+2. **Unstage and remove, then re-run the standup.** Discard the residue and
+   regenerate it — the same recovery command the helper's rollback warnings
+   emit:
+
+   ```bash
+   git reset -q -- standups/YYYY_MM_DD.md && rm -f -- standups/YYYY_MM_DD.md
+   ```
+
+   Then re-run `/skill:standup` (or `generate_standup.py`); the fresh run
+   writes and commits the report atomically via the helper above.
+
+Once the main checkout is clean, any `implement.py finish` blocked solely by
+the standup residue can be re-run. Worked example: `standups/2026_12_14.md`
+was recovered by option 1 as commit `406710681` (parent work item
+SA-0MXNWP2TW007PONB).
+
 ## Podcast publication (post-step)
 
 When the script writes and commits a report, it can also publish that day's
