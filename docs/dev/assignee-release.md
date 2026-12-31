@@ -241,8 +241,17 @@ reaper's TTL expires (§3) or an operator releases it.
 ## 3. Stale-claim reaper (`reap_stale_claims`)
 
 A TTL-bounded sweep for claims orphaned by a dead session. It runs after a
-successful `wl sync` through `skill/shared/worklog_sync.py`, so it needs no
-herdr/ContextHub change and reaches every skill that syncs at start-up.
+successful `wl sync` on two normal-operation paths
+(SA-0MXQ494MI000JBS8):
+
+- the Python sync helper `skill/shared/worklog_sync.py` (every skill that
+  syncs at start-up), reported as `sync_worklog()["reaper"]`;
+- the committed post-pull hook `.githooks/worklog-post-pull`, which runs the
+  Node `wl sync --if-idle` on every main-checkout checkout/merge/rewrite and
+  then invokes `skill/shared/claim_release.py reap`. Every hook run appends
+  one JSON line (timestamp, exit code, full report) to
+  `.worklog/logs/claim-reaper.log`, so each sweep is observable even when it
+  releases nothing.
 
 | Property | Behaviour |
 |---|---|
@@ -267,6 +276,36 @@ claim.
 
 The reaper shares `should_release_assignee` with §1 and §2, so the claim
 semantics cannot drift between them.
+
+### Early-warning drift check (`scripts/check_claim_drift.py`)
+
+`scripts/check_claim_drift.py`, wired into `scripts/hygiene_check.sh`
+(SA-0MXQ494MI000JBS8), is the read-only early-warning counterpart to the
+reaper. It reports two drift classes:
+
+| Finding | Condition |
+|---|---|
+| `stale_dispatcher_claim_no_live_evidence` | an `in-progress` item with a **dispatcher-family** assignee (imported from `claim_release.is_dispatcher_assignee`: `Implement (D)`, `Audit (D)`, `Plan (D)`, `Intake (D)`, `Risk-effort (D)` and legacy `dispatcher`), older than `--max-age-minutes` (default **30**), with no matching live herdr pane and no live claim lock |
+| `no_dispatch_comment` | a non-terminal item carrying a non-empty `assignee` with no dispatch/start trace comment (`Auto-dispatched`, `running /skill:`, `Implementation started`, `Session start`, or `Session ID:`) |
+
+Evidence rules:
+
+- **Live pane** — a record in `herdr pane list` whose `agent` is present and
+  whose agent status is not `done`/`exited`, and whose `label` or title
+  carries the item id (the shared ContextHub liveness predicate).
+- **Live lock** — `<worklog>/locks/child-<id>.lock` whose kernel `flock` is
+  held, or whose recorded pid is alive (the `work_item_lock.py` contract; file
+  existence alone is never liveness evidence).
+- **Claim age** — Worklog's `claimedAt`. A store that does not expose it yet
+  falls back to the later of `activityAt`/`updatedAt` (reported as
+  `age_source`); that legacy clock can be reset by a sync merge so it may
+  under-report but never over-reports.
+
+Fail-open: an unreadable store reports `skipped` and exits `0`; an unavailable
+pane inventory suppresses the pane-dependent class rather than guessing "no
+pane"; an ambiguous lock probe is treated as a live holder. Findings exit `1`
+and raise the hygiene script's warning exit, but the check never releases a
+claim — the remedy is `wl update <id> --assignee ""` (or the reaper/backstops).
 
 ### The claim timestamp: `claimedAt`
 
@@ -344,7 +383,8 @@ through `wl show` to prove the item was dispatchable again.
 |---|---|---|
 | `WORKLOG_PRODUCER_ASSIGNEE` | `Map` | the producer identity (not a release exemption — every terminal outcome releases it) |
 | `WORKLOG_CLAIM_REAPER_TTL_HOURS` | `24` | reaper idle-hours threshold |
-| `WORKLOG_CLAIM_REAPER` | enabled | `0`/`false`/`no`/`off` disables the post-sync hook |
+| `WORKLOG_CLAIM_REAPER` | enabled | `0`/`false`/`no`/`off` disables the post-sync hook and the post-pull hook reaper |
+| `WORKLOG_REAPER_TIMEOUT` | `120` | per-run wall-clock bound (seconds) for the post-pull hook reaper |
 | `IMPLEMENT_AGENT_NAME` / `WORKLOG_AGENT_NAME` / `AGENT_NAME` / `PI_AGENT_NAME` | unset | the session's own identity (session-backstop ownership guard) |
 
 ## Tests
@@ -384,6 +424,11 @@ through `wl show` to prove the item was dispatchable again.
   does not refresh it, and an item without `claimedAt` is skipped as
   `unknown-age` rather than released blind.
 - `skill/shared/tests/test_worklog_sync.py` — the post-sync reaper hook.
+- `tests/test_check_claim_drift.py` — the drift check's pure evaluation and
+  CLI fixtures: live-pane, live-lock, orphan, fresh, no-dispatch-comment and
+  fail-open cases.
+- `tests/test_post_pull_claim_reaper.py` — the post-pull hook runs the reaper
+  after a successful sync, logs every run and honours `WORKLOG_CLAIM_REAPER=0`.
 - `skill/report/tests/test_render_report.py` — the end-of-session backstop.
 - `tests/test_assignee_release_docs.py` — this documentation and the canonical
   invariant wording.

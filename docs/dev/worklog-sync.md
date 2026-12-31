@@ -412,6 +412,12 @@ sweep is guaranteed to run without any herdr/ContextHub change.
   `sync_worklog()["reaper"]` but can never downgrade the sync result.
   Disable it with `WORKLOG_CLAIM_REAPER=0` or
   `sync_worklog(reap_stale_claims=False)`.
+- The committed post-pull hook (`.githooks/worklog-post-pull`) also runs the
+  reaper after a successful Node `wl sync --if-idle` in the main checkout, so
+  the sweep reaches the normal checkout/merge path too (SA-0MXQ494MI000JBS8).
+  Every run appends one JSON line to `.worklog/logs/claim-reaper.log`; the
+  hook stays silent on stderr and fail-open (bounded by
+  `WORKLOG_REAPER_TIMEOUT`, default 120 s).
 
 Full reference (ownership rule, TTL semantics, CLI):
 [docs/dev/assignee-release.md](assignee-release.md).

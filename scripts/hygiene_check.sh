@@ -8,6 +8,9 @@
 # It also reports the count and size of any `audit-exec-*` audit execution
 # worktrees (SA-0MXL2DU2X0076MVO): a killed or timed-out audit leaves its
 # throwaway checkout behind, and the audit runner reaps those at audit start.
+# It reports claim drift (SA-0MXQ494MI000JBS8): stale in-progress
+# dispatcher-family claims with no live pane or claim lock, and assignees with
+# no dispatch/start comment trace (`scripts/check_claim_drift.py`).
 # Designed to run periodically (cron, CI, or manually).
 #
 # Usage:
@@ -1035,6 +1038,48 @@ check_start_on_holds() {
     fi
 }
 
+# ── Check 9: Claim drift (SA-0MXQ494MI000JBS8) ────────────────────────────
+#
+# Reports (a) in-progress items with a dispatcher-family assignee, older than
+# the threshold (default 30 minutes), with no matching live herdr pane and no
+# live claim lock, and (b) non-terminal assignees with no dispatch/start
+# comment trace. `scripts/check_claim_drift.py` does the work and fails open
+# on an unreadable store (exit 0) or an unavailable pane inventory.
+# Reporting only — no claim is ever released here.
+
+check_claim_drift() {
+    local check_script
+    check_script="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)/scripts/check_claim_drift.py"
+    if [[ ! -f "$check_script" ]]; then
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"claim_drift","status":"skipped","reason":"check script not present"}'
+        else
+            echo "– claim-drift check skipped (check script not present)."
+        fi
+        return 0
+    fi
+
+    local json_flag=()
+    [[ "$JSON_OUTPUT" == "true" ]] && json_flag=(--json)
+
+    if python3 "$check_script" --repo-root "$REPO_ROOT" "${json_flag[@]}"; then
+        return 0
+    else
+        local rc=$?
+        # 1 = drift findings reported (a warning); anything else is an
+        # execution failure, which stays a fail-open skip.
+        if [[ "$rc" -eq 1 ]]; then
+            return 1
+        fi
+        if [[ "$JSON_OUTPUT" == "true" ]]; then
+            echo '{"check":"claim_drift","status":"skipped","reason":"check execution failed"}'
+        else
+            echo "– claim-drift check skipped (execution failed)."
+        fi
+        return 0
+    fi
+}
+
 # ── Main ──────────────────────────────────────────────────────────
 
 cd "$REPO_ROOT"
@@ -1057,6 +1102,7 @@ check_tracked_deletions || overall_exit=1
 check_pack_garbage || overall_exit=1
 check_self_referential_upstream || overall_exit=1
 check_start_on_holds || overall_exit=1
+check_claim_drift || overall_exit=1
 
 if [[ "$overall_exit" -ne 0 ]]; then
     if [[ "$JSON_OUTPUT" == "true" ]]; then

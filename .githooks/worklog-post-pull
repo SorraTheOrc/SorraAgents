@@ -191,5 +191,68 @@ elif [ "$_sync_rc" -ne 0 ]; then
   echo "worklog: sync failed or not initialized; continuing" >&2
 fi
 
+# -- Stale-claim reaper on the sync path (SA-0MXQ494MI000JBS8) -------------
+# A successful Node `wl sync` from this hook also runs the TTL-bounded
+# stale-claim reaper, so dead sessions' claims are released on a path
+# exercised in normal operation (post-checkout/merge/rewrite). Disable with
+# WORKLOG_CLAIM_REAPER=0. Best-effort and silent on stderr; every run appends
+# one JSON line to .worklog/logs/claim-reaper.log so the sweep is observable.
+if [ "$_sync_rc" -eq 0 ]; then
+  _reap_enabled=1
+  case "$(printf '%s' "${WORKLOG_CLAIM_REAPER:-}" | tr 'A-Z' 'a-z')" in
+    0|false|no|off) _reap_enabled=0 ;;
+  esac
+  _repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  _worklog_dir="$_repo_root/.worklog"
+  if [ "$_reap_enabled" -eq 1 ] && [ -d "$_worklog_dir" ] && command -v python3 >/dev/null 2>&1; then
+    _hook_src="$0"
+    if command -v readlink >/dev/null 2>&1; then
+      _hook_real=$(readlink -f "$_hook_src" 2>/dev/null || printf '%s' "$_hook_src")
+    else
+      _hook_real="$_hook_src"
+    fi
+    _hook_dir=$(CDPATH= cd -- "$(dirname -- "$_hook_real")" 2>/dev/null && pwd || pwd)
+    _reaper=""
+    for _cand in "$_repo_root/skill/shared/claim_release.py" "$_hook_dir/../skill/shared/claim_release.py"; do
+      if [ -f "$_cand" ]; then
+        _reaper="$_cand"
+        break
+      fi
+    done
+    if [ -n "$_reaper" ]; then
+      _log_dir="$_worklog_dir/logs"
+      mkdir -p "$_log_dir" 2>/dev/null || true
+      _reap_log="$_log_dir/claim-reaper.log"
+      _reap_timeout="${WORKLOG_REAPER_TIMEOUT:-120}"
+      case "$_reap_timeout" in
+        '' | *[!0-9]* | 0) _reap_timeout=120 ;;
+      esac
+      set +e
+      if command -v timeout >/dev/null 2>&1; then
+        _reap_out=$(timeout "$_reap_timeout" python3 "$_reaper" reap \
+          --worklog-dir "$_worklog_dir" --json 2>&1)
+        _reap_rc=$?
+      else
+        _reap_out=$(python3 "$_reaper" reap --worklog-dir "$_worklog_dir" --json 2>&1)
+        _reap_rc=$?
+      fi
+      printf '%s' "$_reap_out" | python3 -c '
+import datetime, json, sys
+log_path, rc = sys.argv[1], sys.argv[2]
+raw = sys.stdin.read()
+try:
+    report = json.loads(raw)
+except Exception:
+    report = {"raw": raw.strip()}
+at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+entry = {"at": at, "exit_code": int(rc), "report": report}
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry, sort_keys=True) + "\n")
+' "$_reap_log" "$_reap_rc" 2>/dev/null || true
+      set -e
+    fi
+  fi
+fi
+
 rm -f "$_timer_marker" "$_ps_snapshot" 2>/dev/null || true
 exit 0
