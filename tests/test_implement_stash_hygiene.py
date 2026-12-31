@@ -17,8 +17,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 # Ensure repo root is on path for imports
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -465,11 +468,16 @@ def _fake_wl(bin_dir: Path, items: dict[str, dict]) -> Path:
 
 
 def _run_hygiene(
-    repo: Path, *args: str, bin_dir: Path | None = None
+    repo: Path,
+    *args: str,
+    bin_dir: Path | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     if bin_dir is not None:
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         ["bash", str(_HYGIENE_SCRIPT), "--repo-root", str(repo), *args],
         capture_output=True,
@@ -844,3 +852,264 @@ class TestAuditExecWorktreeReports:
 
         assert result.returncode == 0
         assert "Hygiene check completed with warnings" not in result.stdout
+
+
+# ===========================================================================
+# Tests: stale pack-garbage detection (SA-0MXN3WBA5006LO0W, AC4 of
+# SA-0MXI99HI1002QRSH)
+#
+# Test-first slice for the sibling implementation item SA-0MXN3WJX9003BSAQ.
+# `scripts/hygiene_check.sh` must report stale `.git/objects/pack` garbage —
+# orphaned `tmp_pack_*` files and stale `fetch-pack` `*.keep` files (which pin
+# packs against repacking) — as a `pack_garbage` warning with counts, bytes and
+# the offending paths, exiting 1 above the threshold. Fresh files and clean or
+# below-threshold stores never warn. The check is read-only and fail-open.
+#
+# Threshold and staleness are overridable via
+# `HYGIENE_PACK_GARBAGE_MAX_MB` (default 256) and
+# `HYGIENE_PACK_GARBAGE_MIN_AGE_SECONDS` (default 3600, i.e. 60 min).
+#
+# Red-first convention: the expectations that need the new `pack_garbage`
+# JSON line are marked `xfail(strict=True)` until SA-0MXN3WJX9003BSAQ lands and
+# removes the marker; the absence expectations pass on the current script and
+# pin that the new check must not introduce false positives.
+# ===========================================================================
+
+_ONE_MIB = 1024 * 1024
+_XFAIL_PACK_GARBAGE = (
+    "pack_garbage check lands with SA-0MXN3WJX9003BSAQ — "
+    "hygiene_check.sh emits no pack_garbage line yet"
+)
+
+
+def _git_fixture(root: Path) -> Path:
+    """A throwaway git repository whose ``.git/objects/pack`` exists."""
+    repo = _seed_hygiene_repo(root)
+    (repo / ".git" / "objects" / "pack").mkdir(parents=True, exist_ok=True)
+    return repo
+
+
+def _pack_garbage_file(
+    repo: Path,
+    name: str,
+    size: int,
+    *,
+    age_seconds: float = 7200,
+    sparse: bool = False,
+) -> Path:
+    """Create a garbage file under the fixture's pack directory and age it."""
+    path = repo / ".git" / "objects" / "pack" / name
+    if sparse:
+        with open(path, "wb") as handle:
+            handle.truncate(size)
+    else:
+        path.write_bytes(b"\0" * size)
+    stamp = time.time() - age_seconds
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _entry_paths(entries: list) -> list[str]:
+    """Paths from either a bare-path or ``{"path": ...}`` entries list."""
+    return [entry if isinstance(entry, str) else entry["path"] for entry in entries]
+
+
+class TestPackGarbageReports:
+    """AC4: stale pack garbage and pinned packs are reported, read-only."""
+
+    @pytest.mark.xfail(strict=True, reason=_XFAIL_PACK_GARBAGE)
+    def test_stale_tmp_packs_over_threshold_warn_with_count_bytes_and_paths(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _git_fixture(tmp_path / "repo")
+        first = _pack_garbage_file(repo, "tmp_pack_AAAA", 700 * 1024)
+        second = _pack_garbage_file(repo, "tmp_pack_BBBB", 600 * 1024)
+
+        result = _run_hygiene(
+            repo,
+            "--json",
+            bin_dir=_fake_wl(tmp_path / "bin", {}),
+            env_extra={"HYGIENE_PACK_GARBAGE_MAX_MB": "1"},
+        )
+
+        checks = _json_checks(result.stdout)
+        assert "pack_garbage" in checks
+        entry = checks["pack_garbage"][0]
+        assert entry["status"] == "warning"
+        assert entry["garbage"] == 2
+        assert entry["size_garbage_bytes"] == 700 * 1024 + 600 * 1024
+        assert set(_entry_paths(entry["entries"])) == {str(first), str(second)}
+        assert result.returncode == 1
+        # Reporting only: the check never deletes the garbage.
+        assert first.exists()
+        assert second.exists()
+
+    def test_clean_store_reports_no_pack_garbage_warning(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _git_fixture(tmp_path / "repo")
+
+        result = _run_hygiene(
+            repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        warnings = [
+            entry
+            for entry in _json_checks(result.stdout).get("pack_garbage", [])
+            if entry.get("status") == "warning"
+        ]
+        assert warnings == []
+        assert result.returncode == 0
+
+    def test_below_threshold_tmp_pack_reports_no_warning(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _git_fixture(tmp_path / "repo")
+        _pack_garbage_file(repo, "tmp_pack_SMALL", 1024)
+
+        result = _run_hygiene(
+            repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        warnings = [
+            entry
+            for entry in _json_checks(result.stdout).get("pack_garbage", [])
+            if entry.get("status") == "warning"
+        ]
+        assert warnings == []
+        assert result.returncode == 0
+
+    @pytest.mark.xfail(strict=True, reason=_XFAIL_PACK_GARBAGE)
+    def test_stale_fetch_pack_keep_files_are_reported_as_pinned_packs(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _git_fixture(tmp_path / "repo")
+        _pack_garbage_file(repo, "tmp_pack_AAAA", 700 * 1024)
+        _pack_garbage_file(repo, "tmp_pack_BBBB", 700 * 1024)
+        keep_one = _pack_garbage_file(
+            repo,
+            "pack-1111111111111111111111111111111111111111.keep",
+            40,
+        )
+        keep_one.write_text(
+            "fetch-pack 914916 on rgardler-AI-Laptop\n", encoding="utf-8"
+        )
+        keep_two = _pack_garbage_file(
+            repo,
+            "pack-2222222222222222222222222222222222222222.keep",
+            40,
+        )
+        keep_two.write_text(
+            "fetch-pack 1883225 on rgardler-AI-Laptop\n", encoding="utf-8"
+        )
+        pinned_bytes = keep_one.stat().st_size + keep_two.stat().st_size
+        # Re-age after rewriting the keep files so the content edit does not
+        # reset their mtime to now.
+        old = time.time() - 7200
+        os.utime(keep_one, (old, old))
+        os.utime(keep_two, (old, old))
+
+        result = _run_hygiene(
+            repo,
+            "--json",
+            bin_dir=_fake_wl(tmp_path / "bin", {}),
+            env_extra={"HYGIENE_PACK_GARBAGE_MAX_MB": "1"},
+        )
+
+        entry = _json_checks(result.stdout)["pack_garbage"][0]
+        assert entry["status"] == "warning"
+        pinned = entry["pinned_packs"]
+        assert pinned["count"] == 2
+        assert pinned["size_bytes"] == pinned_bytes
+        assert set(_entry_paths(pinned["entries"])) == {
+            str(keep_one),
+            str(keep_two),
+        }
+        assert result.returncode == 1
+        assert keep_one.exists()
+        assert keep_two.exists()
+
+    def test_fresh_tmp_pack_is_not_mistaken_for_garbage(
+        self, tmp_path: Path
+    ) -> None:
+        """Default minimum age (60 min) ignores an in-flight pack write."""
+        repo = _git_fixture(tmp_path / "repo")
+        _pack_garbage_file(repo, "tmp_pack_FRESH", 2 * _ONE_MIB, age_seconds=0)
+
+        result = _run_hygiene(
+            repo,
+            "--json",
+            bin_dir=_fake_wl(tmp_path / "bin", {}),
+            env_extra={"HYGIENE_PACK_GARBAGE_MAX_MB": "1"},
+        )
+
+        warnings = [
+            entry
+            for entry in _json_checks(result.stdout).get("pack_garbage", [])
+            if entry.get("status") == "warning"
+        ]
+        assert warnings == []
+        assert result.returncode == 0
+
+    @pytest.mark.xfail(strict=True, reason=_XFAIL_PACK_GARBAGE)
+    def test_min_age_override_makes_a_young_file_count(
+        self, tmp_path: Path
+    ) -> None:
+        repo = _git_fixture(tmp_path / "repo")
+        young = _pack_garbage_file(
+            repo, "tmp_pack_YOUNG", 2 * _ONE_MIB, age_seconds=30
+        )
+        bin_dir = _fake_wl(tmp_path / "bin", {})
+
+        # Default 60-minute window ignores a 30-second-old file.
+        default_run = _run_hygiene(
+            repo,
+            "--json",
+            bin_dir=bin_dir,
+            env_extra={"HYGIENE_PACK_GARBAGE_MAX_MB": "1"},
+        )
+        assert [
+            entry
+            for entry in _json_checks(default_run.stdout).get("pack_garbage", [])
+            if entry.get("status") == "warning"
+        ] == []
+        assert default_run.returncode == 0
+
+        # Lowering the age window via the environment makes it count.
+        override_run = _run_hygiene(
+            repo,
+            "--json",
+            bin_dir=bin_dir,
+            env_extra={
+                "HYGIENE_PACK_GARBAGE_MAX_MB": "1",
+                "HYGIENE_PACK_GARBAGE_MIN_AGE_SECONDS": "5",
+            },
+        )
+        entry = _json_checks(override_run.stdout)["pack_garbage"][0]
+        assert entry["status"] == "warning"
+        assert entry["garbage"] == 1
+        assert set(_entry_paths(entry["entries"])) == {str(young)}
+        assert override_run.returncode == 1
+
+    @pytest.mark.xfail(strict=True, reason=_XFAIL_PACK_GARBAGE)
+    def test_default_threshold_warns_on_sparse_garbage(
+        self, tmp_path: Path
+    ) -> None:
+        """A sparse 257 MiB file crosses the default 256 MB threshold
+        without writing hundreds of MiB of fixture data."""
+        repo = _git_fixture(tmp_path / "repo")
+        size = 257 * _ONE_MIB
+        sparse = _pack_garbage_file(
+            repo, "tmp_pack_SPARSE", size, sparse=True
+        )
+
+        result = _run_hygiene(
+            repo, "--json", bin_dir=_fake_wl(tmp_path / "bin", {})
+        )
+
+        entry = _json_checks(result.stdout)["pack_garbage"][0]
+        assert entry["status"] == "warning"
+        assert entry["garbage"] == 1
+        assert entry["size_garbage_bytes"] == size
+        assert set(_entry_paths(entry["entries"])) == {str(sparse)}
+        assert result.returncode == 1
