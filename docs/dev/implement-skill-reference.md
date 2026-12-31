@@ -1814,6 +1814,13 @@ and fast fail*.)
    exhaustion after a successful reset stops the chain (bounded and
    truthful) rather than resetting forever.
 
+   **A published child never reaches the reset** (SA-0MXNMJ96N0018JV1): when
+   the child's commit is already on `origin/<parent>`, `finish`'s red
+   pre-lock verdict converges the item to `completed`/`in_review` instead of
+   resetting it to `open`, so `_reconcile_finish_failure` classifies it
+   terminal (`terminal-reconciled`) and no worktree reset runs over already
+   published work.
+
 ### Isolation gates for the reset
 
 `_reset_child_worktree` only ever touches the child's own worktree:
@@ -3976,7 +3983,9 @@ verdict for the would-be-commit tree *before* it takes the lock
 executing the suite. The lock covers only the mutations: commit →
 fast-forward → push → ancestry assertion. A **red** pre-lock verdict aborts
 before the lock — nothing is committed or pushed and the item is released to
-`open` (unless it is a tree-identical own-branch move: see below). The
+`open`, **except** when the item's own commit is already published on
+`origin/<parent>` (see *A red pre-lock verdict converges a published item*
+below) or it is a tree-identical own-branch move (see below). The
 guarantee is unchanged in both directions: the hook still binds
 its verdict to the pushed commit's tree (a different tree is a cache miss and
 the suite really runs), and a green pre-lock verdict is served *only* if the
@@ -4017,6 +4026,27 @@ is what survives a lost push race — see
   named in its detail so the mismatch is diagnosable without re-running git.
   The reclassified path never claims "nothing was committed or pushed": the
   parallel run may well have published the tested content.
+- **A red pre-lock verdict converges a published item (SA-0MXNMJ96N0018JV1).**
+  Before resetting the item to `open`, the pre-lock failure path checks the
+  already-published state (`_published_item_commit_convergence`): a candidate
+  commit either supplied by the verdict (a reclassified parallel finish's
+  `new_commit`) or the newest commit on the freshly fetched
+  `refs/remotes/origin/<parent>` whose message references the work item. It
+  converges **only** when the commit both attributes to the item
+  (`_commit_message_references`, fail-closed) and is positively remote-verified
+  on `origin/<parent>` (`_commit_is_on_origin_dev` — a failed fetch or
+  unresolvable ref never converges). On convergence the item is moved to the
+  terminal `completed`/`in_review` state with a comment naming the commit and
+  target, `report["success"]` is `true`, `report["hash"]` names the commit,
+  and `report["steps"]["full_suite_prelock"]["converged_published_commit"]`
+  records `commit`, `source` (`caller_candidate` or `origin_parent_log`),
+  `target` and `origin_tip`. Otherwise — nothing attributable published, the
+  genuine red-suite abort — the item is still reset to `open` and the worktree
+  is not converged. Because the converged item is terminal, the drive's
+  failure reconciliation (`_reconcile_finish_failure`) records it as
+  `terminal-reconciled` instead of resetting the child's worktree to `dev`
+  (`reset-for-retry`); this closes the pushed-then-prelock-red / drive-reset
+  shape where work already on `dev` was re-dispatched from scratch.
 
 The flock pattern mirrors `skill/shared/process_semaphore.py` (kernel-released
 locks, holder metadata for messages only). Regression pins:
@@ -4606,7 +4636,7 @@ keys added for it are:
 |---|---|
 | `report["steps"]["main_checkout_guard"]` | The main checkout (`repo_root`), snapshot time and baseline size, one verify entry per stage reached (`refactor`, `build_failure`, `gate_failure`, `user_abort`, `pre_push`, `pre_worktree_removal`) with its time, verdict, offending paths and actor evidence, the own-fast-forward churn allow-list and the final verdict |
 | `report["steps"]["main_checkout_lock"]` | Lock path, whether it was acquired, when, how long the acquisition waited (`waited_seconds`), and the holder description when the finish was refused |
-| `report["steps"]["full_suite_prelock"]` | The dev-push full-suite verdict resolved *before* the lock (SA-0MWFJS3820032YB4): the would-be-commit `tree` it is bound to, `verdict`, executed-vs-`cached`, `tooling`, `seconds`, and `lock_held` (always `false`) |
+| `report["steps"]["full_suite_prelock"]` | The dev-push full-suite verdict resolved *before* the lock (SA-0MWFJS3820032YB4): the would-be-commit `tree` it is bound to, `verdict`, executed-vs-`cached`, `tooling`, `seconds`, and `lock_held` (always `false`); on a red verdict whose item commit is already published on `origin/<parent>`, `converged_published_commit` (`commit`, `source`, `target`, `origin_tip`) records the convergence (SA-0MXNMJ96N0018JV1) |
 | `report["steps"]["local_dev_fast_forward"]` | Whether the pre-push advance ran (`advanced`), why it refused (`reason`), the pre-advance and remote tips, and the `own_churn` allow-list |
 | `report["steps"]["local_dev_restore"]` | Whether a failed push restored local `dev` to `origin/dev`, and why not when it was skipped |
 | `report["steps"]["push"]` | The dev push outcome, plus `gate_evidence` (`root`, `head`, `pushed`, `full_suite` classification) when the push succeeded (SA-0MVTFMB7K002Y1F3) |

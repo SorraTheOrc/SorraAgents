@@ -13408,6 +13408,109 @@ def _concurrent_finish_convergence(
     return {"commit": commit, "already_pushed": landed}
 
 
+def _published_item_commit_convergence(
+    repo_root: str,
+    worktree_path: str,
+    work_item_id: str,
+    parent_branch: str = DEFAULT_PARENT_BRANCH,
+    candidates: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any] | None:
+    """Find the item's own commit already published on ``origin/<parent>``.
+
+    SA-0MXNMJ96N0018JV1: a failure path that resets the item to ``open`` must
+    first check whether the item's commit has already landed. A concurrent/
+    parallel ``finish`` — or an earlier, interrupted run — may have committed
+    and pushed the item's work while this run was still resolving its verdict;
+    resetting to ``open`` there re-queues published work for re-implementation
+    and lets the drive reset the child's worktree over it.
+
+    Candidate discovery is ordered and fail-closed on both gates:
+
+    * *candidates* the caller already knows about (e.g. the moved commit a
+      reclassified concurrent finish recorded) are checked first;
+    * then the fetched remote-tracking parent branch is searched for the
+      newest commit whose message references *work_item_id*.
+
+    A candidate converges only when it both attributes to the item
+    (:func:`_commit_message_references`) and is positively remote-verified on
+    ``origin/<parent>`` (:func:`_commit_is_on_origin_dev` — a failed fetch or
+    unresolvable ref resolves ``verified: False`` and never converges).
+
+    Returns:
+        ``{"commit": <sha>, "already_pushed": <_commit_is_on_origin_dev
+        result>, "source": <"caller_candidate"|"origin_parent_log">}`` or
+        ``None`` when nothing attributable is remotely verified.
+    """
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        commit = str(candidate or "").strip()
+        if commit and commit not in seen:
+            seen.add(commit)
+            ordered.append((commit, "caller_candidate"))
+    if not work_item_id:
+        return None
+    # Refresh the remote-tracking ref before searching it: a stale
+    # ``refs/remotes/origin/<parent>`` cannot prove what is actually published.
+    # Timeouts resolve to no discovery (fail closed), never crashing the
+    # failure path whose reset decision this check informs.
+    try:
+        fetch = run_cmd(
+            ["git", "fetch", "origin", parent_branch],
+            cwd=repo_root,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        fetch = None
+    if fetch is not None and fetch.returncode == 0:
+        try:
+            log = run_cmd(
+                [
+                    "git",
+                    "log",
+                    f"refs/remotes/origin/{parent_branch}",
+                    "--grep",
+                    work_item_id,
+                    "-n",
+                    "1",
+                    "--format=%H",
+                ],
+                cwd=repo_root,
+                check=False,
+                capture=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            log = None
+        if log is not None and log.returncode == 0:
+            for line in log.stdout.split():
+                commit = line.strip()
+                if commit and commit not in seen:
+                    seen.add(commit)
+                    ordered.append((commit, "origin_parent_log"))
+    for commit, source in ordered:
+        if not _commit_message_references(worktree_path, commit, work_item_id):
+            continue
+        try:
+            landed = _commit_is_on_origin_dev(repo_root, commit, parent_branch)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if not landed.get("verified"):
+            continue
+        resolved = landed.get("resolved_commit") or commit
+        LOG.info(
+            "Commit %s attributable to %s is already remote-verified on "
+            "%s (%s) — converging instead of resetting the item to open.",
+            resolved,
+            work_item_id,
+            landed.get("target"),
+            source,
+        )
+        return {"commit": resolved, "already_pushed": landed, "source": source}
+    return None
+
+
 def _pushed_tree_verdict_state(repo_root: str, commit: str) -> str:
     """Classify the tree-keyed full-suite cache evidence for *commit*'s tree.
 
@@ -19500,6 +19603,66 @@ def _phase_finish_locked(
             "reason": prelock_verdict.get("failure_kind") or "unknown",
             "suite": "full",
         }
+        # SA-0MXNMJ96N0018JV1: check the already-published state BEFORE
+        # resetting the item to open. A concurrent/parallel finish (or an
+        # earlier, interrupted run) may have committed and pushed this item's
+        # work while this run was resolving its verdict; resetting to ``open``
+        # there re-queues published work and lets the drive reset the child's
+        # worktree over it (the observed incident: the commit was already on
+        # ``origin/dev``). Converge to the terminal in_review path instead —
+        # only when the commit is positively remote-verified on
+        # ``origin/<parent>`` and its message attributes to this item (fail
+        # closed); a genuine red abort with nothing attributable published
+        # still resets to open below.
+        published_convergence = _published_item_commit_convergence(
+            repo_root,
+            worktree_path,
+            work_item_id,
+            parent_branch,
+            candidates=(str(prelock_verdict.get("new_commit") or ""),),
+        )
+        if published_convergence is not None:
+            converge_commit = published_convergence["commit"]
+            converge_landed = published_convergence["already_pushed"]
+            prelock_verdict["converged_published_commit"] = {
+                "commit": converge_commit,
+                "source": published_convergence["source"],
+                "target": converge_landed.get("target"),
+                "origin_tip": converge_landed.get("origin_tip"),
+            }
+            converge_msg = (
+                "Pre-lock full-suite verdict red "
+                f"({prelock_verdict.get('failure_kind') or 'unknown'}), but "
+                f"commit {converge_commit} attributable to {work_item_id} is "
+                f"already remote-verified on {converge_landed.get('target')} "
+                f"({published_convergence['source']}) — converging the item "
+                "to in_review instead of resetting it to open for "
+                "re-implementation."
+            )
+            LOG.info("%s", converge_msg)
+            wl_add_comment(work_item_id, converge_msg)
+            report["success"] = True
+            report["hash"] = converge_commit
+            report["message"] = converge_msg
+            try:
+                StatusLifecycle.update_status(
+                    work_item_id, "completed", stage="in_review", assignee=""
+                )
+            except RuntimeError:
+                # The terminal write failed: fall through to the ordinary red
+                # abort so the item is never left claimed without a state.
+                LOG.error(
+                    "Failed to converge work item %s to in_review after its "
+                    "commit landed on %s",
+                    work_item_id,
+                    converge_landed.get("target"),
+                )
+            else:
+                if json_output:
+                    print(format_json_output(report))
+                else:
+                    LOG.info("%s", converge_msg)
+                return report
         wl_add_comment(work_item_id, msg)
         # Failure-path guard verify after the pre-existing abort comment
         # (SA-0MVXVBYXI000QMXM).
