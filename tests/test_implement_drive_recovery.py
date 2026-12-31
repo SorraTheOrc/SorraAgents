@@ -4063,7 +4063,7 @@ class TestParentResumesMidWorkSessionDeath:
     """
 
     @staticmethod
-    def _sim(implement_mod, *, status="in_progress"):
+    def _sim(implement_mod, *, status="in_progress"):  # noqa: F811 — fixture param
         from tests.test_implement_parent_single_pass import Simulation
 
         sim = Simulation(
@@ -4076,7 +4076,7 @@ class TestParentResumesMidWorkSessionDeath:
         return sim
 
     def test_recorded_session_death_is_resumed_not_finished(
-        self, implement_mod,
+        self, implement_mod,  # noqa: F811 — fixture param
     ):
         sim = self._sim(implement_mod)
         evidence = {
@@ -4097,7 +4097,7 @@ class TestParentResumesMidWorkSessionDeath:
         assert result.get("worktree_path") == "/wt/SA-C1"
 
     def test_open_child_with_recorded_session_death_is_resumed(
-        self, implement_mod,
+        self, implement_mod,  # noqa: F811 — fixture param
     ):
         """The open-child (``implement``) branch resumes too after an
         exhausted-budget release."""
@@ -4112,7 +4112,9 @@ class TestParentResumesMidWorkSessionDeath:
         assert result.get("success") is True
         assert result.get("next_child") == "SA-C1"
 
-    def test_dirty_child_without_a_record_still_finishes(self, implement_mod):
+    def test_dirty_child_without_a_record_still_finishes(
+        self, implement_mod,  # noqa: F811 — fixture param
+    ):
         """Regression: a changed child with no recorded session death still
         goes to ``finish`` as before."""
         sim = self._sim(implement_mod)
