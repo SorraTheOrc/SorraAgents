@@ -6,6 +6,16 @@
 # -->
 """Git-transport robustness for a leaf ``finish`` (SA-0MW22SEMV00230O5).
 
+Bounded push timeout lock-release (SA-0MXTNAMB4004TOD0, test child
+SA-0MY32RQWZ001GA9T)
+--------------------------------------------------------------------------
+The 2026-12-25 incident: a push to a stale GitHub IP blocked for ~50 minutes
+while holding ``.worklog/locks/main-checkout.lock``, so every other ``finish``
+in the repository timed out after 900 s. The push-bound and retry expectations
+live in ``test_implement_push_retry.py``; the tests here pin the *lock* half of
+the contract that holds **today and must keep holding** after the timed-out
+push is retried: no timeout/kill path may leave the main-checkout lock behind.
+
 Regression tests for the ACs of "Git transport is fragile under concurrent
 agent runs":
 
@@ -1253,3 +1263,85 @@ def test_phase_finish_advances_commit_hash_from_a_recovery_rejection(sandbox):
     assert report["steps"]["commit"]["hash"] == "rebased-carry", (
         report["steps"]["commit"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Bounded push timeout — the main-checkout lock is released (AC2)
+# ---------------------------------------------------------------------------
+
+
+def _timeout_push(commit_hash, branch):
+    """A ``git_push_to_dev`` stand-in that raises ``PushTimeoutError``."""
+
+    def push(cwd, branch_arg, commit_hash_arg=None, **kwargs):
+        raise implement.PushTimeoutError(
+            commit_hash_arg or commit_hash, branch_arg or branch, 600
+        )
+
+    return push
+
+
+def test_a_push_timeout_releases_the_main_checkout_lock(sandbox):
+    """AC2: a timed-out push must release ``main-checkout.lock``.
+
+    A stale lock after a timeout would block every subsequent ``finish`` in the
+    repository — exactly the failure mode the incident reported. The lock is
+    real here (not stubbed): the report's ``main_checkout_lock`` step must show
+    it was acquired, and a fresh acquisition afterwards must succeed.
+    """
+    pushes: list[tuple] = []
+
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], pushes),
+        patch.object(
+            implement,
+            "git_push_to_dev",
+            side_effect=_timeout_push("abc123", BRANCH),
+        ),
+    ):
+        report = implement.phase_finish("SA-TEST", json_output=True, no_refactor=True)
+
+    assert report["success"] is False, report["message"]
+    assert report["steps"]["push"]["reason"] == "timeout", report["steps"]["push"]
+    assert report["steps"]["main_checkout_lock"]["acquired"] is True
+
+    repo = str(sandbox["main"])
+    lock_fd, holder = implement.acquire_main_checkout_lock(repo, "WL-AFTER-TIMEOUT")
+    assert lock_fd is not None, (
+        f"a timed-out push left a stale main-checkout lock behind: {holder}"
+    )
+    implement._release_main_checkout_lock(lock_fd)
+
+
+def test_a_second_finish_acquires_the_lock_after_a_push_timeout(sandbox):
+    """AC2: a second ``finish`` acquires the lock once a timed-out one exits.
+
+    This is the incident's user-visible shape: finish A stalls and times out,
+    and finish B — waiting on the same repository — must then acquire the lock
+    and run to completion instead of being refused by a stale lock.
+    """
+    first_pushes: list[tuple] = []
+    with (
+        _stubbed_finish(sandbox, sandbox["feature_short"], first_pushes),
+        patch.object(
+            implement,
+            "git_push_to_dev",
+            side_effect=_timeout_push("abc123", BRANCH),
+        ),
+    ):
+        first = implement.phase_finish(
+            "SA-TEST", json_output=True, no_refactor=True
+        )
+
+    assert first["success"] is False, first["message"]
+    assert first["steps"]["push"]["reason"] == "timeout", first["steps"]["push"]
+
+    second_pushes: list[tuple] = []
+    with _stubbed_finish(sandbox, sandbox["feature_short"], second_pushes):
+        second = implement.phase_finish(
+            "SA-TEST", json_output=True, no_refactor=True
+        )
+
+    assert second["success"] is True, second["message"]
+    assert second["steps"]["main_checkout_lock"]["acquired"] is True
+    assert second_pushes, "the second finish must reach its dev push"
