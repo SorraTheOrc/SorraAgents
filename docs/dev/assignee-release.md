@@ -249,7 +249,7 @@ herdr/ContextHub change and reaches every skill that syncs at start-up.
 | TTL | default **24 h**; `WORKLOG_CLAIM_REAPER_TTL_HOURS` or `reap_stale_claims(ttl_hours=…)` |
 | Scope | claims on **non-terminal** items only |
 | Never touched | the `needsProducerReview` **flag** (never cleared), `completed`/`done`/`deleted` |
-| Age source | the **immutable claim-activity anchor** — the newest `claim-activity:` marker comment recorded by the claim path, or a comment authored by the current holder (see [The idle clock](#the-idle-clock-immutable-claim-activity-anchor)); legacy items with no anchor fall back to the most recent `activityAt` / `updatedAt`. An item with no anchor and no parseable timestamp is never released |
+| Age source | Worklog's dedicated claim timestamp `claimedAt` (see [The claim timestamp](#the-claim-timestamp-claimedat)); `updatedAt`/`activityAt` are ignored. An item with no parseable `claimedAt` has an unknown age and is never released |
 | Reporting | machine-readable `{"ttl_hours", "scanned", "released_count", "released": [{id, previous_assignee, age_hours}], "skipped": {...}}` plus one comment per release naming the previous assignee |
 | Idempotent | a second pass is idempotent — it finds nothing to release |
 | Disable | `WORKLOG_CLAIM_REAPER=0`, `sync_worklog(reap_stale_claims=False)` |
@@ -268,41 +268,51 @@ claim.
 The reaper shares `should_release_assignee` with §1 and §2, so the claim
 semantics cannot drift between them.
 
-### The idle clock: immutable claim-activity anchor
+### The claim timestamp: `claimedAt`
 
-The reaper must not mistake a `wl sync` merge for claim activity. `updatedAt`
-and `activityAt` cannot serve as the idle clock because a merge re-stamps
-them: `importWorkItems`/`upsertItems` set `updatedAt` to the merge instant on
-any semantic field diff (including the `sortIndex` churn of
-`SA-0MVE34D9B005TUYJ`), and `saveWorkItem` moves `activityAt` with it. A
-checkout that syncs more often than the TTL therefore resets the clock of a
-dead claim every round and never reaps it (**SA-0MW0JI376007RON7**: the item's
-`Map` claim from ~2026-11-19 was still `fresh` after every sync, and releasing
-the claim by hand was the only way to make the item dispatchable again).
+The reaper must not mistake a `wl sync` merge (or an automatic re-sort) for
+claim activity. `updatedAt` and `activityAt` cannot serve as the idle clock
+because any semantic field diff — including the `sortIndex` churn of
+`SA-0MVE34D9B005TUYJ` — re-stamps them: a checkout that syncs more often than
+the TTL resets the clock of a dead claim every round and never reaps it
+(**SA-0MW0JI376007RON7**).
 
-`claim_age_hours()` therefore measures idle time from an **immutable claim
-anchor** derived from the item's comments only — a merge never invents or
-re-timestamps a comment (`mergeComments` deduplicates by id and keeps each
-`createdAt`):
+Claim age therefore comes from Worklog's dedicated `claimedAt` work-item
+timestamp, surfaced by `wl show --json` and `wl list --json`:
 
-| Anchor source | Written by | Counts for |
-|---|---|---|
-| `claim-activity: <assignee> \| <event>` marker comment | `claim_release.record_claim_activity()`, called from `StatusLifecycle.update_status` on a claim and on the status/stage transitions that keep a claim fresh | the assignee recorded in the marker — a marker for a previous assignee does not anchor a re-claim |
-| a comment authored by the holder | the holder itself (any agent/operator commenting as the assignee, or as the bare skill name — `implement` for `Implement (D)`) | the current assignee only |
+| Property | Rule |
+|---|---|
+| Set | when `assignee` becomes non-empty, or changes to a different value (the instant of that write) |
+| Cleared | when `assignee` is cleared (`wl update <id> --assignee ""`) |
+| Never touched by | status/stage/priority/description/title/tags/parent edits, comments, `wl sync` merges, automatic re-sort, or GitHub import bookkeeping |
+| Scope | one timestamp per item — it belongs to the current claim, not to a history of claims |
+| Consumers | `claim_age_hours()` in `skill/shared/claim_release.py` (TTL reaper) and `claimAgeMs()` in `ContextHub/packages/herdr/src/hydrator.ts` (grace window); `updatedAt`/`activityAt` never affect claim age |
 
-The newest matching anchor wins and the merge-churned `updatedAt`/`activityAt`
-are ignored while it exists. **Legacy records without an anchor** (claimed
-before the anchor existed) fall back to the historical max(`activityAt`,
-`updatedAt`) clock, so an item without an anchor is never released blind. A
-failed comment read falls back to the same legacy clock.
+`claim_age_hours()` computes `now - claimedAt`. An item with no parseable
+`claimedAt` has an unknown age: `reap_stale_claims()` records it under
+`skipped["unknown-age"]` rather than releasing blind or treating a
+merge-stamped `updatedAt` as fresh. Because the clock changes only with the
+assignee, a long-running session that keeps advancing its item's status/stage
+does not refresh it — a claim older than the TTL is genuinely stale.
 
-This keeps the "long session is never reaped" property: a session that keeps
-commenting or advancing status/stage writes a fresh anchor (a genuinely active
-session), while a sync merge writes no comment and cannot refresh the clock.
-The durable fix for merge-only re-stamps belongs in `wl`'s persistence layer
-(`importWorkItems` re-stamping `updatedAt` on a merge-only `sortIndex` diff)
-and is tracked in a ContextHub work item rather than edited here; the anchor is
-the defence-in-depth fix in this repository.
+**Migration / backfill rules for existing stores:**
+
+- The Worklog schema migration adds a nullable `claimedAt TEXT` column to
+  `workitems`.
+- Existing rows carrying a **non-empty** `assignee` are backfilled once with
+  the best available legacy clock — the later of `activityAt` and `updatedAt`
+  (`max(activityAt, updatedAt)`, either may be NULL) — so a claim already stale
+  under the old clock stays stale at migration time while a recently made
+  claim is not reaped immediately.
+- Rows with an **empty** `assignee` keep `claimedAt = NULL`; there is no claim
+  to age.
+- Backfilled values are never refreshed by a later sync, re-sort or lifecycle
+  write; from the migration onward only an `assignee` change moves the field.
+
+**Where the field lives.** Worklog persistence, the schema migration,
+`wl sync` / `wl re-sort` preservation and the herdr hydrator consumer are
+ContextHub (Worklog) changes; this repository consumes `claimedAt` in
+`claim_release.py` and documents the invariant here.
 
 ### Why the reaper and `wl sync`'s claim-hold TTL are different
 
@@ -366,11 +376,13 @@ through `wl show` to prove the item was dispatchable again.
   release/idempotence/preservation, the `dispatcher` and `Implement (D)` claim
   identities (released, never protected, review flag preserved), the release
   of the producer identity `Map` on both a normal and a
-  `needsProducerReview` item, **and** the immutable claim-activity anchor
-  (`SA-0MXI1DEIE003TBUQ`): a merge stamp does not reset an old claim, a holder
-  comment or status/stage transition keeps it fresh, an anchor for another
-  assignee does not protect a re-claim, the legacy no-anchor fallback, and a
-  real-store run proving `StatusLifecycle.update_status` persists the anchor.
+  `needsProducerReview` item, **and** the claim timestamp
+  (`SA-0MXQ48ZMJ007Y6TB`): a merge stamp (`updatedAt`/`activityAt` refreshed to
+  now) does not reset an old claim, a fresh `claimedAt` protects it, a
+  status/stage change or same-assignee write leaves the timestamp alone, a
+  reassignment restarts the clock, a cleared assignee clears it, a comment
+  does not refresh it, and an item without `claimedAt` is skipped as
+  `unknown-age` rather than released blind.
 - `skill/shared/tests/test_worklog_sync.py` — the post-sync reaper hook.
 - `skill/report/tests/test_render_report.py` — the end-of-session backstop.
 - `tests/test_assignee_release_docs.py` — this documentation and the canonical

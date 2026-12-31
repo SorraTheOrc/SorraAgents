@@ -75,22 +75,21 @@ CLI::
     python3 skill/shared/claim_release.py release <id> [--reason ...] [--json]
     python3 skill/shared/claim_release.py reap [--ttl-hours N] [--dry-run] [--json]
 
-Claim-activity anchor (SA-0MXI1DEIE003TBUQ)
-----------------------------------------
+Claim timestamp (SA-0MXQ48ZMJ007Y6TB)
+------------------------------------
 
-``updatedAt``/``activityAt`` are re-stamped by the ``wl sync`` merge
-(``importWorkItems``/``upsertItems`` bump ``updatedAt`` to the merge instant on
-any semantic field diff — e.g. ``sortIndex`` churn — and ``saveWorkItem``
-moves ``activityAt`` with it), so a checkout that syncs more often than the
-reaper TTL resets the idle clock of a dead claim forever.
+``updatedAt``/``activityAt`` are re-stamped by the ``wl sync`` merge and the
+automatic re-sort (they move on any semantic field diff, e.g. ``sortIndex``
+churn), so a checkout that syncs more often than the reaper TTL resets the
+idle clock of a dead claim forever.
 
-:func:`claim_age_hours` therefore measures idle time from an **immutable claim
-anchor**: a ``claim-activity:`` marker comment recorded by the claim path
-(:func:`record_claim_activity`, called from ``StatusLifecycle.update_status``
-on a claim and on its status/stage transitions), or a comment authored by the
-current holder. Comments are never invented or re-timestamped by a merge, so
-a sync merge is not mistaken for claim activity. Legacy items with no anchor
-fall back to the historical ``activityAt``/``updatedAt`` clock.
+:func:`claim_age_hours` therefore measures idle time from Worklog's dedicated
+**claim timestamp**, ``claimedAt`` — set when ``assignee`` becomes non-empty or
+changes to a different value, cleared when ``assignee`` is cleared, and never
+touched by any other write (status/stage, comments, ``wl sync``, ``wl
+re-sort``). ``updatedAt``/``activityAt`` no longer affect claim age; an item
+without a parseable ``claimedAt`` has an unknown age and is never released
+blind.
 
 Configuration (environment):
 
@@ -207,14 +206,10 @@ SESSION_AGENT_ENV_VARS = (
 #: scope — SA-0MW0F91KN004J06U AC4).
 TERMINAL_STATUSES = frozenset({"completed", "done", "deleted", "cancelled"})
 
-#: Prefix of the immutable claim-activity anchor comment
-#: (SA-0MXI1DEIE003TBUQ). Format::
-#:
-#:     claim-activity: <assignee> | <event>
-#:
-#: A sync merge never creates or re-timestamps a comment, so this anchor — not
-#: the merge-churned ``updatedAt``/``activityAt`` — is the reaper's idle clock.
-CLAIM_ACTIVITY_MARKER_PREFIX = "claim-activity:"
+#: The Worklog work-item field holding the current claim's timestamp
+#: (SA-0MXQ48ZMJ007Y6TB). Set/cleared only when ``assignee`` changes; a
+#: ``wl sync`` merge or automatic re-sort never rewrites it.
+CLAIM_TIMESTAMP_FIELD = "claimedAt"
 
 
 def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -342,168 +337,16 @@ def _parse_timestamp(value: object) -> datetime | None:
         return None
 
 
-def _normalise_identity(value: object) -> str:
-    """Normalise an assignee/author identity for comparison."""
-    return " ".join(str(value or "").split()).casefold()
+def claim_timestamp(item: dict[str, Any]) -> datetime | None:
+    """Parse the item's dedicated claim timestamp (``claimedAt``), if any.
 
-
-def _holder_identities(assignee: str) -> frozenset[str]:
-    """Identities attributable to the holder of *assignee*.
-
-    A skill-derived dispatcher claim (``Implement (D)``) is held by the session
-    whose agent identity is the bare skill name (``implement``), so both
-    spellings count as the holder's own activity.
+    The claim timestamp is the only clock :func:`claim_age_hours` trusts:
+    ``updatedAt``/``activityAt`` are merge-churned and must never make a dead
+    claim look fresh again (SA-0MXQ48ZMJ007Y6TB). Returns ``None`` when the
+    field is absent, empty or unparseable — the caller then treats the age as
+    unknown and never releases blind.
     """
-    normalised = _normalise_identity(assignee)
-    identities = {normalised}
-    if normalised.endswith("(d)"):
-        bare = normalised[:-3].strip()
-        if bare:
-            identities.add(bare)
-    return frozenset(identities)
-
-
-def build_claim_activity_marker(assignee: str, event: str = "activity") -> str:
-    """Body of the immutable claim-activity anchor comment for *assignee*."""
-    return f"{CLAIM_ACTIVITY_MARKER_PREFIX} {str(assignee).strip()} | {event}"
-
-
-def marker_claim_assignee(text: object) -> str | None:
-    """Assignee recorded by a claim-activity marker comment, else ``None``."""
-    if not isinstance(text, str):
-        return None
-    stripped = text.strip()
-    if not stripped:
-        return None
-    first_line = stripped.splitlines()[0]
-    if not first_line.startswith(CLAIM_ACTIVITY_MARKER_PREFIX):
-        return None
-    payload = first_line[len(CLAIM_ACTIVITY_MARKER_PREFIX):]
-    payload = payload.split("|", 1)[0].strip()
-    return payload or None
-
-
-def claim_activity_anchor(
-    item: dict[str, Any], comments: object = None
-) -> datetime | None:
-    """Newest immutable claim-activity timestamp for *item*'s current claim.
-
-    Derived **only** from the item's comments, because a ``wl sync`` merge
-    never invents or re-timestamps a comment (``mergeComments`` deduplicates by
-    id and keeps each ``createdAt``) whereas ``updatedAt``/``activityAt`` are
-    re-stamped by the merge's import — a merge is therefore never mistaken for
-    claim activity (SA-0MXI1DEIE003TBUQ). Two immutable sources count, both
-    scoped to the item's **current** assignee:
-
-    * a ``claim-activity:`` marker comment recorded by the claim path
-      (:func:`record_claim_activity`) whose recorded assignee matches the
-      current assignee; and
-    * a comment authored by the holder (the assignee itself, or the bare skill
-      name for a skill-derived ``<Skill> (D)`` dispatcher claim).
-
-    Returns ``None`` when the item carries no such anchor (a legacy record):
-    the caller then falls back to the historical ``activityAt``/``updatedAt``
-    clock, so an item without an anchor is never released blind.
-    """
-    assignee = str(item.get("assignee") or "").strip()
-    if not assignee:
-        return None
-    assignee_identity = _normalise_identity(assignee)
-    holder_identities = _holder_identities(assignee)
-    stamps: list[datetime] = []
-    for comment in comments or []:
-        if not isinstance(comment, dict):
-            continue
-        created = _parse_timestamp(comment.get("createdAt"))
-        if created is None:
-            continue
-        marker_assignee = marker_claim_assignee(comment.get("comment"))
-        if marker_assignee is not None:
-            if _normalise_identity(marker_assignee) == assignee_identity:
-                stamps.append(created)
-            continue
-        if _normalise_identity(comment.get("author")) in holder_identities:
-            stamps.append(created)
-    if not stamps:
-        return None
-    newest = max(stamps)
-    if newest.tzinfo is None:
-        newest = newest.replace(tzinfo=timezone.utc)
-    return newest
-
-
-def record_claim_activity(
-    work_item_id: str,
-    assignee: str,
-    *,
-    event: str = "activity",
-    author: str | None = None,
-    runner: Runner | None = None,
-    worklog_dir: str | None = None,
-) -> bool:
-    """Record the immutable claim-activity anchor comment (best effort).
-
-    The marker comment is what :func:`claim_age_hours` measures idle time from,
-    so it survives the ``wl sync`` merge that re-stamps ``updatedAt`` and
-    ``activityAt`` on every round (SA-0MXI1DEIE003TBUQ). Never raises: a failed
-    marker must not break the lifecycle write it accompanies.
-
-    Args:
-        work_item_id: The claimed work item.
-        assignee: The holder the activity belongs to (empty = no claim, no-op).
-        event: Short label recorded after ``|`` (``claim``, ``transition``…).
-        author: Comment author. Defaults to the session agent identity or
-            ``claim-activity``.
-        runner: Optional injectable command runner (for tests).
-        worklog_dir: Optional explicit ``.worklog`` directory.
-
-    Returns:
-        ``True`` when the marker comment was written, ``False`` when there was
-        no claim to anchor or the ``wl`` write failed.
-    """
-    if not isinstance(assignee, str) or not assignee.strip():
-        return False
-    cmd = [
-        "wl", "comment", "add", work_item_id,
-        "--comment", build_claim_activity_marker(assignee, event),
-        "--author", author or current_agent_name() or "claim-activity",
-        "--json",
-    ]
-    try:
-        _run_wl(cmd, runner, worklog_dir)
-        return True
-    except Exception as exc:  # noqa: BLE001 - best effort, never break a write
-        LOG.warning(
-            "Could not record the claim-activity anchor for %s: %s",
-            work_item_id,
-            exc,
-        )
-        return False
-
-
-def _fetch_comments(
-    work_item_id: str,
-    runner: Runner | None,
-    worklog_dir: str | None,
-) -> list[dict[str, Any]]:
-    """Best-effort read of *work_item_id*'s comments (empty on failure)."""
-    try:
-        data = _run_wl(
-            ["wl", "comment", "list", work_item_id, "--json"],
-            runner,
-            worklog_dir,
-        )
-    except RuntimeError as exc:
-        LOG.warning(
-            "Could not read comments for %s; using the legacy age clock: %s",
-            work_item_id,
-            exc,
-        )
-        return []
-    comments = data.get("comments") if isinstance(data, dict) else None
-    if not isinstance(comments, list):
-        return []
-    return [comment for comment in comments if isinstance(comment, dict)]
+    return _parse_timestamp(item.get(CLAIM_TIMESTAMP_FIELD))
 
 
 def claim_age_hours(
@@ -512,40 +355,31 @@ def claim_age_hours(
     *,
     comments: object = None,
 ) -> float | None:
-    """Hours since the current claim's last recorded claim activity.
+    """Hours since the current claim was made, from Worklog's ``claimedAt``.
 
-    When *item* carries an immutable claim anchor (see
-    :func:`claim_activity_anchor` — its own marker comment or a comment by the
-    holder) the age is measured from that anchor and the merge-churned
-    ``activityAt``/``updatedAt`` timestamps are ignored, so a ``wl sync`` merge
-    can no longer reset the idle clock (SA-0MXI1DEIE003TBUQ).
+    Worklog records ``claimedAt`` on the item itself whenever ``assignee``
+    becomes non-empty or changes, and clears it when the assignee is cleared;
+    every other write (status/stage, comments, ``wl sync``, ``wl re-sort``)
+    leaves it untouched. Claim age therefore cannot be reset by a sync or
+    re-sort (SA-0MXQ48ZMJ007Y6TB), and ``updatedAt``/``activityAt`` are
+    deliberately ignored.
 
-    Legacy items with no anchor fall back to the historical clock: the most
-    recent of ``activityAt`` and ``updatedAt`` (any mutation refreshes them),
-    so a genuinely long session that keeps mutating its item is never reaped.
-    Returns ``None`` when neither an anchor nor a parseable timestamp exists —
-    such an item is never released blind.
+    The ``comments`` argument is accepted for backwards compatibility with
+    callers of the superseded claim-activity anchor and is ignored.
+
+    Returns ``None`` when the item carries no parseable ``claimedAt`` — such an
+    item has an unknown age and is never released blind.
     """
+    del comments  # legacy keyword; claim age no longer derives from comments
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    anchor = claim_activity_anchor(item, comments)
-    if anchor is not None:
-        return max(0.0, (moment - anchor).total_seconds() / 3600.0)
-    stamps = [
-        stamp
-        for stamp in (
-            _parse_timestamp(item.get("activityAt")),
-            _parse_timestamp(item.get("updatedAt")),
-        )
-        if stamp is not None
-    ]
-    if not stamps:
+    stamp = claim_timestamp(item)
+    if stamp is None:
         return None
-    newest = max(stamps)
-    if newest.tzinfo is None:
-        newest = newest.replace(tzinfo=timezone.utc)
-    return max(0.0, (moment - newest).total_seconds() / 3600.0)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return max(0.0, (moment - stamp).total_seconds() / 3600.0)
 
 
 def release_claim(
@@ -804,12 +638,12 @@ def reap_stale_claims(
 ) -> dict[str, Any]:
     """Release claims older than the TTL on non-terminal items.
 
-    Idle time is measured from the claim's immutable claim-activity anchor (a
-    ``claim-activity:`` marker comment or a holder comment) so a ``wl sync``
-    merge, which re-stamps ``updatedAt``/``activityAt`` every round, can no
-    longer reset the clock and keep a dead claim alive; legacy items with no
-    anchor fall back to the historical ``activityAt``/``updatedAt`` clock
-    (SA-0MXI1DEIE003TBUQ).
+    Idle time is measured from Worklog's dedicated claim timestamp
+    (``claimedAt``), which is set/cleared only when ``assignee`` changes and is
+    never rewritten by a ``wl sync`` merge or automatic re-sort, so those
+    writes can no longer reset the clock and keep a dead claim alive. Items
+    with no parseable ``claimedAt`` have an unknown age and are skipped
+    (SA-0MXQ48ZMJ007Y6TB; ``updatedAt``/``activityAt`` are ignored).
 
     Idempotent: a second pass finds nothing to release. ``Map`` is an ordinary
     claim and is reaped like any other; the ``needsProducerReview`` flag is
@@ -874,11 +708,7 @@ def reap_stale_claims(
         if _normalise_status(item.get("status")) in TERMINAL_STATUSES:
             skip("terminal")
             continue
-        age = claim_age_hours(
-            item,
-            now=now,
-            comments=_fetch_comments(item_id, runner, worklog_dir),
-        )
+        age = claim_age_hours(item, now=now)
         if age is None:
             skip("unknown-age")
             continue

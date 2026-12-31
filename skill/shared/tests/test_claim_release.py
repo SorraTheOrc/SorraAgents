@@ -67,19 +67,18 @@ def _iso(hours_ago: float) -> str:
 
 
 def _held(assignee: str, *, age_hours: float = 0.0, **extra) -> dict:
-    """An item held by *assignee* whose last recorded activity was *age_hours* ago."""
-    stamp = _iso(age_hours)
-    return {"assignee": assignee, "activityAt": stamp, "updatedAt": stamp, **extra}
+    """An item held by *assignee* whose claim timestamp is *age_hours* ago.
 
-
-def _marker_comment(
-    assignee: str, *, age_hours: float, event: str = "claim", author: str = "claim-activity"
-) -> dict:
-    """A claim-activity anchor comment for *assignee*, dated *age_hours* ago."""
+    ``updatedAt``/``activityAt`` default to *now* on purpose: they are the
+    merge-churned timestamps a claim age must ignore
+    (SA-0MXQ48ZMJ007Y6TB).
+    """
     return {
-        "author": author,
-        "comment": claim_release.build_claim_activity_marker(assignee, event),
-        "createdAt": _iso(age_hours),
+        "assignee": assignee,
+        "claimedAt": _iso(age_hours),
+        "activityAt": _iso(0),
+        "updatedAt": _iso(0),
+        **extra,
     }
 
 
@@ -102,6 +101,7 @@ class MemoryWl:
                 "deletedBy": "",
                 "updatedAt": _iso(0),
                 "activityAt": _iso(0),
+                "claimedAt": "",
                 **item,
             }
             for item_id, item in items.items()
@@ -162,7 +162,13 @@ class MemoryWl:
                 item["stage"] = stage
             assignee = self._flag(command, "--assignee")
             if assignee is not None:
+                # Worklog invariant (SA-0MXQ48ZMJ007Y6TB): claimedAt is set
+                # when the assignee becomes non-empty or changes value, cleared
+                # when it is cleared, and never touched by any other write.
+                previous = str(item.get("assignee") or "")
                 item["assignee"] = assignee
+                if assignee != previous:
+                    item["claimedAt"] = _iso(0) if assignee.strip() else ""
             review = self._flag(command, "--needs-producer-review")
             if review is not None:
                 item["needsProducerReview"] = review == "yes"
@@ -433,9 +439,9 @@ class TestReaper:
     @pytest.mark.parametrize(
         "item",
         (
-            {"assignee": _AGENT, "status": "completed", "activityAt": _iso(1000)},
-            {"assignee": _AGENT, "status": "done", "activityAt": _iso(1000)},
-            {"assignee": _AGENT, "deletedBy": "operator", "activityAt": _iso(1000)},
+            {"assignee": _AGENT, "status": "completed", "claimedAt": _iso(1000)},
+            {"assignee": _AGENT, "status": "done", "claimedAt": _iso(1000)},
+            {"assignee": _AGENT, "deletedBy": "operator", "claimedAt": _iso(1000)},
         ),
         ids=("completed", "done", "deleted"),
     )
@@ -485,9 +491,17 @@ class TestReaper:
         assert report["released"][0]["previous_assignee"] == "Map"
         assert store.assignee("QZ-1") == ""
 
-    def test_unknown_timestamp_is_never_released_blind(self) -> None:
+    def test_unknown_claim_timestamp_is_never_released_blind(self) -> None:
+        """No ``claimedAt`` means unknown age — even with fresh legacy stamps."""
         store = MemoryWl(
-            {"QZ-1": {"assignee": _AGENT, "activityAt": "", "updatedAt": ""}}
+            {
+                "QZ-1": {
+                    "assignee": _AGENT,
+                    "claimedAt": "",
+                    "activityAt": _iso(0),
+                    "updatedAt": _iso(0),
+                }
+            }
         )
 
         report = claim_release.reap_stale_claims(
@@ -495,6 +509,7 @@ class TestReaper:
         )
 
         assert report["released_count"] == 0
+        assert report["skipped"] == {"unknown-age": 1}
         assert store.assignee("QZ-1") == _AGENT
 
     def test_dry_run_reports_without_writing(self) -> None:
@@ -519,14 +534,15 @@ class TestReaper:
         assert report["ttl_hours"] == 2.0
         assert report["released_count"] == 1
 
-    def test_uses_the_most_recent_activity_timestamp(self) -> None:
-        """A claim refreshed by a mutation is not stale despite an old update."""
+    def test_uses_the_claim_timestamp_not_activity_timestamps(self) -> None:
+        """A fresh ``claimedAt`` protects; stale ``updatedAt``/``activityAt`` do not matter."""
         store = MemoryWl(
             {
                 "QZ-1": {
                     "assignee": _AGENT,
+                    "claimedAt": _iso(1),
                     "updatedAt": _iso(100),
-                    "activityAt": _iso(1),
+                    "activityAt": _iso(100),
                 }
             }
         )
@@ -536,6 +552,7 @@ class TestReaper:
         )
 
         assert report["released_count"] == 0
+        assert store.assignee("QZ-1") == _AGENT
 
     def test_reports_every_skipped_candidate(self) -> None:
         store = MemoryWl(
@@ -543,9 +560,9 @@ class TestReaper:
                 "QZ-1": {
                     "assignee": _AGENT,
                     "deletedBy": "operator",
-                    "activityAt": _iso(100),
+                    "claimedAt": _iso(100),
                 },
-                "QZ-2": {"assignee": _AGENT, "activityAt": _iso(1)},
+                "QZ-2": {"assignee": _AGENT, "claimedAt": _iso(1)},
             }
         )
 
@@ -559,15 +576,15 @@ class TestReaper:
 
 
 # ---------------------------------------------------------------------------
-# The claim-activity anchor (SA-0MXI1DEIE003TBUQ)
+# The claim timestamp (SA-0MXQ48ZMJ007Y6TB)
 # ---------------------------------------------------------------------------
 
 
-class TestClaimActivityAnchor:
-    """Idle time is measured from immutable comments, not merge-churned stamps."""
+class TestClaimTimestamp:
+    """Claim age follows Worklog's ``claimedAt``, never updatedAt/activityAt."""
 
     def test_sync_merge_stamp_does_not_reset_an_old_claim(self) -> None:
-        """AC1: a fresh merge timestamp on an untouched claim is not activity."""
+        """AC4: a merge stamping updatedAt/activityAt at now does not refresh it."""
         store = MemoryWl(
             {
                 "QZ-1": {
@@ -575,9 +592,9 @@ class TestClaimActivityAnchor:
                     # The merge stamps updatedAt/activityAt at the merge instant.
                     "updatedAt": _iso(0),
                     "activityAt": _iso(0),
+                    "claimedAt": _iso(48),
                 }
-            },
-            comments={"QZ-1": [_marker_comment(_AGENT, age_hours=48)]},
+            }
         )
 
         report = claim_release.reap_stale_claims(
@@ -590,37 +607,65 @@ class TestClaimActivityAnchor:
         assert store.assignee("QZ-1") == ""
 
     def test_merge_stamp_leaves_the_computed_age_unchanged(self) -> None:
-        """AC1: claim_age_hours ignores updatedAt/activityAt once anchored."""
+        """AC2: updatedAt/activityAt do not affect claim_age_hours."""
         now = datetime.now(timezone.utc)
-        anchor = _marker_comment(_AGENT, age_hours=48)
-        old = _iso(48)
+        claimed = _iso(48)
 
         before_merge = claim_release.claim_age_hours(
-            {"assignee": _AGENT, "activityAt": old, "updatedAt": old},
+            {
+                "assignee": _AGENT,
+                "claimedAt": claimed,
+                "activityAt": claimed,
+                "updatedAt": claimed,
+            },
             now=now,
-            comments=[anchor],
         )
         after_merge = claim_release.claim_age_hours(
             {
                 "assignee": _AGENT,
+                "claimedAt": claimed,
                 "activityAt": _iso(0),
                 "updatedAt": _iso(0),
             },
             now=now,
-            comments=[anchor],
         )
 
         assert before_merge is not None and before_merge >= 47
         assert after_merge is not None
         assert abs(before_merge - after_merge) < 1e-6
 
-    def test_holder_comment_keeps_the_claim_fresh(self) -> None:
-        """AC2: a recent comment by the holder is genuine claim activity."""
+    def test_updated_at_and_activity_at_are_ignored_in_both_directions(self) -> None:
+        """A fresh claim stays fresh, an old claim stays old, whatever they say."""
+        now = datetime.now(timezone.utc)
+
+        fresh_claim = claim_release.claim_age_hours(
+            {
+                "assignee": _AGENT,
+                "claimedAt": _iso(2),
+                "activityAt": _iso(100),
+                "updatedAt": _iso(100),
+            },
+            now=now,
+        )
+        stale_claim = claim_release.claim_age_hours(
+            {
+                "assignee": _AGENT,
+                "claimedAt": _iso(48),
+                "activityAt": _iso(0),
+                "updatedAt": _iso(0),
+            },
+            now=now,
+        )
+
+        assert fresh_claim is not None and 1.9 <= fresh_claim <= 2.1
+        assert stale_claim is not None and stale_claim >= 47
+
+    def test_holder_comment_does_not_refresh_the_claim_timestamp(self) -> None:
+        """Comments are not the clock: only an assignee change starts a claim."""
         store = MemoryWl(
             {"QZ-1": _held(_AGENT, age_hours=48)},
             comments={
                 "QZ-1": [
-                    _marker_comment(_AGENT, age_hours=48),
                     {
                         "author": _AGENT,
                         "comment": "still working on it",
@@ -634,82 +679,68 @@ class TestClaimActivityAnchor:
             runner=store.runner, ttl_hours=24
         )
 
-        assert report["released_count"] == 0
-        assert store.assignee("QZ-1") == _AGENT
-
-    def test_holder_comment_matches_a_skill_derived_dispatcher_claim(self) -> None:
-        """``Implement (D)`` is held by the ``implement`` session's comments."""
-        store = MemoryWl(
-            {"QZ-1": _held("Implement (D)", age_hours=48)},
-            comments={
-                "QZ-1": [
-                    _marker_comment("Implement (D)", age_hours=48),
-                    {
-                        "author": "implement",
-                        "comment": "session log",
-                        "createdAt": _iso(1),
-                    },
-                ]
-            },
-        )
-
-        report = claim_release.reap_stale_claims(
-            runner=store.runner, ttl_hours=24
-        )
-
-        assert report["released_count"] == 0
-        assert store.assignee("QZ-1") == "Implement (D)"
-
-    def test_another_authors_comment_does_not_refresh_the_anchor(self) -> None:
-        store = MemoryWl(
-            {"QZ-1": _held(_AGENT, age_hours=48)},
-            comments={
-                "QZ-1": [
-                    _marker_comment(_AGENT, age_hours=48),
-                    {
-                        "author": "someone-else",
-                        "comment": "fyi",
-                        "createdAt": _iso(1),
-                    },
-                ]
-            },
-        )
-
-        report = claim_release.reap_stale_claims(
-            runner=store.runner, ttl_hours=24
-        )
-
         assert report["released_count"] == 1
         assert store.assignee("QZ-1") == ""
 
-    def test_status_or_stage_change_refreshes_the_anchor(self) -> None:
-        """AC2: StatusLifecycle.update_status writes a fresh anchor marker."""
+    def test_status_or_stage_change_does_not_reset_the_claim_timestamp(self) -> None:
+        """AC1: claimedAt changes only when assignee changes, not on status/stage."""
         from shared.status_lifecycle import StatusLifecycle
 
         store = MemoryWl(
-            {"QZ-1": _held(_AGENT, age_hours=48)},
-            comments={"QZ-1": [_marker_comment(_AGENT, age_hours=48)]},
+            {"QZ-1": _held(_AGENT, age_hours=48, status="open", stage="intake_complete")}
         )
+        before = store.items["QZ-1"]["claimedAt"]
 
         StatusLifecycle.update_status(
-            "QZ-1", "in-progress", stage="intake_complete", runner=store.runner
+            "QZ-1", "in-progress", stage="plan_complete", runner=store.runner
         )
 
-        markers = [
-            comment
-            for comment in store.comments
-            if claim_release.marker_claim_assignee(comment.get("comment"))
-            == _AGENT
-        ]
-        assert markers, "update_status must write the claim-activity anchor"
+        assert store.items["QZ-1"]["claimedAt"] == before
+        assert store.comments == []
+        report = claim_release.reap_stale_claims(
+            runner=store.runner, ttl_hours=24
+        )
+        assert report["released_count"] == 1
+        assert store.assignee("QZ-1") == ""
+
+    def test_same_assignee_write_does_not_reset_the_claim_clock(self) -> None:
+        """Re-writing the same assignee is not a change: the original clock stands."""
+        from shared.status_lifecycle import StatusLifecycle
+
+        store = MemoryWl({"QZ-1": _held(_AGENT, age_hours=48, status="in-progress")})
+        before = store.items["QZ-1"]["claimedAt"]
+
+        StatusLifecycle.update_status(
+            "QZ-1", "in-progress", assignee=_AGENT, runner=store.runner
+        )
+
+        assert store.items["QZ-1"]["claimedAt"] == before
+        report = claim_release.reap_stale_claims(
+            runner=store.runner, ttl_hours=24
+        )
+        assert report["released_count"] == 1
+        assert store.assignee("QZ-1") == ""
+
+    def test_reassignment_restarts_the_claim_clock(self) -> None:
+        """A different assignee is a new claim with a fresh timestamp."""
+        from shared.status_lifecycle import StatusLifecycle
+
+        store = MemoryWl({"QZ-1": _held(_AGENT, age_hours=48, status="in-progress")})
+        before = store.items["QZ-1"]["claimedAt"]
+
+        StatusLifecycle.update_status(
+            "QZ-1", "in-progress", assignee="another-agent", runner=store.runner
+        )
+
+        assert store.items["QZ-1"]["claimedAt"] != before
         report = claim_release.reap_stale_claims(
             runner=store.runner, ttl_hours=24
         )
         assert report["released_count"] == 0
-        assert store.assignee("QZ-1") == _AGENT
+        assert store.assignee("QZ-1") == "another-agent"
 
-    def test_terminal_transition_does_not_anchor_a_released_claim(self) -> None:
-        """A transition that releases the claim writes no anchor comment."""
+    def test_terminal_transition_clears_the_claim_timestamp(self) -> None:
+        """Releasing the claim clears claimedAt and writes no anchor comment."""
         from shared.status_lifecycle import StatusLifecycle
 
         store = MemoryWl(
@@ -721,64 +752,31 @@ class TestClaimActivityAnchor:
         )
 
         assert store.assignee("QZ-1") == ""
+        assert store.items["QZ-1"]["claimedAt"] == ""
         assert store.comments == []
 
-    def test_legacy_item_without_anchor_falls_back_to_the_timestamps(self) -> None:
-        """AC3: no anchor → the historical activityAt/updatedAt clock."""
-        fresh = MemoryWl({"QZ-1": _held(_AGENT, age_hours=1)})
-        stale = MemoryWl({"QZ-1": _held(_AGENT, age_hours=48)})
-
-        fresh_report = claim_release.reap_stale_claims(
-            runner=fresh.runner, ttl_hours=24
-        )
-        stale_report = claim_release.reap_stale_claims(
-            runner=stale.runner, ttl_hours=24
-        )
-
-        assert fresh_report["released_count"] == 0
-        assert stale_report["released_count"] == 1
-
-    def test_marker_for_a_previous_assignee_does_not_anchor_a_reclaim(self) -> None:
-        """An anchor belongs to one assignee; a re-claim starts a new clock."""
+    def test_legacy_item_without_claim_timestamp_is_skipped(self) -> None:
+        """AC2: without claimedAt the age is unknown, never derived from legacy stamps."""
         store = MemoryWl(
-            {"QZ-1": _held("new-agent", age_hours=48)},
-            comments={"QZ-1": [_marker_comment("old-agent", age_hours=1)]},
+            {
+                "QZ-1": {
+                    "assignee": _AGENT,
+                    "activityAt": _iso(0),
+                    "updatedAt": _iso(0),
+                }
+            }
         )
 
         report = claim_release.reap_stale_claims(
             runner=store.runner, ttl_hours=24
         )
 
-        assert report["released_count"] == 1
-        assert store.assignee("QZ-1") == ""
+        assert report["released_count"] == 0
+        assert report["skipped"] == {"unknown-age": 1}
+        assert store.assignee("QZ-1") == _AGENT
 
-    def test_comment_read_failure_falls_back_to_the_legacy_clock(self) -> None:
-        store = MemoryWl(
-            {"QZ-1": _held(_AGENT, age_hours=48)},
-            comments={"QZ-1": [_marker_comment(_AGENT, age_hours=48)]},
-        )
-
-        def failing_comment_list(cmd: list[str]) -> SimpleNamespace:
-            if "comment" in cmd and "list" in cmd:
-                return SimpleNamespace(
-                    returncode=1,
-                    stdout=json.dumps({"success": False, "error": "boom"}),
-                    stderr="",
-                )
-            return store.runner(cmd)
-
-        report = claim_release.reap_stale_claims(
-            runner=failing_comment_list, ttl_hours=24
-        )
-
-        assert report["released_count"] == 1
-        assert store.assignee("QZ-1") == ""
-
-    def test_anchor_backed_reaper_is_idempotent(self) -> None:
-        store = MemoryWl(
-            {"QZ-1": _held(_AGENT, age_hours=48)},
-            comments={"QZ-1": [_marker_comment(_AGENT, age_hours=48)]},
-        )
+    def test_claim_timestamp_backed_reaper_is_idempotent(self) -> None:
+        store = MemoryWl({"QZ-1": _held(_AGENT, age_hours=48)})
 
         first = claim_release.reap_stale_claims(
             runner=store.runner, ttl_hours=24
@@ -792,24 +790,15 @@ class TestClaimActivityAnchor:
         assert second["released_count"] == 0
         assert len(store.update_commands("QZ-1")) == updates_after_first
 
-    def test_anchor_backed_reap_preserves_the_review_flag_and_terminals(self) -> None:
+    def test_reap_preserves_the_review_flag_and_terminals(self) -> None:
         store = MemoryWl(
             {
                 "QZ-1": _held(
                     _AGENT, age_hours=48, needsProducerReview=True
                 ),
                 "QZ-2": _held(_AGENT, age_hours=48, status="completed"),
-                "QZ-3": {
-                    "assignee": _AGENT,
-                    "activityAt": "",
-                    "updatedAt": "",
-                },
-            },
-            comments={
-                "QZ-1": [_marker_comment(_AGENT, age_hours=48)],
-                "QZ-2": [_marker_comment(_AGENT, age_hours=48)],
-                "QZ-3": [_marker_comment(_AGENT, age_hours=48)],
-            },
+                "QZ-3": {"assignee": _AGENT, "claimedAt": _iso(48)},
+            }
         )
 
         report = claim_release.reap_stale_claims(
@@ -819,51 +808,19 @@ class TestClaimActivityAnchor:
         assert [entry["id"] for entry in report["released"]] == ["QZ-1", "QZ-3"]
         assert store.items["QZ-1"]["needsProducerReview"] is True
         assert store.assignee("QZ-2") == _AGENT
-        # QZ-3 has an anchor, so its age is known even with empty timestamps.
         assert store.assignee("QZ-3") == ""
         assert set(report["skipped"]) == {"terminal"}
 
-    def test_unknown_age_item_without_anchor_is_skipped(self) -> None:
-        """AC4: no anchor and no parseable timestamp is never released blind."""
-        store = MemoryWl(
-            {
-                "QZ-1": {
-                    "assignee": _AGENT,
-                    "activityAt": "",
-                    "updatedAt": "",
-                }
-            }
+    def test_reaper_does_not_read_comments(self) -> None:
+        """The reaper's clock is the persisted field, not a comment scan."""
+        store = MemoryWl({"QZ-1": _held(_AGENT, age_hours=48)})
+
+        claim_release.reap_stale_claims(runner=store.runner, ttl_hours=24)
+
+        assert not any(
+            "comment" in command and "list" in command
+            for command in store.commands
         )
-
-        report = claim_release.reap_stale_claims(
-            runner=store.runner, ttl_hours=24
-        )
-
-        assert report["released_count"] == 0
-        assert report["skipped"] == {"unknown-age": 1}
-        assert store.assignee("QZ-1") == _AGENT
-
-    def test_marker_parser(self) -> None:
-        assert (
-            claim_release.marker_claim_assignee(
-                claim_release.build_claim_activity_marker("Implement (D)", "claim")
-            )
-            == "Implement (D)"
-        )
-        assert claim_release.marker_claim_assignee("claim-activity:   ") is None
-        assert claim_release.marker_claim_assignee("just a comment") is None
-        assert claim_release.marker_claim_assignee(None) is None
-
-    def test_record_claim_activity_is_a_noop_without_a_holder(self) -> None:
-        store = MemoryWl({"QZ-1": _held(_AGENT)})
-
-        assert (
-            claim_release.record_claim_activity(
-                "QZ-1", "  ", runner=store.runner
-            )
-            is False
-        )
-        assert store.comments == []
 
 
 # ---------------------------------------------------------------------------
@@ -1249,12 +1206,12 @@ def test_interrupting_signal_releases_the_claim(tmp_path: Path, signum) -> None:
 
 
 @requires_tooling
-def test_update_status_records_the_claim_activity_anchor(tmp_path: Path) -> None:
-    """End-to-end: a lifecycle claim persists the immutable anchor comment.
+def test_update_status_claims_without_an_anchor_comment(tmp_path: Path) -> None:
+    """End-to-end: a lifecycle claim relies on Worklog's claimedAt, not a comment.
 
-    The anchor is what the reaper measures idle time from, so a claim set
-    through ``StatusLifecycle.update_status`` is protected by a comment a
-    ``wl sync`` merge can never re-stamp (SA-0MXI1DEIE003TBUQ).
+    ``StatusLifecycle.update_status`` no longer records a ``claim-activity:``
+    marker comment; the reaper measures claim age from the persisted
+    ``claimedAt`` field instead (SA-0MXQ48ZMJ007Y6TB).
     """
     root = _fixture_project(tmp_path)
     worklog_dir = str(root / ".worklog")
@@ -1307,11 +1264,9 @@ def test_update_status_records_the_claim_activity_anchor(tmp_path: Path) -> None
         str(comment.get("comment") or "")
         for comment in json.loads(listed.stdout).get("comments", [])
     ]
-    markers = [
-        body for body in bodies
-        if claim_release.marker_claim_assignee(body) == _AGENT
-    ]
-    assert markers, f"expected a claim-activity marker in {bodies}"
+    assert not any(
+        body.startswith("claim-activity:") for body in bodies
+    ), f"no claim-activity marker should be written: {bodies}"
 
     report = claim_release.reap_stale_claims(
         ttl_hours=24, worklog_dir=worklog_dir, runner=None

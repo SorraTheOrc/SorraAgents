@@ -403,7 +403,7 @@ sweep is guaranteed to run without any herdr/ContextHub change.
 - Only claims on **non-terminal** items older than the TTL are released
   (every non-empty assignee, including `Map`). The `needsProducerReview`
   **flag** is never cleared, and `completed`/`done`/`deleted` items are never
-  touched; an item without a parseable `activityAt`/`updatedAt` is never
+  touched; an item without a parseable claim timestamp (`claimedAt`) is never
   released blind.
 - Each release is a `wl update --assignee ""` plus a worklog comment naming
   the previous assignee, so an automated cleanup is auditable and recoverable.
