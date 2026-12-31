@@ -503,7 +503,7 @@ def test_live_session_blocks_the_baseline_refresh(
     """
     _spawn_baseline(sandbox)
     _session_one_ends_at_a_passing_placement_gate(sandbox, monkeypatch)
-    offending = _foreign_write(sandbox)
+    _foreign_write(sandbox)
     before = implement.read_session_baseline(sandbox["wt"], CHILD_ID)
     assert before is not None
 
