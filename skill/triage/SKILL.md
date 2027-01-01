@@ -52,6 +52,24 @@ Matching Heuristics (in order)
 
 If multiple candidates, prefer most recently updated.
 
+## Infrastructure suppression: Vitest worker-transport stalls
+
+A birpc worker-transport stall — vitest's fixed 60 s worker RPC budget
+(`Timeout calling "onTaskUpdate"`, `onTimeoutError` frames under
+`node_modules/vitest`, never a product frame) — is **infrastructure:
+suppressed, never filed** — infrastructure to re-run, not a code failure.
+`check_or_create.py` detects it before any lookup or creation through the one
+detector the gate classifier owns,
+`$(skill_path test)/scripts/gate_reason.py::worker_transport_stall` (never
+re-spelled), and returns `notice_code: worker_transport_stall`. The audit
+run's triage caller (`$(skill_path audit)/scripts/audit_runner.py`) routes the same
+detector beside its `classify_infrastructure_failure` check, so an aborted
+full-suite run prints a `notice: [worker_transport_stall]` and its failures
+never reach `failures_to_triage`. This suppression is the reason the queue
+stops accumulating `[test-failure] node:internal/timers:…` items. Canonical
+recurring Phonon render-suite cases: PH-0MXH4FA3U008MYH6,
+PH-0MYBW0N65002RC8W, PH-0MXVZX3ES0088RIK.
+
 ## Behavior
 
 - **Ownership resolution before creating:** a work item is created in the
@@ -65,6 +83,9 @@ If multiple candidates, prefer most recently updated.
   warning) and passes `--worklog-dir`. Record `discovered-from:<origin-id>` on
   an item discovered in another repository's work. Procedure:
   [work-item-ownership.md](../../docs/dev/work-item-ownership.md).
+- **Infrastructure suppression:** a Vitest worker-transport stall is
+  infrastructure — suppressed, never filed (see the section above); the sole
+  detector is `$(skill_path test)/scripts/gate_reason.py::worker_transport_stall`
 - Conservative matching: return the existing issue id if any heuristic matches
 - No match: create a new `critical` issue from the template with assignee `Build`
 - Route test execution through the test skill (`/skill:test`) — the Test execution policy in AGENTS_GLOBAL.md prohibits direct test-command invocation by agents

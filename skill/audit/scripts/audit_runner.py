@@ -6667,6 +6667,9 @@ def _run_tests_via_test_skill(
         file=sys.stderr,
     )
     results: list[dict] = []
+    #: Raw suite command -> its execution result, so the triage partition can
+    #: probe a failure's originating command tails (PH-0MYBYCXGO00290VR).
+    runs_by_command: dict[str, dict] = {}
     failures: list[dict] = []
     triaged: list[dict] = []
     #: Red-suite mode evaluation (SA-0MW0JJ36Z000AF57): strict vs permissive.
@@ -6740,6 +6743,7 @@ def _run_tests_via_test_skill(
             }
             break
         results.append(run)
+        runs_by_command[str(command)] = run
         output = f"{run.get('stdout', '')}\n{run.get('stderr', '')}"
         movement = run.get("state_changed_during_run")
         if movement:
@@ -6810,13 +6814,26 @@ def _run_tests_via_test_skill(
         # before any ``wl`` mutation): a failure whose evidence proves it is an
         # artefact of the isolated execution worktree (a dependency present in
         # the populated checkout but absent from the worktree) must never mint
-        # a critical ``test-failure`` child (SA-0MWQZGZ83001RSO6). The run
-        # stays red — infrastructure failures yield no green evidence.
+        # a critical ``test-failure`` child (SA-0MWQZGZ83001RSO6). A birpc
+        # worker-transport stall joins the same partition
+        # (PH-0MYBYCXGO00290VR), so an aborted full-suite run mints no item.
+        # The run stays red — infrastructure failures yield no green evidence.
         product_failures: list[dict] = []
         try:
             from shared.test_infra import classify_infrastructure_failure
         except ImportError:  # pragma: no cover - partial skill install
             classify_infrastructure_failure = None
+        try:
+            # Worker-transport stall suppression (PH-0MYBYCXGO00290VR): the
+            # audit's triage caller routes a stall failure through the same
+            # infrastructure suppression, reading the signature through the
+            # ONE detector the triage intake owns (which delegates to
+            # gate_reason.worker_transport_stall — never re-spelled here).
+            from triage.scripts.check_or_create import (
+                detect_worker_transport_stall,
+            )
+        except ImportError:  # pragma: no cover - partial skill install
+            detect_worker_transport_stall = None
         for failure in failures:
             verdict = None
             if classify_infrastructure_failure is not None:
@@ -6828,6 +6845,43 @@ def _run_tests_via_test_skill(
                     )
                 except Exception:  # noqa: BLE001 -- classification must fail open
                     verdict = None
+            stall = None
+            if verdict is None and detect_worker_transport_stall is not None:
+                # A stall's frame-only failure record carries no signature of
+                # its own, and an aborted run's tails never reach the triage
+                # payload otherwise — so probe the failure's evidence together
+                # with its originating command's captured tails (the shape
+                # ``gate_reason.worker_transport_stall`` owns).
+                try:
+                    probe = {
+                        "stack_trace": failure.get("stack_trace", ""),
+                        "stdout_excerpt": failure.get("stdout_excerpt", ""),
+                    }
+                    run = runs_by_command.get(failure.get("suite_command"))
+                    if isinstance(run, dict):
+                        probe["stack_trace"] = (
+                            f"{probe['stack_trace']}\n{run.get('stderr', '')}"
+                        )
+                        probe["stdout_excerpt"] = (
+                            f"{probe['stdout_excerpt']}\n{run.get('stdout', '')}"
+                        )
+                    stall = detect_worker_transport_stall(probe)
+                    if not isinstance(stall, dict):
+                        # Fail open: a detector that returns an unexpected
+                        # shape (or a partial test double) must never suppress
+                        # a genuine failure.
+                        stall = None
+                except Exception:  # noqa: BLE001 -- classification must fail open
+                    stall = None
+            if stall is not None:
+                suppressed_infrastructure.append({**failure, **stall})
+                print(
+                    "notice: [worker_transport_stall] "
+                    f"{failure.get('test_name', '<unknown>')} — "
+                    f"{stall['reason']}; not triaged.",
+                    file=sys.stderr,
+                )
+                continue
             if verdict is None:
                 product_failures.append(failure)
                 continue
