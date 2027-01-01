@@ -2651,12 +2651,18 @@ The ONLY relaxation of the audit's no-create rule, for tracking false positives:
   sibling-project audits create the chore in the owning project's worklog.
 - **Medium/low confident-false-positive findings**: a tracking `chore` with no
   commit link, annotated "candidate false positive — producer decision required".
-- **Deduplicated** (SA-0MVZNECSD005XB42 AC1): each such chore carries
-  `CFP-Chore-Key: <linter>:<rule>:<file>:<line>` in its description. Before
-  creating one the runner searches the worklog (`wl list "<marker> <key>"
-  --json`) and **reuses** the first non-terminal `chore` carrying that exact
-  marker, so repeated audits of unchanged code are idempotent (`chores_reused`).
-  A failed lookup fails safe and creates the chore. Closed/deleted chores no
+- **Deduplicated** (SA-0MVZNECSD005XB42 AC1, SA-0MYASQT7Z002FVIR): each such
+  chore carries the line-free identity
+  `CFP-Chore-Key: <linter>:<rule>:<repo-relative-path>` in its description.
+  Before creating one the runner resolves the existing chore through the
+  shared identity-aware filing helper
+  (`shared.finding_filing.find_existing_finding`) and **reuses** the first
+  non-terminal `chore` carrying that identity, so repeated audits of unchanged
+  code are idempotent (`chores_reused`) and line drift reuses the item instead
+  of minting a chore. A repeat detection appends an occurrence comment
+  recording the file, line and run metadata. Legacy line-bearing keys
+  (`<linter>:<rule>:<file>:<line>`) still resolve to the same identity. A
+  failed lookup fails safe and creates the chore. Closed/deleted chores no
   longer track a finding.
 - **Waived findings are never tracked** (SA-0MVZNECSD005XB42 AC3): a finding the
   producer accepted as a false positive gets no chore and does not block. The
@@ -2861,7 +2867,8 @@ time gate covers the runner's own writes only.
 
 Each medium/low tracking chore records, in its description:
 
-- `CFP-Chore-Key: <linter>:<rule>:<file>:<line>` — the dedup key;
+- `CFP-Chore-Key: <linter>:<rule>:<repo-relative-path>` — the line-free dedup
+  identity (legacy `:<line>` keys still resolve for re-verification);
 - `Audit-Verification-Command:` — the exact `ruff check --isolated --select
   <RULE> <path>` that reproduces the finding;
 - `Audit-Fingerprint:` — file hash + rule.

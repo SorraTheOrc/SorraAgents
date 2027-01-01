@@ -26,6 +26,14 @@ FINDING_KEY_RE = re.compile(
     r"Refactor-Finding-Key:[ \t]*(\S+)", re.IGNORECASE
 )
 
+#: Dedup marker carried by audit candidate-false-positive (CFP) tracking chores.
+CFP_CHORE_KEY_MARKER = "CFP-Chore-Key:"
+
+#: Extracts the CFP chore key that follows the marker in title/description.
+CFP_CHORE_KEY_RE = re.compile(
+    r"CFP-Chore-Key:[ \t]*(\S+)", re.IGNORECASE
+)
+
 #: A code-quality finding title. The line suffix is optional because new
 #: titles drop it (the line is not part of the identity) while legacy titles
 #: still carry ``:<line>``.
@@ -141,6 +149,56 @@ def build_finding_key(
     raw_path = finding.get("file") or finding.get("path") or ""
     path = normalise_path(str(raw_path), repo_root)
     return f"{code}:{path}"
+
+
+def build_cfp_chore_key(
+    linter: str,
+    rule: str,
+    path: str,
+    repo_root: str | None = None,
+) -> str:
+    """Build the line-free CFP chore identity ``<linter>:<rule>:<path>``.
+
+    The line number is deliberately excluded, so a moved line cannot mint a
+    fresh chore identity; the path is repository-relative so worktree drift
+    cannot either.
+    """
+    normalised_path = normalise_path(str(path or ""), repo_root) or "?"
+    return (
+        f"{str(linter or 'ruff').strip().lower()}:"
+        f"{str(rule or '?').strip()}:{normalised_path}"
+    )
+
+
+def parse_cfp_chore_key(
+    key: str, repo_root: str | None = None
+) -> dict[str, Any] | None:
+    """Parse a CFP chore key — legacy line-bearing or new line-free.
+
+    Legacy chores carry ``<linter>:<rule>:<file>:<line>``; new chores carry
+    the line-free ``<linter>:<rule>:<repo-relative-path>``. A trailing
+    ``:<digits>`` segment is read as the legacy evidence-only line and is
+    never part of the identity. Returns ``{linter, rule, path, line}`` or
+    ``None`` when the key has fewer than three segments.
+    """
+    text = str(key or "").strip()
+    linter, sep, rest = text.partition(":")
+    if not sep:
+        return None
+    rule, sep_rule, path_line = rest.partition(":")
+    if not sep_rule:
+        return None
+    line = 0
+    head, sep_line, tail = path_line.rpartition(":")
+    if sep_line and tail.strip().isdigit():
+        path_line = head
+        line = int(tail.strip())
+    return {
+        "linter": linter.strip().lower(),
+        "rule": rule.strip(),
+        "path": normalise_path(path_line, repo_root),
+        "line": line,
+    }
 
 
 def parse_quality_title(title: str) -> dict[str, Any] | None:

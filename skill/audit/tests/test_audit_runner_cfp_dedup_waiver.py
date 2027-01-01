@@ -201,15 +201,16 @@ class TestChoreDeduplication:
         assert second["chores_reused"][0]["id"] == "CHORE-NEW"
         assert second["chore_items"] == []
 
-    def test_lookup_is_keyed_on_rule_file_and_line(self, tmp_path):
-        """AC1: a different line number is a different finding."""
+    def test_lookup_is_keyed_on_rule_and_file_not_line(self, tmp_path):
+        """SA-0MYASQT7Z002FVIR: line drift reuses the chore (line is evidence)."""
         key = audit_runner._fp_finding_key(_finding(line=1))
         results, commands = _run_loop(
             tmp_path, [_entry(_finding(line=99))],
             existing=[_chore_item("CHORE-9", key)],
         )
-        assert len(_create_commands(commands)) == 1
-        assert results["chores_created"] == 1
+        assert _create_commands(commands) == []
+        assert results["chores_created"] == 0
+        assert results["chores_reused"][0]["id"] == "CHORE-9"
 
     def test_terminal_chore_is_not_reused(self, tmp_path):
         """AC1: a closed/completed chore no longer tracks a live finding."""

@@ -81,6 +81,8 @@ if _SKILLS_ROOT_STR in sys.path:
     sys.path.remove(_SKILLS_ROOT_STR)
 sys.path.insert(0, _SKILLS_ROOT_STR)
 
+from shared.finding_identity import parse_cfp_chore_key  # noqa: E402
+
 LOG = logging.getLogger("refactor.reverify")
 
 # ---------------------------------------------------------------------------
@@ -446,13 +448,15 @@ def attribute_item(
             fingerprint=_extract_fingerprint(haystack),
         )
         if cfp_key:
-            parts = cfp_key.group(1).split(":", 3)
-            if len(parts) >= 3:
-                evidence.linter = parts[0].strip().lower()
-                evidence.code = parts[1].strip()
-                evidence.path = normalise_path(parts[2], repo_root)
-                if len(parts) == 4 and parts[3].strip().isdigit():
-                    evidence.line = int(parts[3].strip())
+            # One shared parser resolves both the legacy line-bearing key
+            # (<linter>:<rule>:<file>:<line>) and the line-free identity
+            # (<linter>:<rule>:<repo-relative-path>) the audit now files.
+            parsed = parse_cfp_chore_key(cfp_key.group(1), repo_root)
+            if parsed:
+                evidence.linter = parsed["linter"]
+                evidence.code = parsed["rule"]
+                evidence.path = parsed["path"]
+                evidence.line = parsed["line"]
         if not evidence.path and audit_title:
             evidence.linter = audit_title.group("linter").strip().lower()
             evidence.code = audit_title.group("code").strip()

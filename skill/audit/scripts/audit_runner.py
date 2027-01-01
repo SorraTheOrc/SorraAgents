@@ -132,8 +132,14 @@ from scripts.failure_notice import FailureNotice
 from scripts.pi_utils import extract_pi_text, extract_pi_text_with_fallback
 
 try:
+    from shared import finding_filing as shared_finding_filing
     from shared import job_progress
     from shared.claim_release import should_release_assignee
+    from shared.finding_identity import (
+        CFP_CHORE_KEY_RE as SHARED_CFP_CHORE_KEY_RE,
+        build_cfp_chore_key as shared_build_cfp_chore_key,
+        parse_cfp_chore_key as shared_parse_cfp_chore_key,
+    )
     from shared.git_sandbox import git_env_for_repo, scrub_repository_overrides
     from shared.headless_extensions import (
         resolve_admission_max_wait_seconds,
@@ -994,15 +1000,14 @@ CFP_CHORE_KEY_PREFIX = "CFP-Chore-Key:"
 """Stable deduplication marker carried by candidate-false-positive chores.
 
 Every tracking chore created for a medium/low confident-false-positive
-finding carries ``CFP-Chore-Key: <linter>:<rule>:<file>:<line>`` in its
-description. A later audit run searches the worklog for that marker
-(``wl list`` matches title/description substrings) and REUSES the existing
-chore instead of creating a duplicate, so repeated audits of unchanged code
-are idempotent (SA-0MVZNECSD005XB42 AC1).
+finding carries the line-free identity
+``CFP-Chore-Key: <linter>:<rule>:<repo-relative-path>`` in its description.
+A later audit run resolves the existing chore through the shared
+identity-aware filing helper and REUSES it instead of creating a duplicate,
+so repeated audits of unchanged code are idempotent and line drift adds an
+occurrence comment rather than a fresh chore (SA-0MVZNECSD005XB42 AC1,
+SA-0MYASQT7Z002FVIR).
 """
-
-_CFP_CHORE_KEY_RE = re.compile(r"CFP-Chore-Key:\s*(\S+)", re.IGNORECASE)
-"""Extracts the dedup key that follows the marker in a chore description."""
 
 CFP_CHORE_KEY_TERMINAL_STATUSES = frozenset({"completed", "deleted"})
 """Chore statuses that no longer track a finding.
@@ -18001,21 +18006,20 @@ def _fp_entry_waived(finding: dict,
 
 
 def _fp_finding_key(finding: dict) -> str:
-    """Stable deduplication key for a screened finding.
+    """Line-free identity for a screened finding.
 
-    ``<linter>:<rule>:<file>:<line>`` — the identity a tracking chore is
-    deduplicated on (SA-0MVZNECSD005XB42 AC1). The key is recorded verbatim
-    after ``CFP-Chore-Key:`` in the chore description and searched for with
-    ``wl list`` (case-insensitive substring over id/title/description).
+    ``<linter>:<rule>:<repo-relative-path>`` — the identity a tracking chore
+    is deduplicated on (SA-0MVZNECSD005XB42 AC1, SA-0MYASQT7Z002FVIR). The
+    line number is deliberately excluded, so a moved line cannot mint a
+    fresh chore; per-line evidence travels in the occurrence comment and the
+    chore description instead. The key is recorded verbatim after
+    ``CFP-Chore-Key:`` in the chore description and resolved through the
+    shared identity-aware filing helper.
     """
     linter = (finding.get("linter") or "ruff").strip().lower()
     code = (finding.get("code") or "?").strip()
-    file = finding.get("file") or "?"
-    try:
-        line = int(finding.get("line") or 0)
-    except (TypeError, ValueError):
-        line = 0
-    return f"{linter}:{code}:{file}:{line}"
+    path = _repo_relative_path(str(finding.get("file") or "")) or "?"
+    return shared_build_cfp_chore_key(linter, code, path)
 
 
 def _audit_verification_command(finding: dict) -> str:
@@ -18195,45 +18199,127 @@ def _apply_audit_waivers(entries: list[dict],
     return marked
 
 
-def _load_tracked_cfp_chores(runner: Runner,
-                             worklog_dir: str | None) -> dict[str, str]:
-    """Live candidate-false-positive chores, keyed by ``CFP-Chore-Key``.
+def _parse_cfp_chore_identity(item: dict) -> str | None:
+    """Reconstruct the line-free identity of an existing CFP tracking chore.
 
-    One ``wl list "<marker>" --json`` call (a case-insensitive substring
-    match over id/title/description) returns every tracking chore; the
-    marker following each ``CFP-Chore-Key:`` is parsed out locally, so a run
-    with many findings still pays exactly one lookup. Only non-terminal
-    ``chore`` items count: a completed/deleted chore no longer tracks a
-    finding (SA-0MVZNECSD005XB42 AC1).
-
-    A failed lookup returns an empty mapping: failing safe means creating a
-    tracking chore rather than losing one.
+    Legacy-parser seam for :func:`shared.finding_filing.find_existing_finding`:
+    only ``chore`` items track a finding (a bug or feature that merely
+    mentions the marker never does), and the ``CFP-Chore-Key:`` marker is
+    parsed through the shared parser so legacy line-bearing keys and the new
+    line-free keys resolve to the same identity. The recorded path is
+    normalised with the audit's repository-relative normaliser so an absolute
+    or worktree-prefixed legacy path still matches (SA-0MYASQT7Z002FVIR AC3).
     """
+    if not isinstance(item, dict):
+        return None
+    if (item.get("issueType") or "").strip().lower() != "chore":
+        return None
+    haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
+    match = SHARED_CFP_CHORE_KEY_RE.search(haystack)
+    if not match:
+        return None
+    parsed = shared_parse_cfp_chore_key(match.group(1))
+    if not parsed:
+        return None
+    path = _repo_relative_path(parsed["path"])
+    if not path:
+        return None
+    return f"{parsed['linter']}:{parsed['rule']}:{path}"
+
+
+def _effective_worklog_dir(worklog_dir: str | None) -> str | None:
+    """Resolve the worklog directory flags for the shared-helper lookup."""
+    if worklog_dir:
+        return worklog_dir
+    flags = _resolve_worklog_flags(["wl", "list", CFP_CHORE_KEY_PREFIX])
+    if len(flags) >= 2 and flags[0] == "--worklog-dir":
+        return flags[1]
+    return None
+
+
+def _find_existing_cfp_chore(runner: Runner, worklog_dir: str | None,
+                             key: str) -> str | None:
+    """Resolve the live tracking chore for the finding identity *key*.
+
+    The duplicate search is delegated to the shared identity-aware helper
+    (:func:`shared.finding_filing.find_existing_finding`, SA-0MYASQLQF008GR9L):
+    the finding's line-free ``<linter>:<rule>:<repo-relative-path>`` identity
+    is matched exactly — through the ContextHub ``findingKey`` field when the
+    ``wl`` on PATH supports it and through the CFP marker legacy-parser seam
+    otherwise (both legacy line-bearing and new line-free keys normalise to
+    the same identity). Terminal chores no longer track a finding.
+
+    A lookup failure (or an unusable finding shape) returns ``None`` — fail
+    open, so a transient ``wl`` problem creates tracking rather than losing
+    it (SA-0MVZNECSD005XB42 AC1).
+    """
+    parsed = shared_parse_cfp_chore_key(key)
+    if not parsed:
+        return None
+    shared_finding = {
+        "code": f"{parsed['linter']}:{parsed['rule']}",
+        "file": parsed["path"],
+    }
     try:
-        data = _run_wl(
-            runner, ["wl", "list", CFP_CHORE_KEY_PREFIX, "--json"],
+        item = shared_finding_filing.find_existing_finding(
+            shared_finding,
+            worklog_dir=_effective_worklog_dir(worklog_dir),
+            runner=runner,
+            include_terminal=False,
+            legacy_queries=[["list", CFP_CHORE_KEY_PREFIX]],
+            legacy_identity_parser=_parse_cfp_chore_identity,
+        )
+    except shared_finding_filing.FilingError as exc:
+        print(
+            f"Warning: CFP chore lookup failed for {key}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if not isinstance(item, dict):
+        return None
+    chore_id = str(item.get("id") or "").strip()
+    return chore_id or None
+
+
+def _cfp_occurrence_text(finding: dict, key: str,
+                         issue_id: str | None) -> str:
+    """Evidence comment recording one detection of a tracked finding.
+
+    The identity is line-free, so the line (with the file and the run
+    metadata) is preserved here instead (SA-0MYASQT7Z002FVIR AC2).
+    """
+    path = _repo_relative_path(str(finding.get("file") or "")) or "?"
+    parts = [f"Finding occurrence: {key}", f"file: {path}"]
+    line = finding.get("line")
+    if line not in (None, ""):
+        parts.append(f"line: {line}")
+    parts.append(f"run: {issue_id or 'audit'}")
+    detected = datetime.now(UTC).isoformat(timespec="seconds")
+    parts.append(f"detected: {detected}")
+    return " — ".join(parts)
+
+
+def _record_cfp_occurrence(runner: Runner, worklog_dir: str | None,
+                           chore_id: str, finding: dict, key: str,
+                           issue_id: str | None) -> None:
+    """Append a per-line occurrence comment to an existing tracking chore.
+
+    Fail-safe: a comment failure is warned, never turned into a duplicate
+    chore or a lost reuse.
+    """
+    comment = _cfp_occurrence_text(finding, key, issue_id)
+    try:
+        _run_wl(
+            runner,
+            ["wl", "comment", "add", chore_id, "--comment", comment,
+             "--author", "audit", "--json"],
             worklog_dir=worklog_dir,
         )
-    except RuntimeError:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    tracked: dict[str, str] = {}
-    for item in data.get("workItems") or []:
-        if not isinstance(item, dict):
-            continue
-        if (item.get("issueType") or "").strip().lower() != "chore":
-            continue
-        status = (item.get("status") or "").strip().lower()
-        if status in CFP_CHORE_KEY_TERMINAL_STATUSES:
-            continue
-        chore_id = item.get("id")
-        if not chore_id:
-            continue
-        haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
-        for found in _CFP_CHORE_KEY_RE.findall(haystack):
-            tracked.setdefault(found, chore_id)
-    return tracked
+    except RuntimeError as exc:
+        print(
+            f"Warning: CFP occurrence comment failed for {chore_id}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _repo_relative_path(path: str,
@@ -19021,7 +19107,6 @@ def _run_remediation_loop(
     # duplicated — repeated audit runs are idempotent
     # (SA-0MVZNECSD005XB42 AC1/AC3).
     seen_chores: dict[str, str] = {}
-    tracked_chores: dict[str, str] | None = None
     refactor_items: dict[str, str] | None = None
     for e in results["fp_screen_results"]:
         finding = e.get("finding", {}) if isinstance(e, dict) else {}
@@ -19039,13 +19124,19 @@ def _run_remediation_loop(
                 "justification": e.get("waived_justification", ""),
             })
             continue
-        if tracked_chores is None:
-            # One worklog lookup per run, on first need (AC1).
-            tracked_chores = _load_tracked_cfp_chores(runner, worklog_dir)
-        chore_id = seen_chores.get(key) or tracked_chores.get(key)
+        chore_id = seen_chores.get(key)
+        if not chore_id:
+            # The duplicate search is delegated to the shared identity-aware
+            # helper on first need, keyed on the line-free identity (AC1).
+            chore_id = _find_existing_cfp_chore(runner, worklog_dir, key)
         if chore_id:
             seen_chores[key] = chore_id
             e["tracked_chore_id"] = chore_id
+            # The identity carries no line, so each detection records its
+            # per-line evidence on the existing item (AC2).
+            _record_cfp_occurrence(
+                runner, worklog_dir, chore_id, finding, key, issue_id
+            )
             results["chores_reused"].append({"id": chore_id, "key": key})
             continue
         code = finding.get("code", "?")
