@@ -46,7 +46,11 @@ _WORKTREE_SEGMENT = "/.worklog/worktrees/"
 
 
 def strip_worktree_prefix(path: str) -> str:
-    """Drop a ``/.worklog/worktrees/<worktree>/`` prefix from *path*.
+    """Drop a ``.worklog/worktrees/<worktree>/`` prefix from *path*.
+
+    Both the absolute form (``/…/.worklog/worktrees/<worktree>/…``) and the
+    repository-root-relative form (``.worklog/worktrees/<worktree>/…``) are
+    stripped, because a marker or structured field may record either.
 
     Pure string handling, so a worktree-recorded absolute path and a
     main-checkout path for the same file become comparable before any
@@ -54,6 +58,15 @@ def strip_worktree_prefix(path: str) -> str:
     """
     text = str(path or "").replace("\\", "/")
     idx = text.find(_WORKTREE_SEGMENT)
+    if idx < 0 and text.startswith(".worklog/worktrees/"):
+        # A path recorded relative to the repository root carries the
+        # worktree segment without the leading slash.
+        idx = -1
+        rest = text[len(".worklog/worktrees/"):]
+        slash = rest.find("/")
+        if slash >= 0:
+            return rest[slash + 1:]
+        return text
     if idx >= 0:
         rest = text[idx + len(_WORKTREE_SEGMENT):]
         slash = rest.find("/")
