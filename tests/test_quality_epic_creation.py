@@ -1072,3 +1072,194 @@ class TestQualityEpicCreation:
         call_str = " ".join(str(a) for a in epic_create[0])
         assert "--priority" in call_str
         assert "low" in call_str
+
+
+# ---------------------------------------------------------------------------
+# Shared-helper identity dedupe (SA-0MYASQQTV002O014)
+# ---------------------------------------------------------------------------
+
+
+class _StatefulWorklog:
+    """Minimal in-memory ``wl`` runner with the identity-aware list surface.
+
+    Mirrors the ContextHub primitives the shared helper relies on
+    (``wl list --finding-key <key>`` and ``wl create --finding-key``) so the
+    generator can be exercised end-to-end without a real worklog.
+    """
+
+    _VALUE_FLAGS = frozenset({
+        "--status", "--finding-key", "--parent", "--title", "--description",
+        "--issue-type", "--priority", "--stage", "--tags", "--finding-key",
+    })
+    _BARE_FLAGS = frozenset({"--json", "--deleted", "--children"})
+
+    def __init__(self) -> None:
+        self.items: dict[str, dict] = {}
+        self.commands: list[list[str]] = []
+        self._seq = 0
+
+    def seed(self, item: dict) -> dict:
+        stored = {"status": "open", "issueType": "task", "tags": []}
+        stored.update(item)
+        self.items[stored["id"]] = stored
+        return stored
+
+    @classmethod
+    def _parse(cls, tokens: list[str]) -> tuple[list[str], dict[str, str], set[str]]:
+        positionals: list[str] = []
+        flags: dict[str, str] = {}
+        bare: set[str] = set()
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            if token in cls._BARE_FLAGS:
+                bare.add(token)
+            elif token in cls._VALUE_FLAGS:
+                flags[token] = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 1
+            elif token.startswith("--"):
+                flags[token] = ""
+            else:
+                positionals.append(token)
+            i += 1
+        return positionals, flags, bare
+
+    def create_calls(self) -> list[list[str]]:
+        return [c for c in self.commands if c[:2] == ["wl", "create"]]
+
+    def __call__(self, cmd, **kwargs):
+        argv = [str(c) for c in cmd]
+        self.commands.append(argv)
+        if argv[0] != "wl":
+            raise AssertionError(f"unexpected non-wl command: {argv}")
+        sub = argv[1]
+        positionals, flags, bare = self._parse(argv[2:])
+        if sub == "list":
+            return _fake_proc(stdout=json.dumps(
+                {"success": True, "workItems": self._list(positionals, flags, bare)}
+            ))
+        if sub == "show":
+            item_id = positionals[0]
+            if "--children" in bare:
+                children = [
+                    dict(i) for i in self.items.values()
+                    if i.get("parentId") == item_id
+                ]
+                return _fake_proc(stdout=json.dumps(
+                    {"success": True, "children": children}
+                ))
+            return _fake_proc(stdout=json.dumps(
+                {"success": True, "workItem": dict(self.items.get(item_id, {}))}
+            ))
+        if sub == "create":
+            self._seq += 1
+            item_id = f"SA-C{self._seq:04d}"
+            item = {
+                "id": item_id,
+                "title": flags.get("--title", ""),
+                "description": flags.get("--description", ""),
+                "issueType": flags.get("--issue-type", "task"),
+                "priority": flags.get("--priority", "medium"),
+                "stage": flags.get("--stage", ""),
+                "parentId": flags.get("--parent"),
+                "tags": [flags["--tags"]] if "--tags" in flags else [],
+                "status": "open",
+                "createdAt": f"2026-02-01T00:00:{self._seq:02d}.000Z",
+            }
+            if flags.get("--finding-key"):
+                item["findingKey"] = flags["--finding-key"]
+            self.items[item_id] = item
+            return _fake_proc(stdout=json.dumps(
+                {"success": True, "workItem": dict(item)}
+            ))
+        return _fake_proc(stdout=json.dumps({"success": True}))
+
+    def _list(self, positionals, flags, bare) -> list[dict]:
+        include_deleted = "--deleted" in bare
+        status_filter = flags.get("--status")
+        finding_key = flags.get("--finding-key")
+        terms = [t.lower() for t in positionals if not t.startswith("--")]
+        matches = []
+        for item in self.items.values():
+            status = item.get("status")
+            if status == "deleted" and not include_deleted:
+                continue
+            if status_filter and status != status_filter:
+                continue
+            if finding_key is not None:
+                if str(item.get("findingKey") or "") != finding_key:
+                    continue
+            haystack = f"{item.get('title', '')}\n{item.get('description', '')}".lower()
+            if any(term not in haystack for term in terms):
+                continue
+            matches.append(dict(item))
+        return matches
+
+
+class TestSharedHelperIdentityDedupe:
+    """AC1/AC2: child identity dedupe delegates to the shared filing helper."""
+
+    def _import_module(self):
+        from code_review.scripts import create_quality_epics
+        return create_quality_epics
+
+    def test_repeat_generation_against_existing_epic_creates_zero_duplicates(
+        self,
+    ):
+        """A second run over the same findings files no duplicate children."""
+        mod = self._import_module()
+        wl = _StatefulWorklog()
+
+        first = mod.create_epics_for_findings(SAMPLE_FINDINGS_MIXED, runner=wl)
+        assert first["children_created"] == 2
+        items_after_first = len(wl.items)
+        creates_after_first = len(wl.create_calls())
+
+        second = mod.create_epics_for_findings(SAMPLE_FINDINGS_MIXED, runner=wl)
+
+        assert second["children_created"] == 0
+        assert second["findings_deduped"] == 2
+        assert second["epic_id"] == first["epic_id"]
+        assert len(wl.items) == items_after_first
+        assert len(wl.create_calls()) == creates_after_first
+
+    def test_marker_rewritten_keyed_child_is_deduped_through_shared_helper(
+        self,
+    ):
+        """An existing item whose prose marker was rewritten still dedupes.
+
+        The item carries only the durable ``findingKey`` field — no
+        ``Refactor-Finding-Key`` marker and no discovery marker — so the
+        marker-term listings miss it and only the shared helper's structured
+        identity lookup can find it.
+        """
+        mod = self._import_module()
+        wl = _StatefulWorklog()
+        wl.seed({
+            "id": "SA-EPICEXIST",
+            "title": EXPECTED_EPIC_TITLE,
+            "description": "Quality Improvement epic",
+            "issueType": "epic",
+            "status": "open",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+        })
+        wl.seed({
+            "id": "SA-KEYEDCHILD",
+            "parentId": "SA-EPICEXIST",
+            "title": "Rewritten intake brief",
+            "description": "Rewritten description with no prose markers.",
+            "status": "open",
+            "tags": ["Refactor"],
+            "findingKey": "F841:src/main.py",
+        })
+
+        result = mod.create_epics_for_findings(
+            SAMPLE_FINDINGS_CRITICAL, runner=wl
+        )
+
+        assert result["children_created"] == 0
+        assert result["findings_deduped"] == 1
+        assert wl.create_calls() == []
+        assert any(
+            "--finding-key" in c for c in wl.commands
+        ), "identity dedupe must consult the shared helper's keyed lookup"

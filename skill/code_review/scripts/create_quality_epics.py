@@ -47,6 +47,7 @@ for _path in (str(_PACKAGE_ROOT), str(_SKILLS_ROOT)):
     if _path not in sys.path:
         sys.path.append(_path)
 
+from shared import finding_filing as _finding_filing  # noqa: E402
 from shared.finding_identity import (  # noqa: E402
     FINDING_KEY_MARKER,
     build_finding_key,
@@ -502,6 +503,50 @@ def _load_existing_identities(
     return records
 
 
+def _shared_identity_record(
+    finding: dict[str, Any],
+    identity: str,
+    runner: Runner,
+    project_root: str | None,
+) -> dict[str, Any] | None:
+    """Resolve an existing item for *identity* through the shared helper.
+
+    Delegates identity dedupe to
+    :func:`shared.finding_filing.find_existing_finding`
+    (SA-0MYASQLQF008GR9L), so a keyed item whose prose marker was rewritten
+    (intake rewrite) is still recognised through the ContextHub
+    ``findingKey`` field. The marker-term listings in
+    :func:`_load_existing_identities` remain a cheap bulk hint, not the
+    authority. Fail-open: a lookup failure is warned and treated as no
+    existing item, so a transient ``wl`` problem never suppresses a new
+    finding.
+    """
+    try:
+        item = _finding_filing.find_existing_finding(
+            finding,
+            repo_root=project_root,
+            runner=runner,
+            include_terminal=True,
+            candidate_queries=[
+                ["list", FINDING_KEY_MARKER],
+                ["list", _QUALITY_DISCOVERY_MARKER],
+            ],
+        )
+    except _finding_filing.FilingError as exc:
+        print(
+            f"Warning: shared identity lookup failed for {identity}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if item is None:
+        return None
+    return {
+        "id": str(item.get("id") or ""),
+        "identity": identity,
+        "status": str(item.get("status") or "").strip().lower(),
+    }
+
+
 def _should_skip_identity(
     records: list[dict[str, Any]],
     identity: str,
@@ -604,6 +649,7 @@ def create_child_tasks(
     project_root: str | None = None,
     regressions: Iterable[str] | None = None,
     regressed_from: dict[str, list[str]] | None = None,
+    prechecked_identities: set[str] | None = None,
 ) -> int:
     """Create child work items under *epic_id*, one per distinct identity.
 
@@ -638,6 +684,14 @@ def create_child_tasks(
             _finding_is_regression(f, identity, regression_keys)
             for f in group
         )
+        if identity not in (prechecked_identities or set()):
+            existing_record = _shared_identity_record(
+                representative, identity, runner, project_root
+            )
+            if existing_record is not None and _should_skip_identity(
+                [existing_record], identity, regression
+            ):
+                continue
         if regression:
             # Identity was re-opened by an explicit regression report; a new
             # item is filed even when a completed item covers the identity.
@@ -820,11 +874,22 @@ def create_epics_for_findings(
 
     existing = _load_existing_identities(runner, root)
     pending: list[tuple[str, list[dict[str, Any]]]] = []
+    prechecked: set[str] = set()
     deduped = 0
     for identity, group in validated:
-        if _should_skip_identity(
-            existing, identity, _regression_for(identity, group)
-        ):
+        regression = _regression_for(identity, group)
+        representative = _merge_group(identity, group)
+        shared_record = _shared_identity_record(
+            representative, identity, runner, root
+        )
+        if shared_record is not None:
+            if not any(
+                rec.get("id") and rec["id"] == shared_record["id"]
+                for rec in existing
+            ):
+                existing.append(shared_record)
+        prechecked.add(identity)
+        if _should_skip_identity(existing, identity, regression):
             deduped += 1
             continue
         pending.append((identity, group))
@@ -894,6 +959,7 @@ def create_epics_for_findings(
         project_root=root,
         regressions=regression_keys,
         regressed_from=regressed_from,
+        prechecked_identities=prechecked,
     )
 
     # 7. Escalate the reused epic's priority when new children were created.
