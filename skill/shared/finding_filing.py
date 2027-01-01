@@ -60,11 +60,28 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 try:  # imported as ``shared.finding_filing`` (package context)
-    from .finding_identity import build_finding_key, extract_finding_identity
+    from .finding_identity import (
+        FINDING_KEY_MARKER,
+        FINDING_KEY_RE,
+        build_finding_key,
+        extract_finding_identity,
+        normalise_finding_key,
+    )
 except ImportError:  # executed directly as a script
-    from finding_identity import build_finding_key, extract_finding_identity
+    from finding_identity import (
+        FINDING_KEY_MARKER,
+        FINDING_KEY_RE,
+        build_finding_key,
+        extract_finding_identity,
+        normalise_finding_key,
+    )
 
-__all__ = ["FilingError", "file_finding"]
+__all__ = [
+    "FilingError",
+    "file_finding",
+    "find_existing_finding",
+    "live_marker_item_ids",
+]
 
 #: Injected command runner seam — same shape as ``shared.status_lifecycle.run_wl``:
 #: a callable taking a command list and returning an object with
@@ -78,6 +95,9 @@ _FILING_AUTHOR = "finding-filing"
 
 #: Identity markers the ContextHub ``wl`` rejects outright.
 _WORKTREE_SEGMENT = "/.worklog/worktrees/"
+
+#: Statuses that no longer track a finding.
+_TERMINAL_STATUSES = frozenset({"completed", "deleted"})
 
 
 class FilingError(RuntimeError):
@@ -293,6 +313,226 @@ def _probe_context_hub_listing(
     except FilingError:
         return None
     return listing if isinstance(listing, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Identity lookup (dedupe)
+# ---------------------------------------------------------------------------
+
+
+def _find_in_items(
+    items: Any,
+    identity: str,
+    repo_root: str | None,
+    *,
+    include_terminal: bool,
+    legacy_parser: Callable[[dict[str, Any]], str | None] | None = None,
+) -> dict[str, Any] | None:
+    """Return the first item in *items* whose identity matches *identity*.
+
+    The ContextHub structured ``findingKey`` field (when present) is the
+    authoritative identity; otherwise the shared text extractor recovers it
+    (marker, code-quality title or structured fields). With a *legacy_parser*
+    supplied, marker-carrying items are skipped in that phase — they belong
+    to the marker lookup, which always runs first — and the parser
+    reconstructs legacy (marker-less) identities instead.
+    """
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if not include_terminal and status in _TERMINAL_STATUSES:
+            continue
+        finding_key = str(item.get("findingKey") or "").strip()
+        if finding_key:
+            candidate = normalise_finding_key(finding_key, repo_root)
+        elif legacy_parser is not None:
+            haystack = f"{item.get('title', '')}\n{item.get('description', '')}"
+            if FINDING_KEY_RE.search(haystack):
+                continue
+            parsed = legacy_parser(item)
+            if not parsed:
+                continue
+            candidate = normalise_finding_key(parsed, repo_root)
+        else:
+            candidate = extract_finding_identity(item, repo_root)
+        if candidate == identity:
+            return item
+    return None
+
+
+def find_existing_finding(
+    finding: dict[str, Any],
+    *,
+    repo_root: str | None = None,
+    worklog_dir: str | None = None,
+    runner: Runner | None = None,
+    include_terminal: bool = False,
+    candidate_queries: list[list[str]] | None = None,
+    legacy_queries: list[list[str]] | None = None,
+    legacy_identity_parser: Callable[[dict[str, Any]], str | None] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the existing work item tracking *finding*'s identity.
+
+    The single identity-aware lookup shared by every generated-finding
+    producer: the identity is the content-based
+    ``<code>:<repo-relative path>`` key from :mod:`shared.finding_identity`
+    (never a line number, absolute path or worktree prefix), and candidates
+    are matched on that exact identity — through the ContextHub structured
+    ``findingKey`` field when the ``wl`` on PATH supports it and through the
+    shared marker/title/structured-field extractor otherwise.
+
+    Args:
+        finding: Finding dict (``code``/``rule``/``smell_type`` and
+            ``file``/``path``).
+        repo_root: Repository root used to relativise absolute paths.
+        worklog_dir: Explicit ``.worklog`` directory to query.
+        runner: Injectable ``wl`` command runner.
+        include_terminal: When ``False`` (default) completed/deleted items
+            are non-matches — a terminal item no longer tracks a finding.
+        candidate_queries: Explicit primary ``wl`` argument lists (without
+            ``wl`` and ``--json``) to search before any fallback.
+        legacy_queries: Explicit fallback queries used only when the primary
+            queries resolve no match.
+        legacy_identity_parser: Parser reconstructing an identity from a
+            marker-less legacy item (e.g. the refactor legacy layout).
+
+    Returns:
+        The matching work item dict, or ``None`` when no live item tracks
+        the identity.
+
+    Raises:
+        FilingError: When the finding shape cannot yield a valid identity or
+            a lookup command fails — callers preferring fail-open catch it.
+    """
+    finding = dict(finding or {})
+    active_runner: Runner = runner or _default_runner
+    identity = _resolve_identity(finding, repo_root)
+
+    if candidate_queries is not None or legacy_queries is not None:
+        # On a ContextHub-capable ``wl`` consult the durable structured
+        # ``findingKey`` field first so a keyed item resolves without any
+        # description-prose search; pre-ContextHub CLIs reject the flag and
+        # fall straight through to the explicit queries below.
+        unkeyed_listing = _probe_context_hub_listing(
+            runner=active_runner, worklog_dir=worklog_dir
+        )
+        if unkeyed_listing is not None:
+            keyed = _run_wl(
+                ["list", "--finding-key", identity, "--deleted"],
+                runner=active_runner,
+                worklog_dir=worklog_dir,
+            )
+            match = _find_in_items(
+                keyed.get("workItems") or [],
+                identity,
+                repo_root,
+                include_terminal=include_terminal,
+            )
+            if match is not None:
+                return match
+        for args in candidate_queries or []:
+            listing = _run_wl(
+                list(args), runner=active_runner, worklog_dir=worklog_dir
+            )
+            match = _find_in_items(
+                listing.get("workItems") or [],
+                identity,
+                repo_root,
+                include_terminal=include_terminal,
+            )
+            if match is not None:
+                return match
+        for args in legacy_queries or []:
+            listing = _run_wl(
+                list(args), runner=active_runner, worklog_dir=worklog_dir
+            )
+            match = _find_in_items(
+                listing.get("workItems") or [],
+                identity,
+                repo_root,
+                include_terminal=include_terminal,
+                legacy_parser=legacy_identity_parser,
+            )
+            if match is not None:
+                return match
+        return None
+
+    unkeyed_listing = _probe_context_hub_listing(
+        runner=active_runner, worklog_dir=worklog_dir
+    )
+    if unkeyed_listing is not None:
+        keyed = _run_wl(
+            ["list", "--finding-key", identity, "--deleted"],
+            runner=active_runner,
+            worklog_dir=worklog_dir,
+        )
+        match = _find_in_items(
+            keyed.get("workItems") or [],
+            identity,
+            repo_root,
+            include_terminal=include_terminal,
+        )
+        if match is not None:
+            return match
+        return _find_in_items(
+            unkeyed_listing.get("workItems") or [],
+            identity,
+            repo_root,
+            include_terminal=include_terminal,
+            legacy_parser=legacy_identity_parser,
+        )
+
+    # Pre-ContextHub fallback: text search narrowed by the finding code.
+    code = identity.partition(":")[0]
+    listing = _run_wl(
+        ["list", code], runner=active_runner, worklog_dir=worklog_dir
+    )
+    return _find_in_items(
+        listing.get("workItems") or [],
+        identity,
+        repo_root,
+        include_terminal=include_terminal,
+        legacy_parser=legacy_identity_parser,
+    )
+
+
+def live_marker_item_ids(
+    *, worklog_dir: str | None = None, runner: Runner | None = None
+) -> set[str] | None:
+    """Return IDs of non-terminal items carrying a finding-identity marker.
+
+    One ``wl list "Refactor-Finding-Key:"`` call resolves the lifecycle of
+    every marker-carrying item, so a caller checking REFACTOR comment markers
+    never issues one ``wl show`` per marker.
+
+    Returns:
+        The live work item IDs, or ``None`` when the lookup fails so callers
+        can fail open.
+    """
+    active_runner: Runner = runner or _default_runner
+    try:
+        listing = _run_wl(
+            ["list", FINDING_KEY_MARKER],
+            runner=active_runner,
+            worklog_dir=worklog_dir,
+        )
+    except FilingError:
+        return None
+    items = listing.get("workItems", listing.get("data", []))
+    if not isinstance(items, list):
+        return None
+    live_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in _TERMINAL_STATUSES:
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if item_id:
+            live_ids.add(item_id)
+    return live_ids
 
 
 # ---------------------------------------------------------------------------

@@ -1092,3 +1092,206 @@ class TestLegacyIdentityFallback:
         )
         comment = _option(comments[0], "--comment") or ""
         assert "Refactor-Repeat: S112 in skill/x.py" in comment
+
+
+# ---------------------------------------------------------------------------
+# Shared identity-aware helper delegation (SA-0MYASQO930037Q4S)
+# ---------------------------------------------------------------------------
+
+
+def _finding_filing():
+    """Guard: the shared identity-aware filing/lookup helper."""
+    try:
+        from shared import finding_filing
+    except (ImportError, ModuleNotFoundError) as exc:  # pragma: no cover
+        pytest.skip(f"shared.finding_filing not available: {exc}")
+    return _require(
+        finding_filing,
+        ("find_existing_finding", "live_marker_item_ids"),
+        item="SA-0MYASQO930037Q4S",
+        feature="shared finding lookup",
+    )
+
+
+class TestSharedHelperDelegation:
+    """The refactor scan delegates identity dedupe to the shared helper.
+
+    AC1 requires the refactor filing path to call the shared helper rather
+    than keeping its own two-lookup duplicate search; AC2 requires a
+    marker-less item produced by an intake rewrite to still resolve when the
+    filing goes through that delegation.
+    """
+
+    def test_filing_lookup_delegates_to_shared_helper(
+        self, monkeypatch, tmp_path: Path
+    ):
+        """AC1: create_smell_work_item resolves identity via the helper."""
+        wic = _identity()
+        helper = _finding_filing()
+        file_path = _make_file(tmp_path)
+        smell = _smell("S112", 12, str(file_path))
+        existing = {
+            "id": "SA-0HELPER1",
+            "title": "Refactor: Lint in skill/x.py",
+            "description": (
+                "Refactor-Finding-Key: S112:skill/x.py\n"
+                "Refactor-Affected-Lines: 10\n"
+            ),
+            "status": "open",
+            "tags": ["Refactor"],
+        }
+        lookup_calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        def fake_lookup(finding, **kwargs):
+            lookup_calls.append((dict(finding), dict(kwargs)))
+            return existing
+
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            argv = list(cmd)
+            commands.append(argv)
+            if argv[:2] == ["git", "rev-parse"]:
+                return _cp(stdout=str(tmp_path))
+            if argv[:2] == ["wl", "comment"]:
+                return _cp(stdout='{"success":true}')
+            raise AssertionError(f"unexpected command from workitem_creation: {argv}")
+
+        monkeypatch.setattr(helper, "find_existing_finding", fake_lookup)
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        result = wic.create_smell_work_item(smell)
+
+        assert lookup_calls, (
+            "create_smell_work_item must resolve the existing item through "
+            "the shared helper's identity lookup"
+        )
+        assert lookup_calls[0][0].get("code") == "S112"
+        # Only the repeat comment is written; no ad-hoc wl list search.
+        assert not any("list" in cmd for cmd in commands), (
+            f"workitem_creation issued its own duplicate search: {commands}"
+        )
+        assert result == "SA-0HELPER1"
+
+    def test_marker_loss_after_intake_rewrite_resolves_via_helper(
+        self, monkeypatch, tmp_path: Path
+    ):
+        """AC2: an intake-rewritten item (prose marker gone) still resolves.
+
+        The item was filed carrying ``Refactor-Finding-Key:``; ``/skill:intake``
+        then rewrote its brief into prose, dropping the markers while the
+        structured ``Code``/``File`` fields survive. Filing the same smell
+        again through the delegated lookup must resolve the rewritten item and
+        create nothing new.
+        """
+        wic = _identity()
+        _finding_filing()
+        file_path = _make_file(tmp_path)
+        smell = _smell("S112", 42, str(file_path))
+        rewritten = {
+            "id": "SA-0REWRITE1",
+            "title": "Refactor: Lint in skill/x.py",
+            "description": (
+                "# Refined brief\n\n"
+                "## Summary\n\n"
+                "Intake rewrote this brief; the prose marker is gone.\n\n"
+                "- **Code:** `S112`\n"
+                "- **File:** `skill/x.py`\n"
+            ),
+            "status": "open",
+            "issueType": "task",
+            "tags": ["Refactor"],
+        }
+        created: list[list[str]] = []
+        comments: list[list[str]] = []
+        queries: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            _query_aware_run_factory(
+                tmp_path, [rewritten], created, comments, queries
+            ),
+        )
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+
+        result = wic.create_smell_work_item(smell)
+
+        assert not created, (
+            f"a marker-less rewritten item must not be twinned, created={created}"
+        )
+        assert result == "SA-0REWRITE1", (
+            f"expected the rewritten item's id, got {result!r}"
+        )
+        assert any("--tags" in query for query in queries), (
+            "the legacy fallback must query the full Refactor family; "
+            f"queries={queries}"
+        )
+        assert comments, (
+            "the repeat occurrence must be recorded as a comment on the "
+            "existing rewritten item"
+        )
+        comment = _option(comments[0], "--comment") or ""
+        assert "Refactor-Repeat: S112 in skill/x.py" in comment
+
+    def test_marker_sweep_delegates_to_shared_helper(self, monkeypatch):
+        """AC1: the REFACTOR-comment marker sweep uses the helper's sweep."""
+        wic = _identity()
+        helper = _finding_filing()
+        calls: list[dict[str, Any]] = []
+
+        def fake_live(**kwargs):
+            calls.append(kwargs)
+            return {"SA-0LIVEXXX"}
+
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+        monkeypatch.setattr(helper, "live_marker_item_ids", fake_live)
+
+        assert wic._non_terminal_refactor_ids() == {"SA-0LIVEXXX"}
+        assert calls, (
+            "the marker sweep must delegate to the shared helper instead of "
+            "issuing its own wl list query"
+        )
+
+    def test_structured_finding_key_field_resolves_without_marker(
+        self, monkeypatch, tmp_path: Path
+    ):
+        """AC1: on ContextHub ``wl`` the durable ``findingKey`` field resolves.
+
+        A keyed item whose description lost every prose marker (intake
+        rewrite) still resolves through the shared helper's structured
+        field lookup — no description-prose search is needed.
+        """
+        wic = _identity()
+        _finding_filing()
+        file_path = _make_file(tmp_path)
+        smell = _smell("S112", 42, str(file_path))
+        keyed_item = {
+            "id": "SA-0KEYED1",
+            "title": "Refactor: Lint in skill/x.py",
+            "description": "Rewritten brief with no prose marker.",
+            "status": "open",
+            "findingKey": "S112:skill/x.py",
+        }
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            argv = list(cmd)
+            commands.append(argv)
+            if "list" in argv and "--finding-key" in argv:
+                key = argv[argv.index("--finding-key") + 1]
+                items = [keyed_item] if key == "S112:skill/x.py" else []
+                return _cp(
+                    stdout=json.dumps({"success": True, "workItems": items})
+                )
+            raise AssertionError(f"unexpected command: {argv}")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(wic.shutil, "which", lambda _name: "/usr/bin/wl")
+
+        result = wic._find_existing_worklog_item(smell, str(tmp_path))
+
+        assert result is not None and result["id"] == "SA-0KEYED1"
+        assert any("--finding-key" in cmd for cmd in commands), (
+            f"expected a structured findingKey lookup, commands={commands}"
+        )
