@@ -46,6 +46,17 @@ const DOC_REVIEW_SCRIPTS_DIR = resolve(
   SKILL_SHIP_DIR, '..', 'doc-review', 'scripts',
 );
 const DOC_REVIEW_SCRIPT = resolve(DOC_REVIEW_SCRIPTS_DIR, 'doc_review.py');
+// Shared identity-aware filing helper CLI (SA-0MYASQVO9009HJ5V): every
+// release-review work-item filing goes through it so a repeated run resolves
+// the existing item instead of creating a same-titled twin.
+const FINDING_FILING_CLI = resolve(
+  SKILL_SHIP_DIR, '..', 'shared', 'finding_filing.py',
+);
+
+/** Finding-identity code for the release documentation review item. */
+export const RELEASE_REVIEW_CODE = 'DOC-REVIEW-RELEASE';
+/** Repo-relative identity path for a whole-project release review. */
+export const RELEASE_REVIEW_FILE = 'README.md';
 
 /**
  * Error thrown when the editing pass attempts to mutate a work item's title,
@@ -205,6 +216,20 @@ function runWl(args) {
   });
 }
 
+/**
+ * Run an argv (without a shell) and return its raw stdout.
+ *
+ * @param {string[]} argv - Executable and arguments.
+ * @returns {string} Captured stdout.
+ */
+function defaultRunCommand(argv) {
+  return execFileSync(argv[0], argv.slice(1), {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
 function parseStdoutJson(output) {
   const text = String(output || '').trim();
   if (!text) return {};
@@ -217,30 +242,43 @@ function parseStdoutJson(output) {
 }
 
 /**
- * Default worklog boundary backed by the `wl` CLI: reads (`get`), one
- * release-scoped item creation (`createItem`) and comments (`comment`) — the
- * only mutations the release gate permits.
+ * Build the argv for filing a release-scoped documentation review item.
  *
- * @returns {object} Worklog boundary.
- */
-/**
- * Build the `wl create` argv for a release-scoped documentation work item.
- * The title is passed via `--title`; `wl create` takes no positional title.
+ * Filing goes through the shared identity-aware helper CLI
+ * (`finding_filing.py`, SA-0MYASQVO9009HJ5V): it creates the item with its
+ * durable identity (`--code`/`--file`, per project/scope) and, on a repeated
+ * run for the same identity, reuses the existing item and appends an
+ * occurrence comment instead of creating a same-titled duplicate. The title
+ * is passed via `--title`; the helper takes no positional title.
  *
- * @param {object} [payload] - Item fields (title, priority, description, issueType).
- * @returns {string[]} Argv for `wl` (without the leading `wl`).
+ * @param {object} [payload] - Item fields (title, code, file, issueType, message).
+ * @returns {string[]} Executable argv for the helper CLI.
  */
 export function buildWorklogCreateArgv(payload = {}) {
-  const args = ['create', '--title', payload.title || 'Release documentation review'];
+  const args = [
+    'python3',
+    FINDING_FILING_CLI,
+    '--code', payload.code || RELEASE_REVIEW_CODE,
+    '--file', payload.file || RELEASE_REVIEW_FILE,
+    '--title', payload.title || 'Release documentation review',
+  ];
   const issueType = payload.issueType ?? payload.issue_type ?? 'task';
   if (issueType) args.push('--issue-type', issueType);
-  if (payload.priority) args.push('--priority', payload.priority);
-  if (payload.description) args.push('--description', payload.description);
+  if (payload.message) args.push('--message', payload.message);
   args.push('--json');
   return args;
 }
 
-function defaultWorklogBoundary() {
+/**
+ * Default worklog boundary backed by the `wl` CLI: reads (`get`), one
+ * release-scoped item filing (`createItem`, through the shared helper CLI)
+ * and comments (`comment`) — the only mutations the release gate permits.
+ *
+ * @param {object} [options]
+ * @param {(argv: string[]) => string} [options.runCommand] - Command runner.
+ * @returns {object} Worklog boundary.
+ */
+export function defaultWorklogBoundary({ runCommand = defaultRunCommand } = {}) {
   return {
     get(id) {
       const data = parseStdoutJson(runWl(['show', id, '--json']));
@@ -252,9 +290,15 @@ function defaultWorklogBoundary() {
       return { ...workItem, acceptanceCriteria };
     },
     createItem(payload = {}) {
-      const args = buildWorklogCreateArgv(payload);
-      const data = parseStdoutJson(runWl(args));
-      return data.workItem || data.item || data;
+      const data = parseStdoutJson(runCommand(buildWorklogCreateArgv(payload)));
+      const item = data.item || data.workItem || {};
+      const itemId = data.item_id || item.id || data.id || '';
+      return {
+        ...item,
+        id: itemId,
+        created: Boolean(data.created),
+        outcome: data.outcome ?? null,
+      };
     },
     comment(id, text) {
       const data = parseStdoutJson(runWl([
@@ -669,13 +713,13 @@ function defaultRunDocReview({ projectRoot, model, env = process.env }) {
 // ── Pre-Code-Freeze author-path self-check ──────────────────────────────────
 
 /**
- * Default `wl create --help` probe for the `wl create` path check.
+ * Default `--help` probe for the filing path check: the shared helper CLI.
  *
  * @returns {string} Captured help output.
  */
 function defaultRunWlHelp() {
   try {
-    return execFileSync('wl', ['create', '--help'], {
+    return execFileSync('python3', [FINDING_FILING_CLI, '--help'], {
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -690,20 +734,23 @@ function defaultRunWlHelp() {
   }
 }
 
-const WL_CREATE_VALUE_FLAGS = new Set([
-  '--title', '--issue-type', '--priority', '--description',
+const FILING_VALUE_FLAGS = new Set([
+  '--code', '--file', '--title', '--issue-type', '--message',
+  '--severity', '--source', '--run-id', '--line', '--repo-root',
+  '--worklog-dir',
 ]);
-const WL_CREATE_BOOLEAN_FLAGS = new Set(['--json']);
+const FILING_BOOLEAN_FLAGS = new Set(['--json']);
 
 /**
- * Validate the `wl create` path used by the doc-review editing pass: the argv
- * built by {@link buildWorklogCreateArgv} must pass the title via `--title`
- * (never a positional argument) and the installed `wl` CLI must advertise the
- * flag. Read-only (`wl create --help` only).
+ * Validate the work-item filing path used by the doc-review editing pass: the
+ * argv built by {@link buildWorklogCreateArgv} must invoke the shared
+ * identity-aware helper CLI (`finding_filing.py`) with `--code`, `--file` and
+ * `--title` flags (never a positional title), and the installed helper must
+ * advertise those flags. Read-only (`--help` probe only).
  *
  * @param {object} [options]
  * @param {(payload?: object) => string[]} [options.buildCreateArgv]
- * @param {() => string} [options.runWlHelp]
+ * @param {() => string} [options.runWlHelp] - Helper CLI help probe.
  * @returns {{id: string, ok: boolean, detail: string}} Check result.
  */
 export function checkWlCreatePath({
@@ -719,47 +766,62 @@ export function checkWlCreatePath({
       priority: 'medium',
     });
   } catch (err) {
-    problems.push(`could not build wl create argv: ${err.message}`);
+    problems.push(`could not build filing argv: ${err.message}`);
   }
-  if (!Array.isArray(argv) || argv[0] !== 'create') {
-    problems.push('wl create argv must start with "create"');
+  const scriptIndex = Array.isArray(argv)
+    ? argv.findIndex((token) => String(token).endsWith('finding_filing.py'))
+    : -1;
+  if (scriptIndex < 0) {
+    problems.push(
+      'work-item filing argv must invoke the shared finding_filing.py helper CLI '
+      + 'with --code/--file/--title flags',
+    );
   } else {
-    if (argv[1] !== '--title') {
-      problems.push(
-        'title must be passed via --title <title> as the first option '
-        + '(never a positional argument)',
-      );
-    }
-    for (let i = 1; i < argv.length; i += 1) {
-      const token = argv[i];
-      if (WL_CREATE_VALUE_FLAGS.has(token)) {
-        const value = argv[i + 1];
+    const optionArgs = argv.slice(scriptIndex + 1);
+    const seen = new Set();
+    for (let i = 0; i < optionArgs.length; i += 1) {
+      const token = optionArgs[i];
+      if (FILING_VALUE_FLAGS.has(token)) {
+        const value = optionArgs[i + 1];
         if (value === undefined || String(value).startsWith('--')) {
           problems.push(`missing value for ${token}`);
         } else {
+          seen.add(token);
           i += 1;
         }
-      } else if (WL_CREATE_BOOLEAN_FLAGS.has(token)) {
+      } else if (FILING_BOOLEAN_FLAGS.has(token)) {
         // Boolean flag; takes no value.
+      } else if (String(token).startsWith('-')) {
+        problems.push(`unexpected option "${token}"`);
       } else {
         problems.push(`unexpected positional argument "${token}"`);
       }
+    }
+    if (!seen.has('--code')) problems.push('missing --code identity flag');
+    if (!seen.has('--file')) problems.push('missing --file identity flag');
+    if (!seen.has('--title')) {
+      problems.push(
+        'title must be passed via --title <title> (never a positional argument)',
+      );
     }
   }
   try {
     const help = String(runWlHelp() || '');
     if (!/--title\b/.test(help)) {
-      problems.push('`wl create --help` does not advertise --title');
+      problems.push('filing helper --help does not advertise --title');
+    }
+    if (!/--code\b/.test(help) || !/--file\b/.test(help)) {
+      problems.push('filing helper --help does not advertise --code/--file');
     }
   } catch (err) {
-    problems.push(`wl create --help failed: ${err.message}`);
+    problems.push(`filing helper --help failed: ${err.message}`);
   }
   return {
     id: 'wl-create',
     ok: problems.length === 0,
     detail: problems.length
       ? problems.join('; ')
-      : 'wl create argv passes the title via --title and the CLI advertises --title',
+      : 'filing argv invokes the finding_filing.py helper CLI with --code/--file/--title and the helper advertises them',
   };
 }
 

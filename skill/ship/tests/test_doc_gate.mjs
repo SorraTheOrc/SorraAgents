@@ -239,36 +239,36 @@ describe('resolveAuthorModel', () => {
   });
 });
 
-// ── Worklog create argv (SA-0MY0PA10G0066IQZ) ────────────────────────────────
+// ── Worklog filing argv (SA-0MY0PA10G0066IQZ, SA-0MYASQVO9009HJ5V) ──────────
 
 // The release doc gate used to build `wl create <title>` with a positional
 // title; the real CLI takes only `-t/--title`, so creation failed and the gate
-// exited 15. Pin the flag form.
+// exited 15. Filing now goes through the shared identity-aware helper CLI
+// (finding_filing.py), identified per project/scope so a repeated filing
+// resolves the existing item instead of creating a same-titled twin. The
+// detailed filing behaviour is pinned in test_doc_gate_filing.mjs.
 describe('buildWorklogCreateArgv', () => {
-  it('passes the title via --title and never positionally', () => {
+  it('invokes the shared filing helper CLI with --title, never positionally', () => {
     const argv = api().buildWorklogCreateArgv({ title: 'Release documentation review' });
-    assert.deepEqual(argv, [
-      'create', '--title', 'Release documentation review',
-      '--issue-type', 'task', '--json',
-    ]);
-    const afterCreate = argv.slice(argv.indexOf('create') + 1);
-    assert.equal(
-      afterCreate[0],
-      '--title',
-      `--title must immediately follow create (no positional title): ${argv.join(' ')}`,
-    );
+    assert.equal(argv[0], 'python3');
+    assert.match(argv[1], /finding_filing\.py$/);
+    assert.ok(argv.includes('--title'));
+    assert.equal(argv[argv.indexOf('--title') + 1], 'Release documentation review');
+    assert.equal(argv[argv.indexOf('--code') + 1], 'DOC-REVIEW-RELEASE');
+    assert.equal(argv[argv.indexOf('--file') + 1], 'README.md');
+    assert.equal(argv[argv.indexOf('--issue-type') + 1], 'task');
+    assert.ok(argv.includes('--json'));
+    assert.ok(!argv.includes('create'), 'no bare `wl create` argv');
   });
 
-  it('defaults the title and carries issue type, priority and description', () => {
+  it('defaults the release title and carries an explicit issue type and message', () => {
     const argv = api().buildWorklogCreateArgv({
-      priority: 'high',
-      description: 'Gap summary',
+      issueType: 'chore',
+      message: 'Gap summary',
     });
-    assert.deepEqual(argv, [
-      'create', '--title', 'Release documentation review',
-      '--issue-type', 'task', '--priority', 'high',
-      '--description', 'Gap summary', '--json',
-    ]);
+    assert.equal(argv[argv.indexOf('--title') + 1], 'Release documentation review');
+    assert.equal(argv[argv.indexOf('--issue-type') + 1], 'chore');
+    assert.equal(argv[argv.indexOf('--message') + 1], 'Gap summary');
   });
 });
 
@@ -1171,7 +1171,7 @@ describe('runDocGateSelfCheck (pre-Code-Freeze author path)', () => {
 
   it('passes when wl create, the author path and commit permissions all validate', () => {
     const result = selfCheck({
-      runWlHelp: () => 'Options:\n  -t, --title <title>\n',
+      runWlHelp: () => 'Options:\n  --code CODE  --file FILE  --title TITLE\n',
       runAuthorCheck: () => ({ ok: true, detail: 'author ok' }),
       runGit: makeRunGit(GOOD_GIT_RESPONSES),
     });
@@ -1184,7 +1184,7 @@ describe('runDocGateSelfCheck (pre-Code-Freeze author path)', () => {
   it('fails wl-create when the title is positional or the CLI does not advertise --title', () => {
     const positional = checkWlCreatePath({
       buildCreateArgv: () => ['create', 'Release documentation review', '--json'],
-      runWlHelp: () => '-t, --title <title>',
+      runWlHelp: () => '--code CODE  --file FILE  --title TITLE',
     });
     assert.equal(positional.ok, false);
     assert.match(positional.detail, /--title/);
@@ -1196,7 +1196,7 @@ describe('runDocGateSelfCheck (pre-Code-Freeze author path)', () => {
     assert.match(missingFlag.detail, /does not advertise --title/);
 
     const ok = checkWlCreatePath({
-      runWlHelp: () => '-t, --title <title>',
+      runWlHelp: () => '--code CODE  --file FILE  --title TITLE',
     });
     assert.equal(ok.ok, true, ok.detail);
   });

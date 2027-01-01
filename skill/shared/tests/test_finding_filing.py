@@ -457,6 +457,75 @@ class TestNewIdentity:
 
 
 @requires_wl
+class TestTitleAndIssueTypeOverride:
+    """An explicit title/issue type overrides the convention, not identity."""
+
+    def test_explicit_title_and_issue_type_are_honoured(
+        self, store: RealStore
+    ) -> None:
+        result = _file(
+            store,
+            {
+                "code": "DOC-REVIEW-RELEASE",
+                "file": "README.md",
+                "title": "Release documentation review",
+                "issue_type": "task",
+                "severity": "medium",
+            },
+        )
+
+        assert result["created"] is True
+        persisted = store.item(result["item_id"])
+        assert persisted["title"] == "Release documentation review"
+        assert persisted.get("issueType") == "task"
+        assert persisted.get("findingKey") == "DOC-REVIEW-RELEASE:README.md"
+        assert "Refactor-Finding-Key: DOC-REVIEW-RELEASE:README.md" in persisted["description"]
+
+    def test_distinct_identities_with_the_same_title_create_two_items(
+        self, store: RealStore
+    ) -> None:
+        """The identity is authoritative; the same-title window must not conflate."""
+        first = _file(
+            store,
+            {
+                "code": "DOC-REVIEW-RELEASE",
+                "file": "README.md",
+                "title": "Release documentation review",
+                "issue_type": "task",
+            },
+        )
+        second = _file(
+            store,
+            {
+                "code": "DOC-REVIEW-RELEASE",
+                "file": "docs",
+                "title": "Release documentation review",
+                "issue_type": "task",
+            },
+        )
+
+        assert first["item_id"] != second["item_id"]
+        assert second["created"] is True
+        assert len(store.items()) == 2
+
+    def test_repeat_filing_with_title_override_reuses_by_identity(
+        self, store: RealStore
+    ) -> None:
+        finding = {
+            "code": "DOC-REVIEW-RELEASE",
+            "file": "README.md",
+            "title": "Release documentation review",
+            "issue_type": "task",
+        }
+        first = _file(store, finding)
+        second = _file(store, finding)
+
+        assert second["item_id"] == first["item_id"]
+        assert second["created"] is False
+        assert second["outcome"] == "reused"
+        assert len(store.items()) == 1
+
+
 class TestRepeatFiling:
     @pytest.mark.parametrize(
         "target_status",
@@ -819,6 +888,41 @@ class TestCli:
         assert payload["created"] is True
         assert payload["outcome"] == "created"
         assert payload["item_id"] == payload["item"]["id"]
+
+        second = _run_cli(args, cwd=store.root)
+        assert second.returncode == 0, second.stdout + second.stderr
+        repeat = json.loads(second.stdout)
+        assert repeat["item_id"] == payload["item_id"]
+        assert repeat["created"] is False
+        assert len(store.items()) == 1
+
+    def test_cli_title_and_issue_type_overrides_file_idempotently(
+        self, store: RealStore
+    ) -> None:
+        args = [
+            "--code",
+            "DOC-REVIEW-RELEASE",
+            "--file",
+            "README.md",
+            "--title",
+            "Release documentation review",
+            "--issue-type",
+            "task",
+            "--repo-root",
+            str(store.root),
+            "--worklog-dir",
+            str(store.worklog_dir),
+            "--json",
+        ]
+
+        first = _run_cli(args, cwd=store.root)
+        assert first.returncode == 0, first.stdout + first.stderr
+        payload = json.loads(first.stdout)
+        assert payload["created"] is True
+        assert payload["identity"] == "DOC-REVIEW-RELEASE:README.md"
+        persisted = store.item(payload["item_id"])
+        assert persisted["title"] == "Release documentation review"
+        assert persisted.get("issueType") == "task"
 
         second = _run_cli(args, cwd=store.root)
         assert second.returncode == 0, second.stdout + second.stderr

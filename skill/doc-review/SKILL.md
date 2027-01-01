@@ -161,9 +161,11 @@ worklog. Comments, work-item creation and the commit record are allowed.
   semantics), never the main checkout. `--release` is the single
   release-authorised exception: the `ship` skill owns the checkout and the
   Code Freeze marker blocks implement starts by design.
-- One review is associated with one work item (created as `--issue-type task`
-  when omitted); the commit hash, the review scope and the findings summary
-  are recorded on it as comments.
+- One review is associated with one work item (filed as `--issue-type task`
+  through the shared identity-aware filing helper when omitted); repeated runs
+  for the same project/scope reuse that item and append an occurrence comment
+  instead of creating a duplicate. The commit hash, the review scope and the
+  findings summary are recorded on it as comments.
 - The commit is gated: build → changed-scope tests → commit → push to `dev`.
   A red build or test gate refuses the commit ([reference](../../docs/dev/doc-review-skill-reference.md#commit-gate-and-dev-push)).
 - Idempotent: a second consecutive run over an unchanged tree finds nothing

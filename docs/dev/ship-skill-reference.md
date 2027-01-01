@@ -453,10 +453,16 @@ or branches:
 projectRoot, env, ...boundaries })` in `release/doc-gate.js` validates the three
 defect classes that hit real releases, read-only:
 
-1. **`wl create` path** (`checkWlCreatePath`): `buildWorklogCreateArgv()` must
-   pass the title via `--title` as the first option (never the positional-title
-   form of SA-0MY0PA10G0066IQZ), have no unexpected positional arguments, and
-   the installed `wl create --help` must advertise `--title`.
+1. **Worklog filing path** (`checkWlCreatePath`): `buildWorklogCreateArgv()`
+   must invoke the shared identity-aware filing helper CLI
+   (`skill/shared/finding_filing.py`, SA-0MYASQVO9009HJ5V) with `--code`,
+   `--file` and `--title` flags (never the positional-title form of
+   SA-0MY0PA10G0066IQZ, never a bare `wl create`), have no unexpected
+   positional arguments, and the installed helper's `--help` must advertise
+   `--title`, `--code` and `--file`. The helper files the
+   `Release documentation review` item once per project/scope identity
+   (`DOC-REVIEW-RELEASE:<scope>`) and reuses it with an occurrence comment on
+   a repeated filing.
 2. **Author JSON path** (`defaultAuthorPathCheck`): a `python3` probe imports
    the doc-review skill's production `doc_review._extract_edit_json` and checks
    plain, markdown-fenced and prose-wrapped JSON payloads parse to an `edits`
@@ -478,7 +484,9 @@ and is included as the `doc-gate-author-self-check` verdict row in a
 `--dry-run` report (`runDocGate({ dryRun: true })` returns `selfCheck`).
 
 Tests: `skill/ship/tests/test_doc_gate.mjs` (dry-run gap/clean/self-check
-behaviour + `wl create`, author JSON, commit-permission checks),
+behaviour + filing-argv, author JSON, commit-permission checks),
+`skill/ship/tests/test_doc_gate_filing.mjs` (helper-CLI filing argv and
+repeat-filing idempotency against a throwaway worklog store),
 `tests/unit/test-run-release-doc-gate.mjs` (dry-run full-gate traversal,
 ordered verdict report, first-failure exit, doc-gate `dryRun` threading) and
 `tests/test_release_dry_run_readonly.py` (`merge-dev-to-main.sh --dry-run`

@@ -37,8 +37,8 @@ CLI
 ---
 
 ``python3 skill/shared/finding_filing.py --code C --file F [--line N]
-[--message M] [--run-id R] [--severity S] [--source S] [--repo-root DIR]
-[--worklog-dir DIR] [--json]``
+[--message M] [--run-id R] [--severity S] [--source S] [--title T]
+[--issue-type TYPE] [--repo-root DIR] [--worklog-dir DIR] [--json]``
 
 Exits 0 after filing and prints the resolved work item id alone on stdout
 (or the JSON result dict with ``--json``); exits non-zero without creating
@@ -247,13 +247,25 @@ def _occurrence_text(finding: dict[str, Any], identity: str) -> str:
 
 
 def _create_title(finding: dict[str, Any], identity: str) -> str:
-    """Render a code-quality-convention title ``[SEV] <path> — <msg> (<CODE>)``."""
+    """Render the title: an explicit ``title`` wins, else the convention
+    ``[SEV] <path> — <msg> (<CODE>)``."""
+    override = str(finding.get("title") or "").strip()
+    if override:
+        return override
     code, _, path = identity.partition(":")
     severity = str(finding.get("severity") or "medium").strip().upper() or "MEDIUM"
     message = str(finding.get("message") or "").strip()
     if message:
         return f"[{severity}] {path} — {message} ({code})"
     return f"[{severity}] {path} ({code})"
+
+
+def _issue_type_flags(finding: dict[str, Any]) -> list[str]:
+    """Return the ``--issue-type`` argv pair when the finding sets one."""
+    issue_type = str(
+        finding.get("issue_type") or finding.get("issueType") or ""
+    ).strip()
+    return ["--issue-type", issue_type] if issue_type else []
 
 
 def _create_description(finding: dict[str, Any], identity: str) -> str:
@@ -635,10 +647,16 @@ def _file_native(
             _create_title(finding, identity),
             "--description",
             _create_description(finding, identity),
+            *_issue_type_flags(finding),
             "--finding-key",
             identity,
             "--occurrence-comment",
             occurrence,
+            # The durable identity is the sole dedupe key: disable the
+            # same-title window so two distinct identities that share an
+            # explicit title never conflate into one item.
+            "--dedup-window",
+            "0s",
         ],
         runner=runner,
         worklog_dir=worklog_dir,
@@ -708,6 +726,7 @@ def _file_fallback(
             _create_title(finding, identity),
             "--description",
             _create_description(finding, identity),
+            *_issue_type_flags(finding),
         ],
         runner=runner,
         worklog_dir=worklog_dir,
@@ -796,6 +815,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-id", default=None, help="detection run id")
     parser.add_argument("--severity", default=None, help="finding severity")
     parser.add_argument("--source", default=None, help="detection source")
+    parser.add_argument("--title", default=None, help="explicit work-item title override")
+    parser.add_argument("--issue-type", default=None, help="work-item issue type (e.g. task)")
     parser.add_argument("--repo-root", default=None, help="repository root for path relativisation")
     parser.add_argument("--worklog-dir", default=None, help="explicit .worklog directory")
     parser.add_argument("--json", action="store_true", help="print the full JSON result")
@@ -812,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         "run_id": args.run_id,
         "severity": args.severity,
         "source": args.source,
+        "title": args.title,
+        "issue_type": args.issue_type,
     }
     try:
         result = file_finding(

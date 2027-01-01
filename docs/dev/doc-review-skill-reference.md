@@ -212,7 +212,13 @@ comment, keeping a re-run over an unchanged tree a true no-op.
   `<work-item-id>: release documentation review`) so the merge, build gate and
   full-suite gate include it;
 - associates the pass with one work item (created as `--issue-type task` when
-  omitted) and records the commit hash as a comment on it;
+  omitted) and records the commit hash as a comment on it. When no work-item id
+  is given, the item is filed through the shared identity-aware helper
+  (`skill/shared/finding_filing.py`) under the project/scope identity
+  `<DOC-REVIEW-RELEASE|DOC-REVIEW>:<scope path>` (`README.md` for a whole-project
+  review): a repeated run for the same project/scope resolves the existing
+  `Release documentation review` item and appends an occurrence comment instead
+  of creating a duplicate;
 - **refuses** any `wl` command that mutates work-item title, description or
   acceptance criteria (`wl update --title/--description/--acceptance-criteria/
   --ac`, mutating `wl ac` subcommands). Those fields are hashed by the audit

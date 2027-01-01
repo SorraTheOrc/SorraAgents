@@ -156,7 +156,9 @@ and the whole post-release tail; obviously exempt items (chore/dependency
 bumps, pure internal refactors) are recorded `not-applicable` with a reason,
 never silently skipped. Blocking gaps feed the doc-review editing pass, which
 runs the doc-review skill in release mode: it records its work on **one
-release-scoped doc-review work item** (`--issue-type task`; the release itself
+release-scoped doc-review work item** (filed idempotently via the shared
+identity-aware filing helper, `--issue-type task`, per project/scope so a
+repeated pass reuses the item with an occurrence comment; the release itself
 stays work-item-exempt), rewrites the documentation, commits it and pushes that
 commit fast-forward to `dev` (never force, never `main`) so the release merge
 captures it; re-validation must still find any remaining gap or the gate exits
@@ -318,8 +320,9 @@ node $(skill_path ship)/scripts/release/doc-gate.js --self-check          # huma
 node $(skill_path ship)/scripts/release/doc-gate.js --self-check --json   # structured
 ```
 
-It checks: `wl create` passes the title via `--title` (never positional) and the
-installed `wl create --help` advertises `--title`; the production doc-review
+It checks: work-item filing invokes the shared `finding_filing.py` helper CLI
+with `--code`/`--file`/`--title` flags (never a bare `wl create` or a positional
+title) and the installed helper's `--help` advertises those flags; the production doc-review
 author payload parser accepts plain, markdown-fenced and prose-wrapped JSON and
 the resolved author model/timeout/base URL are valid; the checkout is a git
 work tree on `dev`, git identity is configured, and a non-mutating

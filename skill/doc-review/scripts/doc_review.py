@@ -61,6 +61,7 @@ if _SCRIPTS_DIR not in sys.path:
 from import_guard import guard_shared_import
 
 try:
+    from shared import finding_filing
     from shared.skill_extensions import SkillExtensionError
     from shared.status_lifecycle import StatusLifecycle
 except ModuleNotFoundError as _missing_shared:  # pragma: no cover - env guard
@@ -1292,32 +1293,75 @@ def parse_wl_create_id(stdout: str) -> str:
     return str(ident)
 
 
+RELEASE_REVIEW_TITLE = "Release documentation review"
+"""Title of the release-scoped documentation review item."""
+
+REVIEW_TITLE = "Documentation review"
+"""Title of a non-release documentation review item."""
+
+RELEASE_REVIEW_CODE = "DOC-REVIEW-RELEASE"
+"""Finding-identity code for a release-scoped doc-review item."""
+
+REVIEW_CODE = "DOC-REVIEW"
+"""Finding-identity code for a non-release doc-review item."""
+
+DEFAULT_REVIEW_SCOPE_PATH = "README.md"
+"""Repo-relative identity path for a whole-project review (its entry doc)."""
+
+
+def _review_identity_path(scope: str | None) -> str:
+    """Return the repo-relative identity path for a review *scope*.
+
+    A whole-project review (no scope) is identified by its entry document so
+    the identity stays a real, relative path; a scoped review is identified by
+    the scope path itself, giving each scope its own review item.
+    """
+    raw = str(scope or "").strip().strip("/")
+    if not raw or raw == ".":
+        return DEFAULT_REVIEW_SCOPE_PATH
+    return raw
+
+
 def associate_work_item(
     work_item_id: str | None,
     *,
     release: bool,
     wl_runner: Callable[[list[str]], Any] | None = None,
+    scope: str | None = None,
+    repo_root: str | Path | None = None,
 ) -> tuple[str, bool]:
-    """Return ``(work_item_id, created)``, creating a task item when needed."""
+    """Return ``(work_item_id, created)``, filing idempotently via the helper.
+
+    Filing goes through the shared identity-aware helper
+    (:func:`shared.finding_filing.file_finding`, the module behind the
+    ``finding_filing.py`` CLI), so the review item is identified by
+    ``<code>:<repo-relative scope>``: a repeated run for the same
+    project/scope resolves the existing item and appends an occurrence
+    comment instead of creating another ``Release documentation review``
+    twin (SA-0MYASQVO9009HJ5V). The explicit-id argument short-circuits
+    without any lookup or filing.
+    """
     if work_item_id:
         return work_item_id, False
-    run = wl_runner or _default_runner
-    argv = [
-        "wl",
-        "create",
-        "--title",
-        "Release documentation review" if release else "Documentation review",
-        "--issue-type",
-        "task",
-        "--json",
-    ]
-    # Worklog immutability guard permits creation (title of the new item only).
-    proc = run_wl_immutable(argv, runner=run)
-    if getattr(proc, "returncode", 0) != 0:
-        raise DocReviewError(
-            f"wl create failed: {(getattr(proc, 'stderr', '') or '')[:300]}"
+    title = RELEASE_REVIEW_TITLE if release else REVIEW_TITLE
+    finding = {
+        "code": RELEASE_REVIEW_CODE if release else REVIEW_CODE,
+        "file": _review_identity_path(scope),
+        "title": title,
+        "issue_type": "task",
+        "severity": "medium",
+        "source": SKILL_NAME,
+        "message": f"{title} pass recorded by the doc-review skill",
+    }
+    try:
+        result = finding_filing.file_finding(
+            finding,
+            repo_root=str(repo_root) if repo_root is not None else None,
+            runner=wl_runner or _default_runner,
         )
-    return parse_wl_create_id(getattr(proc, "stdout", "") or ""), True
+    except finding_filing.FilingError as exc:
+        raise DocReviewError(f"doc-review work-item filing failed: {exc}") from exc
+    return str(result["item_id"]), bool(result["created"])
 
 
 # ---------------------------------------------------------------------------
@@ -1765,7 +1809,11 @@ def main(
     try:
         if not mode_report_only:
             work_item_id, created_item = associate_work_item(
-                work_item_id, release=release, wl_runner=wl_runner
+                work_item_id,
+                release=release,
+                wl_runner=wl_runner,
+                scope=args.scope,
+                repo_root=root,
             )
             ensure_worktree(
                 root, work_item_id or "UNKNOWN", release=release, runner=worktree_runner
