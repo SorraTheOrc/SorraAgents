@@ -864,3 +864,173 @@ class TestSourceExtensionsConfig:
             }
         )
         assert outputs == [expected] * 5, outputs
+
+
+# ---------------------------------------------------------------------------
+# Group-covered tests are never re-run by the uncovered-file command
+# (SA-0MXV07CLW0006KIC)
+# ---------------------------------------------------------------------------
+
+#: The observed ``tce-the-rising`` shape (RISE-0MXUB0TD90093OOV): a ``browser``
+#: group whose coarse command runs the whole browser project, plus a declared
+#: vitest template so a file-level selection emits ``--project`` buckets.
+_BROWSER_GROUP_CONFIG = {
+    "groups": {
+        "browser": {
+            "commands": [
+                "npx tsx core/scripts/vitest-run-with-retry.ts --project browser"
+            ],
+            "paths": ["tests/the-rising/*.browser.test.ts"],
+        },
+    },
+    "vitestCommandTemplate": "npx tsx core/scripts/vitest-run-with-retry.ts {args}",
+}
+
+#: The group command the selection must emit exactly once.
+_BROWSER_GROUP_COMMAND = (
+    "npx tsx core/scripts/vitest-run-with-retry.ts --project browser"
+)
+
+
+def _make_browser_group_project(
+    tmp_path: Path, config: dict | None = None
+) -> Path:
+    """Create a hermetic repo shaped like ``tce-the-rising``.
+
+    ``src/scenes/Foo.ts`` is imported by
+    ``tests/the-rising/the-rising-interaction.browser.test.ts``, so the
+    changed scene maps — through the import graph — to a browser test the
+    ``browser`` group command already runs. ``src/other.ts`` maps by
+    convention to ``tests/unit/other.test.ts``, which lies outside the group
+    and must still be selected.
+    """
+    repo = tmp_path / "browser_proj"
+    (repo / "src" / "scenes").mkdir(parents=True)
+    (repo / "src" / "scenes" / "Foo.ts").write_text(
+        "export const foo = 1;\n", encoding="utf-8"
+    )
+    (repo / "src" / "other.ts").write_text(
+        "export const other = 2;\n", encoding="utf-8"
+    )
+    rising = repo / "tests" / "the-rising"
+    rising.mkdir(parents=True)
+    (rising / "the-rising-interaction.browser.test.ts").write_text(
+        "import { test } from 'vitest';\n"
+        "import { foo } from '../../src/scenes/Foo.js';\n",
+        encoding="utf-8",
+    )
+    unit = repo / "tests" / "unit"
+    unit.mkdir()
+    (unit / "other.test.ts").write_text(
+        "import { test } from 'vitest';\n", encoding="utf-8"
+    )
+    (repo / "package.json").write_text(
+        json.dumps({"devDependencies": {"vitest": "^1.0.0"}}), encoding="utf-8"
+    )
+    (repo / ".pi").mkdir()
+    (repo / ".pi" / "test-config.json").write_text(
+        json.dumps(config if config is not None else _BROWSER_GROUP_CONFIG),
+        encoding="utf-8",
+    )
+    return repo
+
+
+class TestGroupCoveredTestsAreNotDoubleRun:
+    """A file a matched group command already covers is never re-selected."""
+
+    def test_browser_test_covered_by_group_is_not_re_run(
+        self, tmp_path: Path
+    ) -> None:
+        """AC1/AC2: the duplication shape — one browser invocation, once.
+
+        The changed scene maps to the group's browser test, which the group
+        command already runs, so it must not appear in a second command; the
+        outside-group ``tests/unit/other.test.ts`` is still selected.
+        """
+        repo = _make_browser_group_project(tmp_path)
+
+        selection = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "src/scenes/Foo.ts",
+                "src/other.ts",
+                "tests/the-rising/the-rising-interaction.browser.test.ts",
+            },
+        )
+
+        commands = selection.commands or []
+        browser_commands = [c for c in commands if "--project browser" in c]
+        assert browser_commands == [_BROWSER_GROUP_COMMAND], commands
+        assert not any(
+            ".browser.test.ts" in c and c != _BROWSER_GROUP_COMMAND
+            for c in commands
+        ), commands
+        assert any(
+            "tests/unit/other.test.ts" in c for c in commands
+        ), commands
+        assert selection.group == frozenset({"browser"})
+
+    def test_group_covered_selection_still_selects_outside_group_tests(
+        self, tmp_path: Path
+    ) -> None:
+        """AC3: coverage is preserved — only the covered files are dropped.
+
+        With no outside-group source in the change set the group command runs
+        alone; adding the outside source adds exactly its own test command.
+        """
+        repo = _make_browser_group_project(tmp_path)
+
+        group_only = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={"tests/the-rising/the-rising-interaction.browser.test.ts"},
+        )
+        assert group_only.commands == [_BROWSER_GROUP_COMMAND], group_only
+
+        with_outside = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/the-rising/the-rising-interaction.browser.test.ts",
+                "src/other.ts",
+            },
+        )
+        assert with_outside.commands == [
+            _BROWSER_GROUP_COMMAND,
+            "npx tsx core/scripts/vitest-run-with-retry.ts "
+            "--project unit tests/unit/other.test.ts",
+        ], with_outside.commands
+
+    def test_source_mapping_only_into_group_does_not_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        """AC3: the fail-closed path is unchanged for genuinely uncovered files.
+
+        ``src/scenes/Foo.ts`` maps only into the group's covered browser test,
+        so the group command covers it: the selection stays group-only instead
+        of falling back to the full suite. An outside file that maps to no
+        test still fails closed.
+        """
+        repo = _make_browser_group_project(tmp_path)
+
+        covered = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/the-rising/the-rising-interaction.browser.test.ts",
+                "src/scenes/Foo.ts",
+            },
+        )
+        assert covered.commands == [_BROWSER_GROUP_COMMAND], covered
+
+        uncovered = changed_scope_selection(
+            repo,
+            base_ref="dev",
+            changed_files={
+                "tests/the-rising/the-rising-interaction.browser.test.ts",
+                "src/scenes/Unmapped.ts",
+            },
+        )
+        assert uncovered.commands is None
+        assert uncovered.reason == CHANGED_SCOPE_GROUP_INCOMPLETE

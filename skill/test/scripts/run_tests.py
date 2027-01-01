@@ -1133,6 +1133,35 @@ class ChangedScopeSelection(NamedTuple):
     group: frozenset[str] | None = None
 
 
+def _matched_group_paths(
+    group_names: str | Iterable[str], project_root: Path
+) -> list[str] | None:
+    """Union the ``paths`` patterns of the named groups, or ``None``.
+
+    A matched group's command is *coarse* (one directory / one project), so
+    its ``paths`` declaration is also the contract for what that command
+    already covers: a changed file **and** a mapped test file under any
+    matched group's patterns is run by the group command (SA-0MWA7OD8O001945I,
+    SA-0MWGB25NR009X9G0, SA-0MXV07CLW0006KIC).
+
+    Returns:
+        The concatenated ``paths`` patterns, or ``None`` when a named group is
+        unknown — an unavailable spec means "nothing declared", so callers keep
+        the historical group-only behaviour instead of inventing coverage.
+    """
+    names = [group_names] if isinstance(group_names, str) else list(group_names)
+    if not names:
+        return []
+    groups = _read_groups(project_root) or {}
+    paths_spec: list[str] = []
+    for name in names:
+        spec = groups.get(name)
+        if spec is None:
+            return None
+        paths_spec.extend(spec.get("paths", []))
+    return paths_spec
+
+
 def _changed_outside_group_paths(
     changed: set[str], group_names: str | Iterable[str], project_root: Path
 ) -> set[str]:
@@ -1157,17 +1186,64 @@ def _changed_outside_group_paths(
         ``paths``. Empty when a spec is unavailable (nothing to subtract, so
         the caller keeps the historical group-only behaviour).
     """
-    names = [group_names] if isinstance(group_names, str) else list(group_names)
-    groups = _read_groups(project_root) or {}
-    paths_spec: list[str] = []
-    for name in names:
-        spec = groups.get(name)
-        if spec is None:
-            return set()
-        paths_spec.extend(spec.get("paths", []))
-    if not names:
+    paths_spec = _matched_group_paths(group_names, project_root)
+    if paths_spec is None:
         return set()
     return {p for p in changed if not _paths_match_spec(p, paths_spec)}
+
+
+def _mapped_into_group_paths(
+    mapped: Iterable[str], group_names: str | Iterable[str], project_root: Path
+) -> set[str]:
+    """Subset of *mapped* test files a matched group command already runs.
+
+    A changed file outside a matched group can still map — by convention or by
+    the import graph — to a test file that lies **inside** that group's
+    ``paths`` (the observed case: a changed scene maps to the group's own
+    ``*.browser.test.ts`` files, which the ``--project browser`` command runs
+    in full). Re-emitting those files in a file-level command pays for the
+    same suite twice, so they are dropped here (SA-0MXV07CLW0006KIC).
+
+    Returns:
+        The covered subset; empty when no group ``paths`` spec is available, so
+        nothing is ever dropped on an undeclared contract.
+    """
+    paths_spec = _matched_group_paths(group_names, project_root)
+    if not paths_spec:
+        return set()
+    return {f for f in mapped if _paths_match_spec(f, paths_spec)}
+
+
+def _resolved_via_group_mapping(
+    project_root: Path,
+    candidates: Iterable[str],
+    covered_tests: set[str],
+) -> set[str]:
+    """Subset of *candidates* whose every mapped test is group-covered.
+
+    The fail-closed question is "does a runnable command exist for this changed
+    file?" — not "did the file-level selection emit one?". A changed source
+    whose mapped tests all lie inside a matched group's ``paths`` **is**
+    covered by that group's coarse command, so subtracting the covered tests
+    must not turn it into an unsatisfiable file (SA-0MXV07CLW0006KIC).
+
+    Called only on the would-be fail-closed path, where the change set is small
+    and the extra per-file mapping cost is bounded by that set.
+
+    Returns:
+        The candidates whose mapping is non-empty and wholly inside
+        *covered_tests*. A candidate mapping to nothing stays unresolved.
+    """
+    resolved: set[str] = set()
+    for path in sorted(candidates):
+        mapped = {
+            f
+            for f in map_changed_to_tests(project_root, {path})
+            if (project_root / f).exists()
+        }
+        if mapped and mapped <= covered_tests:
+            resolved.add(path)
+    return resolved
 
 
 def _union_commands(*command_lists: list[str]) -> list[str]:
@@ -1471,7 +1547,10 @@ def changed_scope_selection(
        **union** of the matched groups' ``paths`` is then unioned in from the
        file-level selection below (group commands first, then sorted
        file-level commands, de-duplicated), so the matched groups can never
-       silently drop an edit-authored test file (SA-0MWA7OD8O001945I). When
+       silently drop an edit-authored test file (SA-0MWA7OD8O001945I). Test
+       files that union already covers — including tests a changed outside
+       file maps to — are never re-emitted, so a suite a group command runs
+       in full is paid for once (SA-0MXV07CLW0006KIC). When
        nothing lies outside the union the result is the groups' commands
        alone, unchanged. When the outside files are test/source files with no
        runnable file-level command, the selection fails closed (``commands is
@@ -1517,21 +1596,35 @@ def changed_scope_selection(
             extra_cmds: list[str] = []
             uncovered_selected: set[str] = set()
             if uncovered:
-                uncovered_selected = {
+                mapped = {
                     f
                     for f in map_changed_to_tests(root, uncovered)
                     if (root / f).exists()
                 }
+                # A matched group command runs its whole declared tree, so a
+                # mapped test inside the union of the matched groups' paths is
+                # already executed by that command: re-emitting it in a
+                # file-level command pays for the same suite twice (the
+                # observed 2x browser run, SA-0MXV07CLW0006KIC). Only the
+                # files no matched group covers keep their own command.
+                covered_by_group = _mapped_into_group_paths(mapped, matched, root)
+                uncovered_selected = mapped - covered_by_group
                 extra_cmds = _commands_for_selected_tests(root, uncovered_selected)
                 if not extra_cmds and _selectable_changed(uncovered, root):
                     # The matched groups cannot prove coverage of those files
                     # and no file-level command exists for them: fail closed
                     # to the full suite instead of silently dropping a changed
                     # test file (AC1). Non-selectable changes (docs, config)
-                    # are not tests and never force the fallback.
-                    return ChangedScopeSelection(
-                        None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_names
-                    )
+                    # are not tests and never force the fallback. A file whose
+                    # mapped tests are *all* group-covered is covered by the
+                    # group command, not dropped (SA-0MXV07CLW0006KIC).
+                    selectable = _selectable_changed(uncovered, root)
+                    if selectable - _resolved_via_group_mapping(
+                        root, selectable, covered_by_group
+                    ):
+                        return ChangedScopeSelection(
+                            None, CHANGED_SCOPE_GROUP_INCOMPLETE, group_names
+                        )
             # _union_commands also guarantees a group matching several changed
             # files contributes its command exactly once.
             commands = _union_commands(list(group_cmds), extra_cmds)

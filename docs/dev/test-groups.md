@@ -92,9 +92,15 @@ order:
    so a group matching several changed files contributes once.  The `full`
    group is excluded from selection — it is the implicit fallback.  A changed
    file outside the union of the matched groups' `paths` is unioned in from
-   step 2, so a mixed change set still runs the file-level selection.  A
-   group-only match emits exactly the group commands — the historical
-   single-group result (SA-0MVEJIHIG003WTH9).
+   step 2, so a mixed change set still runs the file-level selection.  Test
+   files that union already covers — a file under a matched group's `paths`
+   that an outside change maps to (by convention or by the import graph) —
+   are **not** re-emitted in a file-level command, so a coarse group suite is
+   never paid for twice (SA-0MXV07CLW0006KIC).  The fail-closed
+   `CHANGED_SCOPE_GROUP_INCOMPLETE` fallback still triggers for outside
+   files that have no runnable selection at all.  A group-only match emits
+   exactly the group commands — the historical single-group result
+   (SA-0MVEJIHIG003WTH9).
 2. **Changed-file → test-file selector** — the convention mapping
    (source file → test file) is tried.  It understands pytest
    (`test_*.py`), node (`*.test.mjs`) and vitest/TypeScript
