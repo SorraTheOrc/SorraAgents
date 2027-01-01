@@ -63,6 +63,7 @@ sys.path.insert(0, _SKILLS_ROOT_STR)
 from scripts.failure_notice import FailureNotice
 from shared.test_infra import INFRA_NOTICE_CODE
 from shared.work_item_ownership import resolve_creation_target
+from test.scripts import gate_reason
 from test_runner import canonicalize_quiet_pytest_command
 
 # ---------------------------------------------------------------------------
@@ -206,6 +207,102 @@ def detect_infrastructure(payload: dict[str, Any]) -> dict[str, Any] | None:
             "notice_code": INFRA_NOTICE_CODE,
         }
     return None
+
+
+# ---------------------------------------------------------------------------
+# Worker-transport stall suppression (PH-0MYBYCX8T003GE6T)
+# ---------------------------------------------------------------------------
+
+#: Notice code identifying a Vitest worker-transport (birpc) stall.
+WORKER_TRANSPORT_STALL_NOTICE_CODE = "worker_transport_stall"
+
+#: Notice code identifying a payload whose candidate test name is only a
+#: dependency/Node-internal stack frame (the title guard).
+DEPENDENCY_FRAME_TITLE_NOTICE_CODE = "dependency_frame_title"
+
+
+def detect_worker_transport_stall(
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return suppression facts when *payload* carries a birpc worker-transport stall.
+
+    Sibling of :func:`detect_infrastructure` and deliberately equally narrow:
+    the signature is read through the ONE detector the gate classifier owns —
+    :func:`test.scripts.gate_reason.worker_transport_stall` — and never
+    re-spelled here, so steering that detector steers triage. The triage
+    payload's ``stack_trace``/``stdout_excerpt`` are adapted into the
+    detector's ``stderr``/``stdout`` tail shape rather than re-matching the
+    stall text. A genuine product frame in the tails keeps the payload a
+    ``test_failure`` (the detector returns ``None``), so the suppression never
+    hides a bug (PH-0MYBYCX8T003GE6T ACs 1-2).
+
+    Args:
+        payload: The triage request payload (flat or nested
+            ``failure_signature``).
+
+    Returns:
+        ``{"reason": <str>, "notice_code": <str>}`` when the payload carries
+        the worker-transport stall signature, or ``None`` to continue normal
+        triage.
+    """
+    signature = payload.get("failure_signature") or {}
+    result = {
+        "stderr": payload.get("stack_trace") or signature.get("stack_trace", ""),
+        "stdout": payload.get("stdout_excerpt")
+        or signature.get("stdout_excerpt", ""),
+    }
+    stall = gate_reason.worker_transport_stall(result)
+    if stall is None:
+        return None
+    return {
+        "reason": (
+            f"worker-transport stall ({stall}): birpc's worker RPC budget "
+            "expired inside node_modules/vitest — infrastructure to re-run, "
+            "not a code failure"
+        ),
+        "notice_code": WORKER_TRANSPORT_STALL_NOTICE_CODE,
+    }
+
+
+def _is_dependency_or_internal_frame(test_name: str) -> bool:
+    """True when *test_name* is a dependency or Node-internal stack frame.
+
+    Such a name is never a product test, and the rule is the gate
+    classifier's own: :func:`test.scripts.gate_reason.is_dependency_or_internal_frame`
+    covers both the ``node_modules/`` segment (vitest's dist frames) and the
+    ``node:`` runtime specifier, so neither is re-spelled here. A
+    ``[test-failure]`` item titled after either — e.g. the incident's
+    ``[test-failure] node:internal/timers:…`` — is what the title guard
+    suppresses (PH-0MYBYCX8T003GE6T AC3).
+    """
+    return bool(test_name) and gate_reason.is_dependency_or_internal_frame(
+        test_name
+    )
+
+
+def detect_dependency_frame_title(
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return suppression facts when the payload's test name is only a frame.
+
+    Title guard (PH-0MYBYCX8T003GE6T AC3): a derived test name never comes
+    from a ``node:internal/…`` or ``node_modules/vitest/…`` frame. A payload
+    whose candidate ``test_name`` is such a frame is suppressed as
+    infrastructure even without a stall tail, so no ``[test-failure]`` item
+    can ever be minted (or enhanced) with a stack-frame title.
+    """
+    signature = payload.get("failure_signature") or {}
+    test_name = payload.get("test_name") or signature.get("test_name") or ""
+    if not _is_dependency_or_internal_frame(str(test_name)):
+        return None
+    return {
+        "reason": (
+            f"candidate test name {test_name!r} is a dependency/Node-internal "
+            "stack frame, never a product test: suppressed instead of filing "
+            "a [test-failure] item titled after a stack frame"
+        ),
+        "notice_code": DEPENDENCY_FRAME_TITLE_NOTICE_CODE,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +769,53 @@ def check_or_create(payload: dict[str, Any]) -> dict[str, Any]:
             "matchedId": None,
             "reason": f"suppressed_infrastructure ({infrastructure['reason']})",
             "notice_code": infrastructure["notice_code"],
+        }
+
+    # Worker-transport stall suppression (PH-0MYBYCX8T003GE6T): a birpc
+    # worker-transport stall is infrastructure the gate classifier already
+    # owns; the one detector reads the signature so triage never re-spells it.
+    # Still before any lookup or creation, so a stall never mints (or
+    # enhances) a critical test-failure item.
+    stall = detect_worker_transport_stall(payload)
+    if stall is not None:
+        emit_event(
+            "triage.issue.suppressed",
+            {
+                "testName": payload.get("test_name"),
+                "reason": stall["reason"],
+                "noticeCode": stall["notice_code"],
+            },
+        )
+        return {
+            "suppressed": True,
+            "created": False,
+            "issueId": None,
+            "matchedId": None,
+            "reason": f"suppressed_infrastructure ({stall['reason']})",
+            "notice_code": stall["notice_code"],
+        }
+
+    # Title guard (PH-0MYBYCX8T003GE6T AC3): a candidate test name that is
+    # only a dependency/Node-internal stack frame is suppressed instead of
+    # filed, so a ``[test-failure] node:internal/timers:…`` item can never be
+    # minted (or enhanced) with a stack-frame title.
+    title_guard = detect_dependency_frame_title(payload)
+    if title_guard is not None:
+        emit_event(
+            "triage.issue.suppressed",
+            {
+                "testName": payload.get("test_name"),
+                "reason": title_guard["reason"],
+                "noticeCode": title_guard["notice_code"],
+            },
+        )
+        return {
+            "suppressed": True,
+            "created": False,
+            "issueId": None,
+            "matchedId": None,
+            "reason": f"suppressed_infrastructure ({title_guard['reason']})",
+            "notice_code": title_guard["notice_code"],
         }
 
     # Parse input — support both flat and nested failure_signature formats

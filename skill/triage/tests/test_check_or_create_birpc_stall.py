@@ -19,12 +19,12 @@ Three contracts are pinned here:
    ``node_modules/vitest/…`` frame can never become a ``[test-failure]`` item
    (never minted, never enhanced), even without a stall tail.
 
-Red-first: the new-behaviour tests below are ``xfail(strict=True)`` tracer
-bullets until PH-0MYBYCX8T003GE6T lands the suppression; that implementation
-sibling removes the markers. The controls (a genuine product test still files
-an item; a product frame still wins over stall text; patching the shared
-detector to ``None`` disables the suppression) are green before the change and
-are deliberately unmarked.
+The new-behaviour tests below were ``xfail(strict=True)`` tracer bullets until
+PH-0MYBYCX8T003GE6T landed the suppression; that implementation sibling
+removed the markers. The controls (a genuine product test still files an item;
+a product frame still wins over stall text; patching the shared detector to
+``None`` disables the suppression) were green before the change and are
+deliberately unmarked.
 
 The stall fixture is the literal unhandled-error block recorded in Phonon's
 cache entry ``.worklog/cache/26ce440b7d87fbdea7d987f9e31b1465/stderr.txt``
@@ -65,16 +65,6 @@ NODE_MODULES_FRAME_TEST_NAME = (
 
 #: A genuine product test name (control: must keep filing real failures).
 PRODUCT_TEST_NAME = "src/tutorial-game-bus-song.test.ts"
-
-_IMPLEMENTATION_ITEM = "PH-0MYBYCX8T003GE6T"
-_stall_xfail = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "birpc stall suppression not yet implemented in check_or_create.py "
-        f"({_IMPLEMENTATION_ITEM})"
-    ),
-)
-
 
 def _recording_run_wl(candidates: list[dict] | None = None):
     """Stub ``run_wl`` recording every ``wl`` invocation (no live ``wl``).
@@ -142,7 +132,6 @@ class TestStallTailSuppression:
             ),
         ],
     )
-    @_stall_xfail
     def test_stall_tail_is_suppressed_without_creating_an_item(
         self, payload, monkeypatch
     ):
@@ -160,7 +149,6 @@ class TestStallTailSuppression:
             "a worker-transport stall must create no item and enhance none"
         )
 
-    @_stall_xfail
     def test_suppression_reason_names_the_worker_transport_stall(
         self, monkeypatch
     ):
@@ -185,7 +173,6 @@ class TestTitleGuard:
             pytest.param(NODE_MODULES_FRAME_TEST_NAME, id="node-modules-vitest"),
         ],
     )
-    @_stall_xfail
     def test_frame_test_name_with_stall_tail_never_mints_an_item(
         self, test_name, monkeypatch
     ):
@@ -209,7 +196,6 @@ class TestTitleGuard:
             pytest.param(NODE_MODULES_FRAME_TEST_NAME, id="node-modules-vitest"),
         ],
     )
-    @_stall_xfail
     def test_frame_test_name_is_suppressed_even_without_a_stall_tail(
         self, test_name, monkeypatch
     ):
@@ -228,7 +214,6 @@ class TestTitleGuard:
         assert "suppressed_infrastructure" in str(result.get("reason", ""))
         assert _mutating_wl_calls(calls) == []
 
-    @_stall_xfail
     def test_internal_frame_payload_never_enhances_an_existing_item(
         self, monkeypatch
     ):
@@ -253,7 +238,6 @@ class TestTitleGuard:
 class TestSingleDetectorHome:
     """AC2: the signature is read through gate_reason.worker_transport_stall."""
 
-    @_stall_xfail
     def test_suppression_follows_the_shared_detector(self):
         """Steering ``gate_reason.worker_transport_stall`` steers triage.
 

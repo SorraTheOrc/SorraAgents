@@ -446,6 +446,79 @@ class TestDependencyFramesAndWorkerTransportStall:
         "../../../node_modules/vitest/dist/chunks/rpc.C3q9uwRX.js:69:17"
     )
 
+    #: Recorded incident tail (Phonon cache entry
+    #: ``26ce440b7d87fbdea7d987f9e31b1465``): the stall plus the Node-internal
+    #: timer frames the birpc timeout leaves behind (PH-0MYBYCX8T003GE6T).
+    RECORDED_INCIDENT_TAIL = (
+        "⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯\n"
+        'Error: [vitest-worker]: Timeout calling "onTaskUpdate"\n'
+        " ❯ Object.onTimeoutError "
+        "../../../node_modules/vitest/dist/chunks/rpc.C3q9uwRX.js:69:17\n"
+        " ❯ Timeout._onTimeout "
+        "../../../node_modules/vitest/dist/chunks/index.68735LiX.js:55:41\n"
+        " ❯ listOnTimeout node:internal/timers:585:17\n"
+        " ❯ processTimers node:internal/timers:521:7\n"
+    )
+
+    def test_shared_predicate_covers_both_frame_kinds(self) -> None:
+        """``is_dependency_or_internal_frame`` is the one public "never product
+        code" rule cross-skill consumers reuse (the triage title guard, PH-0MYBYCX8T003GE6T):
+        it names both dependency and Node-internal frames and spares product
+        paths."""
+        assert gate_reason.is_dependency_or_internal_frame(self.NODE_MODULES_FRAME)
+        assert gate_reason.is_dependency_or_internal_frame(
+            "node:internal/timers:585:17"
+        )
+        assert not gate_reason.is_dependency_or_internal_frame(
+            "src/tutorial-game-bus-song.test.ts:14:20"
+        )
+
+    def test_node_internal_frame_is_never_a_failing_location(self) -> None:
+        """``node:internal/…`` frames are Node runtime frames, never product
+        code: they are skipped exactly like ``node_modules`` frames
+        (PH-0MYBYCX8T003GE6T)."""
+        result = _result(
+            stderr=" ❯ listOnTimeout node:internal/timers:585:17\n",
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) is None
+
+    def test_recorded_incident_tail_with_node_internal_frames_is_infrastructure(
+        self,
+    ) -> None:
+        """The recorded incident tail — stall plus the ``node:internal/timers``
+        frames it leaves in the tail — still names the worker-transport stall,
+        so it classifies ``infrastructure`` and never ``test_failure``
+        (PH-0MYBYCX8T003GE6T)."""
+        result = _result(
+            stderr=self.RECORDED_INCIDENT_TAIL,
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) is None
+        assert gate_reason.worker_transport_stall(result) == (
+            'Timeout calling "onTaskUpdate"'
+        )
+        assert gate_reason.classify_gate_result(result) == (
+            gate_reason.GATE_REASON_INFRASTRUCTURE
+        )
+
+    def test_product_frame_wins_over_a_node_internal_frame(self) -> None:
+        """A genuine product frame still wins when a ``node:internal`` frame
+        also survives in the tail."""
+        result = _result(
+            stderr=(
+                self.RECORDED_INCIDENT_TAIL
+                + " ❯ tests/unit/score.test.ts:14:20\n"
+            ),
+            suites={"all": {"returncode": 1}},
+        )
+        assert gate_reason.vitest_frame_location(result) == (
+            "tests/unit/score.test.ts:14:20"
+        )
+        assert gate_reason.classify_gate_result(result) == (
+            gate_reason.GATE_REASON_TEST_FAILURE
+        )
+
     def test_node_modules_only_frame_is_not_reported_as_a_location(self) -> None:
         result = _result(
             stderr=self.BIRPC_WORKER_STDERR,

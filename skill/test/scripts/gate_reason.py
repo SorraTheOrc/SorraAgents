@@ -171,10 +171,32 @@ _VITEST_FRAME_RE = re.compile(
 #: test). A dependency frame is never a product code failure.
 _NODE_MODULES_SEGMENT_RE = re.compile(r"(?:^|/)node_modules/")
 
+#: A Node runtime specifier (``node:internal/…``, ``node:…``). Node's own
+#: frames are never product code, and a birpc timeout leaves
+#: ``node:internal/timers`` frames in the stall tail, so they are skipped
+#: exactly like ``node_modules`` frames (PH-0MYBYCX8T003GE6T). Deliberately
+#: separate from :data:`_NODE_MODULES_SEGMENT_RE`: that predicate is pinned to
+#: mirror ``run_tests._is_dependency_frame`` by a consistency test.
+_NODE_INTERNAL_PREFIX = "node:"
+
 
 def _is_dependency_frame(location: str) -> bool:
     """True when *location*'s file path carries a ``node_modules/`` segment."""
     return bool(_NODE_MODULES_SEGMENT_RE.search(location.replace("\\", "/")))
+
+
+def is_dependency_or_internal_frame(location: str) -> bool:
+    """True when *location* names a dependency or Node runtime frame.
+
+    The ONE public predicate for "this frame is never product code": a
+    ``node_modules/`` path segment (vitest's own dist frames) or a ``node:``
+    runtime specifier (``node:internal/timers`` and friends). Cross-skill
+    consumers — e.g. the triage helper's test-name title guard, PH-0MYBYCX8T003GE6T —
+    reuse it instead of re-spelling either rule.
+    """
+    return _is_dependency_frame(location) or location.startswith(
+        _NODE_INTERNAL_PREFIX
+    )
 
 
 def _vitest_frames(result: dict[str, Any] | None) -> list[str]:
@@ -199,15 +221,18 @@ def vitest_frame_location(result: dict[str, Any] | None) -> str | None:
     re-bounds at ``GATE_OUTPUT_TAIL_CHARS``), stderr first — the stream the
     gate's diagnostic tail prefers. Frames under a ``node_modules/`` path
     segment are skipped (SA-0MXH50373003AWD4): vitest's own dist frames are
-    never a product code failure. ``None`` when no tail carries a product
+    never a product code failure, and neither are ``node:`` runtime frames —
+    the ``node:internal/timers`` frames a birpc timeout leaves in the stall
+    tail (PH-0MYBYCX8T003GE6T). ``None`` when no tail carries a product
     frame, so a genuinely unparsable run (ENOSPC, missing executable) — or a
-    tail holding only dependency frames — is never fabricated into a code
-    failure (the frame-less control `` ❯ the run ended with no test failure
-    markers to attribute.`` deliberately does not match).
+    tail holding only dependency/internal frames — is never fabricated into a
+    code failure (the frame-less control `` ❯ the run ended with no test
+    failure markers to attribute.`` deliberately does not match).
     """
     for location in _vitest_frames(result):
-        if not _is_dependency_frame(location):
-            return location
+        if is_dependency_or_internal_frame(location):
+            continue
+        return location
     return None
 
 
