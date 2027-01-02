@@ -2838,3 +2838,79 @@ def test_command_closure_reuse_refusal_proves_the_closure_digest(
         )
         == "closure_unresolvable"
     )
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure failures are never deterministic red verdicts
+# (SA-0MY305LUY004GLJL)
+# ---------------------------------------------------------------------------
+
+
+def _killed_is_infrastructure(
+    command: str, exit_code: int, stdout: str, stderr: str
+) -> bool:
+    """Minimal classifier: a signal kill (negative exit) is infrastructure."""
+    return exit_code < 0
+
+
+def test_infrastructure_failure_is_withheld_from_the_cache(git_repo: Path) -> None:
+    """A result the classifier marks infrastructure writes no cache entry."""
+    calls: list[str] = []
+    result = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        runner=make_runner(calls, "killed\n", exit_code=-9),
+        infrastructure_classifier=_killed_is_infrastructure,
+    )
+    assert result["infrastructure_result"] is True
+    assert result["cached"] is False
+    assert lookup("pytest", result["git_state"], cwd=str(git_repo)) is None
+    assert query_cached("pytest", cwd=str(git_repo)) is None
+
+
+def test_cached_infrastructure_failure_is_never_served(git_repo: Path) -> None:
+    """A stored infrastructure failure is a miss: the suite re-executes."""
+    state = compute_git_state(str(git_repo))
+    store(
+        "pytest",
+        state,
+        cwd=str(git_repo),
+        stdout="killed\n",
+        stderr="",
+        exit_code=-9,
+    )
+    # The entry exists (e.g. recorded by a caller without the classifier) ...
+    assert lookup("pytest", state, cwd=str(git_repo)) is not None
+    calls: list[str] = []
+    result = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        runner=make_runner(calls, SUCCESS_OUTPUT),
+        infrastructure_classifier=_killed_is_infrastructure,
+    )
+    # ... but the classifier refuses to serve it as a deterministic verdict.
+    assert len(calls) == 1, "the cached infrastructure failure was served"
+    assert result["cached"] is False
+    assert result["exit_code"] == 0
+
+
+def test_deterministic_red_is_still_stored_and_served(git_repo: Path) -> None:
+    """A red the classifier does NOT mark infrastructure is cached as before."""
+    calls: list[str] = []
+    first = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        runner=make_runner(calls, "1 failed in 0.2s\n", exit_code=1),
+        infrastructure_classifier=_killed_is_infrastructure,
+    )
+    assert first["infrastructure_result"] is False
+    calls.clear()
+    second = run_cached(
+        "pytest",
+        cwd=str(git_repo),
+        runner=make_runner(calls, "1 failed in 0.2s\n", exit_code=1),
+        infrastructure_classifier=_killed_is_infrastructure,
+    )
+    assert calls == [], "the deterministic cached red should have been served"
+    assert second["cached"] is True
+    assert second["exit_code"] == 1

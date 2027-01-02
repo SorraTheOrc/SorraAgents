@@ -3799,6 +3799,7 @@ def run_suite(
     test_type: str = DEFAULT_TEST_TYPE,
     group: str | None = None,
     fingerprint: str | None = None,
+    infrastructure_classifier: Callable[[str, int, str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run a single named suite and return structured results.
 
@@ -4234,6 +4235,7 @@ def run_suite(
                     change_set_base_ref=base_ref,
                     abort_classifier=_abort_classifier_for(cmd),
                     command_closure=command_closures.get(cmd),
+                    infrastructure_classifier=infrastructure_classifier,
                 )
                 record["proc"] = SimpleNamespace(
                     stdout=run["stdout"], stderr=run["stderr"], returncode=run["exit_code"]
@@ -4530,6 +4532,7 @@ def run_all(
     test_type: str = DEFAULT_TEST_TYPE,
     group: str | None = None,
     fingerprint: str | None = None,
+    infrastructure_classifier: Callable[[str, int, str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run the selected suites and aggregate failures.
 
@@ -4621,6 +4624,7 @@ def run_all(
                     test_type=test_type,
                     group=group,
                     fingerprint=fingerprint,
+                    infrastructure_classifier=infrastructure_classifier,
                 )
             results[name] = result
             suite_flag = result.get("state_changed_during_run")
@@ -5522,6 +5526,7 @@ def guarded_run_all(
     test_type: str = DEFAULT_TEST_TYPE,
     group: str | None = None,
     fingerprint: str | None = None,
+    infrastructure_classifier: Callable[[str, int, str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run the selected suites under the canonical live-repo guard ownership.
 
@@ -5560,6 +5565,11 @@ def guarded_run_all(
         group: Named test group from ``.pi/test-config.json``.
         fingerprint: Explicit expected fingerprint (a would-be-commit tree
             SHA) forwarded to the cache; omitted keeps loose-worktree keys.
+        infrastructure_classifier: Optional ``(command, exit_code, stdout,
+            stderr) -> bool`` predicate marking a non-zero result as an
+            infrastructure failure, withheld from the cache and never served
+            as a deterministic verdict (SA-0MY305LUY004GLJL). ``None`` keeps
+            the historical cache semantics.
 
     Returns:
         The :func:`run_all` result dict, with ``success=False`` and
@@ -5595,6 +5605,7 @@ def guarded_run_all(
             test_type=test_type,
             group=group,
             fingerprint=fingerprint,
+            infrastructure_classifier=infrastructure_classifier,
         )
     finally:
         # Only clear the marker we set — a nested call must not clear an

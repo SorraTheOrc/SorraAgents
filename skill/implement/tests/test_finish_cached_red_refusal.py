@@ -8,10 +8,9 @@ were a fresh attempt.
 
 Pinned contract for the implementation child (SA-0MY305LUY004GLJL)
 ------------------------------------------------------------------
-Red-first tests, authored before the behaviour lands. Tests marked
-``@pytest.mark.xfail(strict=True)`` pin the desired contract today: remove the
-markers when the gate hardening lands — a strict XPASS is the designed
-reminder, because the suite must never stay green by accident.
+Red-first tests, authored before the behaviour lands (SA-0MY303HK80019G0D)
+and un-marked when the gate hardening landed (SA-0MY305LUY004GLJL): they pin
+the contract permanently, so the suite can never go green by accident.
 
 * **Refusal shape.** With a cached red full-suite verdict for the unchanged
   would-be-commit tree, ``phase_finish`` returns ``success=False`` *before*
@@ -289,10 +288,6 @@ def test_seeded_red_verdict_is_served_for_the_unchanged_tree(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SA-0MY305LUY004GLJL: cached-red fail-fast refusal not implemented yet",
-)
 def test_cached_red_finish_retry_refuses_fast_with_override_hint(tmp_path, monkeypatch):
     """Retry on an unchanged tree with a cached red refuses before build/gate.
 
@@ -316,10 +311,6 @@ def test_cached_red_finish_retry_refuses_fast_with_override_hint(tmp_path, monke
         assert flag in text, f"refusal message does not name {flag}: {text}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SA-0MY305LUY004GLJL: cached-red fail-fast refusal not implemented yet",
-)
 def test_cached_red_refusal_never_mutates_the_item_or_pushes(tmp_path, monkeypatch):
     """The refusal leaves the work item untouched and pushes nothing."""
     monkeypatch.delenv("IMPLEMENT_TEST_COMMAND", raising=False)
@@ -341,10 +332,6 @@ def test_cached_red_refusal_never_mutates_the_item_or_pushes(tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SA-0MY305LUY004GLJL: --no-cache / --force-rerun bypass not implemented yet",
-)
 def test_no_cache_finish_override_reexecutes_the_suite(tmp_path, monkeypatch):
     """``no_cache=True`` bypasses the cached red and really runs the suite."""
     monkeypatch.delenv("IMPLEMENT_TEST_COMMAND", raising=False)
@@ -369,10 +356,6 @@ def test_no_cache_finish_override_reexecutes_the_suite(tmp_path, monkeypatch):
     assert attempt["success"] is False, attempt
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SA-0MY305LUY004GLJL: --force-rerun / --no-cache CLI aliases not implemented yet",
-)
 @pytest.mark.parametrize("flag", ["--no-cache", "--force-rerun"])
 def test_override_cli_spellings_share_one_cache_bypass_option(flag):
     """Both override spellings parse to the same bypass flag."""
@@ -385,13 +368,6 @@ def test_override_cli_spellings_share_one_cache_bypass_option(flag):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SA-0MY305LUY004GLJL: infrastructure failures are still stored/served "
-        "as ordinary deterministic red verdicts"
-    ),
-)
 def test_infrastructure_failure_is_not_served_as_a_deterministic_red(
     tmp_path, monkeypatch
 ):

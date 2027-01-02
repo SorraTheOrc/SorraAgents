@@ -40,6 +40,9 @@ Optional flags:
                             (verification-only work); `start` records it in the
                             state file and `finish` refuses a no-commit
                             finalisation without it
+  --no-cache / --force-rerun
+                            `finish`: bypass the run cache (execute the suite
+                            instead of serving a cached red verdict)
   --parent-branch <branch>  Override parent branch (default: dev)
   --worktree-path <path>    Override worktree path
   --code-root <path>        Explicit delivery-repository root for `start`,
@@ -98,6 +101,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import contextvars
 import errno
 import fnmatch
 import functools
@@ -296,6 +300,9 @@ try:
         NOTICE_KILLED as _NOTICE_KILLED,
     )
     from test.scripts.run_tests import (
+        parse_failures_with_retry_verdict as _parse_failures_with_retry_verdict,
+    )
+    from test.scripts.run_tests import (
         NOTICE_SLOT_BUSY as _NOTICE_SLOT_BUSY,
     )
     from test.scripts.run_tests import (
@@ -313,6 +320,7 @@ except ImportError:
     _NOTICE_SLOT_BUSY = "slot_busy"  # type: ignore[assignment]
     _NOTICE_SUITE_TIMEOUT = "suite_timeout"  # type: ignore[assignment]
     _NOTICE_KILLED = "killed"  # type: ignore[assignment]
+    _parse_failures_with_retry_verdict = None  # type: ignore[assignment]
     _NOTICE_UNPARSED_FAILURE = "unparsed_failure"  # type: ignore[assignment]
     _SLOT_BUSY_NOTICE_PREFIX = (  # type: ignore[assignment]
         "test concurrency slot busy:"
@@ -14615,6 +14623,14 @@ def _run_cached_paced(command: str, **kwargs: Any) -> dict[str, Any]:
     runner = kwargs.pop("runner", None)
     if runner is not None:
         kwargs["runner"] = _paced_runner(runner)
+    # Finish-path cache policy (SA-0MY305LUY004GLJL): an infrastructure failure
+    # is withheld from the cache, and ``finish --no-cache`` / ``--force-rerun``
+    # bypasses lookup and storage for the whole run.
+    kwargs.setdefault(
+        "infrastructure_classifier", _is_infrastructure_command_outcome
+    )
+    if _FINISH_CACHE_BYPASS.get():
+        kwargs["no_cache"] = True
     try:
         return run_cached(command, **kwargs)
     except _TestConcurrencyTimeout as exc:
@@ -14913,6 +14929,32 @@ GATE_FAILURE_KILLED = "killed"
 GATE_FAILURE_UNPARSED = "unparsed"
 GATE_FAILURE_UNKNOWN = "unknown"
 
+#: Gate failure kinds that are **infrastructure conditions**, never
+#: deterministic red verdicts for a tree (SA-0MY305LUY004GLJL). A failure
+#: classified into this set is withheld from the run cache and never served
+#: back as a cached red: a retry re-executes the suite instead of replaying a
+#: non-deterministic condition (contended host, timeout, signal kill, moved
+#: checkout) as if the code had failed.
+GATE_INFRASTRUCTURE_KINDS: frozenset[str] = frozenset(
+    {
+        GATE_FAILURE_SLOT_CONTENTION,
+        GATE_FAILURE_TIMEOUT,
+        GATE_FAILURE_KILLED,
+        GATE_FAILURE_INFRASTRUCTURE,
+    }
+)
+
+#: Finish-scoped cache bypass (``finish --no-cache`` / ``--force-rerun``,
+#: SA-0MY305LUY004GLJL). Set for the duration of a finishing run so every
+#: cached execution on the finish path — the direct runner, the delegated
+#: ``guarded_run_all`` and the pre-lock full-suite verdict — re-executes the
+#: suite instead of serving a cached verdict. A context variable (not a new
+#: argument) keeps the ``run_gate_suite`` boundary signature stable for its
+#: callers and test harnesses.
+_FINISH_CACHE_BYPASS: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "implement_finish_cache_bypass", default=False
+)
+
 #: Fact fields carried from the runner into the gate report and message. Every
 #: one is additive: a consumer reading an older result simply finds no key.
 GATE_FACT_FIELDS: tuple[str, ...] = (
@@ -15066,6 +15108,61 @@ def _gate_failure_kind(test_result: dict[str, Any]) -> str:
     if notice_codes or test_result.get("notices"):
         return GATE_FAILURE_INFRASTRUCTURE
     return GATE_FAILURE_UNKNOWN
+
+
+def _raw_outcome_gate_result(
+    exit_code: int,
+    stdout: str = "",
+    stderr: str = "",
+    command: str | None = None,
+) -> dict[str, Any]:
+    """Gate-result-shaped dict for a raw ``(exit_code, stdout, stderr)`` outcome.
+
+    Gives the shared :func:`_gate_failure_kind` seam the same facts it reads on
+    an adapted gate result — parsed failures, bounded output tails and the
+    reported exit code — so a cached verdict is classified by the same
+    vocabulary as the gate report (SA-0MY305LUY004GLJL).
+    """
+    failures: list[Any] = []
+    if command and _parse_failures_with_retry_verdict is not None:
+        try:
+            parsed, _discarded = _parse_failures_with_retry_verdict(
+                command, f"{stdout}\n{stderr}"
+            )
+        except Exception:  # noqa: BLE001 - classification is advisory
+            parsed = []
+        failures = list(parsed or [])
+    return {
+        "success": exit_code == 0,
+        "failures": failures,
+        "notices": [],
+        "notice_codes": [],
+        "exit_code": exit_code,
+        "exit_code_reported": True,
+        "stdout": _tail_text(stdout),
+        "stderr": _tail_text(stderr),
+    }
+
+
+def _is_infrastructure_command_outcome(
+    command: str, exit_code: int, stdout: str = "", stderr: str = ""
+) -> bool:
+    """Whether a raw command outcome is an infrastructure failure.
+
+    The single predicate the finish-path cache uses to withhold and refuse
+    infrastructure results: classification goes through the shared
+    :func:`_gate_failure_kind` seam, so an infrastructure red is never stored
+    or served as an ordinary deterministic red verdict for the tree
+    (SA-0MY305LUY004GLJL).
+    """
+    if exit_code == 0:
+        return False
+    return (
+        _gate_failure_kind(
+            _raw_outcome_gate_result(exit_code, stdout, stderr, command=command)
+        )
+        in GATE_INFRASTRUCTURE_KINDS
+    )
 
 
 def _gate_failure_detail(test_result: dict[str, Any]) -> str:
@@ -15368,7 +15465,9 @@ def _run_guarded_suite(
                 scope=scope,
                 base_ref=base_ref or "origin/dev",
                 use_cache=True,
+                no_cache=bool(_FINISH_CACHE_BYPASS.get()),
                 fingerprint=fingerprint,
+                infrastructure_classifier=_is_infrastructure_command_outcome,
             )
     except Exception as exc:  # noqa: BLE001 - degrade to the direct path
         LOG.warning(
@@ -18746,6 +18845,97 @@ def _recover_non_fast_forward_push(
     return new_commit
 
 
+def _cached_red_finish_refusal(worktree_path: str) -> dict[str, Any] | None:
+    """Detect a cached deterministic red full-suite verdict for this tree.
+
+    An explicit ``finish`` retry on an unchanged tree whose full-suite verdict
+    is already cached **red** must fail fast: re-running the gate would serve
+    the very same red from the cache (or re-execute a suite already known to
+    fail on the identical tree), after a build. Instead the finish refuses
+    before the build, naming the override flags, so a cached red is never
+    silently replayed as a fresh attempt (AC1/AC2, SA-0MY305LUY004GLJL).
+
+    The lookup is tree-keyed against the would-be-commit tree the gate would
+    test (``fingerprint_kind="tree"``, computed from a temporary index), so a
+    changed tree — or any red past the failed-run TTL — misses and the finish
+    proceeds normally. A cached **infrastructure** failure is never treated as
+    a deterministic red (AC4): it is skipped so the gate re-executes it.
+
+    Returns:
+        A report dict naming the tree, command, exit code and cache age, or
+        ``None`` when no deterministic cached red exists for this tree.
+    """
+    if not _is_git_worktree(worktree_path):
+        return None
+    commands = _resolve_full_suite_commands(worktree_path)
+    if not commands:
+        return None
+    try:
+        with would_be_commit_index(worktree_path) as gate_index:
+            tree = gate_index.tree
+    except Exception as exc:  # noqa: BLE001 - refusal is an optimisation only
+        LOG.warning(
+            "Cached-red refusal: cannot compute the would-be-commit tree "
+            "(%s); continuing with the ordinary gate",
+            exc,
+        )
+        return None
+    if not tree:
+        return None
+    for command in commands:
+        entry = query_cached(
+            command,
+            cwd=worktree_path,
+            fingerprint=tree,
+            fingerprint_kind=FINGERPRINT_KIND_TREE,
+        )
+        if not entry:
+            continue
+        try:
+            exit_code = int(entry.get("exit_code", 0))
+        except (TypeError, ValueError):
+            continue
+        if exit_code == 0:
+            continue
+        if str(entry.get("scope", "full")) != "full":
+            # Only a full-suite verdict is evidence about this tree's suite.
+            continue
+        if _is_infrastructure_command_outcome(
+            command,
+            exit_code,
+            str(entry.get("stdout") or ""),
+            str(entry.get("stderr") or ""),
+        ):
+            continue
+        return {
+            "tree": tree,
+            "command": command,
+            "exit_code": exit_code,
+            "completed_at": entry.get("completed_at"),
+            "cache_age_seconds": entry.get("cache_age_seconds"),
+            "overrides": ["--force-rerun", "--no-cache"],
+        }
+    return None
+
+
+def _cached_red_refusal_message(entry: dict[str, Any]) -> str:
+    """Operator-facing refusal message naming both override spellings."""
+    age = entry.get("cache_age_seconds")
+    age_text = (
+        f", recorded {int(age)}s ago"
+        if isinstance(age, (int, float))
+        else ""
+    )
+    return (
+        "Refusing finish: a cached red full-suite verdict already exists for "
+        f"the unchanged would-be-commit tree {entry.get('tree')} "
+        f"(command: {entry.get('command')}, exit code {entry.get('exit_code')}"
+        f"{age_text}). Nothing was built, tested, committed or pushed.\n"
+        "Re-run finish with --force-rerun (alias: --no-cache) to bypass the "
+        "cached verdict and execute the suite again."
+    )
+
+
 def phase_finish(
     work_item_id: str,
     json_output: bool = False,
@@ -18755,6 +18945,7 @@ def phase_finish(
     verbose: bool = False,
     keep_worktree: bool = False,
     verification_only: bool = False,
+    no_cache: bool = False,
 ) -> dict[str, Any]:
     """Phase 2: Complete the implementation.
 
@@ -18872,6 +19063,10 @@ def phase_finish(
             that creates no commit is refused with
             ``commit.reason = "no_commit_no_signal"``: no push, no terminal
             write, no completion comment (SA-0MW74IJWI009NRZ1 AC1).
+        no_cache: Bypass the run cache for this finish — accepts the
+            ``--no-cache`` and ``--force-rerun`` CLI spellings
+            (SA-0MY305LUY004GLJL). Skips the cached-red refusal and forces the
+            gate suite to execute instead of serving a cached verdict.
 
     Returns:
         Dict with result information.
@@ -19223,6 +19418,7 @@ def phase_finish(
         )
 
     try:
+        cache_bypass_token = _FINISH_CACHE_BYPASS.set(bool(no_cache))
         result = _phase_finish_locked(
             report,
             work_item_id,
@@ -19232,6 +19428,7 @@ def phase_finish(
             max_retry=max_retry,
             keep_worktree=keep_worktree,
             verification_only=verification_only,
+            no_cache=bool(no_cache),
             worktree_path=worktree_path,
             parent_branch=parent_branch,
             branch=branch,
@@ -19252,6 +19449,7 @@ def phase_finish(
             progress.finish("failed", "finish interrupted")
         raise
     finally:
+        _FINISH_CACHE_BYPASS.reset(cache_bypass_token)
         # A dev-push child never outlives its finish (SA-0MX4SKIZG003082B):
         # terminate and reap anything still in flight before the lock is
         # released and control returns — success, classified abort and
@@ -19284,6 +19482,7 @@ def _phase_finish_locked(
     _abort_on_main_checkout_violation: Callable[[str, list[str]], None],
     _record_main_checkout_verify: Callable[..., list[str]],
     progress: Any = None,
+    no_cache: bool = False,
 ) -> dict[str, Any]:
     """Run finish Steps 1-15 while the per-child lock is held.
 
@@ -19318,6 +19517,26 @@ def _phase_finish_locked(
     Returns:
         Dict with result information.
     """
+    # ── Step 0.9: Cached-red fail-fast (SA-0MY305LUY004GLJL) ──────
+    # An explicit finish retry on an unchanged tree whose full-suite verdict
+    # is already cached red refuses here — before the refactor, the build and
+    # the gate — naming the override flags instead of silently replaying the
+    # cached red as a fresh attempt. ``--force-rerun`` / ``--no-cache``
+    # (``no_cache``) skips the refusal and bypasses the cache for the run.
+    if not no_cache:
+        cached_red = _cached_red_finish_refusal(worktree_path)
+        if cached_red is not None:
+            msg = _cached_red_refusal_message(cached_red)
+            LOG.warning("%s", msg)
+            report["success"] = False
+            report["message"] = msg
+            report["steps"]["cached_red_refusal"] = cached_red
+            if json_output:
+                print(format_json_output(report))
+            else:
+                print(f"\n\u26d0 {msg}\n")
+            return report
+
     # ── Step 1: Refactor step ──────────────────────────────────────
     refactor_reverted_paths: list[str] = []
     if not no_refactor:
@@ -31544,6 +31763,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-cache",
+        "--force-rerun",
+        dest="no_cache",
+        action="store_true",
+        help=(
+            "finish: bypass the run cache — execute the suite instead of "
+            "serving a cached red verdict, and skip the cached-red refusal. "
+            "--force-rerun is a transport alias for --no-cache."
+        ),
+    )
+    parser.add_argument(
         "--worktree-path",
         default=None,
         help="Override worktree path",
@@ -31761,6 +31991,7 @@ def _main(argv: list[str] | None = None) -> int:
                 verbose=args.verbose,
                 keep_worktree=args.keep_worktree,
                 verification_only=args.verification_only,
+                no_cache=args.no_cache,
             )
             _emit_timing(_root_timer)
     elif args.action == "abort":

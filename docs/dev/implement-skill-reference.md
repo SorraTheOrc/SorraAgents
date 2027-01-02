@@ -2387,6 +2387,47 @@ converge instead of failing the gate:
   `skill/implement/tests/test_finish_repeat_no_diff_cache.py` (cache-hit
   repeat finish, fresh-run repeat finish, index unchanged).
 
+#### Cached-red finish fail-fast and infrastructure verdicts (SA-0MY305LUY004GLJL)
+
+An explicit `finish` retry on an unchanged tree whose full-suite verdict is
+already cached **red** refuses immediately — no refactor, no build, no suite
+execution, no commit, no push and no work-item status change — instead of
+silently replaying the cached red as a fresh attempt:
+
+- **Detection.** Before Step 1, `_cached_red_finish_refusal()` computes the
+  would-be-commit tree (a temporary index, the same tree the gate would test)
+  and queries the run cache for each resolved full-suite command with
+  `fingerprint_kind="tree"`. Only a non-zero, `scope="full"`, deterministic
+  (non-infrastructure) entry for that exact tree counts; a changed tree or a
+  red past the failed-run TTL misses and the finish proceeds normally.
+- **Report surface.** The refusal sets `report["success"] = false`, names the
+  tree, command, exit code and cache age in `report["message"]`, and records
+  them under `report["steps"]["cached_red_refusal"]`; the message names both
+  override spellings.
+- **Overrides.** `finish --no-cache` and `finish --force-rerun` are one
+  argparse option (`dest="no_cache"`, exposed as `phase_finish(...,
+  no_cache=True)`). It skips the cached-red refusal and bypasses the run cache
+  for the whole finish — a finish-scoped `contextvars` flag
+  (`_FINISH_CACHE_BYPASS`) rather than a new argument, because `run_gate_suite`
+  keeps its boundary signature — so the gate suite really executes and the
+  attempt records `cached: false` (confirmed by
+  `skill/implement/tests/test_finish_cached_red_refusal.py`).
+- **Infrastructure failures are never deterministic reds.** A gate failure the
+  shared `_gate_failure_kind` seam classifies as infrastructure
+  (`slot_contention` / `timeout` / `killed` / `infrastructure` —
+  `GATE_INFRASTRUCTURE_KINDS`) is neither stored nor served as a red verdict
+  for the tree. The finish path passes `_is_infrastructure_command_outcome`
+  into `run_cached(infrastructure_classifier=...)` (direct runner) and
+  `guarded_run_all` (delegated runner, threaded to `run_suite` → `run_cached`):
+  such a result writes no tree, change-set or command-closure entry, and a
+  cached infrastructure failure for the requested key is a cache miss, so the
+  suite re-executes instead of replaying a non-verdict. `None` (every
+  pre-existing caller) keeps the cache semantics byte-for-byte unchanged.
+  Classification mirrors the adapted gate result: `_raw_outcome_gate_result`
+  parses failures with the same retry-aware parser the aggregate result uses,
+  so a signal-killed run that printed structured failures is still a test
+  failure.
+
 #### Verdict provenance (SA-0MVQHVJEX0071R7G)
 
 Every finish-gate verdict is self-describing. Each entry of

@@ -1821,6 +1821,36 @@ def _default_runner(command: str, cwd: str, timeout: int) -> subprocess.Complete
         shutil.rmtree(pycache_prefix, ignore_errors=True)
 
 
+def _outcome_is_infrastructure(
+    infrastructure_classifier: Callable[[str, int, str, str], bool] | None,
+    command: str,
+    exit_code: int,
+    stdout: str = "",
+    stderr: str = "",
+) -> bool:
+    """Whether an outcome/entry classifies as infrastructure, not a verdict.
+
+    Delegates to the caller-supplied *infrastructure_classifier* (the finish
+    gate's ``_gate_failure_kind`` seam). ``None`` disables the rule entirely
+    (every pre-existing caller keeps byte-for-byte behaviour). A classifier
+    error fails safe to the historical behaviour (the result is treated as an
+    ordinary verdict), never masking a real failure.
+    """
+    if infrastructure_classifier is None or exit_code == 0:
+        return False
+    try:
+        return bool(
+            infrastructure_classifier(command, exit_code, stdout, stderr)
+        )
+    except Exception as exc:  # noqa: BLE001 - classification is advisory
+        LOG.warning(
+            "test cache: infrastructure classifier failed (%s); treating the "
+            "result as an ordinary verdict",
+            exc,
+        )
+        return False
+
+
 def run_cached(
     command: str,
     *,
@@ -1837,6 +1867,7 @@ def run_cached(
     change_set_base_ref: str = "origin/dev",
     abort_classifier: Callable[[int, str, str], bool] | None = None,
     command_closure: str | None = None,
+    infrastructure_classifier: Callable[[str, int, str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run *command* through the cache.
 
@@ -1923,6 +1954,16 @@ def run_cached(
     every pre-existing caller) behaviour is byte-for-byte unchanged: run
     results are always stored as the current verdict.
 
+    *infrastructure_classifier* (default ``None``) is an optional
+    ``(command, exit_code, stdout, stderr) -> bool`` predicate marking a
+    non-zero outcome as an **infrastructure** failure rather than a
+    deterministic verdict for the tree (SA-0MY305LUY004GLJL). Such a result is
+    neither stored (no tree, change-set or command-closure entry is written)
+    nor served: a cached infrastructure failure for the requested key is a
+    cache miss, so the suite re-executes instead of replaying a non-verdict as
+    if the code had failed. ``None`` (every pre-existing caller) leaves the
+    cache semantics byte-for-byte unchanged.
+
     A change-set *hit* also mirrors the served verdict under the pushed tree's
     key, stamped ``verdict_origin="change_set_reuse"`` with the tree the suite
     actually measured (``measured_tree``) and the original ``completed_at``:
@@ -1980,6 +2021,26 @@ def run_cached(
         # for this request (scope is stored in metadata; the cache key is the
         # command+state, so this only matters if command sets ever converge —
         # never serve a partial run as a full-suite result and vice versa).
+        if hit is not None and hit.get("scope", "full") == scope:
+            # A cached infrastructure failure is not a deterministic verdict
+            # for the tree: never serve it — re-execute the suite instead
+            # (SA-0MY305LUY004GLJL).
+            if _outcome_is_infrastructure(
+                infrastructure_classifier,
+                normalized,
+                int(hit.get("exit_code", 0)),
+                str(hit.get("stdout") or ""),
+                str(hit.get("stderr") or ""),
+            ):
+                LOG.info(
+                    "test cache: refusing cached infrastructure failure for "
+                    "%r (exit %s) at %s — not a deterministic verdict; "
+                    "re-running",
+                    normalized,
+                    hit.get("exit_code"),
+                    git_state_before,
+                )
+                hit = None
         if hit is not None and hit.get("scope", "full") == scope:
             if hit.get("verdict_origin") == "change_set_reuse":
                 # A tree-keyed mirror is inherited evidence, not a direct
@@ -2059,6 +2120,20 @@ def run_cached(
                         measured_closure = None
                 if measured_closure != command_closure:
                     change_hit = None
+            if _outcome_is_infrastructure(
+                infrastructure_classifier,
+                normalized,
+                int(change_hit.get("exit_code", 0)) if change_hit else 0,
+                str(change_hit.get("stdout") or "") if change_hit else "",
+                str(change_hit.get("stderr") or "") if change_hit else "",
+            ):
+                LOG.info(
+                    "test cache: refusing cached infrastructure failure for "
+                    "%r (change-set key) — not a deterministic verdict; "
+                    "re-running",
+                    normalized,
+                )
+                change_hit = None
             if change_hit is not None and change_hit.get("scope", "full") == scope:
                 # Mirror the inherited verdict under the pushed tree's key so
                 # consumers that look for tree-kind evidence (post-push
@@ -2119,6 +2194,20 @@ def run_cached(
                 test_type=test_type,
                 fingerprint_kind=FINGERPRINT_KIND_COMMAND_CLOSURE,
             )
+            if _outcome_is_infrastructure(
+                infrastructure_classifier,
+                normalized,
+                int(closure_hit.get("exit_code", 0)) if closure_hit else 0,
+                str(closure_hit.get("stdout") or "") if closure_hit else "",
+                str(closure_hit.get("stderr") or "") if closure_hit else "",
+            ):
+                LOG.info(
+                    "test cache: refusing cached infrastructure failure for "
+                    "%r (command-closure key) — not a deterministic verdict; "
+                    "re-running",
+                    normalized,
+                )
+                closure_hit = None
             if closure_hit is not None and closure_hit.get("scope", "full") == scope:
                 measured_tree = str(closure_hit.get("measured_tree") or "")
                 if fingerprint is not None and not no_cache:
@@ -2230,7 +2319,17 @@ def run_cached(
 
     git_state = git_state_before or ""
     green_preserved = False
-    if not no_cache:
+    # An infrastructure failure is not a deterministic verdict for the tree:
+    # withhold every cache entry so a retry re-executes instead of replaying
+    # a non-verdict (SA-0MY305LUY004GLJL).
+    infrastructure_result = _outcome_is_infrastructure(
+        infrastructure_classifier,
+        normalized,
+        proc.returncode,
+        proc.stdout or "",
+        proc.stderr or "",
+    )
+    if not no_cache and not infrastructure_result:
         if fingerprint is not None:
             # An explicit fingerprint describes the tree the caller named; it
             # cannot be recomputed from the (possibly churned) worktree after
@@ -2354,6 +2453,7 @@ def run_cached(
         "abort_result": abort_result,
         "abort_recorded": bool(abort_result and not no_cache),
         "green_preserved": green_preserved,
+        "infrastructure_result": infrastructure_result,
         **_no_abort_observation(),
         "state_changed_during_run": None,
     }

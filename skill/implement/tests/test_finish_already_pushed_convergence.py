@@ -609,8 +609,10 @@ def test_already_pushed_commit_red_tree_verdict_still_refuses(
 
     The item commit is published on ``origin/dev`` and its exact tree carries
     a red tree-keyed full-suite verdict: a known-red tree is never finalised —
-    no terminal write, no completion comment, no re-push, and the ordinary
-    ``no_commit_no_signal`` refusal applies.
+    no terminal write, no completion comment, no re-push. Since
+    SA-0MY305LUY004GLJL the refusal is the cached-red finish fail-fast: the
+    unchanged tree's cached red refuses before the build and the gate,
+    naming the ``--force-rerun`` / ``--no-cache`` overrides.
     """
     main, worktree, full = _sandbox(tmp_path, item_commit=True)
     tree = _seed_red_tree_verdict(main, full, monkeypatch)
@@ -627,7 +629,11 @@ def test_already_pushed_commit_red_tree_verdict_still_refuses(
         report = harness.run()
 
     assert report["success"] is False, report
-    assert report["steps"]["commit"]["reason"] == "no_commit_no_signal"
+    # The refusal is the cached-red fast path (SA-0MY305LUY004GLJL): it fires
+    # before the build/gate for the unchanged tree, so the commit step's
+    # ordinary `no_commit_no_signal` refusal is never reached.
+    assert report["steps"]["cached_red_refusal"]["tree"] == tree
+    assert "--force-rerun" in report["message"]
     harness.push.assert_not_called()
     assert not _with_prefix(
         harness.comments, implement.COMPLETION_COMMENT_MARKER
