@@ -162,7 +162,7 @@ worklog. Comments, work-item creation and the commit record are allowed.
   release-authorised exception: the `ship` skill owns the checkout and the
   Code Freeze marker blocks implement starts by design.
 - One review is associated with one work item (filed as `--issue-type task`
-  through the shared identity-aware filing helper — `skill/shared/finding_filing.py`,
+  through the shared identity-aware filing helper — `$(skill_path shared)/finding_filing.py`,
   the single filing entry point for generated findings, SA-0MYASQLQF008GR9L —
   when omitted); the identity is **line-free** — a finding code plus a
   repo-relative scope path (a whole-project review is identified by its entry
