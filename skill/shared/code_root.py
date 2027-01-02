@@ -86,6 +86,7 @@ def _default_git_toplevel_runner(path: str) -> str | None:
             capture_output=True,
             text=True,
             env=env,
+            check=False,
         )
     except OSError:
         return None

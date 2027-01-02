@@ -426,3 +426,105 @@ def test_resolution_is_a_structured_result_not_a_bare_path(
 
     assert set(result) >= {"code_root", "source", "error", "reason"}
     assert result["error"] is None
+
+
+# ---------------------------------------------------------------------------
+# Default toplevel runner: the explicit ``check=False`` contract (SA-0MYE6OKD0004V1PQ)
+# ---------------------------------------------------------------------------
+
+
+class _FakeCompleted:
+    """Stand-in for ``subprocess.CompletedProcess`` with fixed fields."""
+
+    def __init__(self, returncode: int, stdout: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+class _FakeSubprocess:
+    """Records the keyword arguments of every ``run`` call; returns canned results."""
+
+    def __init__(self, results: list) -> None:
+        self._results = list(results)
+        self.calls: list[dict] = []
+
+    def run(self, cmd, **kwargs):
+        self.calls.append({"cmd": cmd, **kwargs})
+        outcome = self._results.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _patch_fake_subprocess(
+    reader, monkeypatch: pytest.MonkeyPatch, results: list
+) -> _FakeSubprocess:
+    """Swap the reader's ``subprocess`` for a recording fake; return the fake."""
+    fake = _FakeSubprocess(results)
+    monkeypatch.setattr(reader, "subprocess", fake)
+    return fake
+
+
+def test_default_runner_passes_explicit_check_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``subprocess.run`` is called with an explicit ``check`` keyword (PLW1510).
+
+    The keyword pins the deliberate non-raising contract: the reader inspects
+    ``returncode`` itself, so ``check`` must be present and ``False`` rather
+    than absent (implicit) or ``True`` (would raise on a non-git path).
+    """
+    reader = _reader()
+    fake = _patch_fake_subprocess(
+        reader, monkeypatch, [_FakeCompleted(0, "/some/root\n")]
+    )
+
+    result = reader._default_git_toplevel_runner("/some/path")
+
+    assert result == "/some/root"
+    assert len(fake.calls) == 1
+    call = fake.calls[0]
+    assert "check" in call, "subprocess.run must pass an explicit check= keyword"
+    assert call["check"] is False
+
+
+def test_default_runner_returns_none_on_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-zero exit resolves to ``None`` — no exception for a non-git path."""
+    reader = _reader()
+    fake = _patch_fake_subprocess(
+        reader, monkeypatch, [_FakeCompleted(128, "")]
+    )
+
+    assert reader._default_git_toplevel_runner("/not/a/repo") is None
+    assert fake.calls[0]["check"] is False
+
+
+def test_default_runner_strips_git_override_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambient git-override variables are removed from the child environment."""
+    reader = _reader()
+    monkeypatch.setenv("GIT_DIR", "/tmp/ambient.git")
+    monkeypatch.setenv("GIT_WORK_TREE", "/tmp/ambient-worktree")
+    fake = _patch_fake_subprocess(
+        reader, monkeypatch, [_FakeCompleted(0, "/some/root\n")]
+    )
+
+    result = reader._default_git_toplevel_runner("/some/path")
+
+    assert result == "/some/root"
+    child_env = fake.calls[0]["env"]
+    assert "GIT_DIR" not in child_env
+    assert "GIT_WORK_TREE" not in child_env
+
+
+def test_default_runner_returns_none_on_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing git binary (``OSError``) still resolves to ``None``."""
+    reader = _reader()
+    _patch_fake_subprocess(reader, monkeypatch, [OSError("git not found")])
+
+    assert reader._default_git_toplevel_runner("/some/path") is None
