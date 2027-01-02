@@ -152,9 +152,13 @@ on `false`, proceed to steps 5-6. Semantics:
    - Read any linked PRD for key details.
    - **Duplicate-work detection** (also during Step 0 and review): search
      `wl search <keywords> --json` with 3–6 title/description keywords, read
-     candidates' description + ACs, then: full duplicate (all ACs met) → `wl close
-     <id> --reason "Duplicate of <existing-item-id>: work already completed" --json`
-     + comment; partial overlap → rewrite description/ACs to the gaps + comment +
+     candidates' description + ACs, then: full duplicate (all ACs met) → close via
+     the ContextHub canonical duplicate-closure primitive (`WL-0MY632WG50089I1A`)
+     + comment; **pending** until it lands, the fallback is `wl close
+     <id> --reason "Duplicate of <existing-item-id>: work already completed"
+     --json` (see the [canonical duplicate-closure
+     guidance](../../docs/dev/intake-skill-reference.md#canonical-duplicate-closure));
+     partial overlap → rewrite description/ACs to the gaps + comment +
      link; no overlap → proceed with a note. Idempotent. Full procedure:
      [reference — duplicate-work detection](../../docs/dev/plan-skill-reference.md#duplicate-work-detection-procedure).
 

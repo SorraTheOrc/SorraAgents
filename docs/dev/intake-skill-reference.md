@@ -158,12 +158,42 @@ is unchanged (`skill/refactor/workitem_creation.py`).
 
 When markers **are** lost anyway — a draft rewritten before preservation was
 introduced, for example — the refactor duplicate guard still suppresses a
-repeat filing: its legacy fallback reconstructs the item's `<code>:<path>`
-identity from the structured fields, the `## Code Smell:` heading or the
+repeat filing: the identity lookup is delegated to the shared identity-aware
+filing helper (`skill/shared/finding_filing.py::find_existing_finding` — the
+single filing entry point for generated findings, SA-0MYASQLQF008GR9L, whose
+identity is **line-free** — a rule/smell code plus a repo-relative path, never
+a line number, absolute path or worktree prefix — and whose legacy fallback
+reconstructs the item's `<code>:<path>` identity from the
+structured fields, the `## Code Smell:` heading or the
 `Refactor: <smell> in <path>` title and matches **exactly** (never by
-substring, fail-open). Intake never needs to synthesise a marker to keep the
-guard working (`skill/refactor/workitem_creation.py::
-parse_legacy_item_identity`, SA-0MWLLKNJU0015592).
+substring, fail-open). The legacy parser itself lives in
+`skill/refactor/workitem_creation.py::parse_legacy_item_identity` (shared with
+`scripts/consolidate_duplicates.py`, SA-0MWLLKNJU0015592) and is passed to the
+helper. Intake never needs to synthesise a marker to keep the guard working.
+
+## Canonical duplicate closure
+
+Duplicate work items must be closed through the ContextHub canonical
+duplicate-closure primitive — `WL-0MY632WG50089I1A` ("Worklog: canonical
+duplicate closure soft-deletes the duplicate and records the canonical link")
+— rather than a plain `wl close --reason "Duplicate of <id>"`. A plain close
+marks the duplicate `completed`/`done` but leaves the record live in
+`wl list`, `wl search`, duplicate-work checks and stats: it counts as
+completed work, later duplicate searches can match the stale record instead
+of the canonical item, and the twin keeps re-appearing (the 2026-12-27
+cleanup deleted 103 completed-as-duplicate records by hand). The canonical
+primitive soft-deletes the duplicate with a `deleteReason` naming the
+canonical id, excludes it from default list/search views, keeps it
+inspectable (`wl show` reports deleted + `Duplicate of <canonical>`) and is
+reversible via `wl undelete`; the canonical item itself is never mutated.
+
+**Pending:** the primitive is not yet available (`WL-0MY632WG50089I1A` is
+`open` / `plan_complete`). Until it lands, the documented fallback is the
+legacy path `wl close <id> --reason "Duplicate of
+<existing-item-id>: work already completed" --json`. The intake, plan,
+triage and refactor skills reference this section as the canonical
+duplicate-closure guidance; when the primitive ships, only the fallback
+notes here and in those skills need updating.
 
 ## Finishing output template (full)
 

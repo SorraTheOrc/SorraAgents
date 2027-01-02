@@ -441,9 +441,12 @@ current item (or a prospective child) against existing work:
 2. **Review:** read each candidate's description and acceptance criteria.
 3. **Compare ACs** — are all ACs of the current item/child fully satisfied by the
    existing item?
-   - **Yes (full duplicate):** close the item/child with
-     `wl close <id> --reason "Duplicate of <existing-item-id>: work already completed" --json`
-     and a comment naming the covering item.
+   - **Yes (full duplicate):** close the item/child through the ContextHub
+     canonical duplicate-closure primitive (`WL-0MY632WG50089I1A`) and a comment
+     naming the covering item; **pending** until the primitive lands, the
+     documented fallback is `wl close <id> --reason "Duplicate of
+     <existing-item-id>: work already completed" --json` (see the [canonical
+     duplicate-closure guidance](intake-skill-reference.md#canonical-duplicate-closure)).
    - **No (partial overlap):** rewrite the description and ACs to address only
      the differences/gaps, comment the rewrite, and link the items as related.
    - **No (no overlap):** proceed normally with a note that the duplicate check

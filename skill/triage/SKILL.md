@@ -72,6 +72,13 @@ PH-0MYBW0N65002RC8W, PH-0MXVZX3ES0088RIK.
 
 ## Behavior
 
+- **Duplicate closure:** triage avoids duplicates at creation (a matched
+  signature appends evidence instead of filing a twin); when a duplicate does
+  need closing, it goes through the ContextHub canonical duplicate-closure
+  primitive (`WL-0MY632WG50089I1A`), **pending** until it lands — the
+  documented fallback is `wl close <id> --reason "Duplicate of
+  <existing-item-id>: work already completed" --json`; see the [canonical
+  duplicate-closure guidance](../../docs/dev/intake-skill-reference.md#canonical-duplicate-closure).
 - **Ownership resolution before creating:** a work item is created in the
   repository [whose code its acceptance criteria will change](../../docs/dev/work-item-ownership.md),
   never blindly in the cwd store. `check_or_create.py` resolves the owning

@@ -149,8 +149,13 @@ If uncertain, use the normal intake process (no auto-complete on borderline evid
 
 **Duplicate-work detection procedure:** search (`wl search <keywords> --json`,
 3–6 keywords; also `wl list --status completed --json`), read each candidate's
-description and ACs, then compare. Fully satisfied → close as duplicate
-(`wl close <id> --reason "Duplicate of <existing-item-id>: work already completed"`).
+description and ACs, then compare. Fully satisfied → close as duplicate via the
+ContextHub canonical duplicate-closure primitive (`WL-0MY632WG50089I1A`), which
+soft-deletes the duplicate with a `deleteReason` naming the canonical id and
+keeps the canonical item untouched — **pending** until the primitive lands, the
+documented fallback is `wl close <id> --reason "Duplicate of
+<existing-item-id>: work already completed"`; see the [canonical
+duplicate-closure guidance](../../docs/dev/intake-skill-reference.md#canonical-duplicate-closure).
 Partial overlap → rewrite to the gaps and link as related work. No overlap →
 note the check and proceed. Idempotent: never re-close/re-rewrite a closed item.
 
