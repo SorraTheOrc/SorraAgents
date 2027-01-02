@@ -535,16 +535,16 @@ def test_drive_exports_the_code_root_to_the_driven_child(
         "status": "open",
         "stage": "intake_complete",
     }
-    with _driven_phase([_child_record(ITEM_ID)]):
-        with (
-            patch.object(implement, "wl_show", return_value=item),
-            patch.object(implement, "wl_dep_blockers", return_value=[]),
-        ):
-            report = implement.phase_drive(
-                PARENT_ID,
-                parent_runner=lambda *a, **k: parent_reports.pop(0),
-                spawn_session=_fake_spawner,
-            )
+    with (
+        _driven_phase([_child_record(ITEM_ID)]),
+        patch.object(implement, "wl_show", return_value=item),
+        patch.object(implement, "wl_dep_blockers", return_value=[]),
+    ):
+        report = implement.phase_drive(
+            PARENT_ID,
+            parent_runner=lambda *a, **k: parent_reports.pop(0),
+            spawn_session=_fake_spawner,
+        )
 
     assert report["sessions_spawned"] == 1, report
     env = captured["env"]
@@ -665,23 +665,23 @@ def test_drive_spawns_no_session_for_a_refused_child(checkouts, monkeypatch):
             report["next_child"] = ITEM_ID
         return report
 
-    with _start_harness(_undeclared_description()):
-        with (
-            patch.object(implement, "wl_show", return_value=item),
-            patch.object(
-                implement,
-                "wl_show_children",
-                return_value=[_child_record(ITEM_ID)],
-            ),
-            patch.object(implement, "_discover_worktree", return_value=""),
-            patch.object(implement, "wl_dep_blockers", return_value=[]),
-        ):
-            report = implement.phase_drive(
-                PARENT_ID,
-                max_child_sessions=1,
-                parent_runner=_runner,
-                spawn_session=_fake_spawner,
-            )
+    with (
+        _start_harness(_undeclared_description()),
+        patch.object(implement, "wl_show", return_value=item),
+        patch.object(
+            implement,
+            "wl_show_children",
+            return_value=[_child_record(ITEM_ID)],
+        ),
+        patch.object(implement, "_discover_worktree", return_value=""),
+        patch.object(implement, "wl_dep_blockers", return_value=[]),
+    ):
+        report = implement.phase_drive(
+            PARENT_ID,
+            max_child_sessions=1,
+            parent_runner=_runner,
+            spawn_session=_fake_spawner,
+        )
 
     assert report["sessions_spawned"] == 0, report
     assert spawned == []
